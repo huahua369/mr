@@ -4,6 +4,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <type_traits>
 
@@ -121,14 +122,19 @@ void testShaderUniformLayout()
     static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
     static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
     static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
+    static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
 
     CHECK(sizeof(SceneFrameVS) == 64);
     CHECK(sizeof(SceneDrawVS) == 128);
     CHECK(offsetof(SceneDrawVS, normalMatrix) == 64);
-    CHECK(sizeof(SceneFramePS) == 80);
+    CHECK(sizeof(SceneFramePS) == 176);
+    CHECK(offsetof(SceneFramePS, lightViewProjection) == 80);
+    CHECK(offsetof(SceneFramePS, shadowParams) == 144);
+    CHECK(offsetof(SceneFramePS, shadowTexel) == 160);
     CHECK(sizeof(SceneMaterialPS) == 64);
     CHECK(sizeof(SkyPSUniforms) == 160);
     CHECK(sizeof(TonemapPSUniforms) == 16);
+    CHECK(sizeof(ShadowDebugPSUniforms) == 16);
 }
 
 }

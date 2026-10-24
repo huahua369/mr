@@ -51,3 +51,8 @@ struct TonemapPSUniforms
     uint outputSrgb;
     float2 padding;
 };
+
+struct ShadowDebugPSUniforms
+{
+    float4 params; // x: encode sRGB
+};

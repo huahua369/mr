@@ -84,7 +84,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 - 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
 - 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
 - 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
-- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`tonemap` 的 vert/frag 共八组（16 个文件）。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line` 的 vert/frag 共六组（12 个运行时文件，DXIL 与 SPIR-V 各一份共 24 个构建产物）。
 
 ### 5.2 实际 CLI 参数
 
@@ -122,7 +122,7 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
 
 SPIR-V 状态：
 
-- 八组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
+- 六组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
 - **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8/10）与 sampler（set 2, binding 1/3/5/7/9/11）。Vulkan 运行时适配推迟到 M4，当前只做编译验证。
 
 ### 5.4 构建集成
@@ -136,13 +136,13 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 176 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B。
-- D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 176 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B。
+- D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
-- 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。
+- 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
 - 颜色空间：颜色贴图（baseColor、emissive）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
 - 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
-- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）与 sky/2 条 tonemap。
+- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）、sky、2 条 tonemap、2 条 shadow-map debug 全屏管线（交换链/截图格式，无深度附件）与 1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试/写入）。
 
 ## 6. 资产目录与运行约定
 
@@ -160,6 +160,8 @@ shaders/
 ├─ shadow.slang
 ├─ sky.slang
 ├─ tonemap.slang
+├─ shadowmap_debug.slang
+├─ overlay_line.slang
 └─ include/mr_shared.slang
 tests/fixtures/                # sparse、interleaved、坏资产等
 tools/generate_test_assets.py  # 生成 showcase / 夹具
@@ -207,6 +209,7 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
 | 无头截图 | 通过；720p/1080p 下 10 个 showcase primitive 全部可见，alphaMask/BLEND/双面/自发光/负缩放正常 |
 | 方向光阴影 | 通过；2048² D32、9 个 caster、光空间 15.63×15.63 m；1024/2048/4096 与 PCF 1/2、bias/normal offset 可调；默认参数无可见 acne，bias=0 出现预期条纹；`--shadow-debug` 灰度因子正常 |
+| 阴影调试视图 | 通过；`--shadow-map-debug` 720p/1080p 等比显示 2048² 深度色带（2px 边框、空纹素背景），`--shadow-frustum-debug` 黄色光锥/青色 AABB 线框对齐，两次独立渲染逐像素一致；默认 1080p 输出与 M2-01 基线逐像素一致；Debug `--gpu-debug` 无验证错误；frustum 额外 1 次 draw，帧耗时差异在噪声内 |
 | resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
@@ -228,6 +231,7 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评�
 | Release 报 `can't deduce language for input file ''` | 空的生成器表达式被当作输入文件 | 用配置期条件追加 `-g`，不要产生空参数 |
 | 着色器改了但运行仍旧 | 运行时副本未更新 | 保持 always-run 的 `mr_runtime_assets` 复制目标，并依赖 `mr_shaders` |
 | DXIL 编译成功但 D3D12 加载失败 | 未签名/无开发者模式，或 shader model 不受支持 | 开启开发者模式做诊断；发布前接入签名；对照 SDL 错误日志 |
+| 管线创建 `E_INVALIDARG`（如 overlay 线框） | 顶点输入语义与 SDL_GPU 的 D3D12 布局不匹配 | Slang `VSInput` 使用 `TEXCOORDn` 语义并对应 SDL location；不要用 POSITION/COLOR 等自定义语义 |
 | Vulkan 启动失败或黑屏（SPIR-V） | Slang 分离纹理/采样器，SDL Vulkan 需 combined image sampler | M0/M1 只做编译校验；运行时适配留到 M4 |
 | shader 编译成功但画面错误 | 绑定 space/location/矩阵/深度约定不一致 | 按 §5.5 与约定测试逐项排查 |
 | 纹理上下颠倒 | 对 SDL_GPU 做了多余的 V 翻转 | SDL_GPU UV 左上原点；加载路径保持不翻转 |

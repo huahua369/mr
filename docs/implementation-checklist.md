@@ -134,7 +134,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 ## M2 游戏渲染核心
 
 - [x] `P2` **M2-01 方向光阴影**：2048² D32_FLOAT、光源正交投影、texel snapping、normal offset/bias、PCF；参数可调；阴影稳定无抖动。
-- [ ] `P2` **M2-02 阴影调试**：可视化 shadow map、光源视锥、bias 调整；针对薄/厚几何验证 acne 与 peter-panning。（部分完成：`--shadow-debug` 灰度阴影因子、bias/offset/PCF/分辨率 CLI 与 acne 对比已验证；shadow map/光源视锥可视化未做）
+- [x] `P2` **M2-02 阴影调试**：可视化 shadow map、光源视锥、bias 调整；针对薄/厚几何验证 acne 与 peter-panning。（已完成：`--shadow-debug` 灰度因子、`--shadow-map-debug` 深度色带、`--shadow-frustum-debug` 光锥/场景 AABB 线框；bias/offset/PCF/分辨率 CLI 与 acne 对比已验证）
 - [ ] `P2` **M2-03 IBL**：环境立方图、漫反射辐照度、镜面预过滤、BRDF LUT；金属球/粗糙度梯度验收；失败时回退环境光。
 - [ ] `P2` **M2-04 天空盒**：立方体贴图天空；与 IBL 一致；深度/朝向正确。
 - [ ] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。
@@ -162,9 +162,20 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 稳定无抖动/漏光 | 通过；600 帧与 resize/最小化/全屏测试无验证错误；无阴影对比截图确认投影方向与接触一致，默认参数无可见 acne，bias=0 时出现预期条纹 |
 | 参数与统计 | 通过；`--no-shadows`、`--shadow-debug`、`--shadow-map-size`、`--shadow-bias`、`--shadow-normal-offset`、`--shadow-pcf-radius`；日志含光空间尺寸/深度/world-per-texel/caster 数，FPS 行含 shadow draw 数 |
 | 性能 | Release 1280×720 隐藏/`--novsync` 约 1.21–1.31 ms/帧，阴影 9 次额外 draw，与关闭阴影差异在噪声内 |
-| 遗留 | shadow map/光源视锥可视化（M2-02）未做；单张固定方向光 shadow map，无 CSM；PCF 固定 3×3 核 |
+| 遗留 | 单张固定方向光 shadow map，无 CSM；PCF 固定 3×3 核 |
 
 测试与验证：Debug/Release CTest 3/3；Debug `--gpu-debug` 无验证错误；1024/2048/4096、PCF 1/2、bias=0 对比截图均生成于 `out/screenshots/`。
+
+### M2-02 实施快照（2026-10-24）
+
+| 验收点 | 状态 |
+| --- | --- |
+| shadow map 深度可视化 | 通过；`--shadow-map-debug` 用独立全屏管线采样 `D32_FLOAT` 阴影图，线性深度暖→蓝色带（近暖远蓝），空纹素用背景色，2px 边框标出方形有效区域，按目标宽高比等比映射；720p/1080p 截图确认 |
+| 光源视锥与场景包围盒 | 通过；`--shadow-frustum-debug` 由逆光矩阵反推视锥 8 角点，黄色 12 边 + 青色场景 AABB 12 边，共 48 顶点 `LINELIST`，alpha 混合、关闭深度测试，额外 1 次 draw；与场景几何对齐 |
+| bias/offset/PCF/分辨率调试 | 通过；既有 CLI 保留，bias=0 出现预期 acne，默认参数无可见 acne；M2-01 已验证 1024/2048/4096 与 PCF 1/2 |
+| 回归 | 通过；默认 1080p 渲染与 M2-01 基线逐像素一致；两次独立 frustum 渲染逐像素一致；Debug `--gpu-debug` 下 150 帧 map/frustum 连续会话无验证错误 |
+| 性能 | Release 1280×720 隐藏/`--novsync`：默认约 1.26–1.31 ms/帧，frustum 调试约 1.22–1.36 ms/帧，map 调试约 1.25–1.31 ms/帧，差异在噪声内 |
+| 遗留 | 调试视图仅覆盖当前固定光源与整张 shadow map；线框关闭深度测试（可透过几何看到），不属于最终画面 |
 
 ## M3 动画、资产规模与后处理
 

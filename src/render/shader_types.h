@@ -56,6 +56,11 @@ struct TonemapPSUniforms
     float padding[2];
 };
 
+struct ShadowDebugPSUniforms
+{
+    glm::vec4 params;
+};
+
 static_assert(sizeof(SceneFrameVS) == 64);
 static_assert(sizeof(SceneDrawVS) == 128);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
@@ -66,5 +71,6 @@ static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(sizeof(SceneMaterialPS) == 64);
 static_assert(sizeof(SkyPSUniforms) == 160);
 static_assert(sizeof(TonemapPSUniforms) == 16);
+static_assert(sizeof(ShadowDebugPSUniforms) == 16);
 
 }

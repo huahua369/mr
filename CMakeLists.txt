@@ -127,6 +127,10 @@ mr_add_shader_variant(sky vertex VSMain)
 mr_add_shader_variant(sky fragment PSMain)
 mr_add_shader_variant(tonemap vertex VSMain)
 mr_add_shader_variant(tonemap fragment PSMain)
+mr_add_shader_variant(shadowmap_debug vertex VSMain)
+mr_add_shader_variant(shadowmap_debug fragment PSMain)
+mr_add_shader_variant(overlay_line vertex VSMain)
+mr_add_shader_variant(overlay_line fragment PSMain)
 
 add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 
