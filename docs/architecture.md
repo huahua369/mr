@@ -170,7 +170,7 @@ mr/
 └─ docs/
 ```
 
-构建期生成 `scene.{vert,frag}`、`shadow.{vert,frag}`、`sky.{vert,frag}`、`tonemap.{vert,frag}` 的 DXIL/SPIR-V 八组产物；运行期使用 stage 后缀 `vert`/`frag`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
+构建期生成 `scene.{vert,frag}`、`shadow.{vert,frag}`、`sky.{vert,frag}`、`tonemap.{vert,frag}`、`shadowmap_debug.{vert,frag}`、`overlay_line.{vert,frag}` 的 DXIL/SPIR-V 六组着色器产物；运行期使用 stage 后缀 `vert`/`frag`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
 
 ## 5. 运行时设计
 
@@ -264,7 +264,7 @@ M3 增量：
 已固化并实测的规则（M0/M1）：
 
 - 入口点命名：`VSMain`、`PSMain`（计算阶段预留 `CSMain`）；`slangc` 用 `-entry` 显式指定，按入口与阶段分别生成产物。
-- 着色器组：`scene`、`shadow`、`sky`、`tonemap` 各一对 vert/frag，运行时加载 `scene.vert`、`scene.frag` 等八个文件；构建目录另有 `-g` Debug 产物，不进版本库。`shadow` 组复用 `SceneFrameVS`/`SceneDrawVS`/`SceneMaterialPS` 与 baseColor 纹理槽。
+- 着色器组：`scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line` 各一对 vert/frag，运行时加载 `scene.vert`、`scene.frag` 等十二个文件；构建目录另有 `-g` Debug 产物，不进版本库。`shadow` 组复用 `SceneFrameVS`/`SceneDrawVS`/`SceneMaterialPS` 与 baseColor 纹理槽；`overlay_line` 复用 `SceneFrameVS` 的 `viewProjection`。
 - 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V。当前 SPIR-V 仅编译校验。
 - **DXIL 可加载性**：实测 `slangc` 产物未签名，开发者模式下 D3D12 可加载；签名与生产验证仍未完成（M4）。加载失败必须在管线创建阶段立即报错。
 - **绑定表（D3D12 space / Slang 声明 / C++ 结构）**：
@@ -280,24 +280,30 @@ M3 增量：
 | PS | `t5/s5, space2` | 阴影图 + sampler | `D32_FLOAT`、nearest、clamp；阴影通道只绑定 baseColor `t0/s0` |
 | sky PS | `b0, space3` | `SkyPSUniforms` | 160 B：逆 VP、相机、光照、天顶/地平线/地面颜色 |
 | tonemap PS | `b0, space3` / `t0,s0 space2` | `TonemapPSUniforms` + HDR 纹理 | 16 B：曝光、是否手动 sRGB 编码 |
+| shadowmap_debug PS | `b0, space3` / `t0,s0 space2` | `ShadowDebugPSUniforms` + 阴影图 | 16 B：是否手动 sRGB 编码、目标宽高比；D32 采样，nearest/clamp |
+| overlay_line VS | `b0, space1` | `SceneFrameVS` | 64 B：复用 `viewProjection`；无片元资源 |
 
 - SPIR-V 映射：顶点 UBO set 1、像素 UBO set 3、纹理与采样器 set 2；矩阵统一 `column_major`，GLM 列主序直接上传，无转置。
 - 顶点属性：`TEXCOORD0..4` → location 0..4，依次为 position（float3）、normal（float3）、uv（float2）、tangent（float4）、color（float4）；规范顶点 `Vertex` 与 `static_assert` 校验的大小/偏移见 `src/render/shader_types.h` 与 `tests/test_math.cpp`。
-- 材质缺图使用默认纹理；只有 alphaMode（不透明/混合）与双面（背面剔除开关）形成 4 条 scene 管线变体，另加 1 条 depth-only 阴影管线、sky 与 2 条 tonemap（是否手动 sRGB）。alphaMask 在片元中 `discard`，不单独生成管线。
+- 材质缺图使用默认纹理；只有 alphaMode（不透明/混合）与双面（背面剔除开关）形成 4 条 scene 管线变体，另加 1 条 depth-only 阴影管线、sky、2 条 tonemap（是否手动 sRGB）、2 条 shadow-map debug 全屏管线（交换链/截图格式）与 1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试）。alphaMask 在片元中 `discard`，不单独生成管线。
 - **SPIR-V 兼容性限制**：SDL_GPU Vulkan 使用合并图像采样器，Slang 当前输出分离的 texture/sampler binding，因此 SPIR-V 运行路径留到 M4 适配，不能把“编译通过”当作 Vulkan 可运行。
 - 绑定失败或 shader 布局不匹配时，管线创建阶段立即报错；加载失败日志包含路径、stage/entry 与 SDL 错误。
 - 着色器共享结构体与常量集中在 `shaders/include/mr_shared.slang`，C++ 侧 `shader_types.h` 逐字段对应并 `static_assert` 大小/偏移；禁止各 shader 重复定义。
 - 不做运行时编译或热重载，正式渲染链不链接任何 shader 编译器。
 
-### 5.7 方向光阴影（M2-01，已实现）
+### 5.7 方向光阴影与调试视图（M2-01/M2-02，已实现）
 
 - **资源与参数**：单张 `D32_FLOAT` 阴影图，默认 2048²（CLI 256–4096，2 的幂）；nearest + clamp sampler；`shadowBias`、`shadowNormalOffsetTexels`、`shadowPcfRadius` 可调。
 - **光空间拟合**：固定方向光（与直接光一致）构造 `lookAtRH`；将场景 AABB 8 角点变换到光空间取 XY 范围，取正方形正交范围并加 2% 余量；center 按 texel 网格取整（texel snapping），近远平面由光空间 Z 范围加余量得到；投影用 `orthoRH_ZO`，深度映射到 `[0,1]`。相机移动不改变光矩阵，因此静态场景阴影不会随相机抖动。
 - **投射通道**：主 HDR 通道前执行 depth-only pass，目标清为 1.0；绘制列表独立按光源视锥筛选所有非 BLEND primitive（不受相机剔除影响），按材质排序；管线背面剔除关闭以兼容双面/负缩放几何，深度测试与写入均为 LESS；片元只做 alphaMask `discard`。日志统计 shadow draw 数。
 - **接收**：世界位置沿**朝向光源**的几何法线做 normal offset（双面背光面自动翻转，避免自遮挡），变换到光空间；NDC 超出 `x/y ∈ [-1,1]` 或 `z ∈ [0,1]` 时直接返回 1。UV 为 `(ndc.x*0.5+0.5, 0.5-ndc.y*0.5)`（纹理 V 向下）；接收深度减 bias 后与阴影图比较，3×3 邻域取平均得到 PCF 因子。阴影只乘到直接光，环境光不受影响。
-- **调试**：`--shadow-debug` 在片元直接输出阴影因子灰度；`--no-shadows` 跳过投射并把因子固定为 1。M2-02 的 shadow map/光源视锥可视化仍未实现。
+- **调试（M2-02）**：
+  - `--shadow-debug` 在 scene 片元直接输出阴影因子灰度；`--no-shadows` 跳过投射并把因子固定为 1；三个调试开关（`--shadow-debug`/`--shadow-map-debug`/`--shadow-frustum-debug`）都会强制启用阴影通道，避免采样未初始化的阴影图。
+  - `--shadow-map-debug`：主 HDR 通道照常渲染（保留阴影图内容），随后用独立全屏管线把整张 `D32_FLOAT` 阴影图采样到交换链/截图目标，替代 tonemap。片元把线性深度映射为暖色（近）→蓝色（远），深度 ≥ 0.99999（未写入）用背景色；`params.x` 控制 UNORM 目标是否需要手动 sRGB 编码。方形阴影图按目标宽高比等比缩放并用 2px 边框标出有效区域，避免 16:9 拉伸；使用 nearest/clamp sampler，D3D12 下以非比较采样读取深度。
+  - `--shadow-frustum-debug`：初始化时由 `inverse(lightViewProjection)` 反推正交视锥 8 角点（NDC z 取 0/1），与场景 AABB 8 角点组成两组各 12 条边，共 48 个 `OverlayVertex`（position float4 + color float4，stride 32），上传到独立 vertex buffer。主 HDR 通道在几何之后绑定 `overlay_line` 管线绘制 `LINELIST`：黄色为光源视锥、青色为场景包围盒，SRC_ALPHA 混合、关闭深度测试与写入，额外 1 次 draw。map 调试开启时不叠加线框（输出以阴影图为准）。
+  - 调试视图不写回任何渲染状态；阴影通道、PCF 与光矩阵逻辑保持不变。
 
-坑点：`orthoRH_ZO` 的 NDC x/y 是 `[-1,1]`，不能直接当 UV 用；阴影图采样必须处理 V 方向，否则会出现大范围错误自阴影。这两点已在实现中修正并记录于 §8。
+坑点：`orthoRH_ZO` 的 NDC x/y 是 `[-1,1]`，不能直接当 UV 用；阴影图采样必须处理 V 方向，否则会出现大范围错误自阴影；方形 shadow map 调试视图必须按目标宽高比做等比映射，否则内容被拉伸。这些点已在实现中修正并记录于 §8。
 
 ## 6. glTF 资产管线
 
@@ -432,10 +438,10 @@ M3 增量：
 
 已验证（2026-10-24）：
 
-1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 8 组 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
+1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 6 组着色器（12 个 vert/frag）的 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
 2. Windows 上 SDL_GPU 实际选择 D3D12；交换链为 `B8G8R8A8_UNORM`、SDR 合成、VSYNC。
 3. 绕序对应关系：CCW 正面 + `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除，纹理方向与深度均正确；负缩放节点翻转索引后显示正确。
-4. GLM 列主序与 Slang `column_major` 直接匹配；六组 uniform 大小/偏移有 `static_assert`，渲染结果正确，无额外 padding 问题。
+4. GLM 列主序与 Slang `column_major` 直接匹配；各组 uniform 大小/偏移有 `static_assert`（含 `ShadowDebugPSUniforms`），渲染结果正确，无额外 padding 问题。
 5. resize、最大化、最小化/恢复、全屏切换可重建离屏目标并恢复渲染；切换瞬间可能跳帧，稳定后正常。
 6. `x64-windows-static` 链接一致，exe 无 MSVC 运行库 DLL 依赖；`slangc` 位于项目内 host tools。
 7. RGBA16F 颜色目标、D32_FLOAT 深度、sRGB/线性双纹理、CPU mip 与 BMP 截图链路已验证；checker 掠射面摩尔纹消失。
@@ -444,7 +450,7 @@ M3 增量：
 10. Debug/Release CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）；Debug `--gpu-debug` 无验证错误。
 11. **多 primitive 索引教训**：glTF 索引是 primitive 局部的，合并到单一顶点/索引缓冲时必须加 `baseVertex`，否则后续 primitive 会引用首个网格的顶点。导入器已修正，`mr_gltf` 断言每个 primitive 的索引落在自身顶点区间。
 12. 性能基线：1280×720 隐藏窗口/`--novsync` 下 Debug 约 1.23–1.29 ms/帧、Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待显著减少）；阴影通道 9 次 draw，与关闭阴影差异在测量噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release）。
-13. 方向光阴影：光空间 15.63×15.63 m、9 个 caster；所有物体投影方向/接触一致，默认 bias + normal offset 下地面与曲面无可见 acne，bias=0 时出现预期条纹；1024/2048/4096 与 PCF 1/2 切换正常；`--shadow-debug` 灰度因子确认遮挡区域；`--gpu-debug` 下 resize/最小化/全屏/截图无验证错误。
+13. 方向光阴影：光空间 15.63×15.63 m、9 个 caster；所有物体投影方向/接触一致，默认 bias + normal offset 下地面与曲面无可见 acne，bias=0 时出现预期条纹；1024/2048/4096 与 PCF 1/2 切换正常；`--shadow-debug` 灰度因子确认遮挡区域；`--gpu-debug` 下 resize/最小化/全屏/截图无验证错误。M2-02：`--shadow-map-debug` 在 720p/1080p 正视整张 2048² 深度图（等比、2px 边框、空纹素背景），`--shadow-frustum-debug` 的黄色光锥/青色 AABB 线框与场景对齐；两次独立 frustum 渲染逐像素一致；默认 1080p 渲染与 M2-01 基线逐像素一致；连续 150 帧 map/frustum 会话无验证错误；frustum 调试额外 1 次 draw，帧耗时差异在噪声内。
 
 遗留风险与未完成项：
 
@@ -452,7 +458,7 @@ M3 增量：
 - SPIR-V 与 SDL Vulkan 的合并图像采样器不兼容，Vulkan 运行留到 M4。
 - 通用管线缓存、Debug 断言与 10 分钟长稳尚未完成；2 帧在飞、fence 回收与运行期目标延迟释放已补齐。
 - BLEND 只有物体级排序、无 OIT；缺切线仍用导数 TBN；无 IBL/MSAA/Bloom。
-- 阴影为单张固定方向光 shadow map，无 CSM/光锥裁剪；PCF 固定 3×3；低角度光可能需要按场景调 bias/normal offset；shadow map 与光源视锥可视化（M2-02）未完成。
+- 阴影为单张固定方向光 shadow map，无 CSM/光锥裁剪；PCF 固定 3×3；低角度光可能需要按场景调 bias/normal offset。调试视图只覆盖当前固定光源与整张 shadow map，线框关闭深度测试（可透过几何看到），仅用于诊断。
 - 没有按路径键控的资产注册表，CPU 图像数据上传后未释放；M2 引入多模型时补。
 - 尚未用真实 Khronos 样例做回归，showcase 为自有生成资产；M2 引入阴影/IBL 时补外部样例与许可证记录。
 - D3D12 clear-value 性能警告仍存在（执行警告，非验证错误）。
@@ -461,7 +467,7 @@ M3 增量：
 
 - **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，签名遗留）。
 - **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
-- **M2**：阴影（M2-01 已完成）、IBL/天空盒、实例化、点光/聚光、MSAA、材质扩展。
+- **M2**：阴影（M2-01 阴影、M2-02 调试均已完成）、IBL/天空盒、实例化、点光/聚光、MSAA、材质扩展。
 - **M3**：骨骼动画/变形、异步加载、LOD、GPU mip、Bloom/FXAA、KTX2、调试可视化。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 

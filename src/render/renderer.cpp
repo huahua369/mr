@@ -375,7 +375,8 @@ bool Renderer::initialize(
     window_ = window;
     config_ = config;
     exposure_ = config.exposure;
-    shadowsEnabled_ = config.shadows || config.shadowDebug;
+    shadowsEnabled_ = config.shadows || config.shadowDebug ||
+        config.shadowMapDebug || config.shadowFrustumDebug;
     shadowMapSize_ = std::clamp(config.shadowMapSize, 256, 4096);
     shadowBias_ = std::max(config.shadowBias, 0.0f);
     shadowNormalOffsetTexels_ = std::max(config.shadowNormalOffsetTexels, 0.0f);
@@ -411,6 +412,10 @@ bool Renderer::initialize(
         return false;
     }
     updateShadowMatrix();
+    if (!uploadShadowDebugLines(error)) {
+        shutdown();
+        return false;
+    }
 
     int width = 0;
     int height = 0;
@@ -448,6 +453,14 @@ bool Renderer::initialize(
         shadowNormalOffsetTexels_ * shadowWorldTexelSize_,
         shadowPcfRadius_,
         shadowCasters);
+    if (config_.shadowMapDebug) {
+        logInfo("Shadow debug view: shadow map depth ramp (%dx%d, near = warm, far = blue)",
+            shadowMapSize_,
+            shadowMapSize_);
+    } else if (config_.shadowFrustumDebug) {
+        logInfo("Shadow debug view: light frustum (yellow) and scene bounds (cyan), %u line vertices",
+            overlayLineVertexCount_);
+    }
     logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
         device_->shaderFormatName());
     return true;
@@ -484,6 +497,9 @@ void Renderer::shutdown()
 
     tonemapScreenshotPipeline_.reset();
     tonemapSwapchainPipeline_.reset();
+    shadowMapDebugScreenshotPipeline_.reset();
+    shadowMapDebugSwapchainPipeline_.reset();
+    overlayLinePipeline_.reset();
     shadowPipeline_.reset();
     skyPipeline_.reset();
     blendCullNonePipeline_.reset();
@@ -491,6 +507,10 @@ void Renderer::shutdown()
     opaqueCullNonePipeline_.reset();
     opaqueCullBackPipeline_.reset();
 
+    overlayLineFragmentShader_.reset();
+    overlayLineVertexShader_.reset();
+    shadowMapDebugFragmentShader_.reset();
+    shadowMapDebugVertexShader_.reset();
     tonemapFragmentShader_.reset();
     tonemapVertexShader_.reset();
     skyFragmentShader_.reset();
@@ -502,6 +522,8 @@ void Renderer::shutdown()
 
     indexBuffer_.reset();
     vertexBuffer_.reset();
+    overlayLineBuffer_.reset();
+    overlayLineVertexCount_ = 0;
     opaqueDraws_.clear();
     transparentDraws_.clear();
     shadowDraws_.clear();
@@ -565,6 +587,14 @@ bool Renderer::loadShaders(std::string& error)
     const std::string skyFragmentPath = joinPath(config_.shaderDir, "sky.frag." + extension);
     const std::string tonemapVertexPath = joinPath(config_.shaderDir, "tonemap.vert." + extension);
     const std::string tonemapFragmentPath = joinPath(config_.shaderDir, "tonemap.frag." + extension);
+    const std::string shadowMapDebugVertexPath =
+        joinPath(config_.shaderDir, "shadowmap_debug.vert." + extension);
+    const std::string shadowMapDebugFragmentPath =
+        joinPath(config_.shaderDir, "shadowmap_debug.frag." + extension);
+    const std::string overlayLineVertexPath =
+        joinPath(config_.shaderDir, "overlay_line.vert." + extension);
+    const std::string overlayLineFragmentPath =
+        joinPath(config_.shaderDir, "overlay_line.frag." + extension);
 
     return device_->createShader(
                sceneVertexPath,
@@ -629,6 +659,38 @@ bool Renderer::loadShaders(std::string& error)
             1,
             1,
             tonemapFragmentShader_,
+            error)
+        && device_->createShader(
+            shadowMapDebugVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            shadowMapDebugVertexShader_,
+            error)
+        && device_->createShader(
+            shadowMapDebugFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            shadowMapDebugFragmentShader_,
+            error)
+        && device_->createShader(
+            overlayLineVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            1,
+            overlayLineVertexShader_,
+            error)
+        && device_->createShader(
+            overlayLineFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            0,
+            0,
+            overlayLineFragmentShader_,
             error);
 }
 
@@ -660,20 +722,39 @@ bool Renderer::createPipelines(std::string& error)
             error)
         || !createShadowPipeline(error)
         || !createSkyPipeline(error)
-        || !createTonemapPipeline(
+        || !createFullscreenPipeline(
+            tonemapVertexShader_.get(),
+            tonemapFragmentShader_.get(),
             device_->swapchainFormat(),
             "tonemap-swapchain",
             tonemapSwapchainPipeline_,
             error)
-        || !createTonemapPipeline(
+        || !createFullscreenPipeline(
+            tonemapVertexShader_.get(),
+            tonemapFragmentShader_.get(),
             kScreenshotFormat,
             "tonemap-screenshot",
             tonemapScreenshotPipeline_,
-            error)) {
+            error)
+        || !createFullscreenPipeline(
+            shadowMapDebugVertexShader_.get(),
+            shadowMapDebugFragmentShader_.get(),
+            device_->swapchainFormat(),
+            "shadowmap-debug-swapchain",
+            shadowMapDebugSwapchainPipeline_,
+            error)
+        || !createFullscreenPipeline(
+            shadowMapDebugVertexShader_.get(),
+            shadowMapDebugFragmentShader_.get(),
+            kScreenshotFormat,
+            "shadowmap-debug-screenshot",
+            shadowMapDebugScreenshotPipeline_,
+            error)
+        || !createOverlayLinePipeline(error)) {
         return false;
     }
 
-    logInfo("Pipelines created: 4 scene variants, shadow, sky, 2 tonemap");
+    logInfo("Pipelines created: 4 scene variants, shadow, sky, 2 tonemap, 2 shadow-map debug, overlay line");
     return true;
 }
 
@@ -879,7 +960,9 @@ bool Renderer::createShadowPipeline(std::string& error)
     return true;
 }
 
-bool Renderer::createTonemapPipeline(
+bool Renderer::createFullscreenPipeline(
+    SDL_GPUShader* vertexShader,
+    SDL_GPUShader* fragmentShader,
     SDL_GPUTextureFormat format,
     const char* debugName,
     gpu::GraphicsPipeline& pipeline,
@@ -895,8 +978,8 @@ bool Renderer::createTonemapPipeline(
     targetInfo.has_depth_stencil_target = false;
 
     SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.vertex_shader = tonemapVertexShader_.get();
-    pipelineInfo.fragment_shader = tonemapFragmentShader_.get();
+    pipelineInfo.vertex_shader = vertexShader;
+    pipelineInfo.fragment_shader = fragmentShader;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
@@ -919,6 +1002,78 @@ bool Renderer::createTonemapPipeline(
     }
 
     pipeline = gpu::GraphicsPipeline(device_->handle(), handle);
+    return true;
+}
+
+bool Renderer::createOverlayLinePipeline(std::string& error)
+{
+    SDL_GPUVertexBufferDescription vertexBufferDescription{};
+    vertexBufferDescription.slot = 0;
+    vertexBufferDescription.pitch = sizeof(OverlayVertex);
+    vertexBufferDescription.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute attributes[2]{};
+    attributes[0].location = 0;
+    attributes[0].buffer_slot = 0;
+    attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[0].offset = static_cast<Uint32>(offsetof(OverlayVertex, position));
+
+    attributes[1].location = 1;
+    attributes[1].buffer_slot = 0;
+    attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[1].offset = static_cast<Uint32>(offsetof(OverlayVertex, color));
+
+    SDL_GPUVertexInputState vertexInputState{};
+    vertexInputState.vertex_buffer_descriptions = &vertexBufferDescription;
+    vertexInputState.num_vertex_buffers = 1;
+    vertexInputState.vertex_attributes = attributes;
+    vertexInputState.num_vertex_attributes = 2;
+
+    SDL_GPUColorTargetDescription colorTarget{};
+    colorTarget.format = kHdrFormat;
+    colorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    colorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    colorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorTarget.blend_state.enable_blend = true;
+
+    SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
+    targetInfo.color_target_descriptions = &colorTarget;
+    targetInfo.num_color_targets = 1;
+    targetInfo.depth_stencil_format = kDepthFormat;
+    targetInfo.has_depth_stencil_target = true;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.vertex_shader = overlayLineVertexShader_.get();
+    pipelineInfo.fragment_shader = overlayLineFragmentShader_.get();
+    pipelineInfo.vertex_input_state = vertexInputState;
+    pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_LINELIST;
+    pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipelineInfo.rasterizer_state.enable_depth_clip = true;
+    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    pipelineInfo.depth_stencil_state.enable_depth_test = false;
+    pipelineInfo.depth_stencil_state.enable_depth_write = false;
+    pipelineInfo.target_info = targetInfo;
+
+    SDL_PropertiesID properties = createPipelineProperties("shadow-debug-overlay");
+    pipelineInfo.props = properties;
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!handle) {
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for shadow-debug-overlay: ") +
+            SDL_GetError();
+        return false;
+    }
+
+    overlayLinePipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
 }
 
@@ -1292,6 +1447,70 @@ void Renderer::updateShadowMatrix()
         texelSize);
 }
 
+bool Renderer::uploadShadowDebugLines(std::string& error)
+{
+    overlayLineBuffer_.reset();
+    overlayLineVertexCount_ = 0;
+    if (!config_.shadowFrustumDebug) {
+        return true;
+    }
+
+    const glm::mat4 inverseShadow = glm::inverse(shadowViewProjection_);
+    std::array<glm::vec3, 8> frustumCorners;
+    std::array<glm::vec3, 8> boundsCorners;
+    for (int corner = 0; corner < 8; ++corner) {
+        const glm::vec4 lightNdc(
+            (corner & 1) ? 1.0f : -1.0f,
+            (corner & 2) ? 1.0f : -1.0f,
+            (corner & 4) ? 1.0f : 0.0f,
+            1.0f);
+        glm::vec4 world = inverseShadow * lightNdc;
+        world /= world.w;
+        frustumCorners[corner] = glm::vec3(world);
+
+        boundsCorners[corner] = glm::vec3(
+            (corner & 1) ? scene_.boundsMax.x : scene_.boundsMin.x,
+            (corner & 2) ? scene_.boundsMax.y : scene_.boundsMin.y,
+            (corner & 4) ? scene_.boundsMax.z : scene_.boundsMin.z);
+    }
+
+    constexpr int edges[12][2] = {
+        { 0, 1 }, { 2, 3 }, { 4, 5 }, { 6, 7 },
+        { 0, 2 }, { 1, 3 }, { 4, 6 }, { 5, 7 },
+        { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+    };
+
+    const glm::vec4 frustumColor(1.6f, 1.2f, 0.15f, 0.9f);
+    const glm::vec4 boundsColor(0.2f, 1.2f, 1.8f, 0.9f);
+
+    std::vector<OverlayVertex> vertices;
+    vertices.reserve(48);
+    for (const auto& edge : edges) {
+        vertices.push_back(OverlayVertex{
+            glm::vec4(frustumCorners[edge[0]], 1.0f), frustumColor });
+        vertices.push_back(OverlayVertex{
+            glm::vec4(frustumCorners[edge[1]], 1.0f), frustumColor });
+        vertices.push_back(OverlayVertex{
+            glm::vec4(boundsCorners[edge[0]], 1.0f), boundsColor });
+        vertices.push_back(OverlayVertex{
+            glm::vec4(boundsCorners[edge[1]], 1.0f), boundsColor });
+    }
+
+    const Uint32 byteSize =
+        static_cast<Uint32>(vertices.size() * sizeof(OverlayVertex));
+    if (!device_->createBufferWithData(
+            SDL_GPU_BUFFERUSAGE_VERTEX,
+            vertices.data(),
+            byteSize,
+            overlayLineBuffer_,
+            error)) {
+        return false;
+    }
+
+    overlayLineVertexCount_ = static_cast<std::uint32_t>(vertices.size());
+    return true;
+}
+
 SDL_GPUTexture* Renderer::resolveTexture(
     const asset::TextureRef& reference,
     bool srgbSlot,
@@ -1529,12 +1748,21 @@ bool Renderer::renderFrame(std::string& error)
     }
 
     renderContent(command, frame.hdrColor, frame.depth);
-    renderTonemap(
-        command,
-        frame.hdrColor.get(),
-        swapchainTexture,
-        tonemapSwapchainPipeline_.get(),
-        !isSrgbFormat(device_->swapchainFormat()));
+    if (config_.shadowMapDebug && shadowMap_) {
+        renderShadowMapDebug(
+            command,
+            swapchainTexture,
+            shadowMapDebugSwapchainPipeline_.get(),
+            static_cast<float>(swapchainWidth) / static_cast<float>(swapchainHeight),
+            !isSrgbFormat(device_->swapchainFormat()));
+    } else {
+        renderTonemap(
+            command,
+            frame.hdrColor.get(),
+            swapchainTexture,
+            tonemapSwapchainPipeline_.get(),
+            !isSrgbFormat(device_->swapchainFormat()));
+    }
 
     SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
     if (!rawFence) {
@@ -1584,12 +1812,21 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
 
     const FrameResources& captureFrame = frames_[0];
     renderContent(command, captureFrame.hdrColor, captureFrame.depth);
-    renderTonemap(
-        command,
-        captureFrame.hdrColor.get(),
-        screenshotTarget_.get(),
-        tonemapScreenshotPipeline_.get(),
-        true);
+    if (config_.shadowMapDebug && shadowMap_) {
+        renderShadowMapDebug(
+            command,
+            screenshotTarget_.get(),
+            shadowMapDebugScreenshotPipeline_.get(),
+            static_cast<float>(width) / static_cast<float>(height),
+            true);
+    } else {
+        renderTonemap(
+            command,
+            captureFrame.hdrColor.get(),
+            screenshotTarget_.get(),
+            tonemapScreenshotPipeline_.get(),
+            true);
+    }
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
 
@@ -1878,6 +2115,19 @@ void Renderer::renderContent(
         drawItem(item);
     }
 
+    if (config_.shadowFrustumDebug && !config_.shadowMapDebug &&
+        overlayLineVertexCount_ > 0 && overlayLineBuffer_) {
+        SDL_BindGPUGraphicsPipeline(renderPass, overlayLinePipeline_.get());
+        SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+        SDL_GPUBufferBinding overlayBinding{};
+        overlayBinding.buffer = overlayLineBuffer_.get();
+        overlayBinding.offset = 0;
+        SDL_BindGPUVertexBuffers(renderPass, 0, &overlayBinding, 1);
+        SDL_DrawGPUPrimitives(renderPass, overlayLineVertexCount_, 1, 0, 0);
+        ++lastDrawCalls_;
+    }
+
     SDL_EndGPURenderPass(renderPass);
 }
 
@@ -1998,6 +2248,45 @@ void Renderer::renderTonemap(
     shader::TonemapPSUniforms uniforms{};
     uniforms.exposure = exposure_;
     uniforms.outputSrgb = encodeSrgb ? 1u : 0u;
+    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
+
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(renderPass);
+    ++lastDrawCalls_;
+}
+
+void Renderer::renderShadowMapDebug(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPUTexture* target,
+    SDL_GPUGraphicsPipeline* pipeline,
+    float targetAspect,
+    bool encodeSrgb)
+{
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = target;
+    colorTarget.clear_color = SDL_FColor{ 0.02f, 0.035f, 0.07f, 1.0f };
+    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        return;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+
+    SDL_GPUTextureSamplerBinding textureBinding{};
+    textureBinding.texture = shadowMap_.get();
+    textureBinding.sampler = shadowSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+
+    shader::ShadowDebugPSUniforms uniforms{};
+    uniforms.params = glm::vec4(
+        encodeSrgb ? 1.0f : 0.0f,
+        targetAspect,
+        0.0f,
+        0.0f);
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
 
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);

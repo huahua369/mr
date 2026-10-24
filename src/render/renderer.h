@@ -25,6 +25,8 @@ struct RendererConfig
     CameraMode cameraMode = CameraMode::Orbit;
     bool shadows = true;
     bool shadowDebug = false;
+    bool shadowMapDebug = false;
+    bool shadowFrustumDebug = false;
     int shadowMapSize = 2048;
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
@@ -94,6 +96,12 @@ private:
         float depthSquared = 0.0f;
     };
 
+    struct OverlayVertex
+    {
+        glm::vec4 position;
+        glm::vec4 color;
+    };
+
     static constexpr std::size_t kFramesInFlight = 2;
 
     struct FrameResources
@@ -121,8 +129,12 @@ private:
     bool createSkyPipeline(std::string& error);
     bool createShadowPipeline(std::string& error);
     bool createShadowResources(std::string& error);
+    bool uploadShadowDebugLines(std::string& error);
+    bool createOverlayLinePipeline(std::string& error);
     void updateShadowMatrix();
-    bool createTonemapPipeline(
+    bool createFullscreenPipeline(
+        SDL_GPUShader* vertexShader,
+        SDL_GPUShader* fragmentShader,
         SDL_GPUTextureFormat format,
         const char* debugName,
         gpu::GraphicsPipeline& pipeline,
@@ -163,6 +175,12 @@ private:
         SDL_GPUTexture* target,
         SDL_GPUGraphicsPipeline* pipeline,
         bool encodeSrgb);
+    void renderShadowMapDebug(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPUTexture* target,
+        SDL_GPUGraphicsPipeline* pipeline,
+        float targetAspect,
+        bool encodeSrgb);
 
     gpu::Device* device_ = nullptr;
     SDL_Window* window_ = nullptr;
@@ -181,18 +199,27 @@ private:
     gpu::Shader skyFragmentShader_;
     gpu::Shader tonemapVertexShader_;
     gpu::Shader tonemapFragmentShader_;
+    gpu::Shader shadowMapDebugVertexShader_;
+    gpu::Shader shadowMapDebugFragmentShader_;
+    gpu::Shader overlayLineVertexShader_;
+    gpu::Shader overlayLineFragmentShader_;
 
     gpu::GraphicsPipeline opaqueCullBackPipeline_;
     gpu::GraphicsPipeline opaqueCullNonePipeline_;
     gpu::GraphicsPipeline blendCullBackPipeline_;
     gpu::GraphicsPipeline blendCullNonePipeline_;
     gpu::GraphicsPipeline shadowPipeline_;
+    gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
+    gpu::GraphicsPipeline shadowMapDebugSwapchainPipeline_;
+    gpu::GraphicsPipeline shadowMapDebugScreenshotPipeline_;
 
     gpu::Buffer vertexBuffer_;
     gpu::Buffer indexBuffer_;
+    gpu::Buffer overlayLineBuffer_;
+    std::uint32_t overlayLineVertexCount_ = 0;
 
     gpu::Texture shadowMap_;
     gpu::Sampler shadowSampler_;

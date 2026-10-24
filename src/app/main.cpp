@@ -29,6 +29,8 @@ struct Options
     mr::CameraMode cameraMode = mr::CameraMode::Orbit;
     bool shadows = true;
     bool shadowDebug = false;
+    bool shadowMapDebug = false;
+    bool shadowFrustumDebug = false;
     int shadowMapSize = 2048;
     float shadowBias = 0.0015f;
     float shadowNormalOffset = 2.0f;
@@ -56,6 +58,8 @@ void printUsage()
         "  --exposure VALUE     tonemap exposure (default 1.1)\n"
         "  --no-shadows         disable directional shadows\n"
         "  --shadow-debug       output the shadow factor as grayscale\n"
+        "  --shadow-map-debug   display the shadow map depth ramp instead of the scene\n"
+        "  --shadow-frustum-debug    overlay the light frustum and scene bounds as wireframe\n"
         "  --shadow-map-size N  shadow map resolution, power of two 256-4096 (default 2048)\n"
         "  --shadow-bias V      shadow depth bias 0..0.1 (default 0.0015)\n"
         "  --shadow-normal-offset V  normal offset in shadow texels (default 2.0)\n"
@@ -183,6 +187,12 @@ bool parseOptions(int argc, char** argv, Options& options)
         } else if (argument == "--shadow-debug") {
             options.shadows = true;
             options.shadowDebug = true;
+        } else if (argument == "--shadow-map-debug") {
+            options.shadows = true;
+            options.shadowMapDebug = true;
+        } else if (argument == "--shadow-frustum-debug") {
+            options.shadows = true;
+            options.shadowFrustumDebug = true;
         } else if (argument == "--camera") {
             if (index + 1 >= argc) {
                 mr::logError("Missing mode for --camera");
@@ -310,6 +320,8 @@ int main(int argc, char** argv)
         rendererConfig.cameraMode = options.cameraMode;
         rendererConfig.shadows = options.shadows;
         rendererConfig.shadowDebug = options.shadowDebug;
+        rendererConfig.shadowMapDebug = options.shadowMapDebug;
+        rendererConfig.shadowFrustumDebug = options.shadowFrustumDebug;
         rendererConfig.shadowMapSize = options.shadowMapSize;
         rendererConfig.shadowBias = options.shadowBias;
         rendererConfig.shadowNormalOffsetTexels = options.shadowNormalOffset;

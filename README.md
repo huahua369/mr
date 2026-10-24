@@ -4,11 +4,15 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与半球环境光，经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影与阴影调试已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与半球环境光，经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
 ![M2 directional shadows](docs/images/m2-shadows.png)
+
+| Shadow map depth view | Light frustum + scene bounds |
+| --- | --- |
+| ![Shadow map debug](docs/images/m2-shadow-map-debug.png) | ![Shadow frustum debug](docs/images/m2-shadow-frustum-debug.png) |
 
 ## 快速开始
 
@@ -53,6 +57,8 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--exposure VALUE` | ACES 曝光，默认 1.1 |
 | `--no-shadows` | 关闭方向光阴影 |
 | `--shadow-debug` | 以灰度输出阴影因子，便于检查漏光/acne |
+| `--shadow-map-debug` | 用深度色带显示整张 shadow map（近暖远蓝，等比加边框） |
+| `--shadow-frustum-debug` | 叠加光源正交视锥（黄）与场景 AABB（青）线框 |
 | `--shadow-map-size N` | 阴影图分辨率，2 的幂 256–4096，默认 2048 |
 | `--shadow-bias V` | 深度 bias，0–0.1，默认 0.0015 |
 | `--shadow-normal-offset V` | normal offset，单位 shadow texel，0–16，默认 2.0 |
@@ -76,12 +82,13 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **帧与资源**：2 帧在飞、每槽位独立 HDR/D32 目标与 fence；resize 后旧目标按在飞 fence 延迟释放。
 - **诊断**：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/可见/剔除数、FPS 与帧耗时日志；BMP 截图。
 
-## M2 方向光阴影（已完成）
+## M2 方向光阴影与调试（已完成）
 
 - **阴影通道**：2048² `D32_FLOAT` 深度图（可调 256–4096）、方向光正交投影、按场景 AABB 拟合光空间范围、texel snapping 避免抖动；alphaMask 参与投射，BLEND 不投射。
 - **接收**：世界空间 normal offset（默认 2 texel，沿朝光方向，兼容双面）、深度 bias（默认 0.0015）、3×3 PCF（半径可调）、光源视锥外直接视为可见；阴影只作用于直接光，环境光保留。
 - **绑定**：scene 片元槽位 `t5/s5` 绑定阴影图与 nearest/clamp sampler；光矩阵与阴影参数经 `SceneFramePS` 推送，阴影通道复用 `SceneFrameVS`/`SceneDrawVS`/`SceneMaterialPS`。
-- **统计与调试**：日志输出光空间尺寸、深度范围、world/texel、caster 数；FPS 行含 shadow draw 数；`--shadow-debug` 输出灰度阴影因子；参数均可通过 CLI 调整。
+- **统计**：日志输出光空间尺寸、深度范围、world/texel、caster 数；FPS 行含 shadow draw 数；bias/offset/PCF/分辨率均可通过 CLI 调整。
+- **调试视图**：`--shadow-debug` 输出灰度阴影因子；`--shadow-map-debug` 用全屏 debug 管线直接采样 D32 阴影图，按线性深度做暖→蓝色带（近暖远蓝），空纹素用背景色并以 2px 边框标出方形有效区域，自动等比避免拉伸；`--shadow-frustum-debug` 在主 HDR 通道末尾以 `LINELIST` 叠加 48 个顶点（光源正交视锥 12 边 + 场景 AABB 12 边），alpha 混合、关闭深度测试，额外 1 次 draw。三个调试开关都会强制启用阴影通道；同时指定 map 与 frustum 时以 map 视图为准。
 
 ## 验证现状（2026-10-24）
 
@@ -89,13 +96,15 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - D3D12 + DXIL、GTX 1650（驱动 32.0.16.2101）；`--gpu-debug` 运行无验证错误。
 - 1280×720 与 1920×1080 截图确认 10 个 showcase primitive 全部可见，alphaMask、BLEND、双面、自发光、负缩放与 mip 正常。
 - 方向光阴影：9 个 caster、光空间 15.63×15.63 m；所有物体的投影方向/接触一致；bias=0 时出现预期 acne，默认参数下地面与曲面均无可见 acne、无明显 peter-panning；1024/2048/4096 图与 PCF 1/2 可切换。
+- 阴影调试：map 视图在 720p/1080p 下正视整张 2048² 深度图（等比、边框、空纹素背景色），frustum 视图的黄色光源视锥与青色场景 AABB 与场景几何对齐；两次独立 frustum 渲染逐像素一致；默认渲染与 M2-01 基线 1080p 逐像素一致；连续 150 帧 map/frustum 会话与 `--gpu-debug` 无验证错误；调试视图不改变 draw 统计的阴影部分（9 次），frustum 额外 1 次 draw。
 - 2 帧在飞验证：600 帧连续运行、40 次连续 resize（目标重建 41 次）、最小化/全屏与截图路径均无验证错误。
 - glTF 夹具覆盖 sparse、interleaved/normalized、uint8 索引、缺法线、缺图片、损坏 accessor、非三角形、必需扩展缺失与 Unicode 路径。
-- 性能基线（1280×720、隐藏窗口、`--novsync`、3000 帧）：Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧；阴影通道约 9 次额外 draw，与 `--no-shadows` 差异在测量噪声内（<0.06 ms）；场景导入约 40–55 ms（Debug）与 6–13 ms（Release）。
+- 性能基线（1280×720、隐藏窗口、`--novsync`）：M2-01 3000 帧 Debug 约 1.23–1.29 ms/帧、Release 约 1.21–1.31 ms/帧；M2-02 2500 帧 Release 默认约 1.26–1.31 ms/帧、frustum 调试约 1.22–1.36 ms/帧、map 调试约 1.25–1.31 ms/帧，调试开销在测量噪声内。阴影通道 9 次额外 draw，与 `--no-shadows` 差异 <0.06 ms；场景导入约 40–55 ms（Debug）与 6–13 ms（Release）。
 
 ## 已知限制
 
 - 阴影为单张固定方向光 shadow map，无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
+- 阴影调试视图只覆盖当前固定光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
 - 无 IBL、MSAA、Bloom/FXAA；金属只靠直接光与半球环境光，观感偏暗。
 - 无动画/蒙皮/morph、点光/聚光、KTX2/BasisU、Draco。
 - BLEND 已提前实现：按包围盒中心视深排序并关闭深度写，逐三角形排序/OIT 未做；BLEND 不参与阴影投射。
