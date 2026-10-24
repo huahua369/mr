@@ -29,6 +29,18 @@ namespace {
 constexpr SDL_GPUTextureFormat kHdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 constexpr SDL_GPUTextureFormat kDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 constexpr SDL_GPUTextureFormat kScreenshotFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+constexpr SDL_GPUTextureFormat kBrdfLutFormat = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+
+// Image-based lighting sources are generated on the GPU from the same analytic
+// sky that is drawn in the background, so no HDR asset is required.
+constexpr std::uint32_t kCubeFaceCount = 6;
+constexpr std::uint32_t kEnvCubeSize = 256;
+constexpr std::uint32_t kEnvCubeMipLevels = 6;
+constexpr std::uint32_t kIrradianceCubeSize = 32;
+constexpr std::uint32_t kIrradianceSourceMip = 2;
+constexpr std::uint32_t kPrefilterSize = 128;
+constexpr std::uint32_t kPrefilterMipLevels = 8;
+constexpr std::uint32_t kBrdfLutSize = 256;
 
 const glm::vec3 kLightDirection = glm::normalize(glm::vec3(-0.5f, -0.85f, 0.35f));
 constexpr float kLightIntensity = 4.4f;
@@ -79,22 +91,24 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
 
 gpu::Texture createTexture(
     gpu::Device& device,
+    SDL_GPUTextureType type,
     SDL_GPUTextureFormat format,
     SDL_GPUTextureUsageFlags usage,
     Uint32 width,
     Uint32 height,
+    Uint32 layers,
     Uint32 numLevels,
     SDL_GPUSampleCount sampleCount,
     const char* debugName,
     std::string& error)
 {
     SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.type = type;
     info.format = format;
     info.usage = usage;
     info.width = width;
     info.height = height;
-    info.layer_count_or_depth = 1;
+    info.layer_count_or_depth = layers;
     info.num_levels = numLevels;
     info.sample_count = sampleCount;
 
@@ -114,6 +128,31 @@ gpu::Texture createTexture(
         return {};
     }
     return gpu::Texture(device.handle(), handle);
+}
+
+gpu::Texture createTexture(
+    gpu::Device& device,
+    SDL_GPUTextureFormat format,
+    SDL_GPUTextureUsageFlags usage,
+    Uint32 width,
+    Uint32 height,
+    Uint32 numLevels,
+    SDL_GPUSampleCount sampleCount,
+    const char* debugName,
+    std::string& error)
+{
+    return createTexture(
+        device,
+        SDL_GPU_TEXTURETYPE_2D,
+        format,
+        usage,
+        width,
+        height,
+        1,
+        numLevels,
+        sampleCount,
+        debugName,
+        error);
 }
 
 SDL_PropertiesID createPipelineProperties(const char* debugName)
@@ -356,6 +395,35 @@ SDL_GPUSamplerAddressMode gltfAddressMode(int mode)
     }
 }
 
+gpu::Sampler createIblSampler(gpu::Device& device, std::string& error)
+{
+    SDL_GPUSamplerCreateInfo info{};
+    info.min_filter = SDL_GPU_FILTER_LINEAR;
+    info.mag_filter = SDL_GPU_FILTER_LINEAR;
+    info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    info.max_anisotropy = 1.0f;
+    info.min_lod = 0.0f;
+    info.max_lod = 1000.0f;
+
+    SDL_PropertiesID properties = SDL_CreateProperties();
+    if (properties) {
+        SDL_SetStringProperty(properties, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, "ibl-prefilter");
+        info.props = properties;
+    }
+    SDL_GPUSampler* handle = SDL_CreateGPUSampler(device.handle(), &info);
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!handle) {
+        error = std::string("SDL_CreateGPUSampler failed for ibl-prefilter: ") + SDL_GetError();
+        return {};
+    }
+    return gpu::Sampler(device.handle(), handle);
+}
+
 }
 
 Renderer::~Renderer()
@@ -407,7 +475,8 @@ bool Renderer::initialize(
         !createSamplers(error) ||
         !createImageTextures(error) ||
         !createMaterialBindings(error) ||
-        !createShadowResources(error)) {
+        !createShadowResources(error) ||
+        !createIblResources(error)) {
         shutdown();
         return false;
     }
@@ -494,6 +563,7 @@ void Renderer::shutdown()
     screenshotTarget_.reset();
     shadowMap_.reset();
     shadowSampler_.reset();
+    releaseIblResources();
 
     tonemapScreenshotPipeline_.reset();
     tonemapSwapchainPipeline_.reset();
@@ -507,6 +577,12 @@ void Renderer::shutdown()
     opaqueCullNonePipeline_.reset();
     opaqueCullBackPipeline_.reset();
 
+    brdfLutFragmentShader_.reset();
+    brdfLutVertexShader_.reset();
+    iblFilterFragmentShader_.reset();
+    iblFilterVertexShader_.reset();
+    iblEnvFragmentShader_.reset();
+    iblEnvVertexShader_.reset();
     overlayLineFragmentShader_.reset();
     overlayLineVertexShader_.reset();
     shadowMapDebugFragmentShader_.reset();
@@ -595,6 +671,15 @@ bool Renderer::loadShaders(std::string& error)
         joinPath(config_.shaderDir, "overlay_line.vert." + extension);
     const std::string overlayLineFragmentPath =
         joinPath(config_.shaderDir, "overlay_line.frag." + extension);
+    const std::string iblEnvVertexPath = joinPath(config_.shaderDir, "ibl_env.vert." + extension);
+    const std::string iblEnvFragmentPath = joinPath(config_.shaderDir, "ibl_env.frag." + extension);
+    const std::string iblFilterVertexPath =
+        joinPath(config_.shaderDir, "ibl_filter.vert." + extension);
+    const std::string iblFilterFragmentPath =
+        joinPath(config_.shaderDir, "ibl_filter.frag." + extension);
+    const std::string brdfLutVertexPath = joinPath(config_.shaderDir, "brdf_lut.vert." + extension);
+    const std::string brdfLutFragmentPath =
+        joinPath(config_.shaderDir, "brdf_lut.frag." + extension);
 
     return device_->createShader(
                sceneVertexPath,
@@ -608,7 +693,7 @@ bool Renderer::loadShaders(std::string& error)
             sceneFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            6,
+            9,
             2,
             sceneFragmentShader_,
             error)
@@ -691,6 +776,54 @@ bool Renderer::loadShaders(std::string& error)
             0,
             0,
             overlayLineFragmentShader_,
+            error)
+        && device_->createShader(
+            iblEnvVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            iblEnvVertexShader_,
+            error)
+        && device_->createShader(
+            iblEnvFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            0,
+            1,
+            iblEnvFragmentShader_,
+            error)
+        && device_->createShader(
+            iblFilterVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            iblFilterVertexShader_,
+            error)
+        && device_->createShader(
+            iblFilterFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            iblFilterFragmentShader_,
+            error)
+        && device_->createShader(
+            brdfLutVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            brdfLutVertexShader_,
+            error)
+        && device_->createShader(
+            brdfLutFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            0,
+            0,
+            brdfLutFragmentShader_,
             error);
 }
 
@@ -1381,6 +1514,448 @@ bool Renderer::createShadowResources(std::string& error)
     return true;
 }
 
+bool Renderer::createIblResources(std::string& error)
+{
+    iblEnabled_ = false;
+    iblPrefilterMaxMip_ = 0.0f;
+
+    if (!config_.ibl) {
+        logInfo("Image-based lighting: disabled, ambient uses the hemispheric approximation");
+        return createIblPlaceholders(error);
+    }
+
+    constexpr SDL_GPUTextureUsageFlags kTargetAndSample =
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+
+    std::string reason;
+    bool created = true;
+
+    envCube_ = createTexture(
+        *device_,
+        SDL_GPU_TEXTURETYPE_CUBE,
+        kHdrFormat,
+        kTargetAndSample,
+        kEnvCubeSize,
+        kEnvCubeSize,
+        kCubeFaceCount,
+        kEnvCubeMipLevels,
+        SDL_GPU_SAMPLECOUNT_1,
+        "ibl-environment-cube",
+        error);
+    created = created && static_cast<bool>(envCube_);
+
+    irradianceCube_ = createTexture(
+        *device_,
+        SDL_GPU_TEXTURETYPE_CUBE,
+        kHdrFormat,
+        kTargetAndSample,
+        kIrradianceCubeSize,
+        kIrradianceCubeSize,
+        kCubeFaceCount,
+        1,
+        SDL_GPU_SAMPLECOUNT_1,
+        "ibl-irradiance-cube",
+        error);
+    created = created && static_cast<bool>(irradianceCube_);
+
+    prefilteredCube_ = createTexture(
+        *device_,
+        SDL_GPU_TEXTURETYPE_CUBE,
+        kHdrFormat,
+        kTargetAndSample,
+        kPrefilterSize,
+        kPrefilterSize,
+        kCubeFaceCount,
+        kPrefilterMipLevels,
+        SDL_GPU_SAMPLECOUNT_1,
+        "ibl-prefilter-cube",
+        error);
+    created = created && static_cast<bool>(prefilteredCube_);
+
+    brdfLut_ = createTexture(
+        *device_,
+        SDL_GPU_TEXTURETYPE_2D,
+        kBrdfLutFormat,
+        kTargetAndSample,
+        kBrdfLutSize,
+        kBrdfLutSize,
+        1,
+        1,
+        SDL_GPU_SAMPLECOUNT_1,
+        "ibl-brdf-lut",
+        error);
+    created = created && static_cast<bool>(brdfLut_);
+
+    if (created) {
+        iblSampler_ = createIblSampler(*device_, error);
+        created = static_cast<bool>(iblSampler_);
+    }
+
+    if (created) {
+        created =
+            createFullscreenPipeline(
+                iblEnvVertexShader_.get(),
+                iblEnvFragmentShader_.get(),
+                kHdrFormat,
+                "ibl-environment",
+                iblEnvPipeline_,
+                error)
+            && createFullscreenPipeline(
+                iblFilterVertexShader_.get(),
+                iblFilterFragmentShader_.get(),
+                kHdrFormat,
+                "ibl-filter",
+                iblFilterPipeline_,
+                error)
+            && createFullscreenPipeline(
+                brdfLutVertexShader_.get(),
+                brdfLutFragmentShader_.get(),
+                kBrdfLutFormat,
+                "ibl-brdf-lut",
+                brdfLutPipeline_,
+                error);
+    }
+
+    if (created) {
+        created = precomputeIbl(error);
+    }
+
+    if (!created) {
+        reason = error.empty() ? "unknown GPU failure" : error;
+        error.clear();
+        logWarn("Image-based lighting unavailable (%s); ambient falls back to the hemispheric approximation",
+            reason.c_str());
+        return createIblPlaceholders(error);
+    }
+
+    envCube_.reset();
+    iblEnabled_ = true;
+    iblPrefilterMaxMip_ = static_cast<float>(kPrefilterMipLevels - 1);
+    return true;
+}
+
+bool Renderer::createIblPlaceholders(std::string& error)
+{
+    iblEnabled_ = false;
+    iblPrefilterMaxMip_ = 0.0f;
+
+    if (!iblSampler_) {
+        error.clear();
+        iblSampler_ = createIblSampler(*device_, error);
+        if (!iblSampler_) {
+            return false;
+        }
+    }
+
+    if (!irradianceCube_) {
+        error.clear();
+        irradianceCube_ = createTexture(
+            *device_,
+            SDL_GPU_TEXTURETYPE_CUBE,
+            kHdrFormat,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            1,
+            1,
+            kCubeFaceCount,
+            1,
+            SDL_GPU_SAMPLECOUNT_1,
+            "ibl-irradiance-fallback",
+            error);
+        if (!irradianceCube_) {
+            return false;
+        }
+    }
+
+    if (!prefilteredCube_) {
+        error.clear();
+        prefilteredCube_ = createTexture(
+            *device_,
+            SDL_GPU_TEXTURETYPE_CUBE,
+            kHdrFormat,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            1,
+            1,
+            kCubeFaceCount,
+            1,
+            SDL_GPU_SAMPLECOUNT_1,
+            "ibl-prefilter-fallback",
+            error);
+        if (!prefilteredCube_) {
+            return false;
+        }
+    }
+
+    if (!brdfLut_) {
+        error.clear();
+        brdfLut_ = createTexture(
+            *device_,
+            SDL_GPU_TEXTURETYPE_2D,
+            kBrdfLutFormat,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            1,
+            1,
+            1,
+            1,
+            SDL_GPU_SAMPLECOUNT_1,
+            "ibl-brdf-lut-fallback",
+            error);
+        if (!brdfLut_) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void Renderer::releaseIblResources()
+{
+    brdfLutPipeline_.reset();
+    iblFilterPipeline_.reset();
+    iblEnvPipeline_.reset();
+    brdfLut_.reset();
+    prefilteredCube_.reset();
+    irradianceCube_.reset();
+    envCube_.reset();
+    iblSampler_.reset();
+    iblEnabled_ = false;
+    iblPrefilterMaxMip_ = 0.0f;
+}
+
+bool Renderer::runIblCubeFacePass(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPUTexture* target,
+    Uint32 face,
+    Uint32 level,
+    Uint32 levelSize,
+    SDL_GPUGraphicsPipeline* pipeline,
+    const void* uniforms,
+    std::size_t uniformSize,
+    const SDL_GPUTextureSamplerBinding* samplerBindings,
+    Uint32 samplerBindingCount,
+    std::string& error)
+{
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = target;
+    colorTarget.mip_level = level;
+    colorTarget.layer_or_depth_plane = face;
+    // The fullscreen triangle covers every texel of this mip, so the previous
+    // content is never read; DONT_CARE also keeps D3D12 on its fast clear path.
+    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        error = std::string("SDL_BeginGPURenderPass failed for an IBL face: ") + SDL_GetError();
+        return false;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+    if (samplerBindingCount > 0) {
+        SDL_BindGPUFragmentSamplers(renderPass, 0, samplerBindings, samplerBindingCount);
+    }
+    SDL_PushGPUFragmentUniformData(
+        command,
+        0,
+        uniforms,
+        static_cast<Uint32>(uniformSize));
+
+    const SDL_GPUViewport viewport{ 0.0f, 0.0f, static_cast<float>(levelSize), static_cast<float>(levelSize), 0.0f, 1.0f };
+    const SDL_Rect scissor{ 0, 0, static_cast<int>(levelSize), static_cast<int>(levelSize) };
+    SDL_SetGPUViewport(renderPass, &viewport);
+    SDL_SetGPUScissor(renderPass, &scissor);
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(renderPass);
+    return true;
+}
+
+bool Renderer::runBrdfLutPass(SDL_GPUCommandBuffer* command, Uint32 size, std::string& error)
+{
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = brdfLut_.get();
+    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        error = std::string("SDL_BeginGPURenderPass failed for the BRDF LUT: ") + SDL_GetError();
+        return false;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, brdfLutPipeline_.get());
+
+    const SDL_GPUViewport viewport{ 0.0f, 0.0f, static_cast<float>(size), static_cast<float>(size), 0.0f, 1.0f };
+    const SDL_Rect scissor{ 0, 0, static_cast<int>(size), static_cast<int>(size) };
+    SDL_SetGPUViewport(renderPass, &viewport);
+    SDL_SetGPUScissor(renderPass, &scissor);
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(renderPass);
+    return true;
+}
+
+bool Renderer::precomputeIbl(std::string& error)
+{
+    const auto start = std::chrono::steady_clock::now();
+
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
+    if (!command) {
+        error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
+        return false;
+    }
+
+    std::uint32_t passCount = 0;
+    bool failed = false;
+
+    shader::IblEnvPSUniforms envUniforms{};
+    envUniforms.lightDirectionIntensity = glm::vec4(kLightDirection, kLightIntensity);
+    envUniforms.lightColor = glm::vec4(kLightColor, 0.0f);
+    envUniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
+    envUniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
+    envUniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
+
+    for (Uint32 level = 0; level < kEnvCubeMipLevels && !failed; ++level) {
+        const Uint32 levelSize = kEnvCubeSize >> level;
+        for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
+            envUniforms.face = glm::vec4(static_cast<float>(face), 0.0f, 0.0f, 0.0f);
+            failed = !runIblCubeFacePass(
+                command,
+                envCube_.get(),
+                face,
+                level,
+                levelSize,
+                iblEnvPipeline_.get(),
+                &envUniforms,
+                sizeof(envUniforms),
+                nullptr,
+                0,
+                error);
+            if (failed) {
+                break;
+            }
+            ++passCount;
+        }
+    }
+
+    SDL_GPUTextureSamplerBinding envBinding{};
+    envBinding.texture = envCube_.get();
+    envBinding.sampler = iblSampler_.get();
+
+    shader::IblFilterPSUniforms filterUniforms{};
+    if (!failed) {
+        filterUniforms.sourceParams = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
+            filterUniforms.faceParams = glm::vec4(
+                static_cast<float>(face),
+                0.0f,
+                static_cast<float>(kIrradianceSourceMip),
+                0.0f);
+            failed = !runIblCubeFacePass(
+                command,
+                irradianceCube_.get(),
+                face,
+                0,
+                kIrradianceCubeSize,
+                iblFilterPipeline_.get(),
+                &filterUniforms,
+                sizeof(filterUniforms),
+                &envBinding,
+                1,
+                error);
+            if (failed) {
+                break;
+            }
+            ++passCount;
+        }
+    }
+
+    if (!failed) {
+        filterUniforms.sourceParams = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        for (Uint32 level = 0; level < kPrefilterMipLevels; ++level) {
+            const Uint32 levelSize = kPrefilterSize >> level;
+            const float roughness = static_cast<float>(level) / static_cast<float>(kPrefilterMipLevels - 1);
+            const float sourceMip =
+                roughness * static_cast<float>(kEnvCubeMipLevels - 1);
+
+            filterUniforms.faceParams = glm::vec4(
+                0.0f,
+                roughness,
+                sourceMip,
+                0.0f);
+
+            for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
+                filterUniforms.faceParams.x = static_cast<float>(face);
+                failed = !runIblCubeFacePass(
+                    command,
+                    prefilteredCube_.get(),
+                    face,
+                    level,
+                    levelSize,
+                    iblFilterPipeline_.get(),
+                    &filterUniforms,
+                    sizeof(filterUniforms),
+                    &envBinding,
+                    1,
+                    error);
+                if (failed) {
+                    break;
+                }
+                ++passCount;
+            }
+
+            if (failed) {
+                break;
+            }
+        }
+    }
+
+    if (!failed) {
+        failed = !runBrdfLutPass(command, kBrdfLutSize, error);
+        ++passCount;
+    }
+
+    if (failed) {
+        SDL_CancelGPUCommandBuffer(command);
+        return false;
+    }
+
+    SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!rawFence) {
+        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") + SDL_GetError();
+        return false;
+    }
+
+    const bool waited = SDL_WaitForGPUFences(device_->handle(), true, &rawFence, 1);
+    SDL_ReleaseGPUFence(device_->handle(), rawFence);
+    if (!waited) {
+        error = std::string("SDL_WaitForGPUFences failed: ") + SDL_GetError();
+        return false;
+    }
+
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+    std::size_t prefilterTexels = 0;
+    for (Uint32 level = 0; level < kPrefilterMipLevels; ++level) {
+        const std::size_t levelSize = kPrefilterSize >> level;
+        prefilterTexels += levelSize * levelSize;
+    }
+
+    const std::size_t residentBytes =
+        static_cast<std::size_t>(kIrradianceCubeSize) * kIrradianceCubeSize * kCubeFaceCount * 8
+        + prefilterTexels * kCubeFaceCount * 8
+        + static_cast<std::size_t>(kBrdfLutSize) * kBrdfLutSize * 4;
+    logInfo("Image-based lighting: env %u (%u mips), irradiance %u, prefilter %u (%u mips), BRDF LUT %u | %u passes | %.1f ms | %.2f MiB resident",
+        kEnvCubeSize,
+        kEnvCubeMipLevels,
+        kIrradianceCubeSize,
+        kPrefilterSize,
+        kPrefilterMipLevels,
+        kBrdfLutSize,
+        passCount,
+        elapsedMs,
+        static_cast<double>(residentBytes) / (1024.0 * 1024.0));
+    return true;
+}
+
 void Renderer::updateShadowMatrix()
 {
     const glm::vec3 boundsMin = scene_.boundsMin;
@@ -2052,12 +2627,26 @@ void Renderer::renderContent(
         shadowWorldTexelSize_,
         0.0f,
         0.0f);
+    framePS.iblParams = glm::vec4(
+        iblEnabled_ ? 1.0f : 0.0f,
+        iblPrefilterMaxMip_,
+        0.0f,
+        0.0f);
     SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
 
     SDL_GPUTextureSamplerBinding shadowBinding{};
     shadowBinding.texture = shadowMap_.get();
     shadowBinding.sampler = shadowSampler_.get();
     SDL_BindGPUFragmentSamplers(renderPass, 5, &shadowBinding, 1);
+
+    SDL_GPUTextureSamplerBinding iblBindings[3]{};
+    iblBindings[0].texture = irradianceCube_.get();
+    iblBindings[1].texture = prefilteredCube_.get();
+    iblBindings[2].texture = brdfLut_.get();
+    for (SDL_GPUTextureSamplerBinding& binding : iblBindings) {
+        binding.sampler = iblSampler_.get();
+    }
+    SDL_BindGPUFragmentSamplers(renderPass, 6, iblBindings, 3);
 
     SDL_GPUBufferBinding vertexBinding{};
     vertexBinding.buffer = vertexBuffer_.get();

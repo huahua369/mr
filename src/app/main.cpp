@@ -35,6 +35,7 @@ struct Options
     float shadowBias = 0.0015f;
     float shadowNormalOffset = 2.0f;
     float shadowPcfRadius = 1.0f;
+    bool ibl = true;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -64,6 +65,7 @@ void printUsage()
         "  --shadow-bias V      shadow depth bias 0..0.1 (default 0.0015)\n"
         "  --shadow-normal-offset V  normal offset in shadow texels (default 2.0)\n"
         "  --shadow-pcf-radius V     PCF radius in shadow texels (default 1.0)\n"
+        "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --width N            window width in pixels (default 1280)\n"
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
@@ -182,6 +184,8 @@ bool parseOptions(int argc, char** argv, Options& options)
                 mr::logError("Shadow PCF radius must be between 0 and 3 texels.");
                 return false;
             }
+        } else if (argument == "--no-ibl") {
+            options.ibl = false;
         } else if (argument == "--no-shadows") {
             options.shadows = false;
         } else if (argument == "--shadow-debug") {
@@ -326,6 +330,7 @@ int main(int argc, char** argv)
         rendererConfig.shadowBias = options.shadowBias;
         rendererConfig.shadowNormalOffsetTexels = options.shadowNormalOffset;
         rendererConfig.shadowPcfRadius = options.shadowPcfRadius;
+        rendererConfig.ibl = options.ibl;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {

@@ -46,7 +46,7 @@
 | 异步加载/LOD/KTX2 |  |  |  | ✓ |  |
 | Vulkan/Linux、Metal/macOS |  |  |  |  | ✓ |
 
-M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）已完成，其余 M2 能力仍在推进。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
+M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）与 IBL（M2-03）已完成，其余 M2 能力仍在推进。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
 
 ## 3. 技术选型分析
 
@@ -155,7 +155,12 @@ mr/
 │  ├─ shadow.slang       # 方向光深度-only
 │  ├─ sky.slang
 │  ├─ tonemap.slang
-│  └─ include/mr_shared.slang
+│  ├─ shadowmap_debug.slang
+│  ├─ overlay_line.slang
+│  ├─ ibl_env.slang      # 逐面逐 mip 渲染解析天空
+│  ├─ ibl_filter.slang   # 辐照度 / 镜面预过滤
+│  ├─ brdf_lut.slang     # GGX BRDF 拆分和积分
+│  └─ include/{mr_shared,sky_common,ibl_common}.slang
 ├─ src/
 │  ├─ app/main.cpp
 │  ├─ core/log.*
@@ -170,7 +175,7 @@ mr/
 └─ docs/
 ```
 
-构建期生成 `scene.{vert,frag}`、`shadow.{vert,frag}`、`sky.{vert,frag}`、`tonemap.{vert,frag}`、`shadowmap_debug.{vert,frag}`、`overlay_line.{vert,frag}` 的 DXIL/SPIR-V 六组着色器产物；运行期使用 stage 后缀 `vert`/`frag`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
+构建期生成 `scene.{vert,frag}`、`shadow.{vert,frag}`、`sky.{vert,frag}`、`tonemap.{vert,frag}`、`shadowmap_debug.{vert,frag}`、`overlay_line.{vert,frag}`、`ibl_env.{vert,frag}`、`ibl_filter.{vert,frag}`、`brdf_lut.{vert,frag}` 的 DXIL/SPIR-V 九组着色器产物；运行期使用 stage 后缀 `vert`/`frag`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
 
 ## 5. 运行时设计
 
@@ -245,12 +250,13 @@ M1（静态 PBR，已实现）：
 3. **半透明**：按世界 AABB 中心视深从远到近，关闭深度写，SRC_ALPHA/ONE_MINUS_SRC_ALPHA；不做逐三角形排序。
 4. **色调映射**：全屏 pass，曝光 → ACES → 根据交换链格式决定是否手动 sRGB 编码。
 
-M2 增量（阴影已实现）：
+M2 增量（阴影、阴影调试与 IBL 已实现）：
 
 1. **阴影通道**：在主 HDR 通道前以深度-only pass 渲染方向光阴影图，αMask 投射、BLEND 不投射；主通道片元按光空间坐标采样并做 3×3 PCF。
-2. **不透明通道**：采样阴影与后续 IBL；天空盒/环境贴图。
-3. 逐三角形透明排序仍不做；如需更高质量再评估 OIT。
-4. MSAA 离屏解析（Bloom/FXAA 留到 M3）。
+2. **IBL 预计算通道**：启动时（主循环之前）以一批全屏离屏 pass 生成环境立方图、辐照度立方图、镜面预过滤立方图与 BRDF LUT；每帧不再重算（见 §5.8）。
+3. **不透明通道**：采样阴影与 IBL 环境光；天空盒与 IBL 环境共用同一解析天空函数，保证背景与反射一致。
+4. 逐三角形透明排序仍不做；如需更高质量再评估 OIT。
+5. MSAA 离屏解析（Bloom/FXAA 留到 M3）。
 
 M3 增量：
 
@@ -264,7 +270,7 @@ M3 增量：
 已固化并实测的规则（M0/M1）：
 
 - 入口点命名：`VSMain`、`PSMain`（计算阶段预留 `CSMain`）；`slangc` 用 `-entry` 显式指定，按入口与阶段分别生成产物。
-- 着色器组：`scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line` 各一对 vert/frag，运行时加载 `scene.vert`、`scene.frag` 等十二个文件；构建目录另有 `-g` Debug 产物，不进版本库。`shadow` 组复用 `SceneFrameVS`/`SceneDrawVS`/`SceneMaterialPS` 与 baseColor 纹理槽；`overlay_line` 复用 `SceneFrameVS` 的 `viewProjection`。
+- 着色器组：`scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_env`、`ibl_filter`、`brdf_lut` 各一对 vert/frag，运行时加载 `scene.vert`、`scene.frag` 等十八个文件；构建目录另有 `-g` Debug 产物，不进版本库。`shadow` 组复用 `SceneFrameVS`/`SceneDrawVS`/`SceneMaterialPS` 与 baseColor 纹理槽；`overlay_line` 复用 `SceneFrameVS` 的 `viewProjection`；三个 IBL 组共用同一个「顶点 ID 生成全屏三角形 + `position.y` 取反」的顶点着色器写法。
 - 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V。当前 SPIR-V 仅编译校验。
 - **DXIL 可加载性**：实测 `slangc` 产物未签名，开发者模式下 D3D12 可加载；签名与生产验证仍未完成（M4）。加载失败必须在管线创建阶段立即报错。
 - **绑定表（D3D12 space / Slang 声明 / C++ 结构）**：
@@ -273,19 +279,25 @@ M3 增量：
 | --- | --- | --- | --- |
 | VS | `b0, space1` | `SceneFrameVS` | 64 B：`viewProjection` |
 | VS | `b1, space1` | `SceneDrawVS` | 128 B：`model`、`normalMatrix` |
-| PS | `b0, space3` | `SceneFramePS` | 176 B：相机位置、方向光方向/强度、光色、天空/地面环境光、光 VP、阴影参数、阴影 texel 尺寸 |
+| PS | `b0, space3` | `SceneFramePS` | 192 B：相机位置、方向光方向/强度、光色、天空/地面环境光、光 VP、阴影参数、阴影 texel 尺寸、IBL 开关与预过滤最大 mip |
 | PS | `b1, space3` | `SceneMaterialPS` | 64 B：baseColor/emissive 因子、metallic/roughness/alphaCutoff/alphaMode、法线缩放/occlusion 强度 |
 | PS | `t0..t4, space2` | 五类材质纹理 | baseColor、metallicRoughness、normal、occlusion、emissive |
 | PS | `s0..s4, space2` | 对应 sampler | 每槽独立 sampler，可回退默认采样器 |
 | PS | `t5/s5, space2` | 阴影图 + sampler | `D32_FLOAT`、nearest、clamp；阴影通道只绑定 baseColor `t0/s0` |
+| PS | `t6/t7, space2` | 辐照度立方图 + 预过滤立方图 | `RGBA16F` cube；`iblParams.x` 为 0 时指向 1×1 占位贴图 |
+| PS | `t8, space2` | BRDF LUT | `R16G16_FLOAT` 2D，uv = (NdotV, roughness) |
+| PS | `s6..s8, space2` | IBL sampler | 三槽共用一个 linear/linear + CLAMP_TO_EDGE 采样器 |
 | sky PS | `b0, space3` | `SkyPSUniforms` | 160 B：逆 VP、相机、光照、天顶/地平线/地面颜色 |
 | tonemap PS | `b0, space3` / `t0,s0 space2` | `TonemapPSUniforms` + HDR 纹理 | 16 B：曝光、是否手动 sRGB 编码 |
 | shadowmap_debug PS | `b0, space3` / `t0,s0 space2` | `ShadowDebugPSUniforms` + 阴影图 | 16 B：是否手动 sRGB 编码、目标宽高比；D32 采样，nearest/clamp |
 | overlay_line VS | `b0, space1` | `SceneFrameVS` | 64 B：复用 `viewProjection`；无片元资源 |
+| ibl_env PS | `b0, space3` | `IblEnvPSUniforms` | 96 B：面索引 + 与 sky 一致的光照/天顶/地平线/地面颜色；无纹理 |
+| ibl_filter PS | `b0, space3` / `t0,s0 space2` | `IblFilterPSUniforms` + 环境立方图 | 32 B：面索引、粗糙度、源 mip、模式（辐照度/预过滤） |
+| brdf_lut PS | 无 | — | 积分只依赖 uv 与编译期样本数，因此既不绑定纹理也不绑定 uniform 缓冲 |
 
 - SPIR-V 映射：顶点 UBO set 1、像素 UBO set 3、纹理与采样器 set 2；矩阵统一 `column_major`，GLM 列主序直接上传，无转置。
 - 顶点属性：`TEXCOORD0..4` → location 0..4，依次为 position（float3）、normal（float3）、uv（float2）、tangent（float4）、color（float4）；规范顶点 `Vertex` 与 `static_assert` 校验的大小/偏移见 `src/render/shader_types.h` 与 `tests/test_math.cpp`。
-- 材质缺图使用默认纹理；只有 alphaMode（不透明/混合）与双面（背面剔除开关）形成 4 条 scene 管线变体，另加 1 条 depth-only 阴影管线、sky、2 条 tonemap（是否手动 sRGB）、2 条 shadow-map debug 全屏管线（交换链/截图格式）与 1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试）。alphaMask 在片元中 `discard`，不单独生成管线。
+- 材质缺图使用默认纹理；只有 alphaMode（不透明/混合）与双面（背面剔除开关）形成 4 条 scene 管线变体，另加 1 条 depth-only 阴影管线、sky、2 条 tonemap（是否手动 sRGB）、2 条 shadow-map debug 全屏管线（交换链/截图格式）、1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试），以及 3 条 IBL 预计算全屏管线（环境、滤波、BRDF LUT，目标分别为 `RGBA16F` 立方图与 `R16G16_FLOAT` 2D）。alphaMask 在片元中 `discard`，不单独生成管线。
 - **SPIR-V 兼容性限制**：SDL_GPU Vulkan 使用合并图像采样器，Slang 当前输出分离的 texture/sampler binding，因此 SPIR-V 运行路径留到 M4 适配，不能把“编译通过”当作 Vulkan 可运行。
 - 绑定失败或 shader 布局不匹配时，管线创建阶段立即报错；加载失败日志包含路径、stage/entry 与 SDL 错误。
 - 着色器共享结构体与常量集中在 `shaders/include/mr_shared.slang`，C++ 侧 `shader_types.h` 逐字段对应并 `static_assert` 大小/偏移；禁止各 shader 重复定义。
@@ -304,6 +316,17 @@ M3 增量：
   - 调试视图不写回任何渲染状态；阴影通道、PCF 与光矩阵逻辑保持不变。
 
 坑点：`orthoRH_ZO` 的 NDC x/y 是 `[-1,1]`，不能直接当 UV 用；阴影图采样必须处理 V 方向，否则会出现大范围错误自阴影；方形 shadow map 调试视图必须按目标宽高比做等比映射，否则内容被拉伸。这些点已在实现中修正并记录于 §8。
+
+### 5.8 图像化环境光 IBL（M2-03，已实现）
+
+- **通道与资源**：初始化阶段（进入主循环前）在一条独立命令缓冲里以图形管线完成 91 个全屏 pass，随后提交并等 fence：环境立方图 256²×6 面×6 mip（`RGBA16F`，`COLOR_TARGET|SAMPLE`）、辐照度立方图 32²×6 面、镜面预过滤立方图 128²×6 面×8 mip、BRDF LUT 256²（`R16G16_FLOAT`）。SDL_GPU 通过 `SDL_GPUTextureType = CUBE` + `layer_count_or_depth = 6` 创建立方图，每个 pass 用 `SDL_GPUColorTargetInfo.mip_level` 与 `.layer_or_depth_plane` 选中一个面的一级 mip，并显式设置该 mip 大小的 viewport/scissor。**不使用计算着色器/UAV**，避免 D3D12 下立方图 UAV 的支持差异。
+- **一致性**：环境立方图与可见天空共用 `shaders/include/sky_common.slang` 的同一个 `mrEvaluateSky`，因此反射与背景不会脱节；面方向由 `iblCubeFaceDirection(face, uv)` 按采样器的主轴选择规则给出（`uv.y = 0` 为顶行），生成端与运行端共用该函数。
+- **卷积约定**：辐照度用余弦加权半球 128 样本求平均，存储值即 ∫L·cosθdω/π，因此着色端漫反射环境光是 `albedo × irradiance`，不再乘 1/π；镜面用 GGX 重要性采样 128 样本并按 NdotL 加权（结果是 radiance 而非 irradiance），`roughness = level/(mipCount-1)`，源 mip 随粗糙度线性提升以复用环境立方图自身的模糊层级，权重为 0 时回退直接采样；BRDF LUT 以 256 样本积分 Karis 拆分和的 (A,B) 两个通道，uv = (NdotV, roughness)。
+- **采样**：`ambientSpecular = prefiltered × (F0·A + B)`，环境 Fresnel 用 `fresnelSchlickRoughness`（以粗糙度压平）避免全金属在 NdotV→0 时整圈变黑；预过滤 mip 由 `iblParams.y = mipCount-1` 缩放。阴影仍只作用于直接光。
+- **回退与占位**：`--no-ibl` 或纹理/管线/预计算任一环节失败时，`iblParams.x = 0`，片元退回 M1 的半球天空/地面环境光近似；两种情况都会绑定 1×1 的立方图与 LUT 占位贴图，因为 scene 片元声明了 9 个采样器槽，D3D12 要求全部合法绑定。预计算成功后立即释放环境立方图，常驻显存约 1.30 MiB。
+- **清屏约定**：IBL pass 用 `LOADOP_DONT_CARE` 而不是 `LOADOP_CLEAR`——全屏三角形覆盖每一纹素，读取旧内容没有意义；同时避免 D3D12 调试层报 `CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE`（SDL 未为该贴图登记匹配的清屏值时会退到慢速 clear）。
+
+坑点：Slang 会把 `(void)uniforms;` 这类「只为消警告」的空转换写成 `castToVoid` local inst，DXIL/SPIR-V 后端直接内部错误——不需要 uniform 缓冲的着色器应当彻底不声明它，并把 `num_uniform_buffers` 设为 0。
 
 ## 6. glTF 资产管线
 
@@ -373,7 +396,7 @@ M3 增量：
 
 - **场景图（已实现）**：glTF 节点递归展开为多个绘制项，导入期计算世界矩阵与包围盒；没有独立 ECS/组件系统，灯光与相机目前不在场景图中。
 - **相机（已实现）**：单个透视相机，60° 垂直 FOV，轨道与飞行两种模式；轨道支持旋转/平移/滚轮缩放，飞行支持 WASD/QE、相对鼠标、Shift/Ctrl 调速与俯仰限制 ±89°；失焦释放鼠标。初始取景按场景 AABB 自动适配，正交投影留给阴影。
-- **灯光（已实现）**：固定方向光 + 半球天空/地面环境光，参数在渲染器常量中；方向光已有阴影（§5.7），尚无 glTF 灯光。M2 支持 `KHR_lights_punctual` 并限制数量，M3 评估 Forward+。
+- **灯光（已实现）**：固定方向光 + 环境光；环境光默认走 GPU 预计算的 IBL（§5.8），`--no-ibl` 或预计算失败时回退半球天空/地面近似，参数都在渲染器常量中；方向光已有阴影（§5.7），尚无 glTF 灯光。M2 支持 `KHR_lights_punctual` 并限制数量，M3 评估 Forward+。
 - **绘制列表（已实现）**：每个可见 primitive 一条，含首个索引/索引数、世界矩阵、法线矩阵、材质/纹理/sampler、AABB、双面与 alphaMode。不透明项按双面 → 材质排序，半透明项按世界 AABB 中心视深从远到近；容器复用，运行期不逐帧分配。阴影列表单独维护，按材质排序，只含非 BLEND primitive。
 - **剔除（已实现）**：CPU 6 平面视锥剔除（世界 AABB 8 角点），统计 visible/culled；阴影通道复用同一逻辑换光源视锥，且与相机剔除独立；M3 再加入 GPU 剔除/遮挡剔除。
 - **包围盒（已实现）**：从 POSITION min/max 得局部 AABB（缺失时遍历计算），节点变换后取 8 角点包围；蒙皮/变形目标的包围盒在 M3 另行扩展。
@@ -438,7 +461,7 @@ M3 增量：
 
 已验证（2026-10-24）：
 
-1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 6 组着色器（12 个 vert/frag）的 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
+1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 9 组着色器（18 个 vert/frag）的 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
 2. Windows 上 SDL_GPU 实际选择 D3D12；交换链为 `B8G8R8A8_UNORM`、SDR 合成、VSYNC。
 3. 绕序对应关系：CCW 正面 + `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除，纹理方向与深度均正确；负缩放节点翻转索引后显示正确。
 4. GLM 列主序与 Slang `column_major` 直接匹配；各组 uniform 大小/偏移有 `static_assert`（含 `ShadowDebugPSUniforms`），渲染结果正确，无额外 padding 问题。
@@ -452,16 +475,19 @@ M3 增量：
 12. 性能基线：1280×720 隐藏窗口/`--novsync` 下 Debug 约 1.23–1.29 ms/帧、Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待显著减少）；阴影通道 9 次 draw，与关闭阴影差异在测量噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release）。
 13. 方向光阴影：光空间 15.63×15.63 m、9 个 caster；所有物体投影方向/接触一致，默认 bias + normal offset 下地面与曲面无可见 acne，bias=0 时出现预期条纹；1024/2048/4096 与 PCF 1/2 切换正常；`--shadow-debug` 灰度因子确认遮挡区域；`--gpu-debug` 下 resize/最小化/全屏/截图无验证错误。M2-02：`--shadow-map-debug` 在 720p/1080p 正视整张 2048² 深度图（等比、2px 边框、空纹素背景），`--shadow-frustum-debug` 的黄色光锥/青色 AABB 线框与场景对齐；两次独立 frustum 渲染逐像素一致；默认 1080p 渲染与 M2-01 基线逐像素一致；连续 150 帧 map/frustum 会话无验证错误；frustum 调试额外 1 次 draw，帧耗时差异在噪声内。
 
+14. IBL（M2-03）：启动时 91 个离屏 pass 生成 env 256²×6 mip、辐照度 32²、预过滤 128²×8 mip 与 256² BRDF LUT，Release 约 6.5 ms、Debug 约 7.4–19.8 ms，env 立方图预计算后释放，常驻约 1.30 MiB。1080p 截图下金属球出现天空/地面反射与地平线带，粗糙度球与马赛克立方体反射随粗糙度变宽；`--no-ibl` 时镜面球退化为硬边两色；Debug 与 Release 的 720p IBL 截图逐字节一致（PSNR = inf）。D3D12 调试层在两条路径下均无 error（IBL pass 改用 `LOADOP_DONT_CARE` 后消除了 91 条 clear-value 提示）；resize/最大化/最小化/全屏/关闭 3000 帧脚本退出码 0 且 IBL 只预计算一次；Release 1920×1080 `--novsync` 约 2.10–2.19 ms/帧，与 `--no-ibl` 的 2.10–2.15 ms/帧差异在噪声内。
+
 遗留风险与未完成项：
 
 - DXIL 签名与无开发者模式加载未验证，发布路径缺失。
 - SPIR-V 与 SDL Vulkan 的合并图像采样器不兼容，Vulkan 运行留到 M4。
 - 通用管线缓存、Debug 断言与 10 分钟长稳尚未完成；2 帧在飞、fence 回收与运行期目标延迟释放已补齐。
-- BLEND 只有物体级排序、无 OIT；缺切线仍用导数 TBN；无 IBL/MSAA/Bloom。
+- BLEND 只有物体级排序、无 OIT；缺切线仍用导数 TBN；无 MSAA/Bloom。
+- IBL 环境来自解析天空而非外部 HDR 贴图，且只在启动时预计算一次，不支持运行期切换环境；辐照度/预过滤样本数与贴图尺寸为编译期常量。
 - 阴影为单张固定方向光 shadow map，无 CSM/光锥裁剪；PCF 固定 3×3；低角度光可能需要按场景调 bias/normal offset。调试视图只覆盖当前固定光源与整张 shadow map，线框关闭深度测试（可透过几何看到），仅用于诊断。
 - 没有按路径键控的资产注册表，CPU 图像数据上传后未释放；M2 引入多模型时补。
 - 尚未用真实 Khronos 样例做回归，showcase 为自有生成资产；M2 引入阴影/IBL 时补外部样例与许可证记录。
-- D3D12 clear-value 性能警告仍存在（执行警告，非验证错误）。
+- D3D12 clear-value 性能警告仍存在（执行警告，非验证错误；每 2 帧会话 2 条 color + 4 条 depth-stencil，来自 HDR 颜色目标与主/阴影深度目标）。新增全屏 pass 若覆盖全部纹素，用 `LOADOP_DONT_CARE` 可避开。
 
 ## 13. 里程碑映射
 

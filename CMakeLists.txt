@@ -131,6 +131,12 @@ mr_add_shader_variant(shadowmap_debug vertex VSMain)
 mr_add_shader_variant(shadowmap_debug fragment PSMain)
 mr_add_shader_variant(overlay_line vertex VSMain)
 mr_add_shader_variant(overlay_line fragment PSMain)
+mr_add_shader_variant(ibl_env vertex VSMain)
+mr_add_shader_variant(ibl_env fragment PSMain)
+mr_add_shader_variant(ibl_filter vertex VSMain)
+mr_add_shader_variant(ibl_filter fragment PSMain)
+mr_add_shader_variant(brdf_lut vertex VSMain)
+mr_add_shader_variant(brdf_lut fragment PSMain)
 
 add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 

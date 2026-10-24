@@ -84,7 +84,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 - 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
 - 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
 - 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
-- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line` 的 vert/frag 共六组（12 个运行时文件，DXIL 与 SPIR-V 各一份共 24 个构建产物）。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_env`、`ibl_filter`、`brdf_lut` 的 vert/frag 共九组（18 个运行时文件，DXIL 与 SPIR-V 各一份共 36 个构建产物）。构建目录里可能残留早期 `scene.vertex.*`/`tonemap.fragment.*` 命名的旧产物，运行时不会加载。
 
 ### 5.2 实际 CLI 参数
 
@@ -122,7 +122,7 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
 
 SPIR-V 状态：
 
-- 六组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
+- 九组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
 - **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8/10）与 sampler（set 2, binding 1/3/5/7/9/11）。Vulkan 运行时适配推迟到 M4，当前只做编译验证。
 
 ### 5.4 构建集成
@@ -136,7 +136,7 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 176 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 192 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`IblEnvPSUniforms` 96 B、`IblFilterPSUniforms` 32 B。
 - D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
 - 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
@@ -162,7 +162,10 @@ shaders/
 ├─ tonemap.slang
 ├─ shadowmap_debug.slang
 ├─ overlay_line.slang
-└─ include/mr_shared.slang
+├─ ibl_env.slang
+├─ ibl_filter.slang
+├─ brdf_lut.slang
+└─ include/{mr_shared,sky_common,ibl_common}.slang
 tests/fixtures/                # sparse、interleaved、坏资产等
 tools/generate_test_assets.py  # 生成 showcase / 夹具
 ```
@@ -210,13 +213,15 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | 无头截图 | 通过；720p/1080p 下 10 个 showcase primitive 全部可见，alphaMask/BLEND/双面/自发光/负缩放正常 |
 | 方向光阴影 | 通过；2048² D32、9 个 caster、光空间 15.63×15.63 m；1024/2048/4096 与 PCF 1/2、bias/normal offset 可调；默认参数无可见 acne，bias=0 出现预期条纹；`--shadow-debug` 灰度因子正常 |
 | 阴影调试视图 | 通过；`--shadow-map-debug` 720p/1080p 等比显示 2048² 深度色带（2px 边框、空纹素背景），`--shadow-frustum-debug` 黄色光锥/青色 AABB 线框对齐，两次独立渲染逐像素一致；默认 1080p 输出与 M2-01 基线逐像素一致；Debug `--gpu-debug` 无验证错误；frustum 额外 1 次 draw，帧耗时差异在噪声内 |
-| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0 |
+| IBL | 通过；启动时 91 个离屏 pass 生成 env 256²×6 mip / 辐照度 32² / 预过滤 128²×8 mip / BRDF LUT 256²，Release 约 6.5 ms、常驻 1.30 MiB；金属球与粗糙度梯度反射正确，`--no-ibl` 回退半球环境光；两条路径 D3D12 调试层均无 error |
+| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中 IBL 仅预计算一次 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
-| GPU 验证 | `--gpu-debug` 未见验证错误；存在 D3D12 clear-value 性能警告 |
+| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（IBL pass 已改用 `LOADOP_DONT_CARE` 消除其 91 条） |
 | 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；阴影 9 次额外 draw，关闭阴影差异在噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release） |
+| 性能基线（1920×1080、隐藏、1800 帧、`--novsync`、Release） | 开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧，差异在噪声内；vsync 下稳定 60 FPS |
 
-已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项。
+已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项（每 2 帧会话为 2 条 color + 4 条 depth-stencil：HDR 颜色目标与主/阴影深度目标各一次）。新增全屏 pass 若覆盖全部纹素，使用 `LOADOP_DONT_CARE` 即可避开该警告并保留快速 clear 路径。
 
 M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评估计算着色器生成 mip。渲染循环为 2 帧在飞：每帧提交时获取 fence，复用槽位前等待该 fence；resize 旧目标按存活 fence 计数延迟释放，避免 `SDL_WaitForGPUIdle` 卡顿。性能数字受 GPU 时钟与呈现节流影响明显，测量时统一使用隐藏窗口 + `--novsync` + 固定帧数。
 
@@ -241,6 +246,8 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评�
 | 设备创建失败 | 驱动/远程桌面/缺少 D3D12 组件 | 更新驱动；安装 Graphics Tools；日志包含 SDL 错误与建议 |
 | 多 primitive 模型只有第一块几何正确/其余错位 | 合并顶点缓冲时索引未加 `baseVertex` | 确认每个 primitive 的索引已加上自身顶点基址；`mr_gltf` 会校验各 primitive 的索引范围 |
 | 半透明物体互相穿插或遮挡顺序错误 | 当前只有物体级排序、无逐三角形/OIT | 已知限制；调整物体间距或拆分为多物体，M2 再评估更高方案 |
+| Slang 编译内部错误 `Unhandled local inst in spirv-emit: castToVoid` / `unexpected IR opcode` | 用 `(void)uniforms;` 这类空转换来「消除未使用警告」 | 不需要的 uniform 缓冲直接不要声明，并把 C++ 侧 `num_uniform_buffers` 设为 0（如 `brdf_lut`） |
+| IBL/全屏离屏 pass 大量 `CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE` | 清屏值与 SDL 为该贴图记录的资源创建默认值不一致，退到慢速 clear | 覆盖全部纹素的全屏 pass 用 `LOADOP_DONT_CARE`；需要 clear 时让 `clear_color` 与资源默认值一致 |
 | 模型贴图发紫/全黑/缺失 | 外部图片未找到或通道解码失败 | 检查 glTF URI 相对模型目录且未逃逸；看警告日志中的 image 索引与路径 |
 | 模型发灰或过暗 | 颜色贴图误标为线性，或数据贴图误标 sRGB | 只对 baseColor/emissive 使用 sRGB；normal/MR/AO 保持线性；避免手动 gamma |
 | 截图扩展名写 `.png` 但文件打不开 | 截图始终写 BMP，扩展名不参与格式选择 | 使用 `.bmp`，或用图像工具转换 |

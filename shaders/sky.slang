@@ -1,5 +1,8 @@
 #include "mr_shared.slang"
+#include "sky_common.slang"
 
+// SDL_GPU binding contract (D3D12 spaces):
+//   space3 = pixel uniform buffers.
 [[vk::binding(0, 3)]]
 ConstantBuffer<SkyPSUniforms> skyUniforms : register(b0, space3);
 
@@ -32,13 +35,14 @@ float4 PSMain(VSOutput input) : SV_Target
     float4 farPoint = mul(skyUniforms.inverseViewProjection, float4(ndc, 1.0, 1.0));
     float3 direction = normalize(farPoint.xyz / farPoint.w - nearPoint.xyz / nearPoint.w);
 
-    float up = saturate(direction.y);
-    float3 color = lerp(skyUniforms.skyHorizon.rgb, skyUniforms.skyZenith.rgb, pow(up, 0.45));
-    color = lerp(color, skyUniforms.groundColor.rgb, smoothstep(0.0, 0.35, -direction.y));
-
-    float3 toSun = -normalize(skyUniforms.lightDirectionIntensity.xyz);
-    float sun = pow(saturate(dot(direction, toSun)), 512.0);
-    color += skyUniforms.lightColor.rgb * skyUniforms.lightDirectionIntensity.w * sun * 2.0;
+    float3 color = mrEvaluateSky(
+        direction,
+        skyUniforms.lightDirectionIntensity.xyz,
+        skyUniforms.lightColor.rgb,
+        skyUniforms.lightDirectionIntensity.w,
+        skyUniforms.skyZenith.rgb,
+        skyUniforms.skyHorizon.rgb,
+        skyUniforms.groundColor.rgb);
 
     return float4(color, 1.0);
 }
