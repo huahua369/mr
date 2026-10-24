@@ -128,7 +128,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 
 ## 验证现状（2026-10-24）
 
-- Debug/Release 干净构建通过；CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）。
+- Debug/Release 干净构建通过；CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）。测试入口 `out/test-*.bat` 现在先构建再 ctest，构建失败即退出，避免残留的旧测试二进制被当成「通过」；uniform 布局期望值只保留在 `src/render/shader_types.h` 的 `static_assert` 中。
 - D3D12 + DXIL、GTX 1650（驱动 32.0.16.2101）；`--gpu-debug` 运行无验证错误。
 - 1280×720 与 1920×1080 截图确认 10 个 showcase primitive 全部可见，alphaMask、BLEND、双面、自发光、负缩放与 mip 正常。
 - 方向光阴影：9 个 caster、光空间 15.63×15.63 m；所有物体的投影方向/接触一致；bias=0 时出现预期 acne，默认参数下地面与曲面均无可见 acne、无明显 peter-panning；1024/2048/4096 图与 PCF 1/2 可切换。

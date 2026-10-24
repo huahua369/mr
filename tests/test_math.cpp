@@ -1,12 +1,12 @@
+// Including the header compiles its `static_assert` layout checks into this
+// test translation unit as well.
 #include "render/shader_types.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <cmath>
-#include <cstddef>
 #include <cstdio>
-#include <type_traits>
 
 namespace {
 
@@ -112,36 +112,6 @@ void testFrontFaceWinding()
     CHECK(area < 0.0f);
 }
 
-void testShaderUniformLayout()
-{
-    using namespace mr::shader;
-
-    static_assert(std::is_trivially_copyable_v<SceneFrameVS>);
-    static_assert(std::is_trivially_copyable_v<SceneDrawVS>);
-    static_assert(std::is_trivially_copyable_v<SceneFramePS>);
-    static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
-    static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
-    static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
-    static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
-    static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
-    static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
-
-    CHECK(sizeof(SceneFrameVS) == 64);
-    CHECK(sizeof(SceneDrawVS) == 128);
-    CHECK(offsetof(SceneDrawVS, normalMatrix) == 64);
-    CHECK(sizeof(SceneFramePS) == 192);
-    CHECK(offsetof(SceneFramePS, lightViewProjection) == 80);
-    CHECK(offsetof(SceneFramePS, shadowParams) == 144);
-    CHECK(offsetof(SceneFramePS, shadowTexel) == 160);
-    CHECK(offsetof(SceneFramePS, iblParams) == 176);
-    CHECK(sizeof(SceneMaterialPS) == 64);
-    CHECK(sizeof(SkyPSUniforms) == 64);
-    CHECK(sizeof(TonemapPSUniforms) == 16);
-    CHECK(sizeof(ShadowDebugPSUniforms) == 16);
-    CHECK(sizeof(SkyCubePSUniforms) == 96);
-    CHECK(sizeof(IblFilterPSUniforms) == 32);
-}
-
 }
 
 int main()
@@ -151,7 +121,6 @@ int main()
     testColumnMajorLayout();
     testHandednessUnderNegativeScale();
     testFrontFaceWinding();
-    testShaderUniformLayout();
 
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);

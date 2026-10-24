@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include <glm/glm.hpp>
 
@@ -71,6 +72,19 @@ struct IblFilterPSUniforms
     glm::vec4 faceParams;
     glm::vec4 sourceParams;
 };
+
+// Layout checks live here, next to the structs, so every translation unit that
+// includes this header validates them at compile time. A runtime copy in the
+// test binary can be skipped (stale build) and silently drift.
+static_assert(std::is_trivially_copyable_v<SceneFrameVS>);
+static_assert(std::is_trivially_copyable_v<SceneDrawVS>);
+static_assert(std::is_trivially_copyable_v<SceneFramePS>);
+static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
+static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
+static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
+static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
+static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
+static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
 
 static_assert(sizeof(SceneFrameVS) == 64);
 static_assert(sizeof(SceneDrawVS) == 128);
