@@ -128,12 +128,14 @@ private:
         gpu::GraphicsPipeline& pipeline,
         std::string& error);
     bool createSkyPipeline(std::string& error);
+    bool createSkyCubeResources(std::string& error);
+    bool generateSkyCube(std::string& error);
     bool createShadowPipeline(std::string& error);
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
     bool precomputeIbl(std::string& error);
-    bool runIblCubeFacePass(
+    bool runCubeFacePass(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* target,
         Uint32 face,
@@ -146,6 +148,8 @@ private:
         Uint32 samplerBindingCount,
         std::string& error);
     bool runBrdfLutPass(SDL_GPUCommandBuffer* command, Uint32 size, std::string& error);
+    bool submitAndAwait(SDL_GPUCommandBuffer* command, std::string& error);
+    void releaseSkyCube();
     void releaseIblResources();
     bool uploadShadowDebugLines(std::string& error);
     bool createOverlayLinePipeline(std::string& error);
@@ -221,8 +225,8 @@ private:
     gpu::Shader shadowMapDebugFragmentShader_;
     gpu::Shader overlayLineVertexShader_;
     gpu::Shader overlayLineFragmentShader_;
-    gpu::Shader iblEnvVertexShader_;
-    gpu::Shader iblEnvFragmentShader_;
+    gpu::Shader skyCubeVertexShader_;
+    gpu::Shader skyCubeFragmentShader_;
     gpu::Shader iblFilterVertexShader_;
     gpu::Shader iblFilterFragmentShader_;
     gpu::Shader brdfLutVertexShader_;
@@ -239,7 +243,7 @@ private:
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
     gpu::GraphicsPipeline shadowMapDebugSwapchainPipeline_;
     gpu::GraphicsPipeline shadowMapDebugScreenshotPipeline_;
-    gpu::GraphicsPipeline iblEnvPipeline_;
+    gpu::GraphicsPipeline skyCubePipeline_;
     gpu::GraphicsPipeline iblFilterPipeline_;
     gpu::GraphicsPipeline brdfLutPipeline_;
 
@@ -258,11 +262,12 @@ private:
     float shadowNormalOffsetTexels_ = 2.0f;
     float shadowPcfRadius_ = 1.0f;
 
-    gpu::Texture envCube_;
+    gpu::Texture skyCube_;
     gpu::Texture irradianceCube_;
     gpu::Texture prefilteredCube_;
     gpu::Texture brdfLut_;
-    gpu::Sampler iblSampler_;
+    gpu::Sampler cubeSampler_;
+    bool skyCubeEnabled_ = false;
     bool iblEnabled_ = false;
     float iblPrefilterMaxMip_ = 0.0f;
 

@@ -1,16 +1,17 @@
 #include "mr_shared.slang"
 #include "ibl_common.slang"
 
+// Filters the generated sky cubemap into the IBL convolution chains.
 // SDL_GPU binding contract (D3D12 spaces):
 //   space2 = pixel textures/samplers, space3 = pixel uniform buffers.
 [[vk::binding(0, 3)]]
 ConstantBuffer<IblFilterPSUniforms> uniforms : register(b0, space3);
 
 [[vk::binding(0, 2)]]
-TextureCube<float4> envCube : register(t0, space2);
+TextureCube<float4> skyCube : register(t0, space2);
 
 [[vk::binding(1, 2)]]
-SamplerState envSampler : register(s0, space2);
+SamplerState skySampler : register(s0, space2);
 
 struct VSOutput
 {
@@ -49,7 +50,7 @@ float4 PSMain(VSOutput input) : SV_Target
         [loop] for (uint i = 0u; i < IBL_FILTER_SAMPLES; ++i)
         {
             float3 sampleDirection = iblCosineSampleHemisphere(iblHammersley(i, IBL_FILTER_SAMPLES), normal);
-            sum += envCube.SampleLevel(envSampler, sampleDirection, sourceMip).rgb;
+            sum += skyCube.SampleLevel(skySampler, sampleDirection, sourceMip).rgb;
         }
         return float4(sum / float(IBL_FILTER_SAMPLES), 1.0);
     }
@@ -68,14 +69,14 @@ float4 PSMain(VSOutput input) : SV_Target
 
         if (nDotL > 0.0)
         {
-            sum += envCube.SampleLevel(envSampler, light, sourceMip).rgb * nDotL;
+            sum += skyCube.SampleLevel(skySampler, light, sourceMip).rgb * nDotL;
             weight += nDotL;
         }
     }
 
     if (weight <= 0.0)
     {
-        return float4(envCube.SampleLevel(envSampler, normal, sourceMip).rgb, 1.0);
+        return float4(skyCube.SampleLevel(skySampler, normal, sourceMip).rgb, 1.0);
     }
     return float4(sum / weight, 1.0);
 }

@@ -38,12 +38,6 @@ struct SceneMaterialPS
 struct SkyPSUniforms
 {
     float4x4 inverseViewProjection;
-    float4 cameraPosition;
-    float4 lightDirectionIntensity; // xyz: direction the light travels, w: intensity
-    float4 lightColor;
-    float4 skyZenith;
-    float4 skyHorizon;
-    float4 groundColor;
 };
 
 struct TonemapPSUniforms
@@ -58,7 +52,7 @@ struct ShadowDebugPSUniforms
     float4 params; // x: encode sRGB
 };
 
-struct IblEnvPSUniforms
+struct SkyCubePSUniforms
 {
     float4 face;                    // x: cubemap face index (0..5)
     float4 lightDirectionIntensity; // xyz: direction the light travels, w: intensity
