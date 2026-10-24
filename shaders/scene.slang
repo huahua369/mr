@@ -40,6 +40,11 @@ Texture2D<float4> emissiveTexture : register(t4, space2);
 [[vk::binding(9, 2)]]
 SamplerState emissiveSampler : register(s4, space2);
 
+[[vk::binding(10, 2)]]
+Texture2D<float> shadowMap : register(t5, space2);
+[[vk::binding(11, 2)]]
+SamplerState shadowSampler : register(s5, space2);
+
 struct VSInput
 {
     [[vk::location(0)]] float3 position : TEXCOORD0;
@@ -152,6 +157,48 @@ TangentFrame derivativeTangentFrame(float3 normal, float3 worldPosition, float2 
     return frame;
 }
 
+float sampleDirectionalShadow(float3 worldPosition, float3 geometricNormal)
+{
+    if (framePS.shadowParams.w < 0.5)
+    {
+        return 1.0;
+    }
+
+    // Offset toward the light so back faces of double-sided geometry do not
+    // sample their own depth.
+    float3 toLight = -framePS.lightDirectionIntensity.xyz;
+    float3 offsetDirection = dot(geometricNormal, toLight) < 0.0
+        ? -geometricNormal
+        : geometricNormal;
+    float3 offsetPosition = worldPosition + offsetDirection * framePS.shadowParams.y;
+    float4 shadowClip = mul(framePS.lightViewProjection, float4(offsetPosition, 1.0));
+    float3 shadowNdc = shadowClip.xyz / shadowClip.w;
+    if (shadowNdc.x < -1.0 || shadowNdc.x > 1.0 ||
+        shadowNdc.y < -1.0 || shadowNdc.y > 1.0 ||
+        shadowNdc.z < 0.0 || shadowNdc.z > 1.0)
+    {
+        return 1.0;
+    }
+
+    // NDC xy spans [-1, 1]; texture u grows right, v grows downward.
+    float2 shadowUv = float2(shadowNdc.x * 0.5 + 0.5, 0.5 - shadowNdc.y * 0.5);
+    float receiverDepth = shadowNdc.z - framePS.shadowParams.x;
+    float radius = framePS.shadowParams.z;
+    float2 texel = framePS.shadowTexel.xx;
+
+    float visibility = 0.0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+    {
+        [unroll] for (int x = -1; x <= 1; ++x)
+        {
+            float2 uv = saturate(shadowUv + float2(x, y) * texel * radius);
+            float storedDepth = shadowMap.SampleLevel(shadowSampler, uv, 0.0);
+            visibility += receiverDepth <= storedDepth ? 1.0 : 0.0;
+        }
+    }
+    return visibility * (1.0 / 9.0);
+}
+
 [shader("fragment")]
 float4 PSMain(PSInput input) : SV_Target
 {
@@ -206,10 +253,16 @@ float4 PSMain(PSInput input) : SV_Target
     float ndf = distributionGGX(shadingNormal, halfVector, roughness);
     float geometry = geometrySmith(shadingNormal, toView, toLight, roughness);
 
+    float shadow = sampleDirectionalShadow(input.worldPosition, normal);
+    if (framePS.shadowParams.w > 1.5)
+    {
+        return float4(shadow, shadow, shadow, 1.0);
+    }
+
     float3 radiance = framePS.lightColor.rgb * framePS.lightDirectionIntensity.w;
     float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
     float3 diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
-    float3 direct = (diffuseWeight * baseColor.rgb / PI + specular) * radiance * nDotL;
+    float3 direct = (diffuseWeight * baseColor.rgb / PI + specular) * radiance * nDotL * shadow;
 
     float3 ambientIrradiance = lerp(framePS.groundAmbient.rgb, framePS.skyAmbient.rgb,
         0.5 + 0.5 * shadingNormal.y);

@@ -27,6 +27,12 @@ struct Options
     int sceneIndex = -1;
     float exposure = 1.1f;
     mr::CameraMode cameraMode = mr::CameraMode::Orbit;
+    bool shadows = true;
+    bool shadowDebug = false;
+    int shadowMapSize = 2048;
+    float shadowBias = 0.0015f;
+    float shadowNormalOffset = 2.0f;
+    float shadowPcfRadius = 1.0f;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -48,6 +54,12 @@ void printUsage()
         "  --scene N            scene index in the glTF file (default: the file's default scene)\n"
         "  --camera MODE        orbit or fly (default: orbit)\n"
         "  --exposure VALUE     tonemap exposure (default 1.1)\n"
+        "  --no-shadows         disable directional shadows\n"
+        "  --shadow-debug       output the shadow factor as grayscale\n"
+        "  --shadow-map-size N  shadow map resolution, power of two 256-4096 (default 2048)\n"
+        "  --shadow-bias V      shadow depth bias 0..0.1 (default 0.0015)\n"
+        "  --shadow-normal-offset V  normal offset in shadow texels (default 2.0)\n"
+        "  --shadow-pcf-radius V     PCF radius in shadow texels (default 1.0)\n"
         "  --width N            window width in pixels (default 1280)\n"
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
@@ -76,11 +88,12 @@ bool parseInteger(const char* text, int& value, int minimum = 1)
     return true;
 }
 
-bool parseFloat(const char* text, float& value)
+bool parseFloat(const char* text, float& value, float minimum, float maximum)
 {
     char* end = nullptr;
     const float parsed = std::strtof(text, &end);
-    if (!end || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0f || parsed > 100.0f) {
+    if (!end || *end != '\0' || !std::isfinite(parsed) ||
+        parsed < minimum || parsed > maximum) {
         return false;
     }
     value = parsed;
@@ -122,10 +135,54 @@ bool parseOptions(int argc, char** argv, Options& options)
                 mr::logError("Missing value for --exposure");
                 return false;
             }
-            if (!parseFloat(argv[++index], options.exposure)) {
+            if (!parseFloat(argv[++index], options.exposure, 0.01f, 100.0f)) {
                 mr::logError("Invalid exposure value.");
                 return false;
             }
+        } else if (argument == "--shadow-map-size") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --shadow-map-size");
+                return false;
+            }
+            int value = 0;
+            if (!parseInteger(argv[++index], value, 256) || value > 4096 ||
+                (value & (value - 1)) != 0) {
+                mr::logError("Shadow map size must be a power of two between 256 and 4096.");
+                return false;
+            }
+            options.shadowMapSize = value;
+        } else if (argument == "--shadow-bias") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --shadow-bias");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.shadowBias, 0.0f, 0.1f)) {
+                mr::logError("Shadow bias must be between 0 and 0.1.");
+                return false;
+            }
+        } else if (argument == "--shadow-normal-offset") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --shadow-normal-offset");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.shadowNormalOffset, 0.0f, 16.0f)) {
+                mr::logError("Shadow normal offset must be between 0 and 16 texels.");
+                return false;
+            }
+        } else if (argument == "--shadow-pcf-radius") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --shadow-pcf-radius");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.shadowPcfRadius, 0.0f, 3.0f)) {
+                mr::logError("Shadow PCF radius must be between 0 and 3 texels.");
+                return false;
+            }
+        } else if (argument == "--no-shadows") {
+            options.shadows = false;
+        } else if (argument == "--shadow-debug") {
+            options.shadows = true;
+            options.shadowDebug = true;
         } else if (argument == "--camera") {
             if (index + 1 >= argc) {
                 mr::logError("Missing mode for --camera");
@@ -251,6 +308,12 @@ int main(int argc, char** argv)
         rendererConfig.sceneIndex = options.sceneIndex;
         rendererConfig.exposure = options.exposure;
         rendererConfig.cameraMode = options.cameraMode;
+        rendererConfig.shadows = options.shadows;
+        rendererConfig.shadowDebug = options.shadowDebug;
+        rendererConfig.shadowMapSize = options.shadowMapSize;
+        rendererConfig.shadowBias = options.shadowBias;
+        rendererConfig.shadowNormalOffsetTexels = options.shadowNormalOffset;
+        rendererConfig.shadowPcfRadius = options.shadowPcfRadius;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
@@ -368,9 +431,10 @@ int main(int argc, char** argv)
                 const double seconds = static_cast<double>(nowTicks - fpsStartTicks) / 1'000'000'000.0;
                 const double fps = static_cast<double>(fpsFrames) / seconds;
                 mr::logInfo(
-                    "FPS %.1f | draws %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
+                    "FPS %.1f | draws %u | shadow %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
                     fps,
                     renderer.lastDrawCalls(),
+                    renderer.lastShadowDrawCalls(),
                     renderer.lastVisiblePrimitives(),
                     renderer.lastCulledPrimitives(),
                     renderer.camera().modeName(),

@@ -21,6 +21,9 @@ struct SceneFramePS
     float4 lightColor;              // rgb: light color
     float4 skyAmbient;              // rgb: ambient irradiance from above
     float4 groundAmbient;           // rgb: ambient irradiance from below
+    float4x4 lightViewProjection;   // world -> directional shadow clip space
+    float4 shadowParams;            // x: depth bias, y: normal offset (world), z: PCF radius (texels), w: enabled
+    float4 shadowTexel;             // x: 1 / shadow map size, y: world units per texel
 };
 
 struct SceneMaterialPS

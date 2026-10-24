@@ -2,7 +2,7 @@
 
 面向游戏场景的轻量级 3D 渲染器，技术栈为 **SDL3 GPU + Slang + GLM + tinygltf**，依赖由 vcpkg 管理。
 
-> 当前状态（2026-10-24）：**M0 垂直切片与 M1 静态 glTF PBR 查看器已实现并验证**。Windows D3D12 + DXIL 下可加载 `.glb/.gltf`，渲染金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放节点，经 HDR + ACES 输出；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图与统计。M0 的 DXIL 签名与 10 分钟长稳等硬化项仍待完成，后续里程碑设计保留在文档中。
+> 当前状态（2026-10-24）：**M0 垂直切片与 M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影已完成**。Windows D3D12 + DXIL 下可加载 `.glb/.gltf`，渲染金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放节点，经 HDR + ACES 输出，并支持 2048² 方向光阴影（PCF、normal offset、texel snapping）；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图与统计。M0 的 DXIL 签名与 10 分钟长稳等硬化项仍待完成，后续里程碑设计保留在文档中。
 
 ## 目标
 
@@ -16,21 +16,22 @@
 已落地并实测：
 
 - vcpkg manifest + `x64-windows-static` 静态 CRT；CMake preset 构建 `mr_core`、`mr` 与三个测试目标（`mr_math`、`mr_gltf`、`mr_render`）。
-- 构建期 Slang → DXIL + SPIR-V；DXIL 由 D3D12 加载，SPIR-V 目前仅编译校验。运行时着色器为 `scene`、`sky`、`tonemap` 的 vert/frag 六组。
+- 构建期 Slang → DXIL + SPIR-V；DXIL 由 D3D12 加载，SPIR-V 目前仅编译校验。运行时着色器为 `scene`、`shadow`、`sky`、`tonemap` 各一对 vert/frag。
 - SDL3 窗口（可缩放、高 DPI、最小尺寸、F11 无边框全屏）、D3D12 设备、VSYNC 交换链；2 帧在飞、槽位 fence 回收、resize 目标延迟释放。
 - glTF 2.0 导入：GLB/GLTF、节点层级、TRS/matrix、多 primitive、interleaved/normalized/sparse accessor、uint8/16/32 索引、缺法线生成、负缩放绕序修正、Unicode 路径与资产根约束。
 - PBR 材质：baseColor、metallic/roughness、normal、occlusion、emissive；OPAQUE/MASK/BLEND、双面；缺图使用默认纹理。纹理按槽位区分 sRGB/线性，CPU mip 链，sampler 缓存。
 - 渲染：GGX/Smith/Schlick 方向光 + 半球环境光、法线贴图、顶点色、自发光；HDR `R16G16B16A16_FLOAT` + `D32_FLOAT`，程序化天空，ACES 后输出，交换链 UNORM 时手动做一次 sRGB 编码。
+- 阴影：光空间 AABB 拟合的正交投影、texel snapping、世界空间 normal offset、深度 bias、3×3 PCF；`D32_FLOAT` shadow map（256–4096 可调），alphaMask 投射；参数经 CLI 调整并可输出灰度阴影因子。
 - 场景：世界 AABB 视锥剔除；不透明按双面/材质分组，透明按视深从远到近；轨道/飞行相机，失焦释放鼠标。
-- 诊断：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/visible/culled、FPS 与帧耗时日志；BMP 截图。
+- 诊断：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/visible/culled、阴影 draw 数、FPS 与帧耗时日志；BMP 截图。
 
-已知限制：无阴影/IBL/MSAA/Bloom；无动画/蒙皮/点光/KTX2/Draco；BLEND 仅物体级排序（无逐三角形/OIT）；缺切线使用导数 TBN；DXIL 未签名（依赖 Windows 开发者模式）；SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器；10 分钟长稳与通用管线缓存仍属 M0 硬化缺口。具体进度见[实施清单](implementation-checklist.md)。
+已知限制：无 IBL/MSAA/Bloom；无动画/蒙皮/点光/KTX2/Draco；阴影为单张固定方向光 shadow map、无 CSM，PCF 固定 3×3，低角度光下可能需按场景调 bias；BLEND 仅物体级排序（无逐三角形/OIT）且不参与阴影投射；缺切线使用导数 TBN；DXIL 未签名（依赖 Windows 开发者模式）；SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器；10 分钟长稳与通用管线缓存仍属 M0 硬化缺口。具体进度见[实施清单](implementation-checklist.md)。
 
 ## 里程碑
 
 - **M0**：工程基线、窗口、设备、交换链、着色器构建、深度测试、纹理立方体、约定测试（已完成；签名/10 分钟长稳等硬化项遗留）。
 - **M1**：静态 glTF PBR 查看器，含相机、剔除、HDR/ACES、贴图、mip、截图与性能基线（已完成）。
-- **M2**：阴影、IBL/天空盒、实例化、点光/聚光、MSAA 与材质扩展。
+- **M2**：阴影（M2-01 已完成）、IBL/天空盒、实例化、点光/聚光、MSAA 与材质扩展。
 - **M3**：动画/蒙皮/morph、异步加载、LOD、GPU mip、Bloom/FXAA、KTX2。
 - **M4**：Vulkan/Linux、Metal/macOS、DXIL 签名、发布打包与 CI。
 

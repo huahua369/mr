@@ -23,6 +23,12 @@ struct RendererConfig
     int sceneIndex = -1;
     float exposure = 1.0f;
     CameraMode cameraMode = CameraMode::Orbit;
+    bool shadows = true;
+    bool shadowDebug = false;
+    int shadowMapSize = 2048;
+    float shadowBias = 0.0015f;
+    float shadowNormalOffsetTexels = 2.0f;
+    float shadowPcfRadius = 1.0f;
 };
 
 class Renderer
@@ -53,6 +59,7 @@ public:
     float exposure() const { return exposure_; }
 
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
+    std::uint32_t lastShadowDrawCalls() const { return lastShadowDrawCalls_; }
     std::uint32_t lastCulledPrimitives() const { return lastCulledPrimitives_; }
     std::uint32_t lastVisiblePrimitives() const { return lastVisiblePrimitives_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
@@ -112,6 +119,9 @@ private:
         gpu::GraphicsPipeline& pipeline,
         std::string& error);
     bool createSkyPipeline(std::string& error);
+    bool createShadowPipeline(std::string& error);
+    bool createShadowResources(std::string& error);
+    void updateShadowMatrix();
     bool createTonemapPipeline(
         SDL_GPUTextureFormat format,
         const char* debugName,
@@ -142,6 +152,7 @@ private:
         SDL_GPUCommandBuffer* command,
         const gpu::Texture& hdrColor,
         const gpu::Texture& depth);
+    void renderShadowPass(SDL_GPUCommandBuffer* command);
     void renderSky(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
@@ -164,6 +175,8 @@ private:
 
     gpu::Shader sceneVertexShader_;
     gpu::Shader sceneFragmentShader_;
+    gpu::Shader shadowVertexShader_;
+    gpu::Shader shadowFragmentShader_;
     gpu::Shader skyVertexShader_;
     gpu::Shader skyFragmentShader_;
     gpu::Shader tonemapVertexShader_;
@@ -173,12 +186,23 @@ private:
     gpu::GraphicsPipeline opaqueCullNonePipeline_;
     gpu::GraphicsPipeline blendCullBackPipeline_;
     gpu::GraphicsPipeline blendCullNonePipeline_;
+    gpu::GraphicsPipeline shadowPipeline_;
     gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
 
     gpu::Buffer vertexBuffer_;
     gpu::Buffer indexBuffer_;
+
+    gpu::Texture shadowMap_;
+    gpu::Sampler shadowSampler_;
+    glm::mat4 shadowViewProjection_{ 1.0f };
+    float shadowWorldTexelSize_ = 1.0f;
+    int shadowMapSize_ = 2048;
+    bool shadowsEnabled_ = true;
+    float shadowBias_ = 0.0015f;
+    float shadowNormalOffsetTexels_ = 2.0f;
+    float shadowPcfRadius_ = 1.0f;
 
     std::vector<SamplerEntry> samplerEntries_;
     std::size_t defaultSamplerIndex_ = 0;
@@ -193,6 +217,7 @@ private:
 
     std::vector<DrawItem> opaqueDraws_;
     std::vector<DrawItem> transparentDraws_;
+    std::vector<DrawItem> shadowDraws_;
 
     std::array<FrameResources, kFramesInFlight> frames_;
     std::size_t frameSlot_ = 0;
@@ -205,6 +230,7 @@ private:
     int screenshotHeight_ = 0;
 
     std::uint32_t lastDrawCalls_ = 0;
+    std::uint32_t lastShadowDrawCalls_ = 0;
     std::uint32_t lastCulledPrimitives_ = 0;
     std::uint32_t lastVisiblePrimitives_ = 0;
     bool lastFrameSkipped_ = false;

@@ -1,6 +1,6 @@
 # 构建与工具链
 
-本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-24）。M0 垂直切片与 M1 静态 glTF PBR 查看器均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
+本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-24）。M0 垂直切片、M1 静态 glTF PBR 查看器与 M2 方向光阴影均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
 
 ## 1. 本机环境与实际状态
 
@@ -84,7 +84,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 - 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
 - 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
 - 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
-- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`sky`、`tonemap` 的 vert/frag 共六组（12 个文件）。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`tonemap` 的 vert/frag 共八组（16 个文件）。
 
 ### 5.2 实际 CLI 参数
 
@@ -122,8 +122,8 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
 
 SPIR-V 状态：
 
-- 六组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
-- **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8）与 sampler（set 2, binding 1/3/5/7/9）。Vulkan 运行时适配推迟到 M4，M0/M1 只做编译验证。
+- 八组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
+- **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8/10）与 sampler（set 2, binding 1/3/5/7/9/11）。Vulkan 运行时适配推迟到 M4，当前只做编译验证。
 
 ### 5.4 构建集成
 
@@ -136,13 +136,13 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 80 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B。
-- D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 176 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B。
+- D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
 - 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。
 - 颜色空间：颜色贴图（baseColor、emissive）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
 - 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
-- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。
+- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）与 sky/2 条 tonemap。
 
 ## 6. 资产目录与运行约定
 
@@ -157,6 +157,7 @@ assets/
 └─ textures/checker.bmp        # 256x256，四角带方向标记
 shaders/
 ├─ scene.slang
+├─ shadow.slang
 ├─ sky.slang
 ├─ tonemap.slang
 └─ include/mr_shared.slang
@@ -205,11 +206,12 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
 | glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
 | 无头截图 | 通过；720p/1080p 下 10 个 showcase primitive 全部可见，alphaMask/BLEND/双面/自发光/负缩放正常 |
+| 方向光阴影 | 通过；2048² D32、9 个 caster、光空间 15.63×15.63 m；1024/2048/4096 与 PCF 1/2、bias/normal offset 可调；默认参数无可见 acne，bias=0 出现预期条纹；`--shadow-debug` 灰度因子正常 |
 | resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
 | GPU 验证 | `--gpu-debug` 未见验证错误；存在 D3D12 clear-value 性能警告 |
-| 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；导入约 40–55 ms（Debug）/13 ms（Release） |
+| 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；阴影 9 次额外 draw，关闭阴影差异在噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release） |
 
 已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项。
 

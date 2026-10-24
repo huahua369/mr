@@ -129,12 +129,12 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 | 性能基线 | 1280×720、隐藏窗口、`--novsync`：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，数值受 GPU 时钟与呈现节流影响）；导入约 40–55 ms（Debug）/13 ms（Release） |
 | 测试与验证 | Debug/Release `ctest` 3/3（`mr_math`、`mr_gltf`、`mr_render`）；`--gpu-debug` 无验证错误；600 帧连续运行与 40 次窗口 resize（含目标重建）无验证错误；仅输出预期的负缩放警告 |
 
-遗留：无阴影/IBL/MSAA/Bloom；无动画/蒙皮/点光；BLEND 只有物体级排序（无逐三角形/OIT）；缺切线仍用导数 TBN；10 分钟长稳与 DXIL 签名仍属 M0/M4 硬化项。
+M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光；BLEND 只有物体级排序（无逐三角形/OIT）；缺切线仍用导数 TBN；10 分钟长稳与 DXIL 签名仍属 M0/M4 硬化项。（M1 快照中的“无阴影”已由 M2-01 补齐。）
 
 ## M2 游戏渲染核心
 
-- [ ] `P2` **M2-01 方向光阴影**：2048² D32_FLOAT、光源正交投影、texel snapping、normal offset/bias、PCF；参数可调；阴影稳定无抖动。
-- [ ] `P2` **M2-02 阴影调试**：可视化 shadow map、光源视锥、bias 调整；针对薄/厚几何验证 acne 与 peter-panning。
+- [x] `P2` **M2-01 方向光阴影**：2048² D32_FLOAT、光源正交投影、texel snapping、normal offset/bias、PCF；参数可调；阴影稳定无抖动。
+- [ ] `P2` **M2-02 阴影调试**：可视化 shadow map、光源视锥、bias 调整；针对薄/厚几何验证 acne 与 peter-panning。（部分完成：`--shadow-debug` 灰度阴影因子、bias/offset/PCF/分辨率 CLI 与 acne 对比已验证；shadow map/光源视锥可视化未做）
 - [ ] `P2` **M2-03 IBL**：环境立方图、漫反射辐照度、镜面预过滤、BRDF LUT；金属球/粗糙度梯度验收；失败时回退环境光。
 - [ ] `P2` **M2-04 天空盒**：立方体贴图天空；与 IBL 一致；深度/朝向正确。
 - [ ] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。
@@ -151,6 +151,20 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 - 实例化场景 draw call 明显低于逐物体绘制；透明排序无明显穿插错误（已知限制需记录）。
 - MSAA 开关可用，边缘质量与性能代价有记录；关闭后无视觉回归。
 - 所有新通道在 resize/最小化/多帧在飞下稳定，验证层无错误。
+
+### M2-01 实施快照（2026-10-24）
+
+| 验收点 | 状态 |
+| --- | --- |
+| 2048² D32_FLOAT + 正交光投影 | 通过；默认 2048²，CLI 256–4096；光空间按场景 AABB 拟合（15.63×15.63 m），`orthoRH_ZO` 深度 0..1 |
+| texel snapping | 通过；光空间 center 按 texel 取整，相机移动不影响光矩阵 |
+| normal offset / bias / PCF | 通过；normal offset 沿朝光方向（双面自动翻转）、深度 bias、3×3 PCF；bias/offset/PCF 半径可调 |
+| 稳定无抖动/漏光 | 通过；600 帧与 resize/最小化/全屏测试无验证错误；无阴影对比截图确认投影方向与接触一致，默认参数无可见 acne，bias=0 时出现预期条纹 |
+| 参数与统计 | 通过；`--no-shadows`、`--shadow-debug`、`--shadow-map-size`、`--shadow-bias`、`--shadow-normal-offset`、`--shadow-pcf-radius`；日志含光空间尺寸/深度/world-per-texel/caster 数，FPS 行含 shadow draw 数 |
+| 性能 | Release 1280×720 隐藏/`--novsync` 约 1.21–1.31 ms/帧，阴影 9 次额外 draw，与关闭阴影差异在噪声内 |
+| 遗留 | shadow map/光源视锥可视化（M2-02）未做；单张固定方向光 shadow map，无 CSM；PCF 固定 3×3 核 |
+
+测试与验证：Debug/Release CTest 3/3；Debug `--gpu-debug` 无验证错误；1024/2048/4096、PCF 1/2、bias=0 对比截图均生成于 `out/screenshots/`。
 
 ## M3 动画、资产规模与后处理
 
@@ -205,14 +219,14 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 - [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
 - [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
 - [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`）
-- [ ] `P2` 阴影/IBL/透明/实例化场景截图与已知限制记录。（部分完成：BLEND 透明已提前实现并有截图与像素验证；阴影/IBL/实例化待 M2）
+- [ ] `P2` 阴影/IBL/透明/实例化场景截图与已知限制记录。（部分完成：BLEND 透明与方向光阴影已实现并有截图/像素验证与无阴影对比；IBL/实例化待 M2）
 - [ ] `P3` 动画模型与规模场景截图/性能数据。
 
 ### 每次合并前门禁
 
 - [x] Debug 与 Release 构建通过；单元测试通过。（CTest 3/3）
 - [x] GPU 验证层无错误（允许的已知警告需登记）。（`--gpu-debug` 无验证错误；clear-value 性能警告仍登记在构建文档）
-- [x] 窗口 resize/最小化/退出冒烟测试通过。（M1 阶段复测通过）
+- [x] 窗口 resize/最小化/退出冒烟测试通过。（M1 阶段及 M2-01 阴影版本复测通过）
 - [ ] 无新增未登记的资源泄漏；无未登记的性能回退。（部分完成：性能基线已记录；泄漏检测未启用，无法自动化确认）
 - [x] 文档（支持矩阵/已知限制/配置项）随功能同步更新。
 

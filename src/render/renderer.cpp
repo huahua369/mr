@@ -52,6 +52,31 @@ bool isSrgbFormat(SDL_GPUTextureFormat format)
     }
 }
 
+shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
+{
+    shader::SceneMaterialPS uniforms{};
+    uniforms.baseColorFactor = material.baseColorFactor;
+    uniforms.emissiveFactor = glm::vec4(material.emissiveFactor, 0.0f);
+
+    float alphaMode = 0.0f;
+    if (material.alphaMode == asset::AlphaMode::Mask) {
+        alphaMode = 1.0f;
+    } else if (material.alphaMode == asset::AlphaMode::Blend) {
+        alphaMode = 2.0f;
+    }
+    uniforms.factors = glm::vec4(
+        material.metallicFactor,
+        material.roughnessFactor,
+        material.alphaCutoff,
+        alphaMode);
+    uniforms.textureParams = glm::vec4(
+        material.normalScale,
+        material.occlusionStrength,
+        0.0f,
+        0.0f);
+    return uniforms;
+}
+
 gpu::Texture createTexture(
     gpu::Device& device,
     SDL_GPUTextureFormat format,
@@ -350,6 +375,11 @@ bool Renderer::initialize(
     window_ = window;
     config_ = config;
     exposure_ = config.exposure;
+    shadowsEnabled_ = config.shadows || config.shadowDebug;
+    shadowMapSize_ = std::clamp(config.shadowMapSize, 256, 4096);
+    shadowBias_ = std::max(config.shadowBias, 0.0f);
+    shadowNormalOffsetTexels_ = std::max(config.shadowNormalOffsetTexels, 0.0f);
+    shadowPcfRadius_ = std::max(config.shadowPcfRadius, 0.0f);
 
     const auto loadStart = std::chrono::steady_clock::now();
     if (!loadScene(error)) {
@@ -375,10 +405,12 @@ bool Renderer::initialize(
         !createDefaultTextures(error) ||
         !createSamplers(error) ||
         !createImageTextures(error) ||
-        !createMaterialBindings(error)) {
+        !createMaterialBindings(error) ||
+        !createShadowResources(error)) {
         shutdown();
         return false;
     }
+    updateShadowMatrix();
 
     int width = 0;
     int height = 0;
@@ -401,6 +433,21 @@ bool Renderer::initialize(
     logInfo("Scene import: %.2f ms, GPU upload %.2f MiB",
         loadMs,
         static_cast<double>(uploadedBytes_) / (1024.0 * 1024.0));
+    std::size_t shadowCasters = 0;
+    for (const asset::Primitive& primitive : scene_.primitives) {
+        if (primitive.alphaMode != asset::AlphaMode::Blend) {
+            ++shadowCasters;
+        }
+    }
+    logInfo("Directional shadows: %s | %dx%d D32 | bias %.5f | normal offset %.1f texels (%.4f world) | PCF %.1f texels | %zu casters",
+        shadowsEnabled_ ? "on" : "off",
+        shadowMapSize_,
+        shadowMapSize_,
+        shadowBias_,
+        shadowNormalOffsetTexels_,
+        shadowNormalOffsetTexels_ * shadowWorldTexelSize_,
+        shadowPcfRadius_,
+        shadowCasters);
     logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
         device_->shaderFormatName());
     return true;
@@ -432,9 +479,12 @@ void Renderer::shutdown()
     defaultWhiteSrgb_.reset();
 
     screenshotTarget_.reset();
+    shadowMap_.reset();
+    shadowSampler_.reset();
 
     tonemapScreenshotPipeline_.reset();
     tonemapSwapchainPipeline_.reset();
+    shadowPipeline_.reset();
     skyPipeline_.reset();
     blendCullNonePipeline_.reset();
     blendCullBackPipeline_.reset();
@@ -445,6 +495,8 @@ void Renderer::shutdown()
     tonemapVertexShader_.reset();
     skyFragmentShader_.reset();
     skyVertexShader_.reset();
+    shadowFragmentShader_.reset();
+    shadowVertexShader_.reset();
     sceneFragmentShader_.reset();
     sceneVertexShader_.reset();
 
@@ -452,6 +504,7 @@ void Renderer::shutdown()
     vertexBuffer_.reset();
     opaqueDraws_.clear();
     transparentDraws_.clear();
+    shadowDraws_.clear();
     scene_ = {};
     modelName_.clear();
     config_ = {};
@@ -461,7 +514,15 @@ void Renderer::shutdown()
     targetHeight_ = 0;
     screenshotWidth_ = 0;
     screenshotHeight_ = 0;
+    shadowViewProjection_ = glm::mat4(1.0f);
+    shadowWorldTexelSize_ = 1.0f;
+    shadowMapSize_ = 2048;
+    shadowsEnabled_ = true;
+    shadowBias_ = 0.0015f;
+    shadowNormalOffsetTexels_ = 2.0f;
+    shadowPcfRadius_ = 1.0f;
     lastDrawCalls_ = 0;
+    lastShadowDrawCalls_ = 0;
     lastCulledPrimitives_ = 0;
     lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
@@ -498,6 +559,8 @@ bool Renderer::loadShaders(std::string& error)
 
     const std::string sceneVertexPath = joinPath(config_.shaderDir, "scene.vert." + extension);
     const std::string sceneFragmentPath = joinPath(config_.shaderDir, "scene.frag." + extension);
+    const std::string shadowVertexPath = joinPath(config_.shaderDir, "shadow.vert." + extension);
+    const std::string shadowFragmentPath = joinPath(config_.shaderDir, "shadow.frag." + extension);
     const std::string skyVertexPath = joinPath(config_.shaderDir, "sky.vert." + extension);
     const std::string skyFragmentPath = joinPath(config_.shaderDir, "sky.frag." + extension);
     const std::string tonemapVertexPath = joinPath(config_.shaderDir, "tonemap.vert." + extension);
@@ -515,9 +578,25 @@ bool Renderer::loadShaders(std::string& error)
             sceneFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            5,
+            6,
             2,
             sceneFragmentShader_,
+            error)
+        && device_->createShader(
+            shadowVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            2,
+            shadowVertexShader_,
+            error)
+        && device_->createShader(
+            shadowFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            shadowFragmentShader_,
             error)
         && device_->createShader(
             skyVertexPath,
@@ -579,6 +658,7 @@ bool Renderer::createPipelines(std::string& error)
             true,
             blendCullNonePipeline_,
             error)
+        || !createShadowPipeline(error)
         || !createSkyPipeline(error)
         || !createTonemapPipeline(
             device_->swapchainFormat(),
@@ -593,7 +673,7 @@ bool Renderer::createPipelines(std::string& error)
         return false;
     }
 
-    logInfo("Pipelines created: 4 scene variants, sky, 2 tonemap");
+    logInfo("Pipelines created: 4 scene variants, shadow, sky, 2 tonemap");
     return true;
 }
 
@@ -729,6 +809,73 @@ bool Renderer::createSkyPipeline(std::string& error)
     }
 
     skyPipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
+    return true;
+}
+
+bool Renderer::createShadowPipeline(std::string& error)
+{
+    SDL_GPUVertexBufferDescription vertexBufferDescription{};
+    vertexBufferDescription.slot = 0;
+    vertexBufferDescription.pitch = sizeof(asset::Vertex);
+    vertexBufferDescription.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute attributes[3]{};
+    attributes[0].location = 0;
+    attributes[0].buffer_slot = 0;
+    attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[0].offset = static_cast<Uint32>(offsetof(asset::Vertex, position));
+
+    attributes[1].location = 2;
+    attributes[1].buffer_slot = 0;
+    attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attributes[1].offset = static_cast<Uint32>(offsetof(asset::Vertex, uv));
+
+    attributes[2].location = 4;
+    attributes[2].buffer_slot = 0;
+    attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[2].offset = static_cast<Uint32>(offsetof(asset::Vertex, color));
+
+    SDL_GPUVertexInputState vertexInputState{};
+    vertexInputState.vertex_buffer_descriptions = &vertexBufferDescription;
+    vertexInputState.num_vertex_buffers = 1;
+    vertexInputState.vertex_attributes = attributes;
+    vertexInputState.num_vertex_attributes = 3;
+
+    SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
+    targetInfo.color_target_descriptions = nullptr;
+    targetInfo.num_color_targets = 0;
+    targetInfo.depth_stencil_format = kDepthFormat;
+    targetInfo.has_depth_stencil_target = true;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.vertex_shader = shadowVertexShader_.get();
+    pipelineInfo.fragment_shader = shadowFragmentShader_.get();
+    pipelineInfo.vertex_input_state = vertexInputState;
+    pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipelineInfo.rasterizer_state.enable_depth_clip = true;
+    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+    pipelineInfo.depth_stencil_state.enable_depth_test = true;
+    pipelineInfo.depth_stencil_state.enable_depth_write = true;
+    pipelineInfo.target_info = targetInfo;
+
+    SDL_PropertiesID properties = createPipelineProperties("shadow");
+    pipelineInfo.props = properties;
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!handle) {
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for shadow: ") +
+            SDL_GetError();
+        return false;
+    }
+
+    shadowPipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
 }
 
@@ -1032,6 +1179,119 @@ bool Renderer::createMaterialBindings(std::string& error)
     return true;
 }
 
+bool Renderer::createShadowResources(std::string& error)
+{
+    shadowMap_ = createTexture(
+        *device_,
+        kDepthFormat,
+        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        static_cast<Uint32>(shadowMapSize_),
+        static_cast<Uint32>(shadowMapSize_),
+        1,
+        SDL_GPU_SAMPLECOUNT_1,
+        "directional-shadow-map",
+        error);
+    if (!shadowMap_) {
+        return false;
+    }
+
+    SDL_GPUSamplerCreateInfo samplerInfo{};
+    samplerInfo.min_filter = SDL_GPU_FILTER_NEAREST;
+    samplerInfo.mag_filter = SDL_GPU_FILTER_NEAREST;
+    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.min_lod = 0.0f;
+    samplerInfo.max_lod = 0.0f;
+    samplerInfo.enable_compare = false;
+
+    SDL_PropertiesID properties = SDL_CreateProperties();
+    if (properties) {
+        SDL_SetStringProperty(
+            properties,
+            SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING,
+            "shadow-pcf");
+        samplerInfo.props = properties;
+    }
+    SDL_GPUSampler* handle = SDL_CreateGPUSampler(device_->handle(), &samplerInfo);
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!handle) {
+        error = std::string("SDL_CreateGPUSampler failed for shadow-pcf: ") + SDL_GetError();
+        return false;
+    }
+    shadowSampler_ = gpu::Sampler(device_->handle(), handle);
+    return true;
+}
+
+void Renderer::updateShadowMatrix()
+{
+    const glm::vec3 boundsMin = scene_.boundsMin;
+    const glm::vec3 boundsMax = scene_.boundsMax;
+    const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
+    const glm::vec3 extents = glm::max(boundsMax - boundsMin, glm::vec3(0.0f));
+    const float sceneRadius = std::max(glm::length(extents) * 0.5f, 0.1f);
+
+    const glm::vec3 lightDirection = glm::normalize(kLightDirection);
+    const glm::vec3 up = std::abs(lightDirection.y) > 0.99f
+        ? glm::vec3(0.0f, 0.0f, 1.0f)
+        : glm::vec3(0.0f, 1.0f, 0.0f);
+    const glm::vec3 eye = center - lightDirection * (sceneRadius * 3.0f + 1.0f);
+    const glm::mat4 lightView = glm::lookAtRH(eye, center, up);
+
+    float minX = std::numeric_limits<float>::max();
+    float minY = std::numeric_limits<float>::max();
+    float minZ = std::numeric_limits<float>::max();
+    float maxX = -std::numeric_limits<float>::max();
+    float maxY = -std::numeric_limits<float>::max();
+    float maxZ = -std::numeric_limits<float>::max();
+    for (int corner = 0; corner < 8; ++corner) {
+        const glm::vec3 point(
+            (corner & 1) ? boundsMax.x : boundsMin.x,
+            (corner & 2) ? boundsMax.y : boundsMin.y,
+            (corner & 4) ? boundsMax.z : boundsMin.z);
+        const glm::vec4 lightSpace = lightView * glm::vec4(point, 1.0f);
+        minX = std::min(minX, lightSpace.x);
+        minY = std::min(minY, lightSpace.y);
+        minZ = std::min(minZ, lightSpace.z);
+        maxX = std::max(maxX, lightSpace.x);
+        maxY = std::max(maxY, lightSpace.y);
+        maxZ = std::max(maxZ, lightSpace.z);
+    }
+
+    float halfExtent = std::max(maxX - minX, maxY - minY) * 0.5f;
+    halfExtent = std::max(halfExtent * 1.02f, 0.5f);
+
+    const float texelSize = 2.0f * halfExtent / static_cast<float>(shadowMapSize_);
+    const float centerX =
+        std::floor((minX + maxX) * 0.5f / texelSize + 0.5f) * texelSize;
+    const float centerY =
+        std::floor((minY + maxY) * 0.5f / texelSize + 0.5f) * texelSize;
+
+    const float depthMargin = std::max(sceneRadius * 0.25f, 0.5f);
+    const float nearPlane = std::max(0.01f, -maxZ - depthMargin);
+    const float farPlane = std::max(nearPlane + 0.01f, -minZ + depthMargin);
+
+    const glm::mat4 lightProjection = glm::orthoRH_ZO(
+        centerX - halfExtent,
+        centerX + halfExtent,
+        centerY - halfExtent,
+        centerY + halfExtent,
+        nearPlane,
+        farPlane);
+    shadowViewProjection_ = lightProjection * lightView;
+    shadowWorldTexelSize_ = texelSize;
+
+    logInfo("Shadow ortho: %.2f x %.2f world units, depth %.2f..%.2f, %.4f world/texel",
+        halfExtent * 2.0f,
+        halfExtent * 2.0f,
+        nearPlane,
+        farPlane,
+        texelSize);
+}
+
 SDL_GPUTexture* Renderer::resolveTexture(
     const asset::TextureRef& reference,
     bool srgbSlot,
@@ -1221,6 +1481,7 @@ bool Renderer::ensureScreenshotTarget(int width, int height, std::string& error)
 bool Renderer::renderFrame(std::string& error)
 {
     lastDrawCalls_ = 0;
+    lastShadowDrawCalls_ = 0;
     lastCulledPrimitives_ = 0;
     lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
@@ -1403,25 +1664,33 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
 {
     opaqueDraws_.clear();
     transparentDraws_.clear();
+    shadowDraws_.clear();
     lastCulledPrimitives_ = 0;
 
     Frustum frustum;
     frustum.fromViewProjection(viewProjection);
+    Frustum lightFrustum;
+    lightFrustum.fromViewProjection(shadowViewProjection_);
     const glm::vec3 cameraPosition = camera_.position();
 
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         const asset::Primitive& primitive = scene_.primitives[index];
-        if (!frustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
-            ++lastCulledPrimitives_;
-            continue;
-        }
-
         const glm::vec3 center = (primitive.boundsMin + primitive.boundsMax) * 0.5f;
         const glm::vec3 offset = center - cameraPosition;
         const DrawItem item{
             static_cast<std::uint32_t>(index),
             glm::dot(offset, offset),
         };
+
+        if (primitive.alphaMode != asset::AlphaMode::Blend &&
+            lightFrustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
+            shadowDraws_.push_back(item);
+        }
+
+        if (!frustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
+            ++lastCulledPrimitives_;
+            continue;
+        }
 
         if (primitive.alphaMode == asset::AlphaMode::Blend) {
             transparentDraws_.push_back(item);
@@ -1454,6 +1723,20 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
             return left.depthSquared > right.depthSquared;
         });
 
+    std::sort(
+        shadowDraws_.begin(),
+        shadowDraws_.end(),
+        [this](const DrawItem& left, const DrawItem& right) {
+            const asset::Primitive& leftPrimitive =
+                scene_.primitives[left.primitive];
+            const asset::Primitive& rightPrimitive =
+                scene_.primitives[right.primitive];
+            if (leftPrimitive.material != rightPrimitive.material) {
+                return leftPrimitive.material < rightPrimitive.material;
+            }
+            return left.primitive < right.primitive;
+        });
+
     lastVisiblePrimitives_ =
         static_cast<std::uint32_t>(opaqueDraws_.size() + transparentDraws_.size());
 }
@@ -1484,6 +1767,7 @@ void Renderer::renderContent(
     const glm::mat4 viewProjection = projection * view;
 
     buildDrawList(viewProjection);
+    renderShadowPass(command);
 
     SDL_GPUColorTargetInfo colorTarget{};
     colorTarget.texture = hdrColor.get();
@@ -1518,7 +1802,25 @@ void Renderer::renderContent(
     framePS.lightColor = glm::vec4(kLightColor, 0.0f);
     framePS.skyAmbient = glm::vec4(kSkyAmbient, 0.0f);
     framePS.groundAmbient = glm::vec4(kGroundAmbient, 0.0f);
+    framePS.lightViewProjection = shadowViewProjection_;
+    framePS.shadowParams = glm::vec4(
+        shadowBias_,
+        shadowNormalOffsetTexels_ * shadowWorldTexelSize_,
+        shadowPcfRadius_,
+        shadowsEnabled_
+            ? (config_.shadowDebug ? 2.0f : 1.0f)
+            : 0.0f);
+    framePS.shadowTexel = glm::vec4(
+        1.0f / static_cast<float>(shadowMapSize_),
+        shadowWorldTexelSize_,
+        0.0f,
+        0.0f);
     SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
+
+    SDL_GPUTextureSamplerBinding shadowBinding{};
+    shadowBinding.texture = shadowMap_.get();
+    shadowBinding.sampler = shadowSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 5, &shadowBinding, 1);
 
     SDL_GPUBufferBinding vertexBinding{};
     vertexBinding.buffer = vertexBuffer_.get();
@@ -1556,25 +1858,7 @@ void Renderer::renderContent(
         drawVS.normalMatrix = primitive.normalTransform;
         SDL_PushGPUVertexUniformData(command, 1, &drawVS, sizeof(drawVS));
 
-        shader::SceneMaterialPS materialPS{};
-        materialPS.baseColorFactor = material.baseColorFactor;
-        materialPS.emissiveFactor = glm::vec4(material.emissiveFactor, 0.0f);
-        float alphaMode = 0.0f;
-        if (material.alphaMode == asset::AlphaMode::Mask) {
-            alphaMode = 1.0f;
-        } else if (material.alphaMode == asset::AlphaMode::Blend) {
-            alphaMode = 2.0f;
-        }
-        materialPS.factors = glm::vec4(
-            material.metallicFactor,
-            material.roughnessFactor,
-            material.alphaCutoff,
-            alphaMode);
-        materialPS.textureParams = glm::vec4(
-            material.normalScale,
-            material.occlusionStrength,
-            0.0f,
-            0.0f);
+        const shader::SceneMaterialPS materialPS = makeMaterialUniform(material);
         SDL_PushGPUFragmentUniformData(command, 1, &materialPS, sizeof(materialPS));
 
         SDL_DrawGPUIndexedPrimitives(
@@ -1592,6 +1876,74 @@ void Renderer::renderContent(
     }
     for (const DrawItem& item : transparentDraws_) {
         drawItem(item);
+    }
+
+    SDL_EndGPURenderPass(renderPass);
+}
+
+void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command)
+{
+    lastShadowDrawCalls_ = 0;
+    if (!shadowsEnabled_ || !shadowMap_ || !shadowPipeline_ || shadowDraws_.empty()) {
+        return;
+    }
+
+    SDL_GPUDepthStencilTargetInfo depthTarget{};
+    depthTarget.texture = shadowMap_.get();
+    depthTarget.clear_depth = 1.0f;
+    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
+    depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, nullptr, 0, &depthTarget);
+    if (!renderPass) {
+        return;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, shadowPipeline_.get());
+
+    SDL_GPUBufferBinding vertexBinding{};
+    vertexBinding.buffer = vertexBuffer_.get();
+    vertexBinding.offset = 0;
+    SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1);
+
+    SDL_GPUBufferBinding indexBinding{};
+    indexBinding.buffer = indexBuffer_.get();
+    indexBinding.offset = 0;
+    SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+    shader::SceneFrameVS frameVS{};
+    frameVS.viewProjection = shadowViewProjection_;
+    SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+    for (const DrawItem& item : shadowDraws_) {
+        const asset::Primitive& primitive = scene_.primitives[item.primitive];
+        const asset::Material& material = scene_.materials[primitive.material];
+
+        shader::SceneDrawVS drawVS{};
+        drawVS.model = primitive.worldTransform;
+        drawVS.normalMatrix = primitive.normalTransform;
+        SDL_PushGPUVertexUniformData(command, 1, &drawVS, sizeof(drawVS));
+
+        const shader::SceneMaterialPS materialPS = makeMaterialUniform(material);
+        SDL_PushGPUFragmentUniformData(command, 0, &materialPS, sizeof(materialPS));
+
+        const MaterialBinding& binding = materialBindings_[primitive.material];
+        SDL_GPUTextureSamplerBinding textureBinding{};
+        textureBinding.texture = binding.slots[0].texture;
+        textureBinding.sampler = binding.slots[0].sampler;
+        SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+
+        SDL_DrawGPUIndexedPrimitives(
+            renderPass,
+            primitive.indexCount,
+            1,
+            primitive.firstIndex,
+            0,
+            0);
+        ++lastShadowDrawCalls_;
     }
 
     SDL_EndGPURenderPass(renderPass);
