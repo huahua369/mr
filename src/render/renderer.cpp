@@ -409,8 +409,18 @@ bool Renderer::initialize(
 void Renderer::shutdown()
 {
     if (device_) {
+        std::string ignored;
+        waitForAllFences(ignored);
         SDL_WaitForGPUIdle(device_->handle());
     }
+
+    retiredTargets_.clear();
+    for (FrameResources& frame : frames_) {
+        frame.hdrColor.reset();
+        frame.depth.reset();
+        frame.fence.reset();
+    }
+    frameSlot_ = 0;
 
     materialBindings_.clear();
     imageTextures_.clear();
@@ -422,8 +432,6 @@ void Renderer::shutdown()
     defaultWhiteSrgb_.reset();
 
     screenshotTarget_.reset();
-    depthTarget_.reset();
-    hdrColorTarget_.reset();
 
     tonemapScreenshotPipeline_.reset();
     tonemapSwapchainPipeline_.reset();
@@ -1057,54 +1065,130 @@ SDL_GPUSampler* Renderer::resolveSampler(const asset::TextureRef& reference) con
     return samplerEntries_[defaultSamplerIndex_].sampler.get();
 }
 
+bool Renderer::waitForFence(gpu::Fence& fence, std::string& error)
+{
+    if (!fence) {
+        return true;
+    }
+
+    SDL_GPUFence* rawFence = fence.get();
+    if (!SDL_WaitForGPUFences(device_->handle(), true, &rawFence, 1)) {
+        error = std::string("SDL_WaitForGPUFences failed: ") + SDL_GetError();
+        return false;
+    }
+    fence.reset();
+
+    // Each retired group counted the fences alive when it was queued; release
+    // it once that many slot fences have been consumed.
+    for (RetiredTargets& retired : retiredTargets_) {
+        if (retired.pendingFences > 0) {
+            --retired.pendingFences;
+        }
+    }
+    releaseRetiredTargets();
+    return true;
+}
+
+bool Renderer::waitForAllFences(std::string& error)
+{
+    for (FrameResources& frame : frames_) {
+        if (!waitForFence(frame.fence, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Renderer::retireTargets(std::vector<gpu::Texture>&& textures)
+{
+    if (textures.empty()) {
+        return;
+    }
+
+    std::size_t pendingFences = 0;
+    for (const FrameResources& frame : frames_) {
+        if (frame.fence) {
+            ++pendingFences;
+        }
+    }
+
+    if (pendingFences == 0) {
+        return;
+    }
+    retiredTargets_.push_back(RetiredTargets{ std::move(textures), pendingFences });
+}
+
+void Renderer::releaseRetiredTargets()
+{
+    std::erase_if(
+        retiredTargets_,
+        [](const RetiredTargets& retired) { return retired.pendingFences == 0; });
+}
+
 bool Renderer::ensureTargets(int width, int height, std::string& error)
 {
     if (width <= 0 || height <= 0) {
         return true;
     }
 
-    if (width == targetWidth_ && height == targetHeight_ && hdrColorTarget_ && depthTarget_) {
+    bool targetsReady = true;
+    for (const FrameResources& frame : frames_) {
+        targetsReady = targetsReady && frame.hdrColor && frame.depth;
+    }
+    if (width == targetWidth_ && height == targetHeight_ && targetsReady) {
         return true;
     }
 
-    SDL_WaitForGPUIdle(device_->handle());
-    hdrColorTarget_.reset();
-    depthTarget_.reset();
-    screenshotTarget_.reset();
+    std::vector<gpu::Texture> oldTargets;
+    oldTargets.reserve(kFramesInFlight * 2 + 1);
+    for (FrameResources& frame : frames_) {
+        oldTargets.push_back(std::move(frame.hdrColor));
+        oldTargets.push_back(std::move(frame.depth));
+    }
+    oldTargets.push_back(std::move(screenshotTarget_));
     screenshotWidth_ = 0;
     screenshotHeight_ = 0;
+    retireTargets(std::move(oldTargets));
 
-    hdrColorTarget_ = createTexture(
-        *device_,
-        kHdrFormat,
-        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
-        static_cast<Uint32>(width),
-        static_cast<Uint32>(height),
-        1,
-        SDL_GPU_SAMPLECOUNT_1,
-        "hdr-color",
-        error);
-    if (!hdrColorTarget_) {
-        return false;
-    }
+    const Uint32 targetWidth = static_cast<Uint32>(width);
+    const Uint32 targetHeight = static_cast<Uint32>(height);
+    for (std::size_t slot = 0; slot < frames_.size(); ++slot) {
+        FrameResources& frame = frames_[slot];
+        const std::string hdrName = "hdr-color-" + std::to_string(slot);
+        const std::string depthName = "depth-" + std::to_string(slot);
 
-    depthTarget_ = createTexture(
-        *device_,
-        kDepthFormat,
-        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
-        static_cast<Uint32>(width),
-        static_cast<Uint32>(height),
-        1,
-        SDL_GPU_SAMPLECOUNT_1,
-        "depth",
-        error);
-    if (!depthTarget_) {
-        return false;
+        frame.hdrColor = createTexture(
+            *device_,
+            kHdrFormat,
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            targetWidth,
+            targetHeight,
+            1,
+            SDL_GPU_SAMPLECOUNT_1,
+            hdrName.c_str(),
+            error);
+        if (!frame.hdrColor) {
+            return false;
+        }
+
+        frame.depth = createTexture(
+            *device_,
+            kDepthFormat,
+            SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+            targetWidth,
+            targetHeight,
+            1,
+            SDL_GPU_SAMPLECOUNT_1,
+            depthName.c_str(),
+            error);
+        if (!frame.depth) {
+            return false;
+        }
     }
 
     targetWidth_ = width;
     targetHeight_ = height;
-    logInfo("Render targets recreated: %dx%d (HDR + depth)", width, height);
+    logInfo("Render targets recreated: %dx%d (%zu frames in flight)", width, height, frames_.size());
     return true;
 }
 
@@ -1153,6 +1237,11 @@ bool Renderer::renderFrame(std::string& error)
         return false;
     }
 
+    FrameResources& frame = frames_[frameSlot_];
+    if (!waitForFence(frame.fence, error)) {
+        return false;
+    }
+
     SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
     if (!command) {
         error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
@@ -1178,17 +1267,21 @@ bool Renderer::renderFrame(std::string& error)
         return true;
     }
 
-    renderContent(command);
+    renderContent(command, frame.hdrColor, frame.depth);
     renderTonemap(
         command,
+        frame.hdrColor.get(),
         swapchainTexture,
         tonemapSwapchainPipeline_.get(),
         !isSrgbFormat(device_->swapchainFormat()));
 
-    if (!SDL_SubmitGPUCommandBuffer(command)) {
-        error = std::string("SDL_SubmitGPUCommandBuffer failed: ") + SDL_GetError();
+    SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!rawFence) {
+        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") + SDL_GetError();
         return false;
     }
+    frame.fence = gpu::Fence(device_->handle(), rawFence);
+    frameSlot_ = (frameSlot_ + 1) % frames_.size();
     return true;
 }
 
@@ -1202,7 +1295,9 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
         return false;
     }
 
-    if (!ensureTargets(width, height, error) || !ensureScreenshotTarget(width, height, error)) {
+    if (!waitForAllFences(error) ||
+        !ensureTargets(width, height, error) ||
+        !ensureScreenshotTarget(width, height, error)) {
         return false;
     }
 
@@ -1226,8 +1321,14 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
         return false;
     }
 
-    renderContent(command);
-    renderTonemap(command, screenshotTarget_.get(), tonemapScreenshotPipeline_.get(), true);
+    const FrameResources& captureFrame = frames_[0];
+    renderContent(command, captureFrame.hdrColor, captureFrame.depth);
+    renderTonemap(
+        command,
+        captureFrame.hdrColor.get(),
+        screenshotTarget_.get(),
+        tonemapScreenshotPipeline_.get(),
+        true);
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
 
@@ -1365,9 +1466,12 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineFor(bool blend, bool doubleSided) con
     return doubleSided ? opaqueCullNonePipeline_.get() : opaqueCullBackPipeline_.get();
 }
 
-void Renderer::renderContent(SDL_GPUCommandBuffer* command)
+void Renderer::renderContent(
+    SDL_GPUCommandBuffer* command,
+    const gpu::Texture& hdrColor,
+    const gpu::Texture& depth)
 {
-    if (targetWidth_ <= 0 || targetHeight_ <= 0 || !hdrColorTarget_ || !depthTarget_) {
+    if (targetWidth_ <= 0 || targetHeight_ <= 0 || !hdrColor || !depth) {
         return;
     }
 
@@ -1382,13 +1486,13 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command)
     buildDrawList(viewProjection);
 
     SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = hdrColorTarget_.get();
+    colorTarget.texture = hdrColor.get();
     colorTarget.clear_color = SDL_FColor{ 0.01f, 0.015f, 0.025f, 1.0f };
     colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
     SDL_GPUDepthStencilTargetInfo depthTarget{};
-    depthTarget.texture = depthTarget_.get();
+    depthTarget.texture = depth.get();
     depthTarget.clear_depth = 1.0f;
     depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     depthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
@@ -1515,6 +1619,7 @@ void Renderer::renderSky(
 
 void Renderer::renderTonemap(
     SDL_GPUCommandBuffer* command,
+    SDL_GPUTexture* sourceColor,
     SDL_GPUTexture* target,
     SDL_GPUGraphicsPipeline* pipeline,
     bool encodeSrgb)
@@ -1534,7 +1639,7 @@ void Renderer::renderTonemap(
     SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
 
     SDL_GPUTextureSamplerBinding textureBinding{};
-    textureBinding.texture = hdrColorTarget_.get();
+    textureBinding.texture = sourceColor;
     textureBinding.sampler = samplerEntries_[defaultSamplerIndex_].sampler.get();
     SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
 

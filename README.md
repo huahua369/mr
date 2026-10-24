@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与半球环境光，经 HDR + ACES 输出；具备轨道/飞行相机、视锥剔除、截图和统计。M0 的若干硬化项（2 帧在飞、DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与半球环境光，经 HDR + ACES 输出；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -65,6 +65,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **纹理**：PNG/JPEG；颜色贴图 sRGB、数据贴图线性；CPU mip 链（sRGB 感知平均、法线重归一化）；sampler 过滤/wrap 映射与缓存。
 - **渲染**：GGX/Smith/Schlick 直接光 + 半球环境光、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；程序化天空；不透明/半透明分通道。
 - **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组、透明按视深从远到近、每 draw 推送世界/法线/材质 uniform。
+- **帧与资源**：2 帧在飞、每槽位独立 HDR/D32 目标与 fence；resize 后旧目标按在飞 fence 延迟释放。
 - **诊断**：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/可见/剔除数、FPS 与帧耗时日志；BMP 截图。
 
 ## 验证现状（2026-10-24）
@@ -72,8 +73,9 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - Debug/Release 干净构建通过；CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）。
 - D3D12 + DXIL、GTX 1650（驱动 32.0.16.2101）；`--gpu-debug` 运行无验证错误。
 - 1280×720 与 1920×1080 截图确认 10 个 showcase primitive 全部可见，alphaMask、BLEND、双面、自发光、负缩放与 mip 正常。
+- 2 帧在飞验证：600 帧连续运行、40 次连续 resize（目标重建 41 次）与截图路径均无验证错误。
 - glTF 夹具覆盖 sparse、interleaved/normalized、uint8 索引、缺法线、缺图片、损坏 accessor、非三角形、必需扩展缺失与 Unicode 路径。
-- 性能基线（1280×720、隐藏窗口、`--novsync`）：Debug 约 2.2–2.9 ms/帧，Release 约 2.8–3.2 ms/帧（GPU/呈现受限，波动较大）；场景导入约 45–55 ms（Debug）与 13 ms（Release）。
+- 性能基线（1280×720、隐藏窗口、`--novsync`）：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧；场景导入约 40–55 ms（Debug）与 13 ms（Release）。
 
 ## 已知限制
 
@@ -81,7 +83,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 无动画/蒙皮/morph、点光/聚光、KTX2/BasisU、Draco。
 - BLEND 已提前实现：按包围盒中心视深排序并关闭深度写，逐三角形排序/OIT 未做。
 - 缺切线时使用屏幕空间导数 TBN，尚未接入 MikkTSpace。
-- 2 帧在飞/fence 回收、延迟销毁队列、10 分钟长稳仍为 M0 硬化缺口。
+- 10 分钟长稳、通用管线缓存与 Debug 断言仍为 M0 硬化缺口；运行期目标已使用 fence 延迟释放。
 - DXIL 未签名，依赖 Windows 开发者模式加载；SPIR-V 仅做编译校验，Vulkan 运行路径未适配。
 - 截图格式为 BMP；10/16 位 HDR 显示与色彩管理未做。
 
