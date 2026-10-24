@@ -1,185 +1,229 @@
 # 构建与工具链
 
-本文记录 M0 需要落地的构建方案、当前环境事实与已知坑点。**除 `vcpkg.json` 外，构建文件尚未修改**；以下是实施时依据，不代表命令已经可用。
+本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-24）。M0 垂直切片已可构建运行；M1 资产管线等尚未实现的部分按设计保留。
 
-## 1. 本机环境（已核对）
+## 1. 本机环境与实际状态
 
 | 项目 | 现状 |
 | --- | --- |
-| 平台 | Windows x64；已安装 Visual Studio 2022 与 18（vcpkg 当前检测到 VS 18 的 MSVC 14.51） |
+| 平台 | Windows 10.0.26220 x64；Visual Studio 18，MSVC 14.51.36231 |
 | vcpkg | `VCPKG_ROOT=E:\sdk\vcpkg`；baseline `45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4` |
-| CMake / Ninja | 已随 VS 安装，但当前非 VS 开发终端中不在 PATH；构建需在 **Developer PowerShell/Command Prompt** 中执行 |
-| vcpkg 端口版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、shader-slang 2026.7.1#1 |
-| 已安装静态包 | `x64-windows-static` 中已有 SDL3 3.4.14、GLM 1.0.3；tinygltf 旧版会在 manifest 安装时升级到 3.0.0 |
-| shader-slang | manifest 解析已通过，实际尚未安装；首次安装会部署 host 工具 `slangc` 及其动态依赖 |
-| 工程现状 | CMake 模板；最低版本 3.10；全局 C++23 但目标又覆盖为 C++20；强制静态 CRT；preset 依赖 `VSINSTALLDIR` 与 VS 专用 SegmentHeap 文件 |
+| CMake / Ninja | 随 VS 安装；需在 VS Developer 终端中使用（`cl.exe`、`ninja` 在 PATH） |
+| 依赖版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、shader-slang 2026.7.1#1（host） |
+| 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe` |
+| 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + `mr_tests` |
+| 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/` 与 `assets/` 复制到 exe 旁 |
+| 实测 GPU | NVIDIA GeForce GTX 1650，驱动 32.0.16.2101；D3D12 后端 |
 
 ## 2. vcpkg manifest 方案
 
-根目录 `vcpkg.json` 已创建，核心决策：
+根目录 `vcpkg.json` 固定 baseline，依赖声明：
 
 | 依赖 | 声明方式 | 理由 |
 | --- | --- | --- |
 | `sdl3` | 目标依赖 | 窗口、输入、SDL_GPU、交换链 |
-| `glm` | 目标依赖 | 数学；可用 `glm::glm` 或 header-only 目标 |
-| `tinygltf` | 目标依赖 | glTF 2.0 解析；传递引入 nlohmann-json、stb |
-| `shader-slang` | **host 依赖** | 只用于构建期 Slang → DXIL/SPIR-V 编译；不链接、不随程序发布 |
+| `glm` | 目标依赖 | 数学；使用 `glm::glm` |
+| `tinygltf` | 目标依赖 | glTF 2.0 解析；传递引入 nlohmann-json、stb（M1 才接入代码） |
+| `shader-slang` | **host 依赖** | 构建期 Slang → DXIL/SPIR-V 编译；不链接、不随程序发布 |
 
 补充说明：
 
-- **baseline 固定**：所有版本由 manifest 的 `builtin-baseline` 决定，避免不同机器解析到不同端口版本。升级 baseline 是单独变更，必须重新跑 M0/M1 验收。
-- **不直接声明 stb/nlohmann-json**：当前方案由 tinygltf 的默认图片回调使用 stb，不直接 include；若后续写自定义图片解码器，再把 `stb` 提升为直接依赖。
-- **shader-slang 只作为工具**：不链接 `slang::slang`，运行期不携带 Slang 工具链；该 port 不支持静态库 + 静态 CRT 的组合，因此仅作为 host 工具使用，与目标程序的静态 CRT 不冲突。
-- **manifest 安装目录**：vcpkg 在构建目录生成 `vcpkg_installed/`；构建目录已被 `.gitignore` 中的 `out/` 覆盖。不要手工修改其中的文件。
-- VS 的 Open Folder 模式可能自动识别 vcpkg；但为避免环境差异，M0 仍以 preset 显式传入 toolchain 为准。
+- **baseline 固定**：所有版本由 `builtin-baseline` 决定，升级 baseline 属于单独变更，必须重跑 M0 约定测试与 M1 回归。
+- **manifest 模式**：preset 设置 `VCPKG_INSTALLED_DIR=${sourceDir}/out/vcpkg_installed`，依赖安装在项目内，不读取全局 `E:\sdk\vcpkg\installed` 的目标 triplet。早期曾因缓存中的 `SDL3_DIR` 指向全局动态包而引入 `SDL3.dll` 依赖，清理构建目录后修复；排查时先检查这一项。
+- **shader-slang 只作为工具**：不链接 `slang::slang`，运行期不携带 Slang 工具链。该 port 的动态链接限制只作用于 host 工具，与目标程序的静态 CRT 不冲突。
+- **二进制缓存**：使用 vcpkg 默认的用户级二进制缓存；未配置自定义缓存或 CI 缓存。清空 `out/` 后首次构建会重新安装/解包依赖。
+- **不直接声明 stb/nlohmann-json**：由 tinygltf 传递引入；若后续写自定义图片解码器，再把 `stb` 提升为直接依赖。
 
 ## 3. 三元组与 C/C++ 运行库
 
-当前 `CMakeLists.txt` 设置了：
+已落地：
 
 - `CMAKE_MSVC_RUNTIME_LIBRARY = MultiThreaded$<$<CONFIG:Debug>:Debug>`，即静态 CRT（`/MT`、`/MTd`）。
-- `CMAKE_CXX_STANDARD 23`，但目标又被设置为 C++20；M0 统一为 C++23，避免细微语义差异。
+- 在 `project()` 之前设置 `CMAKE_CXX_FLAGS_INIT` 与 `CMAKE_MSVC_RUNTIME_LIBRARY`，避免 MSVC 默认 `/MD` 与本项目 `/MT` 产生 `D9025` 覆盖警告；同时启用 `CMP0141` 以使用新的 MSVC 调试信息策略。
+- 目标属性统一 C++23、`/W4 /permissive- /utf-8`；第三方头文件通过 SYSTEM include 避免警告洪泛。
 
-因此：
+vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 
-- vcpkg 使用 **`x64-windows-static`**（静态库 + 静态 CRT）；不要使用默认 `x64-windows`（`/MD` 动态 CRT），否则会出现 `LNK2038`（RuntimeLibrary 不匹配）或进程内多份 CRT。
-- Debug/Release 必须使用同一三元组；不要混用 `x64-windows` 与 `x64-windows-static` 的二进制包。
-- SDL3 静态构建对应 `SDL3::SDL3-static`，vcpkg 的 `SDL3::SDL3` 会自动别名到静态目标；链接仍统一使用 `SDL3::SDL3`，减少 CMake 分支。
-- GLM 默认目标是 `glm::glm`；如确认只用头文件，可选 `glm::glm-header-only`，但 M0 先与 vcpkg usage 保持一致。
-- tinygltf 没有导出的 CMake config/usage；需要查找 `tiny_gltf.h` 所在 include 目录，并把实现宏放在单一编译单元。使用 v2 头文件（`tiny_gltf.h`），不启用 v3 API。
+- 不要混用 `x64-windows`（`/MD`）与 `x64-windows-static`，否则会出现 `LNK2038`（RuntimeLibrary 不匹配）或进程内多份 CRT。
+- SDL3 静态构建由 `SDL3::SDL3` 自动别名到静态目标；`mr.exe` 的 `dumpbin /dependents` 仅包含系统 DLL（KERNEL32/USER32/GDI32/ole32 等），不含 `MSVCP*.dll`/`VCRUNTIME*.dll`。
+- tinygltf 没有导出的 CMake config；M1 接入时查找 `tiny_gltf.h` 并只在单一编译单元定义实现宏。
 
-## 4. CMake 接入（M0-03 任务）
+## 4. CMake 接入（已实现）
 
-需要在 M0 完成的改动（当前尚未实施）：
+`CMakePresets.json` 提供 `x64-debug` / `x64-release`，均为 Ninja + `cl.exe`，并注入：
 
-1. 将 `cmake_minimum_required` 提升至 **3.25**，与现有 CMakePresets 及现代 target 写法匹配。
-2. 在 `CMakePresets.json` 中注入：
-   - `CMAKE_TOOLCHAIN_FILE = $env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake`
-   - `VCPKG_TARGET_TRIPLET = x64-windows-static`
-   - 保持 manifest 模式，确保构建目录内安装依赖。
-3. 消除 preset 对 `%VSINSTALLDIR%` 与 `SegmentHeap.cmake` 的硬依赖；保留 VS 开发环境用法，同时提供可独立复现的 Ninja preset。
-4. 统一 C++23，移除目标级 C++20 覆盖；保留 `/utf-8`，增加 `/W4`，并为第三方头文件标记 SYSTEM。
-5. 拆分 `mr_core`（静态库）与 `mr`（可执行文件）；源文件目录按架构文档组织。
-6. 配置资产复制与运行目录：
-   - 构建后把 `assets/` 复制/链接到可执行文件旁；
-   - 开发期允许通过启动参数覆盖资产根；
-   - 不依赖调用者的当前工作目录。
-7. 接入着色器构建目标，使其成为 `mr` 的依赖（见 §5）。
-8. 加入 CTest 目标；M0 至少运行数学与路径测试。
-9. Debug/Release 双配置通过；Debug 保留验证层，Release 关闭调试层但保留错误日志。
+```json
+"CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+"VCPKG_TARGET_TRIPLET": "x64-windows-static",
+"VCPKG_INSTALLED_DIR": "${sourceDir}/out/vcpkg_installed"
+```
 
-**不引入的构建复杂度**：M0 不引入预编译头、模块、代码生成式反射、自动资产扫描或跨平台 CI；这些在有明确收益后再评估。
+目标划分：
+
+| 目标 | 职责 |
+| --- | --- |
+| `mr_build_options` | INTERFACE：C++23、GLM 宏、`/W4 /permissive- /utf-8` |
+| `mr_shaders` | ALL：调用 `slangc` 生成 DXIL + SPIR-V；`-depfile` 跟踪共享模块 |
+| `mr_core` | 静态库：日志、设备、窗口、纹理、渲染器 |
+| `mr` | 可执行文件：CLI、主循环、事件 |
+| `mr_tests` | 无第三方框架的数学/约定测试；CTest 名称 `mr_math` |
+| `mr_runtime_assets` | ALL：始终把构建出的 `shaders/` 与源 `assets/` 复制到 exe 旁 |
+
+为支持“只改 Slang 也更新运行时着色器”，`mr_runtime_assets` 是始终运行的 custom target，并依赖 `mr_shaders`；`mr` 依赖 `mr_runtime_assets`。`mr_shaders` 的输出只出现在构建目录，源树不保存产物。
+
+着色器 Debug 信息使用配置期变量追加 `-g`（Ninja 单配置）；不要用未加保护的生成器表达式传空参数，否则 Release 会在命令行产生空字符串，`slangc` 报 `can't deduce language for input file ''`。
 
 ## 5. 着色器工具链
 
-### 5.1 选择
+### 5.1 选择与入口
 
-- 源语言：Slang（`.slang`；共享模块与结构体放 `shaders/include`）。
-- 编译：构建期调用 vcpkg host 工具 `slangc`，离线生成产物。
-- 产物：DXIL（D3D12 运行）、SPIR-V（先做编译校验，Vulkan 里程碑直接使用）；Metal 里程碑再生成 MSL/metallib。
-- 入口点：`vsMain`、`fsMain`、`csMain`（只约定命名，不在文档阶段写实现）。
+- 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
+- 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
+- 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，当前为 `scene.vert`、`scene.frag`、`tonemap.vert`、`tonemap.frag` 四组。
 
-### 5.2 CLI 能力（已核对 Slang 官方 CLI 文档）
+### 5.2 实际 CLI 参数
 
 | 参数 | 用途 |
 | --- | --- |
-| `-target dxil` / `-target spirv` | 输出格式；本项目首期同时生成 DXIL 与 SPIR-V |
-| `-profile sm_6_0` | DXIL 的 shader model；起步 6.0，需要 half/wave 特性时再提高 |
-| `-stage vertex / fragment / compute` | 着色器阶段 |
-| `-entry vsMain` | 入口函数名；每个入口显式指定 |
-| `-I shaders/include` | 解析 `#include` 与 `import` 的搜索路径 |
-| `-matrix-layout-column-major` | 与 GLM 列主序一致；共享模块内仍显式标注 `column_major` |
-| `-g` | Debug 构建生成调试信息 |
-| `-reflection-json` | 输出反射信息，用于核对资源槽位与常量大小 |
-| `-depfile` | 生成 Makefile 依赖，覆盖 `import` 的模块，保证增量构建正确 |
-| `-o` | 输出文件路径 |
+| `-target dxil` / `-target spirv` | 输出格式；两者都在构建期生成 |
+| `-profile sm_6_0` | DXIL shader model |
+| `-stage vertex / fragment` | 着色器阶段 |
+| `-entry VSMain / PSMain` | 入口函数名 |
+| `-matrix-layout-column-major` | 与 GLM 列主序一致 |
+| `-I shaders/include` | 共享模块搜索路径 |
+| `-depfile <output>.d` | 增量构建依赖 |
+| `-g` | 仅 Debug 构建生成调试信息 |
+| `-o` | 输出路径 |
 
-跨后端布局：SPIR-V 侧评估 `-fvk-use-dx-layout`，使常量缓冲打包尽量接近 DXIL；最终以反射 JSON、C++ `static_assert` 与 D3D12/Vulkan 两端实测共同冻结，不凭默认行为假设。
+`-reflection-json`、`-fvk-use-dx-layout` 尚未接入，后续做布局核对时再启用。
 
-### 5.3 DXIL 签名与验证
+示例（由 CMake 生成）：
 
-- D3D12 运行时通常只接受已签名且通过验证的 DXIL（开发者模式例外）。Slang 官方文档说明 SDK 提供 `dxil.dll` 验证器，可对通过验证的二进制签名。
-- M0 必须走通 `slangc → DXIL → 签名/验证 → D3D12 加载` 全链路，并确认 vcpkg 安装的 `slangc` 是否自动完成该步骤；若未自动完成，需在构建目标中补充显式签名步骤。
-- 开发者模式只能作为本机诊断手段，不能作为发布路径。构建日志必须记录签名工具版本与产物校验结果。
-- 产物加载失败时输出文件名、stage、target、SDL 错误信息，便于区分“签名问题”与“绑定/格式问题”。
+```text
+slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
+  -matrix-layout-column-major -I <src>/shaders/include \
+  -depfile <build>/shaders/scene.vert.dxil.d -o <build>/shaders/scene.vert.dxil \
+  <src>/shaders/scene.slang
+```
 
-### 5.4 构建集成要求
+### 5.3 DXIL 签名现状（重要）
 
-- 一个 Slang 源按 entry/stage/target 编译出多个产物；每个产物通过 `-depfile` 或显式依赖覆盖 `import` 的模块，保证增量构建正确。
-- 产物输出到构建目录（如 `out/.../shaders/`），不提交到版本库。
-- 任一着色器编译或 DXIL 签名失败应使构建失败，并在日志中包含文件名、stage、entry、目标格式。
-- 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V；找不到对应产物时给出明确错误。
-- 构建期 `slangc` 通过 `find_program` 或 vcpkg 安装目录发现，不写死用户路径；host 工具位于 `tools/shader-slang/` 下（按安装模式可能在 vcpkg 根 `installed/x64-windows/` 或项目 `vcpkg_installed/` 中）。
-- DXIL 与 SPIR-V 均设为必需，以便尽早发现 Slang 在跨后端语义下的问题；不支持的特性应修复并登记，不能静默跳过。
+实测结论：
 
-### 5.5 着色器约定（与架构文档一致）
+- `slangc` 直接产出**未签名 DXIL**；vcpkg 的 shader-slang 2026.7.1 包内未提供 `dxil.dll` 验证/签名器。
+- 在 Windows **开发者模式**下，D3D12/DXIL 加载器接受该未签名产物；本机已成功创建管线并渲染。关闭开发者模式后的加载行为未作为发布路径验证。
+- 因此 M0-05 的“DXIL 签名/验证”仍未完成；正式发布必须在 M4 引入签名步骤（DXIL 签名工具与 CI 校验），不能把开发者模式当作发布方案。
+- 加载失败时 `Device::createShader` 会输出文件路径、stage/entry 与 SDL 错误，便于区分签名问题与绑定问题。
 
-- 矩阵：GLM 列主序；Slang `column_major`；固定乘法顺序；共享模块集中声明，禁止各 shader 自定义。
-- 资源槽位：帧常量、绘制常量、材质常量、光源、材质纹理、阴影/环境、采样器一次冻结；SDL_GPU pipeline 的 uniform/sampler/storage 数量必须与 Slang 声明一致。
-- 默认纹理：白/黑/平坦法线由 C++ 侧提供，shader 不为缺图增加分支。
-- 色彩空间：baseColor/emissive 纹理按 sRGB 采样；normal/MR/AO 线性采样；HDR 目标线性；tonemap 后只做一次输出编码。
-- 首期不做运行时着色器编译/热重载；正式渲染链不链接 Slang 工具链，热重载仅作为开放项评审。
+SPIR-V 状态：
+
+- 四组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
+- **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0）与 sampler（set 2, binding 1）。Vulkan 运行时适配推迟到 M4，M0 只做编译验证。
+
+### 5.4 构建集成
+
+- `mr_add_shader_variant(name stage entry)` 为每个阶段/目标组合创建 `add_custom_command`，输出到 `${CMAKE_BINARY_DIR}/shaders`。
+- `DEPFILE` + `DEPENDS` 覆盖 Slang 源与 `shaders/include/*.slang`；任一着色器编译失败会中断构建，并显示源文件、stage、entry、target。
+- 运行时按 `SDL_GetGPUShaderFormats` 选择扩展名（D3D12 → `.dxil`，Vulkan → `.spv`，Metal 后续）；加载路径为 exe 旁 `shaders/`，缺文件时明确报错，不静默回退。
+- Debug 产物带 `-g`；Release 不带调试信息。
+
+### 5.5 着色器布局与绑定约定
+
+已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
+
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移（128/48/16 字节）。
+- D3D12 binding space：顶点 uniform `b0, space1`；像素纹理 `t0, space2`；像素采样器 `s0, space2`；像素 uniform `b0, space3`。
+- SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
+- 顶点属性使用 `TEXCOORDn` 语义并把 index 映射到 SDL 的 location（0=position，1=normal，2=uv）。
+- 颜色空间：checker 纹理使用 `R8G8B8A8_UNORM_SRGB`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码。
+- 默认纹理（白/黑/平坦法线）尚未实现，当前 shader 固定绑定 checker；M1 引入材质系统时补齐。
 
 ## 6. 资产目录与运行约定
 
-建议布局：
+当前布局：
 
 ```text
 assets/
-├─ models/        # .glb/.gltf、.bin、引用图片
-├─ textures/      # 独立测试/环境纹理
-├─ environments/  # 环境立方图/IBL 源（M2）
-└─ shaders/       # Slang 源（产物在构建目录）
-shaders/include/  # Slang 共享模块/结构体
+└─ textures/checker.bmp        # 256x256，四角带方向标记
+shaders/
+├─ scene.slang
+├─ tonemap.slang
+└─ include/mr_shared.slang
 ```
 
-运行约定：
+M1 计划增加 `assets/models/`、`assets/environments/`；产物仍只写构建目录。构建期把 `assets/` 与 `shaders/` 复制到 exe 旁，`--asset-root` 可覆盖资产目录；着色器目录固定为 exe 旁 `shaders/`。
 
-- 入口模型 URI 相对模型文件解析；外部 bin/图片必须在资产根内；GLB 优先，减少路径与打包问题。
-- 入口 GLB/GLTF 通过 SDL IO 读取，再交给 tinygltf 内存解析；外部 URI 通过自定义文件回调，避免 Windows 非 ASCII 路径的编码问题。
-- 运行根目录由 `SDL_GetBasePath` 得到；开发期可覆盖到源码 `assets/`。**不要依赖 shell 当前目录。**
-- Linux 文件系统大小写敏感；资产 URI 与磁盘文件名必须严格一致，Windows 开发时也要按此规范保存。
-- 大模型/图片是否入库需在 M1 决定：推荐使用独立下载/构建步骤 + 许可证清单，避免仓库膨胀；测试用小型资产可入库。
-- 样例资产许可证逐项记录；不引入来源不明的模型。
+运行根由 `SDL_GetBasePath` 得到，不依赖当前工作目录。注意：**`SDL_GetBasePath` 返回 SDL 内部缓存的字符串，不能 `SDL_free`**；本项目早期释放它导致 `SDL_Quit` 阶段 double free，现已修正。
 
-## 7. 构建验证顺序（M0）
+M1 的 glTF 路径规则（尚未实现）：入口 URI 相对模型文件解析；外部 bin/图片限制在资产根内；GLB 优先；Linux 大小写敏感。
 
-1. 在 VS Developer 终端中让 vcpkg 解析 manifest；确认版本与 host 工具路径。
-2. 用静态三元组完成一次干净 CMake 配置。
-3. 编译 Debug，确认静态 CRT 无冲突、tinygltf 实现只编译一次、SDL3 链接成功。
-4. 编译着色器，确认 DXIL 与 SPIR-V 产物生成，DXIL 通过签名/验证并能被 D3D12 加载。
-5. 运行最小程序：窗口 + 交换链 + 纹理立方体。
-6. 开启 GPU 验证/调试层运行 10 分钟，覆盖 resize/最小化/全屏/退出。
-7. 编译 Release，记录基线 FPS 与资源占用；与 Debug 行为对比。
-8. 重复一次从空 `out/` 开始的构建，确认可复现。
+## 7. 实际构建与验证
+
+在 VS Developer 终端中：
+
+```bat
+cmake --preset x64-debug
+cmake --build --preset x64-debug
+ctest --preset x64-debug
+
+cmake --preset x64-release
+cmake --build --preset x64-release
+ctest --preset x64-release
+
+out\build\x64-debug\bin\mr.exe
+out\build\x64-release\bin\mr.exe --hidden --screenshot out\smoke-release.bmp
+```
+
+实测结果（2026-10-24）：
+
+| 项目 | 结果 |
+| --- | --- |
+| manifest 解析/安装 | 通过；版本与 baseline 一致 |
+| Debug 配置/构建 | 通过，无 MSVC 警告 |
+| Release 配置/构建 | 通过，无 MSVC 警告 |
+| CTest | Debug 1/1、Release 1/1（`mr_math`） |
+| D3D12 + DXIL | 通过（Windows 开发者模式加载未签名 DXIL）；GPU GTX 1650，驱动 32.0.16.2101 |
+| 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
+| 无头截图 | 通过；`out/smoke-release.bmp` 正确显示纹理立方体 |
+| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续 2 draw calls，退出码 0 |
+| 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
+| GPU 验证 | 未见验证错误；存在 D3D12 clear-value 性能警告 |
+
+已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项。
+
+无 mip 链是当前最明显的画质限制：右侧掠射面出现摩尔纹。架构约定 M1 在 CPU 端生成 mip，M3 再评估计算着色器生成。
 
 ## 8. 常见问题与预防
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| `LNK2038` / `RuntimeLibrary` 不匹配 | `/MT` 工程链接了 `/MD` 的 vcpkg 包 | 统一使用 `x64-windows-static`；清理旧构建目录 |
-| 找不到 `cl.exe`/`ninja` | 未进入 VS 开发终端 | 用 Developer PowerShell，或让 preset 使用 VS generator |
-| CMake 找不到 vcpkg 包 | 未注入 toolchain 或 triplet 不一致 | 检查 preset 的 toolchain/triplet；删除旧缓存重配 |
-| 找不到 `slangc` | host 依赖尚未安装或路径写死 | 先完成 manifest 安装；用 `find_program` 查找 `tools/shader-slang` 目录 |
-| DXIL 编译成功但 D3D12 加载失败 | DXIL 未签名/验证失败，或 shader model 不受支持 | 检查签名步骤与 `dxil.dll` 版本；降低 `-profile`；对照 SDL 错误日志 |
-| shader 编译成功但运行黑屏 | 绑定布局/入口/矩阵/深度约定不一致 | 用 M0 约定测试逐一排查；先跑纯色立方体 |
+| `mr.exe` 依赖 `SDL3.dll` 或退出码 `0xC0000135` | 构建缓存指向全局 `x64-windows` 动态包 | 清理构建目录；确认 `VCPKG_INSTALLED_DIR` 与 `SDL3_DIR` 指向项目内静态包 |
+| `LNK2038` / `RuntimeLibrary` 不匹配 | `/MT` 工程链接了 `/MD` 的 vcpkg 包 | 统一 `x64-windows-static`；清理旧构建目录 |
+| 找不到 `cl.exe`/`ninja` | 未进入 VS 开发终端 | 使用 Developer PowerShell/Command Prompt |
+| 找不到 `slangc` | host 依赖未安装或路径写死 | 完成 manifest 安装；在 `out/vcpkg_installed/*/tools/shader-slang/` 查找 |
+| Release 报 `can't deduce language for input file ''` | 空的生成器表达式被当作输入文件 | 用配置期条件追加 `-g`，不要产生空参数 |
+| 着色器改了但运行仍旧 | 运行时副本未更新 | 保持 always-run 的 `mr_runtime_assets` 复制目标，并依赖 `mr_shaders` |
+| DXIL 编译成功但 D3D12 加载失败 | 未签名/无开发者模式，或 shader model 不受支持 | 开启开发者模式做诊断；发布前接入签名；对照 SDL 错误日志 |
+| Vulkan 启动失败或黑屏（SPIR-V） | Slang 分离纹理/采样器，SDL Vulkan 需 combined image sampler | M0 只做编译校验；运行时适配留到 M4 |
+| shader 编译成功但画面错误 | 绑定 space/location/矩阵/深度约定不一致 | 按 §5.5 与约定测试逐项排查 |
 | 纹理上下颠倒 | 对 SDL_GPU 做了多余的 V 翻转 | SDL_GPU UV 左上原点；加载路径保持不翻转 |
 | 颜色发灰/过曝 | 双重 sRGB 或缺少输出编码 | 确认纹理 sRGB 标记与交换链格式，只编码一次 |
-| 模型正面看不见/法线黑 | 绕序或法线矩阵错误 | 用双面网格确认 cull/front_face；检查逆转置法线矩阵 |
-| 阴影漏光/痤疮 | bias/normal offset/阴影图分辨率不匹配 | 调 normal offset 优先于大 bias；增加调试视图 |
-| 设备创建失败 | 驱动/远程桌面/缺少 D3D12 组件 | 更新驱动；安装 Graphics Tools（可选功能）；记录 SDL 错误 |
-| 非 ASCII 路径加载失败 | 标准流路径编码 | 用 SDL IO + tinygltf 文件回调；资产根统一 UTF-8 |
-| 构建极慢/依赖重装 | 每次改 manifest 或使用不同 triplet | 固定 triplet、启用 vcpkg 二进制缓存；manifest 变更单独提交 |
+| 模型正面看不见/法线黑 | 绕序或法线矩阵错误 | 使用 `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除；检查逆转置法线矩阵 |
+| `SDL_Quit` 时 `free` 崩溃 | `SDL_GetBasePath` 返回值被误释放 | 不要 `SDL_free`；只复制字符串 |
+| 设备创建失败 | 驱动/远程桌面/缺少 D3D12 组件 | 更新驱动；安装 Graphics Tools；日志包含 SDL 错误与建议 |
+| 非 ASCII 路径加载失败 | 标准流路径编码 | M1 使用 SDL IO + tinygltf 文件回调；资产根统一 UTF-8 |
+| 构建极慢/依赖重装 | manifest 变更或 triplet 不一致 | 固定 triplet；使用默认二进制缓存；manifest 变更单独提交 |
 
 ## 9. 版本与升级策略
 
 - vcpkg baseline 升级必须单独评审：记录 sdl3 / shader-slang / tinygltf / glm 版本变化，重跑 M0 约定测试与 M1 样例回归。
-- `shader-slang` 为 `2026.7.1#1`：仅作构建工具，若 CLI/输出或 DXIL 签名行为变化，更新构建集成并重新生成全部着色器；不把其库链接进运行时。
-- 不使用系统的 SDL/GLM 头文件；避免与 vcpkg 版本混用。
+- `shader-slang` 仅作构建工具；CLI 或 DXIL 行为变化时更新构建集成并重新生成全部着色器。引入 DXIL 签名工具后，签名器版本也要进入版本清单。
+- 不使用系统 SDL/GLM 头文件，避免与 vcpkg 版本混用。
 - CMake 最低版本与 preset 版本保持一致；修改 presets 时同步更新本文档。
 
 ## 10. 与文档其他部分的关系
 
-- 功能与验收：见 [实施清单](implementation-checklist.md)。
-- 模块边界、坐标/颜色约定、风险：见 [架构分析](architecture.md)。
+- 功能与验收：见[实施清单](implementation-checklist.md)。
+- 模块边界、坐标/颜色约定、风险：见[架构分析](architecture.md)。
 - 依赖清单的最终事实来源：根目录 [vcpkg.json](../vcpkg.json)。

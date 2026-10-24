@@ -1,47 +1,154 @@
-﻿# CMakeList.txt: mr 的 CMake 项目，在此处包括源代码并定义
-# 项目特定的逻辑。
-#
-cmake_minimum_required (VERSION 3.10)
+cmake_minimum_required(VERSION 3.25)
 
-# 如果支持，请为 MSVC 编译器启用热重载。
-if (POLICY CMP0141)
+if(POLICY CMP0141)
   cmake_policy(SET CMP0141 NEW)
-  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<IF:$<AND:$<C_COMPILER_ID:MSVC>,$<CXX_COMPILER_ID:MSVC>>,$<$<CONFIG:Debug,RelWithDebInfo>:EditAndContinue>,$<$<CONFIG:Debug,RelWithDebInfo>:ProgramDatabase>>")
 endif()
 
-project ("mr")
+if(MSVC)
+  # Replace the default /W3 with /W4 (added on the interface target) and keep
+  # the static CRT selection free of CMake's default /MD flag.
+  set(CMAKE_CXX_FLAGS_INIT "/DWIN32 /D_WINDOWS /GR /EHsc")
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+project(mr LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-if (MSVC)
-    add_compile_options(/utf-8)
-    add_compile_options(/std:c++latest)
-else ()
-    add_compile_options(-finput-charset=UTF-8)
-endif ()
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(platform_i)
-    set(platform_dir x64)
-ELSE()
-    set(platform_i 32)
-    set(platform_dir x86)
-ENDIF()
-if(CMAKE_BUILD_TYPE MATCHES "Debug")
-set(platform_dir "${platform_dir}d")
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
-#设置执行文件输出目录
-set(EXECUTABLE_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/out/bin/${platform_dir})
-#设置库文件输出目录
-set(LIBRARY_OUTPUT_PATH ${EXECUTABLE_OUTPUT_PATH})
+
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-LINK_DIRECTORIES(${EXECUTABLE_OUTPUT_PATH})
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-# 将源代码添加到此项目的可执行文件。
-add_executable (mr "sample/mr.cpp" "sample/mr.h")
+find_package(SDL3 CONFIG REQUIRED)
+find_package(glm CONFIG REQUIRED)
 
-if (CMAKE_VERSION VERSION_GREATER 3.12)
-  set_property(TARGET mr PROPERTY CXX_STANDARD 20)
+# Slang is a host dependency and is only used at build time.
+if(NOT SLANGC_EXECUTABLE)
+  find_program(SLANGC_EXECUTABLE
+    NAMES slangc slangc.exe
+    HINTS
+      "${VCPKG_INSTALLED_DIR}/x64-windows/tools/shader-slang"
+      "$ENV{VCPKG_ROOT}/installed/x64-windows/tools/shader-slang"
+      "$ENV{VCPKG_ROOT}/packages/shader-slang_x64-windows/tools/shader-slang"
+  )
+endif()
+if(NOT SLANGC_EXECUTABLE)
+  message(FATAL_ERROR "slangc not found. Install the shader-slang host dependency through vcpkg.")
+endif()
+message(STATUS "mr: slangc = ${SLANGC_EXECUTABLE}")
+
+add_library(mr_build_options INTERFACE)
+target_compile_features(mr_build_options INTERFACE cxx_std_23)
+target_compile_definitions(mr_build_options INTERFACE GLM_FORCE_RADIANS GLM_FORCE_DEPTH_ZERO_TO_ONE)
+if(MSVC)
+  target_compile_options(mr_build_options INTERFACE /W4 /permissive- /utf-8)
 endif()
 
-# TODO: 如有需要，请添加测试并安装目标。
+# ---------------------------------------------------------------------------
+# Offline shader compilation
+# ---------------------------------------------------------------------------
+
+set(MR_SHADER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+set(MR_SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
+set(MR_SHADER_INCLUDE_DIR "${MR_SHADER_SOURCE_DIR}/include")
+set(MR_SHADER_OUTPUTS)
+
+set(MR_SHADER_DEBUG_FLAGS)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  list(APPEND MR_SHADER_DEBUG_FLAGS -g)
+endif()
+
+file(GLOB MR_SHADER_HEADERS CONFIGURE_DEPENDS "${MR_SHADER_INCLUDE_DIR}/*.slang")
+
+function(mr_add_shader_variant shader_name stage entry)
+  set(source "${MR_SHADER_SOURCE_DIR}/${shader_name}.slang")
+  if(stage STREQUAL "vertex")
+    set(stage_suffix "vert")
+  elseif(stage STREQUAL "fragment")
+    set(stage_suffix "frag")
+  else()
+    set(stage_suffix "${stage}")
+  endif()
+  foreach(target_format IN ITEMS dxil spv)
+    if(target_format STREQUAL "dxil")
+      set(slang_target dxil)
+    else()
+      set(slang_target spirv)
+    endif()
+
+    set(output "${MR_SHADER_OUTPUT_DIR}/${shader_name}.${stage_suffix}.${target_format}")
+    set(depfile "${output}.d")
+
+    add_custom_command(
+      OUTPUT "${output}"
+      COMMAND "${SLANGC_EXECUTABLE}"
+        -target "${slang_target}"
+        -profile sm_6_0
+        -entry "${entry}"
+        -stage "${stage}"
+        -matrix-layout-column-major
+        -I "${MR_SHADER_INCLUDE_DIR}"
+        -depfile "${depfile}"
+        ${MR_SHADER_DEBUG_FLAGS}
+        -o "${output}"
+        "${source}"
+      DEPFILE "${depfile}"
+      DEPENDS "${source}" ${MR_SHADER_HEADERS}
+      COMMENT "slangc ${shader_name}.slang ${stage}/${entry} -> ${target_format}"
+      VERBATIM
+    )
+    list(APPEND MR_SHADER_OUTPUTS "${output}")
+  endforeach()
+  set(MR_SHADER_OUTPUTS ${MR_SHADER_OUTPUTS} PARENT_SCOPE)
+endfunction()
+
+mr_add_shader_variant(scene vertex VSMain)
+mr_add_shader_variant(scene fragment PSMain)
+mr_add_shader_variant(tonemap vertex VSMain)
+mr_add_shader_variant(tonemap fragment PSMain)
+
+add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
+
+# ---------------------------------------------------------------------------
+# Targets
+# ---------------------------------------------------------------------------
+
+add_library(mr_core STATIC
+  src/asset/texture.cpp
+  src/core/log.cpp
+  src/gpu/device.cpp
+  src/platform/window.cpp
+  src/render/renderer.cpp
+)
+target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm)
+
+add_executable(mr src/app/main.cpp)
+target_link_libraries(mr PRIVATE mr_core)
+
+add_custom_target(mr_runtime_assets ALL
+  COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    "${MR_SHADER_OUTPUT_DIR}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders"
+  COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets"
+  COMMENT "Copying shaders and assets next to mr"
+  VERBATIM
+)
+add_dependencies(mr_runtime_assets mr_shaders)
+add_dependencies(mr mr_runtime_assets)
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+enable_testing()
+
+add_executable(mr_tests tests/test_math.cpp)
+target_link_libraries(mr_tests PRIVATE mr_build_options glm::glm)
+target_include_directories(mr_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME mr_math COMMAND mr_tests)

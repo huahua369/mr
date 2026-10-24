@@ -1,0 +1,429 @@
+#include "gpu/device.h"
+
+#include "core/log.h"
+
+#include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_properties.h>
+
+#include <cstring>
+#include <string>
+
+namespace mr::gpu {
+namespace {
+
+std::string lastError(const char* context)
+{
+    std::string error(context);
+    const char* sdlError = SDL_GetError();
+    if (sdlError && *sdlError) {
+        error.append(": ");
+        error.append(sdlError);
+    }
+    return error;
+}
+
+const char* formatName(SDL_GPUShaderFormat format)
+{
+    switch (format) {
+    case SDL_GPU_SHADERFORMAT_DXBC: return "DXBC";
+    case SDL_GPU_SHADERFORMAT_DXIL: return "DXIL";
+    case SDL_GPU_SHADERFORMAT_MSL: return "MSL";
+    case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
+    case SDL_GPU_SHADERFORMAT_SPIRV: return "SPIR-V";
+    default: return "unknown";
+    }
+}
+
+const char* textureFormatName(SDL_GPUTextureFormat format)
+{
+    switch (format) {
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+    case SDL_GPU_TEXTUREFORMAT_D32_FLOAT: return "D32_FLOAT";
+    default: return "other";
+    }
+}
+
+}
+
+Device::~Device()
+{
+    destroy();
+}
+
+bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string& error)
+{
+    destroy();
+    window_ = window;
+
+    const SDL_GPUShaderFormat requestedFormats =
+        SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
+
+    bool debug = config.debug;
+    for (int attempt = 0; attempt < 2 && !device_; ++attempt) {
+        if (config.driver) {
+            device_ = SDL_CreateGPUDevice(requestedFormats, debug, config.driver);
+            if (!device_) {
+                logWarn("GPU device creation failed for driver '%s': %s", config.driver, SDL_GetError());
+            }
+        } else {
+#ifdef _WIN32
+            device_ = SDL_CreateGPUDevice(requestedFormats, debug, "direct3d12");
+            if (!device_) {
+                logWarn("D3D12 device creation failed: %s", SDL_GetError());
+                device_ = SDL_CreateGPUDevice(requestedFormats, debug, "vulkan");
+                if (!device_) {
+                    logWarn("Vulkan device creation failed: %s", SDL_GetError());
+                }
+            }
+#else
+            device_ = SDL_CreateGPUDevice(requestedFormats, debug, nullptr);
+#endif
+        }
+
+        if (device_) {
+            break;
+        }
+
+        if (debug) {
+            logWarn("Retrying GPU device creation without the debug layer.");
+            debug = false;
+        }
+    }
+
+    if (!device_) {
+        error = "Could not create a GPU device. Update the graphics driver, install the D3D12 Graphics Tools optional feature, or try again outside a remote desktop session.";
+        return false;
+    }
+
+    const SDL_GPUShaderFormat availableFormats = SDL_GetGPUShaderFormats(device_);
+    if (availableFormats & SDL_GPU_SHADERFORMAT_DXIL) {
+        shaderFormat_ = SDL_GPU_SHADERFORMAT_DXIL;
+    } else if (availableFormats & SDL_GPU_SHADERFORMAT_SPIRV) {
+        shaderFormat_ = SDL_GPU_SHADERFORMAT_SPIRV;
+    } else if (availableFormats & SDL_GPU_SHADERFORMAT_MSL) {
+        shaderFormat_ = SDL_GPU_SHADERFORMAT_MSL;
+    } else if (availableFormats & SDL_GPU_SHADERFORMAT_METALLIB) {
+        shaderFormat_ = SDL_GPU_SHADERFORMAT_METALLIB;
+    } else {
+        error = "The GPU device does not support any shader format this build can provide (DXIL or SPIR-V).";
+        destroy();
+        return false;
+    }
+
+    if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
+        error = lastError("SDL_ClaimWindowForGPUDevice failed");
+        destroy();
+        return false;
+    }
+    windowClaimed_ = true;
+
+    SDL_GPUPresentMode presentMode = config.vsync
+        ? SDL_GPU_PRESENTMODE_VSYNC
+        : SDL_GPU_PRESENTMODE_IMMEDIATE;
+    if (!SDL_WindowSupportsGPUPresentMode(device_, window_, presentMode)) {
+        logWarn("Present mode %s is not supported; falling back to VSync.",
+            config.vsync ? "VSYNC" : "IMMEDIATE");
+        presentMode = SDL_GPU_PRESENTMODE_VSYNC;
+    }
+
+    if (!SDL_SetGPUSwapchainParameters(
+            device_,
+            window_,
+            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+            presentMode)) {
+        error = lastError("SDL_SetGPUSwapchainParameters failed");
+        destroy();
+        return false;
+    }
+
+    swapchainFormat_ = SDL_GetGPUSwapchainTextureFormat(device_, window_);
+    if (swapchainFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        error = lastError("Could not query the swapchain texture format");
+        destroy();
+        return false;
+    }
+
+    if (!SDL_SetGPUAllowedFramesInFlight(device_, 2)) {
+        logWarn("Could not limit frames in flight to 2: %s", SDL_GetError());
+    }
+
+    logInfo("GPU driver: %s", SDL_GetGPUDeviceDriver(device_));
+    const SDL_PropertiesID properties = SDL_GetGPUDeviceProperties(device_);
+    if (properties) {
+        const char* deviceName = SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
+        const char* driverVersion = SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, "unknown");
+        logInfo("GPU: %s (driver version %s)", deviceName, driverVersion);
+    }
+    logInfo("Shader format: %s (available mask 0x%x)", formatName(shaderFormat_), static_cast<unsigned>(availableFormats));
+    logInfo("Swapchain format: %s, composition SDR, present mode %s",
+        textureFormatName(swapchainFormat_),
+        presentMode == SDL_GPU_PRESENTMODE_VSYNC ? "VSYNC" : "IMMEDIATE");
+    return true;
+}
+
+void Device::destroy()
+{
+    if (device_) {
+        SDL_WaitForGPUIdle(device_);
+        if (windowClaimed_ && window_) {
+            SDL_ReleaseWindowFromGPUDevice(device_, window_);
+        }
+        SDL_DestroyGPUDevice(device_);
+    }
+    device_ = nullptr;
+    window_ = nullptr;
+    windowClaimed_ = false;
+    shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
+    swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
+}
+
+const char* Device::shaderExtension() const
+{
+    switch (shaderFormat_) {
+    case SDL_GPU_SHADERFORMAT_DXIL: return "dxil";
+    case SDL_GPU_SHADERFORMAT_SPIRV: return "spv";
+    case SDL_GPU_SHADERFORMAT_MSL: return "msl";
+    case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
+    default: return "";
+    }
+}
+
+const char* Device::shaderFormatName() const
+{
+    return formatName(shaderFormat_);
+}
+
+bool Device::acquireSwapchain(
+    SDL_GPUCommandBuffer* commandBuffer,
+    SDL_GPUTexture** texture,
+    Uint32* width,
+    Uint32* height) const
+{
+    return SDL_AcquireGPUSwapchainTexture(commandBuffer, window_, texture, width, height);
+}
+
+bool Device::createShader(
+    const std::string& path,
+    SDL_GPUShaderStage stage,
+    const char* entrypoint,
+    Uint32 numSamplers,
+    Uint32 numUniformBuffers,
+    Shader& shader,
+    std::string& error) const
+{
+    if (!device_) {
+        error = "Cannot create a shader without a GPU device.";
+        return false;
+    }
+
+    size_t fileSize = 0;
+    void* fileData = SDL_LoadFile(path.c_str(), &fileSize);
+    if (!fileData) {
+        error = lastError(("SDL_LoadFile failed for " + path).c_str());
+        return false;
+    }
+
+    SDL_GPUShaderCreateInfo createInfo{};
+    createInfo.code_size = fileSize;
+    createInfo.code = static_cast<const Uint8*>(fileData);
+    createInfo.entrypoint = entrypoint;
+    createInfo.format = shaderFormat_;
+    createInfo.stage = stage;
+    createInfo.num_samplers = numSamplers;
+    createInfo.num_uniform_buffers = numUniformBuffers;
+
+    SDL_GPUShader* handle = SDL_CreateGPUShader(device_, &createInfo);
+    SDL_free(fileData);
+
+    if (!handle) {
+        error = lastError(("SDL_CreateGPUShader failed for " + path).c_str());
+        return false;
+    }
+
+    shader = Shader(device_, handle);
+    return true;
+}
+
+bool Device::createBufferWithData(
+    SDL_GPUBufferUsageFlags usage,
+    const void* data,
+    Uint32 size,
+    Buffer& buffer,
+    std::string& error) const
+{
+    if (!device_) {
+        error = "Cannot create a buffer without a GPU device.";
+        return false;
+    }
+
+    SDL_GPUBufferCreateInfo bufferInfo{};
+    bufferInfo.usage = usage;
+    bufferInfo.size = size;
+    SDL_GPUBuffer* bufferHandle = SDL_CreateGPUBuffer(device_, &bufferInfo);
+    if (!bufferHandle) {
+        error = lastError("SDL_CreateGPUBuffer failed");
+        return false;
+    }
+
+    SDL_GPUTransferBufferCreateInfo transferInfo{};
+    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transferInfo.size = size;
+    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+    if (!transfer) {
+        SDL_ReleaseGPUBuffer(device_, bufferHandle);
+        error = lastError("SDL_CreateGPUTransferBuffer failed");
+        return false;
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+    if (!mapped) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUBuffer(device_, bufferHandle);
+        error = lastError("SDL_MapGPUTransferBuffer failed");
+        return false;
+    }
+    std::memcpy(mapped, data, size);
+    SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+    if (!command) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUBuffer(device_, bufferHandle);
+        error = lastError("SDL_AcquireGPUCommandBuffer failed");
+        return false;
+    }
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    const SDL_GPUTransferBufferLocation source{ transfer, 0 };
+    const SDL_GPUBufferRegion destination{ bufferHandle, 0, size };
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!fence) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUBuffer(device_, bufferHandle);
+        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+        return false;
+    }
+    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+    SDL_ReleaseGPUFence(device_, fence);
+    SDL_ReleaseGPUTransferBuffer(device_, transfer);
+
+    if (!waited) {
+        SDL_ReleaseGPUBuffer(device_, bufferHandle);
+        error = lastError("SDL_WaitForGPUFences failed");
+        return false;
+    }
+
+    buffer = Buffer(device_, bufferHandle);
+    return true;
+}
+
+bool Device::createTextureWithPixels(
+    SDL_GPUTextureFormat format,
+    SDL_GPUTextureUsageFlags usage,
+    Uint32 width,
+    Uint32 height,
+    const void* rgbaPixels,
+    Texture& texture,
+    std::string& error) const
+{
+    if (!device_) {
+        error = "Cannot create a texture without a GPU device.";
+        return false;
+    }
+
+    SDL_GPUTextureCreateInfo textureInfo{};
+    textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
+    textureInfo.format = format;
+    textureInfo.usage = usage;
+    textureInfo.width = width;
+    textureInfo.height = height;
+    textureInfo.layer_count_or_depth = 1;
+    textureInfo.num_levels = 1;
+    textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture* textureHandle = SDL_CreateGPUTexture(device_, &textureInfo);
+    if (!textureHandle) {
+        error = lastError("SDL_CreateGPUTexture failed");
+        return false;
+    }
+
+    const Uint32 rowBytes = width * 4;
+    const Uint32 byteSize = rowBytes * height;
+
+    SDL_GPUTransferBufferCreateInfo transferInfo{};
+    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transferInfo.size = byteSize;
+    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+    if (!transfer) {
+        SDL_ReleaseGPUTexture(device_, textureHandle);
+        error = lastError("SDL_CreateGPUTransferBuffer failed");
+        return false;
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+    if (!mapped) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUTexture(device_, textureHandle);
+        error = lastError("SDL_MapGPUTransferBuffer failed");
+        return false;
+    }
+    std::memcpy(mapped, rgbaPixels, byteSize);
+    SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+    if (!command) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUTexture(device_, textureHandle);
+        error = lastError("SDL_AcquireGPUCommandBuffer failed");
+        return false;
+    }
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    SDL_GPUTextureTransferInfo source{};
+    source.transfer_buffer = transfer;
+    source.offset = 0;
+    source.pixels_per_row = width;
+    source.rows_per_layer = height;
+
+    SDL_GPUTextureRegion destination{};
+    destination.texture = textureHandle;
+    destination.mip_level = 0;
+    destination.layer = 0;
+    destination.x = 0;
+    destination.y = 0;
+    destination.z = 0;
+    destination.w = width;
+    destination.h = height;
+    destination.d = 1;
+
+    SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!fence) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUTexture(device_, textureHandle);
+        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+        return false;
+    }
+    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+    SDL_ReleaseGPUFence(device_, fence);
+    SDL_ReleaseGPUTransferBuffer(device_, transfer);
+
+    if (!waited) {
+        SDL_ReleaseGPUTexture(device_, textureHandle);
+        error = lastError("SDL_WaitForGPUFences failed");
+        return false;
+    }
+
+    texture = Texture(device_, textureHandle);
+    return true;
+}
+
+}

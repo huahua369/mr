@@ -1,6 +1,8 @@
 # 架构分析：mr 3D Renderer
 
-本文是渲染器在编码前的技术分析，回答「用什么、怎么分层、数据怎么流动、哪些约定必须先固定、风险在哪里」。具体任务与验收标准见 [实施清单](implementation-checklist.md)，构建细节见 [构建与工具链](build-and-toolchain.md)。
+本文是渲染器的技术分析，回答「用什么、怎么分层、数据怎么流动、哪些约定必须先固定、风险在哪里」。具体任务与验收标准见 [实施清单](implementation-checklist.md)，构建细节见 [构建与工具链](build-and-toolchain.md)。
+
+> 状态说明（2026-10-24）：M0 垂直切片已落地（窗口、D3D12、DXIL、HDR、纹理立方体、截图、窗口稳定性冒烟）。本文保留 M1+ 的目标设计；尚未实现的条目以清单勾选状态为准。
 
 ## 1. 目标
 
@@ -67,7 +69,7 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 - **源语言选 Slang**：一套源码覆盖 DXIL / SPIR-V / Metal 目标，具备模块化、generics 与编译期分支能力，适合逐步增长的 PBR、阴影与后处理着色器库，不需要维护多套语言版本。
 - **离线编译**：用 vcpkg 的 host 工具 `slangc` 在构建期生成目标产物，不把 Slang 编译器作为运行时依赖，也不在启动时编译着色器。
 - **首批产物**：DXIL（D3D12 运行）+ SPIR-V（编译校验，后续 Vulkan 直接使用）；Metal 里程碑再产出 MSL/metallib。
-- **DXIL 签名**：D3D12 运行时通常要求 DXIL 已签名（`dxil.dll`；开发者模式可放宽）。`slangc` 产出后必须确认签名步骤，否则可能编译成功但加载失败；这是 M0 的第一个着色器验证点。
+- **DXIL 签名（实测）**：`slangc` 产出未签名 DXIL，vcpkg 的 shader-slang 包内没有 `dxil.dll`。本机在 Windows 开发者模式下可被 D3D12 加载并正常渲染；正式发布必须补签名步骤，M0 验收项仍未关闭，详见构建文档。
 - **绑定布局风险**：DXIL 与 SPIR-V 的 binding 映射由 Slang 生成，必须与 SDL_GPU pipeline 严格一致。约定固定资源槽位、保留编译日志与反射信息，并用 D3D12/Vulkan 两端实测兜底（见 §5.6）。
 - **版本约束**：vcpkg 的 `shader-slang` 当前为 `2026.7.1#1`，该 port 不支持静态库与静态 CRT 的组合，因此只作为 host 工具使用，不进入目标程序；版本随 baseline 固定，升级时重新生成全部着色器并跑 M0 约定测试。
 
@@ -76,7 +78,7 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 - 固定编译期宏：`GLM_FORCE_RADIANS`、`GLM_FORCE_DEPTH_ZERO_TO_ONE`，**不启用** `GLM_FORCE_LEFT_HANDED`（glTF 数据是右手系，强行切左手会污染资产与四元数语义）。
 - 相机使用 RH 视图矩阵 + `perspectiveRH_ZO` 投影，直接匹配 SDL_GPU 的 `[0,1]` 深度和 +Y 向上的 NDC。
 - 矩阵内存布局为 GLM 默认的列主序；Slang 侧统一使用 `column_major` 声明，避免「CPU 转置 / 着色器转置」二选一造成隐性错误。
-- 单位：米；角度：弧度；近平面默认 0.1 m，远平面默认 1000 m，FOV 默认 60°（垂直），可配置。
+- 单位：米；角度：弧度；FOV 默认 60°（垂直）。当前 M0 示例 near 0.1 m / far 100 m；M1 相机参数可配置。
 
 ### 3.4 glTF：tinygltf
 
@@ -132,7 +134,9 @@ flowchart TB
 | `render` | 渲染目标、通道顺序、绘制列表、管线选择/缓存、uniform 组装、色调映射、统计 | 窗口创建、文件解析 |
 | `app` | 主入口、CLI/配置、场景引导、相机控制、主循环、退出顺序 | 底层资源释放细节 |
 
-### 4.3 目录规划（尚未创建）
+### 4.3 当前目录与后续规划
+
+2026-10-24 实际布局：
 
 ```text
 mr/
@@ -140,25 +144,23 @@ mr/
 ├─ CMakeLists.txt
 ├─ CMakePresets.json
 ├─ assets/
-│  ├─ models/          # .glb/.gltf 及外部 bin/图片
-│  ├─ textures/        # 环境/调试资产
-│  └─ shaders/         # Slang 源文件
-├─ shaders/include/    # Slang 共享模块/结构体/常量
+│  └─ textures/checker.bmp
+├─ shaders/
+│  ├─ scene.slang
+│  ├─ tonemap.slang
+│  └─ include/mr_shared.slang
 ├─ src/
-│  ├─ app/
-│  ├─ core/
-│  ├─ platform/
-│  ├─ gpu/
-│  ├─ asset/
-│  ├─ scene/
-│  ├─ render/
-│  └─ math/
-├─ tests/              # 数学/导入器/资产夹具
-├─ tools/              # 构建期校验、着色器辅助脚本
+│  ├─ app/main.cpp
+│  ├─ core/            # log
+│  ├─ platform/        # window
+│  ├─ gpu/             # device、RAII resources
+│  ├─ asset/           # BMP 纹理加载
+│  └─ render/          # renderer、shader_types
+├─ tests/test_math.cpp
 └─ docs/
 ```
 
-现有 `sample/mr.cpp`、`sample/mr.h` 只是模板占位，将在 M0 被应用入口替换；在方案确定前不展开代码。
+M1 计划新增 `src/scene/`、`src/math/`、`assets/models/` 与导入器测试。旧模板 `sample/` 与根 `include/` 不参与构建，后续清理；不纳入 M0 验收。
 
 ## 5. 运行时设计
 
@@ -210,6 +212,8 @@ sequenceDiagram
 - 帧间隔使用高精度计时器并做上限钳制（例如 100 ms），避免断点/挂起后物理式跳变；失焦时可暂停更新。
 - VSync 默认开启；提供 `--novsync` 之类的诊断选项（具体 CLI 在 M0 冻结）。
 
+当前实现状态：最小化时跳过并取消命令缓冲，dt 钳制与 FPS 统计已实现；普通帧为单 command buffer 提交，**2 帧在飞与 fence 回收尚未实现**（M0-15 未完成）。截图路径使用独立 command buffer，并通过 fence 同步等待回读完成。
+
 ### 5.3 GPU 资源生命周期
 
 - **RAII 封装 + 延迟销毁**：所有 SDL_GPU 资源由句柄/独占包装持有；释放请求进入延迟队列，在该资源的最后使用帧 fence 完成后真正销毁。
@@ -249,12 +253,14 @@ M3 增量：
 
 ### 5.6 着色器、绑定与管线约定
 
-需要在 M0 冻结并写入代码注释（本阶段只定义规则）：
+M0 已固化的规则：
 
-- 入口点命名：`vsMain`、`fsMain`、`csMain`；`slangc` 用 `-entry` 显式指定，按入口与阶段分别生成产物。
+- 入口点命名：`VSMain`、`PSMain`（计算阶段预留 `CSMain`）；`slangc` 用 `-entry` 显式指定，按入口与阶段分别生成产物。
 - 编译产物：DXIL `<name>.<stage>.dxil`、SPIR-V `<name>.<stage>.spv`；构建目录生成，不进版本库；Debug 构建附带调试信息。
-- 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V。
-- **DXIL 可加载性**：构建期完成签名与校验；若产物未被 D3D12 接受，加载阶段必须立即报错，不能留到首次 draw 才暴露。
+- 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V。当前 SPIR-V 仅编译校验。
+- **DXIL 可加载性**：实测 `slangc` 产物未签名，开发者模式下 D3D12 可加载；签名与生产验证仍未完成（M4）。加载失败必须在管线创建阶段立即报错。
+- 绑定映射（已实测）：D3D12 顶点 uniform `b0, space1`、像素纹理 `t0, space2`、像素采样器 `s0, space2`、像素 uniform `b0, space3`；对应 SPIR-V set 1（顶点 UBO）、set 2（纹理/采样器）、set 3（像素 UBO）。顶点属性用 `TEXCOORDn` 语义，index 对应 SDL location。
+- **SPIR-V 兼容性限制**：SDL_GPU Vulkan 使用合并图像采样器，Slang 当前输出分离的 texture/sampler binding，因此 SPIR-V 运行路径留到 M4 适配，不能把“编译通过”当作 Vulkan 可运行。
 - 资源槽位冻结一次：帧常量、绘制常量、材质常量、光源数据、材质纹理、阴影图/环境图、采样器；确认 SDL_GPU pipeline 的 uniform/sampler/storage 数量与 Slang 声明完全一致。
 - **矩阵布局**：GLM 列主序；Slang 统一 `column_major` 并采用与之一致的乘法顺序；用一个纯色渐变/单位矩阵测试资产验证，不靠试错。
 - **切片策略**：材质缺图使用默认纹理，而不是给 shader 增加分支；仅对 alphaMode、法线贴图开关等必要维度用 Slang 的编译期参数/generics 做特化，并缓存管线。
@@ -348,7 +354,7 @@ M3 增量：
 | 投影 | `glm::perspectiveRH_ZO`；深度 0..1；近平面 0.1 m，远平面 1000 m |
 | 视图 | `glm::lookAtRH`；不启用 `GLM_FORCE_LEFT_HANDED` |
 | 纹理 V | 不翻转；glTF 与 SDL_GPU 都是左上原点 |
-| 顶点绕序 | glTF 正 determinant 为逆时针正面；实际光栅绕序受视口 Y 翻转影响，必须在 M0 用双面测试网格确认 SDL_GPU 的 front_face/cull_mode 设置 |
+| 顶点绕序 | glTF 正 determinant 为逆时针正面。实测在 GLM RH + `perspectiveRH_ZO` + CCW 外向几何下使用 `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + `SDL_GPU_CULLMODE_BACK`；NDC 的 CCW 经视口变换后在渲染目标上仍为 CCW |
 | 矩阵存储 | GLM 列主序；Slang `column_major` 声明；统一乘法顺序 |
 | 法线 | 模型空间 → 世界空间使用逆转置法线矩阵；双面材质在片元中翻转 |
 | 半透明 | M2 按视深排序，关闭深度写；不做 OIT |
@@ -360,7 +366,7 @@ M3 增量：
 - 渲染全程在线性空间；纹理采样由 sRGB 格式完成解码，光照计算与混合在线性空间进行。
 - 主颜色目标使用 RGBA16F HDR，保留高光与自发光超出 1.0 的值。
 - 色调映射：曝光（EV）→ ACES 近似 → 输出；M1 即固定为这条链路，避免后期再改所有材质的输出假设。
-- 交换链可能是 sRGB，也可能是 UNORM；M0 必须实际查询并记录。若交换链是 sRGB，色调映射 pass 输出线性值交由硬件编码；若是 UNORM，则在着色器末端做一次精确的 sRGB 编码。**二者只能选其一。**
+- 交换链可能是 sRGB，也可能是 UNORM。M0 实测 D3D12 交换链为 `B8G8R8A8_UNORM`，因此在 tonemap 末端做一次精确 sRGB 编码；若未来后端返回 sRGB 交换链，则输出线性值交由硬件编码。**二者只能选其一。**
 - Alpha：M1 只支持 OPAQUE/MASK；M2 的 BLEND 需要单独排序并注意 HDR 混合。
 - 截图（M1 可做诊断）：从交换链/离屏目标下载并保存 PNG；注意行对齐与垂直方向。
 
@@ -377,8 +383,8 @@ M3 增量：
 | 风险 | 影响 | 概率 | 缓解 |
 | --- | --- | --- | --- |
 | SDL_GPU API 限制（4 个 uniform 槽、无 bindless、无 render graph） | 中高 | 中 | M0 冻结绑定与 uniform 方案；按实际限制设计材质/光照；避免提前抽象 |
-| Slang 生成的 DXIL 未签名或被驱动拒绝 | 高 | 中 | M0 实测 `slangc → DXIL → D3D12` 全链路；构建期完成签名/校验；CI 固定工具版本并覆盖加载测试 |
-| Slang 跨后端绑定布局差异（DXIL/SPIR-V） | 高 | 中 | 固定资源槽位；同时生成 DXIL+SPIR-V；保留反射信息；D3D12/Vulkan 两端实测；升级 Slang 后重跑约定测试 |
+| Slang 生成的 DXIL 未签名或被驱动拒绝 | 高 | 中 | M0 实测开发者模式下可加载；正式签名/校验与 CI 加载测试必须在发布前补齐，不能依赖开发者模式 |
+| Slang 跨后端绑定布局差异（DXIL/SPIR-V） | 高 | 中 | D3D12 已实测；SPIR-V 只有编译校验，SDL Vulkan 的合并图像采样器适配留到 M4；升级 Slang 后重跑约定测试 |
 | 静态 CRT 与 vcpkg 三元组不匹配 | 构建失败 | 高 | 统一 `x64-windows-static`；CI/本机配置检查；不混用 `/MD` 库 |
 | glTF 复杂度（sparse、负缩放、材质扩展、骨骼） | 高 | 高 | 规范导入器 + 明确支持矩阵 + 测试资产；不支持的扩展显式失败 |
 | 坐标/UV/矩阵/绕序错误 | 高 | 高 | 约定表 + 专用测试网格 + 截图回归；M0 就验证 |
@@ -389,18 +395,26 @@ M3 增量：
 | Windows 非 ASCII 路径/打包资产根目录 | 中 | 中 | 使用 SDL IO 读取入口文件 + 自定义 tinygltf 文件回调；统一资产根；Linux 大小写敏感测试 |
 | 无 GPU 的低配/远程环境 | 低 | 中 | 设备创建失败给出诊断；暂不承诺软件光栅/WARP 路径 |
 
-## 12. 待验证问题（进入 M0 的 spike）
+## 12. M0 验证结果与遗留问题
 
-1. `slangc` 的 target/profile/entry 参数、模块与 include 路径、CMake 集成方式，能否稳定生成 DXIL 和 SPIR-V；SPIR-V entrypoint 名称与 SDL_GPU 的 entrypoint/反射信息是否一致；DXIL 签名在目标机器与 CI 上如何完成。
-2. 当前 Windows 上 SDL_GPU 实际选择的驱动与交换链格式（sRGB/UNORM、色彩空间/合成模式）。
-3. SDL_GPU 的 front-face/绕序语义与 glTF 正面绕序的对应关系（用双面棋盘网格确认）。
-4. Slang `column_major` 常量矩阵与 GLM 数据的字节布局是否可直接匹配；DXIL/SPIR-V 下 uniform 打包规则是否需要显式 padding。
-5. 交换链最小化/恢复、窗口 resize、Alt-Tab、全屏切换的行为与资源重建需求。
-6. `x64-windows-static` 下 SDL3 的链接与运行库一致性；`shader-slang` host 工具的实际安装位置（vcpkg 根或项目 `vcpkg_installed` 下的 `tools/shader-slang`）及 `slangc` 的动态依赖是否齐全。
-7. glTF 图片回调与 UTF-8 路径在实际资产上的表现；GLB 与外部 URI 混合场景。
-8. 设备能力查询：RGBA16F/D32_FLOAT 渲染目标、sRGB 纹理、比较采样器、纹理 cube、MSAA 的支持情况。
+已验证（2026-10-24）：
 
-这些问题的验证顺序是先做「窗口 + 三角形 + 一个 Slang 管线 + 一张 sRGB 纹理 + 一个纹理立方体」，随后在 M1 导入 glTF 立方体，再扩展，不先写完整架构骨架。
+1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
+2. Windows 上 SDL_GPU 实际选择 D3D12；交换链为 `B8G8R8A8_UNORM`、SDR 合成、VSYNC。
+3. 绕序对应关系：CCW 正面 + `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除，纹理方向与深度均正确。
+4. GLM 列主序与 Slang `column_major` 直接匹配；uniform 大小/偏移有 `static_assert`，渲染结果正确，无额外 padding 问题。
+5. resize、最大化、最小化/恢复、全屏切换可重建离屏目标并恢复渲染；切换瞬间可能跳帧，稳定后正常。
+6. `x64-windows-static` 链接一致，exe 无 MSVC 运行库 DLL 依赖；`slangc` 位于项目内 host tools。
+7. RGBA16F 颜色目标、D32_FLOAT 深度、sRGB 纹理与 BMP 截图链路已验证。
+8. glTF 导入、图片回调与 UTF-8 路径尚未接入（M1）。
+
+遗留风险与未完成项：
+
+- DXIL 签名与无开发者模式加载未验证，发布路径缺失。
+- SPIR-V 与 SDL Vulkan 的合并图像采样器不兼容，Vulkan 运行留到 M4。
+- 2 帧在飞/fence 回收、延迟销毁、管线缓存、默认纹理尚未实现。
+- 无 mip 链导致掠射角摩尔纹；mip 计划在 M1。
+- 尚未完成 10 分钟长稳；D3D12 clear-value 性能警告仍存在。
 
 ## 13. 里程碑映射
 
