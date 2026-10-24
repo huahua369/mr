@@ -31,11 +31,12 @@ constexpr SDL_GPUTextureFormat kDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 constexpr SDL_GPUTextureFormat kScreenshotFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 constexpr SDL_GPUTextureFormat kBrdfLutFormat = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
 
-// Image-based lighting sources are generated on the GPU from the same analytic
-// sky that is drawn in the background, so no HDR asset is required.
+// The background and the IBL sources are generated on the GPU from the same
+// analytic sky, so no HDR asset is required and reflections cannot disagree
+// with what is drawn behind the scene.
 constexpr std::uint32_t kCubeFaceCount = 6;
-constexpr std::uint32_t kEnvCubeSize = 256;
-constexpr std::uint32_t kEnvCubeMipLevels = 6;
+constexpr std::uint32_t kSkyCubeSize = 512;
+constexpr std::uint32_t kSkyCubeMipLevels = 8;
 constexpr std::uint32_t kIrradianceCubeSize = 32;
 constexpr std::uint32_t kIrradianceSourceMip = 2;
 constexpr std::uint32_t kPrefilterSize = 128;
@@ -395,7 +396,7 @@ SDL_GPUSamplerAddressMode gltfAddressMode(int mode)
     }
 }
 
-gpu::Sampler createIblSampler(gpu::Device& device, std::string& error)
+gpu::Sampler createCubeSampler(gpu::Device& device, std::string& error)
 {
     SDL_GPUSamplerCreateInfo info{};
     info.min_filter = SDL_GPU_FILTER_LINEAR;
@@ -410,7 +411,7 @@ gpu::Sampler createIblSampler(gpu::Device& device, std::string& error)
 
     SDL_PropertiesID properties = SDL_CreateProperties();
     if (properties) {
-        SDL_SetStringProperty(properties, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, "ibl-prefilter");
+        SDL_SetStringProperty(properties, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, "cube-linear");
         info.props = properties;
     }
     SDL_GPUSampler* handle = SDL_CreateGPUSampler(device.handle(), &info);
@@ -418,7 +419,7 @@ gpu::Sampler createIblSampler(gpu::Device& device, std::string& error)
         SDL_DestroyProperties(properties);
     }
     if (!handle) {
-        error = std::string("SDL_CreateGPUSampler failed for ibl-prefilter: ") + SDL_GetError();
+        error = std::string("SDL_CreateGPUSampler failed for cube-linear: ") + SDL_GetError();
         return {};
     }
     return gpu::Sampler(device.handle(), handle);
@@ -476,6 +477,7 @@ bool Renderer::initialize(
         !createImageTextures(error) ||
         !createMaterialBindings(error) ||
         !createShadowResources(error) ||
+        !createSkyCubeResources(error) ||
         !createIblResources(error)) {
         shutdown();
         return false;
@@ -564,6 +566,7 @@ void Renderer::shutdown()
     shadowMap_.reset();
     shadowSampler_.reset();
     releaseIblResources();
+    releaseSkyCube();
 
     tonemapScreenshotPipeline_.reset();
     tonemapSwapchainPipeline_.reset();
@@ -581,8 +584,8 @@ void Renderer::shutdown()
     brdfLutVertexShader_.reset();
     iblFilterFragmentShader_.reset();
     iblFilterVertexShader_.reset();
-    iblEnvFragmentShader_.reset();
-    iblEnvVertexShader_.reset();
+    skyCubeFragmentShader_.reset();
+    skyCubeVertexShader_.reset();
     overlayLineFragmentShader_.reset();
     overlayLineVertexShader_.reset();
     shadowMapDebugFragmentShader_.reset();
@@ -671,8 +674,10 @@ bool Renderer::loadShaders(std::string& error)
         joinPath(config_.shaderDir, "overlay_line.vert." + extension);
     const std::string overlayLineFragmentPath =
         joinPath(config_.shaderDir, "overlay_line.frag." + extension);
-    const std::string iblEnvVertexPath = joinPath(config_.shaderDir, "ibl_env.vert." + extension);
-    const std::string iblEnvFragmentPath = joinPath(config_.shaderDir, "ibl_env.frag." + extension);
+    const std::string skyCubeVertexPath =
+        joinPath(config_.shaderDir, "sky_cube.vert." + extension);
+    const std::string skyCubeFragmentPath =
+        joinPath(config_.shaderDir, "sky_cube.frag." + extension);
     const std::string iblFilterVertexPath =
         joinPath(config_.shaderDir, "ibl_filter.vert." + extension);
     const std::string iblFilterFragmentPath =
@@ -725,7 +730,7 @@ bool Renderer::loadShaders(std::string& error)
             skyFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            0,
+            1,
             1,
             skyFragmentShader_,
             error)
@@ -778,20 +783,20 @@ bool Renderer::loadShaders(std::string& error)
             overlayLineFragmentShader_,
             error)
         && device_->createShader(
-            iblEnvVertexPath,
+            skyCubeVertexPath,
             SDL_GPU_SHADERSTAGE_VERTEX,
             "VSMain",
             0,
             0,
-            iblEnvVertexShader_,
+            skyCubeVertexShader_,
             error)
         && device_->createShader(
-            iblEnvFragmentPath,
+            skyCubeFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
             0,
             1,
-            iblEnvFragmentShader_,
+            skyCubeFragmentShader_,
             error)
         && device_->createShader(
             iblFilterVertexPath,
@@ -1005,8 +1010,10 @@ bool Renderer::createSkyPipeline(std::string& error)
     pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
-    pipelineInfo.depth_stencil_state.enable_depth_test = false;
+    // The fullscreen triangle is emitted on the far plane and drawn after the
+    // opaque batch, so it only fills pixels no geometry has written yet.
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+    pipelineInfo.depth_stencil_state.enable_depth_test = true;
     pipelineInfo.depth_stencil_state.enable_depth_write = false;
     pipelineInfo.target_info = targetInfo;
 
@@ -1514,6 +1521,149 @@ bool Renderer::createShadowResources(std::string& error)
     return true;
 }
 
+bool Renderer::submitAndAwait(SDL_GPUCommandBuffer* command, std::string& error)
+{
+    SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!rawFence) {
+        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") + SDL_GetError();
+        return false;
+    }
+
+    const bool waited = SDL_WaitForGPUFences(device_->handle(), true, &rawFence, 1);
+    SDL_ReleaseGPUFence(device_->handle(), rawFence);
+    if (!waited) {
+        error = std::string("SDL_WaitForGPUFences failed: ") + SDL_GetError();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::createSkyCubeResources(std::string& error)
+{
+    skyCubeEnabled_ = false;
+
+    skyCube_ = createTexture(
+        *device_,
+        SDL_GPU_TEXTURETYPE_CUBE,
+        kHdrFormat,
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        kSkyCubeSize,
+        kSkyCubeSize,
+        kCubeFaceCount,
+        kSkyCubeMipLevels,
+        SDL_GPU_SAMPLECOUNT_1,
+        "sky-cube",
+        error);
+
+    if (skyCube_) {
+        error.clear();
+        cubeSampler_ = createCubeSampler(*device_, error);
+    }
+
+    bool ready = false;
+    if (skyCube_ && cubeSampler_) {
+        ready = createFullscreenPipeline(
+            skyCubeVertexShader_.get(),
+            skyCubeFragmentShader_.get(),
+            kHdrFormat,
+            "sky-cube",
+            skyCubePipeline_,
+            error)
+            && generateSkyCube(error);
+    }
+
+    if (!ready) {
+        const std::string reason = error.empty() ? "unknown GPU failure" : error;
+        error.clear();
+        logWarn("Sky cubemap unavailable (%s); the background falls back to the clear color",
+            reason.c_str());
+        skyCube_.reset();
+        skyCubePipeline_.reset();
+        return true;
+    }
+
+    skyCubeEnabled_ = true;
+    return true;
+}
+
+bool Renderer::generateSkyCube(std::string& error)
+{
+    const auto start = std::chrono::steady_clock::now();
+
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
+    if (!command) {
+        error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
+        return false;
+    }
+
+    shader::SkyCubePSUniforms uniforms{};
+    uniforms.lightDirectionIntensity = glm::vec4(kLightDirection, kLightIntensity);
+    uniforms.lightColor = glm::vec4(kLightColor, 0.0f);
+    uniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
+    uniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
+    uniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
+
+    std::uint32_t passCount = 0;
+    bool failed = false;
+
+    for (Uint32 level = 0; level < kSkyCubeMipLevels && !failed; ++level) {
+        const Uint32 levelSize = kSkyCubeSize >> level;
+        for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
+            uniforms.face = glm::vec4(static_cast<float>(face), 0.0f, 0.0f, 0.0f);
+            failed = !runCubeFacePass(
+                command,
+                skyCube_.get(),
+                face,
+                level,
+                levelSize,
+                skyCubePipeline_.get(),
+                &uniforms,
+                sizeof(uniforms),
+                nullptr,
+                0,
+                error);
+            if (failed) {
+                break;
+            }
+            ++passCount;
+        }
+    }
+
+    if (failed) {
+        SDL_CancelGPUCommandBuffer(command);
+        return false;
+    }
+
+    if (!submitAndAwait(command, error)) {
+        return false;
+    }
+
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+    std::size_t texels = 0;
+    for (Uint32 level = 0; level < kSkyCubeMipLevels; ++level) {
+        const std::size_t levelSize = kSkyCubeSize >> level;
+        texels += levelSize * levelSize;
+    }
+
+    logInfo("Sky cubemap: %u per face (%u mips), %u passes | %.1f ms | %.2f MiB resident",
+        kSkyCubeSize,
+        kSkyCubeMipLevels,
+        passCount,
+        elapsedMs,
+        static_cast<double>(texels * kCubeFaceCount * 8) / (1024.0 * 1024.0));
+    return true;
+}
+
+void Renderer::releaseSkyCube()
+{
+    skyCubePipeline_.reset();
+    skyCube_.reset();
+    cubeSampler_.reset();
+    skyCubeEnabled_ = false;
+}
+
 bool Renderer::createIblResources(std::string& error)
 {
     iblEnabled_ = false;
@@ -1524,25 +1674,16 @@ bool Renderer::createIblResources(std::string& error)
         return createIblPlaceholders(error);
     }
 
+    if (!skyCubeEnabled_) {
+        logWarn("Image-based lighting unavailable (no sky cubemap); ambient falls back to the hemispheric approximation");
+        return createIblPlaceholders(error);
+    }
+
     constexpr SDL_GPUTextureUsageFlags kTargetAndSample =
         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
 
     std::string reason;
     bool created = true;
-
-    envCube_ = createTexture(
-        *device_,
-        SDL_GPU_TEXTURETYPE_CUBE,
-        kHdrFormat,
-        kTargetAndSample,
-        kEnvCubeSize,
-        kEnvCubeSize,
-        kCubeFaceCount,
-        kEnvCubeMipLevels,
-        SDL_GPU_SAMPLECOUNT_1,
-        "ibl-environment-cube",
-        error);
-    created = created && static_cast<bool>(envCube_);
 
     irradianceCube_ = createTexture(
         *device_,
@@ -1586,21 +1727,15 @@ bool Renderer::createIblResources(std::string& error)
         error);
     created = created && static_cast<bool>(brdfLut_);
 
-    if (created) {
-        iblSampler_ = createIblSampler(*device_, error);
-        created = static_cast<bool>(iblSampler_);
+    if (created && !cubeSampler_) {
+        error.clear();
+        cubeSampler_ = createCubeSampler(*device_, error);
+        created = static_cast<bool>(cubeSampler_);
     }
 
     if (created) {
         created =
             createFullscreenPipeline(
-                iblEnvVertexShader_.get(),
-                iblEnvFragmentShader_.get(),
-                kHdrFormat,
-                "ibl-environment",
-                iblEnvPipeline_,
-                error)
-            && createFullscreenPipeline(
                 iblFilterVertexShader_.get(),
                 iblFilterFragmentShader_.get(),
                 kHdrFormat,
@@ -1628,7 +1763,6 @@ bool Renderer::createIblResources(std::string& error)
         return createIblPlaceholders(error);
     }
 
-    envCube_.reset();
     iblEnabled_ = true;
     iblPrefilterMaxMip_ = static_cast<float>(kPrefilterMipLevels - 1);
     return true;
@@ -1639,10 +1773,10 @@ bool Renderer::createIblPlaceholders(std::string& error)
     iblEnabled_ = false;
     iblPrefilterMaxMip_ = 0.0f;
 
-    if (!iblSampler_) {
+    if (!cubeSampler_) {
         error.clear();
-        iblSampler_ = createIblSampler(*device_, error);
-        if (!iblSampler_) {
+        cubeSampler_ = createCubeSampler(*device_, error);
+        if (!cubeSampler_) {
             return false;
         }
     }
@@ -1711,17 +1845,14 @@ void Renderer::releaseIblResources()
 {
     brdfLutPipeline_.reset();
     iblFilterPipeline_.reset();
-    iblEnvPipeline_.reset();
     brdfLut_.reset();
     prefilteredCube_.reset();
     irradianceCube_.reset();
-    envCube_.reset();
-    iblSampler_.reset();
     iblEnabled_ = false;
     iblPrefilterMaxMip_ = 0.0f;
 }
 
-bool Renderer::runIblCubeFacePass(
+bool Renderer::runCubeFacePass(
     SDL_GPUCommandBuffer* command,
     SDL_GPUTexture* target,
     Uint32 face,
@@ -1745,7 +1876,7 @@ bool Renderer::runIblCubeFacePass(
 
     SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
     if (!renderPass) {
-        error = std::string("SDL_BeginGPURenderPass failed for an IBL face: ") + SDL_GetError();
+        error = std::string("SDL_BeginGPURenderPass failed for a cubemap face: ") + SDL_GetError();
         return false;
     }
 
@@ -1805,39 +1936,10 @@ bool Renderer::precomputeIbl(std::string& error)
     std::uint32_t passCount = 0;
     bool failed = false;
 
-    shader::IblEnvPSUniforms envUniforms{};
-    envUniforms.lightDirectionIntensity = glm::vec4(kLightDirection, kLightIntensity);
-    envUniforms.lightColor = glm::vec4(kLightColor, 0.0f);
-    envUniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
-    envUniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
-    envUniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
-
-    for (Uint32 level = 0; level < kEnvCubeMipLevels && !failed; ++level) {
-        const Uint32 levelSize = kEnvCubeSize >> level;
-        for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
-            envUniforms.face = glm::vec4(static_cast<float>(face), 0.0f, 0.0f, 0.0f);
-            failed = !runIblCubeFacePass(
-                command,
-                envCube_.get(),
-                face,
-                level,
-                levelSize,
-                iblEnvPipeline_.get(),
-                &envUniforms,
-                sizeof(envUniforms),
-                nullptr,
-                0,
-                error);
-            if (failed) {
-                break;
-            }
-            ++passCount;
-        }
-    }
-
-    SDL_GPUTextureSamplerBinding envBinding{};
-    envBinding.texture = envCube_.get();
-    envBinding.sampler = iblSampler_.get();
+    // The filter reads the same cubemap that is drawn as the background.
+    SDL_GPUTextureSamplerBinding skyBinding{};
+    skyBinding.texture = skyCube_.get();
+    skyBinding.sampler = cubeSampler_.get();
 
     shader::IblFilterPSUniforms filterUniforms{};
     if (!failed) {
@@ -1848,7 +1950,7 @@ bool Renderer::precomputeIbl(std::string& error)
                 0.0f,
                 static_cast<float>(kIrradianceSourceMip),
                 0.0f);
-            failed = !runIblCubeFacePass(
+            failed = !runCubeFacePass(
                 command,
                 irradianceCube_.get(),
                 face,
@@ -1857,7 +1959,7 @@ bool Renderer::precomputeIbl(std::string& error)
                 iblFilterPipeline_.get(),
                 &filterUniforms,
                 sizeof(filterUniforms),
-                &envBinding,
+                &skyBinding,
                 1,
                 error);
             if (failed) {
@@ -1873,7 +1975,7 @@ bool Renderer::precomputeIbl(std::string& error)
             const Uint32 levelSize = kPrefilterSize >> level;
             const float roughness = static_cast<float>(level) / static_cast<float>(kPrefilterMipLevels - 1);
             const float sourceMip =
-                roughness * static_cast<float>(kEnvCubeMipLevels - 1);
+                roughness * static_cast<float>(kSkyCubeMipLevels - 1);
 
             filterUniforms.faceParams = glm::vec4(
                 0.0f,
@@ -1883,7 +1985,7 @@ bool Renderer::precomputeIbl(std::string& error)
 
             for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
                 filterUniforms.faceParams.x = static_cast<float>(face);
-                failed = !runIblCubeFacePass(
+                failed = !runCubeFacePass(
                     command,
                     prefilteredCube_.get(),
                     face,
@@ -1892,7 +1994,7 @@ bool Renderer::precomputeIbl(std::string& error)
                     iblFilterPipeline_.get(),
                     &filterUniforms,
                     sizeof(filterUniforms),
-                    &envBinding,
+                    &skyBinding,
                     1,
                     error);
                 if (failed) {
@@ -1917,16 +2019,7 @@ bool Renderer::precomputeIbl(std::string& error)
         return false;
     }
 
-    SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!rawFence) {
-        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") + SDL_GetError();
-        return false;
-    }
-
-    const bool waited = SDL_WaitForGPUFences(device_->handle(), true, &rawFence, 1);
-    SDL_ReleaseGPUFence(device_->handle(), rawFence);
-    if (!waited) {
-        error = std::string("SDL_WaitForGPUFences failed: ") + SDL_GetError();
+    if (!submitAndAwait(command, error)) {
         return false;
     }
 
@@ -1943,12 +2036,11 @@ bool Renderer::precomputeIbl(std::string& error)
         static_cast<std::size_t>(kIrradianceCubeSize) * kIrradianceCubeSize * kCubeFaceCount * 8
         + prefilterTexels * kCubeFaceCount * 8
         + static_cast<std::size_t>(kBrdfLutSize) * kBrdfLutSize * 4;
-    logInfo("Image-based lighting: env %u (%u mips), irradiance %u, prefilter %u (%u mips), BRDF LUT %u | %u passes | %.1f ms | %.2f MiB resident",
-        kEnvCubeSize,
-        kEnvCubeMipLevels,
+    logInfo("Image-based lighting: irradiance %u, prefilter %u (%u mips) from sky mip chain %u, BRDF LUT %u | %u passes | %.1f ms | %.2f MiB resident",
         kIrradianceCubeSize,
         kPrefilterSize,
         kPrefilterMipLevels,
+        kSkyCubeMipLevels,
         kBrdfLutSize,
         passCount,
         elapsedMs,
@@ -2601,8 +2693,6 @@ void Renderer::renderContent(
         return;
     }
 
-    renderSky(command, renderPass, viewProjection);
-
     shader::SceneFrameVS frameVS{};
     frameVS.viewProjection = viewProjection;
     SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
@@ -2644,7 +2734,7 @@ void Renderer::renderContent(
     iblBindings[1].texture = prefilteredCube_.get();
     iblBindings[2].texture = brdfLut_.get();
     for (SDL_GPUTextureSamplerBinding& binding : iblBindings) {
-        binding.sampler = iblSampler_.get();
+        binding.sampler = cubeSampler_.get();
     }
     SDL_BindGPUFragmentSamplers(renderPass, 6, iblBindings, 3);
 
@@ -2700,6 +2790,13 @@ void Renderer::renderContent(
     for (const DrawItem& item : opaqueDraws_) {
         drawItem(item);
     }
+
+    // The sky sits on the far plane and only fills pixels the opaque batch left
+    // untouched. It pushes its own fragment buffer at slot 0, so the frame
+    // uniform has to be restored before the transparent batch reads it.
+    renderSky(command, renderPass, viewProjection);
+    SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
+
     for (const DrawItem& item : transparentDraws_) {
         drawItem(item);
     }
@@ -2793,16 +2890,19 @@ void Renderer::renderSky(
     SDL_GPURenderPass* renderPass,
     const glm::mat4& viewProjection)
 {
+    if (!skyCubeEnabled_ || !skyPipeline_) {
+        return;
+    }
+
     shader::SkyPSUniforms uniforms{};
     uniforms.inverseViewProjection = glm::inverse(viewProjection);
-    uniforms.cameraPosition = glm::vec4(camera_.position(), 0.0f);
-    uniforms.lightDirectionIntensity = glm::vec4(kLightDirection, kLightIntensity);
-    uniforms.lightColor = glm::vec4(kLightColor, 0.0f);
-    uniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
-    uniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
-    uniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
+
+    SDL_GPUTextureSamplerBinding binding{};
+    binding.texture = skyCube_.get();
+    binding.sampler = cubeSampler_.get();
 
     SDL_BindGPUGraphicsPipeline(renderPass, skyPipeline_.get());
+    SDL_BindGPUFragmentSamplers(renderPass, 0, &binding, 1);
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
     ++lastDrawCalls_;

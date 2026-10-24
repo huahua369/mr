@@ -84,7 +84,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 - 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
 - 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
 - 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
-- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_env`、`ibl_filter`、`brdf_lut` 的 vert/frag 共九组（18 个运行时文件，DXIL 与 SPIR-V 各一份共 36 个构建产物）。构建目录里可能残留早期 `scene.vertex.*`/`tonemap.fragment.*` 命名的旧产物，运行时不会加载。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`shadow`、`sky`、`sky_cube`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_filter`、`brdf_lut` 的 vert/frag 共九组（18 个运行时文件，DXIL 与 SPIR-V 各一份共 36 个构建产物）。构建目录里可能残留早期 `scene.vertex.*`、`tonemap.fragment.*` 或 `ibl_env.*` 命名的旧产物，运行时不会加载。
 
 ### 5.2 实际 CLI 参数
 
@@ -136,7 +136,7 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 192 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`IblEnvPSUniforms` 96 B、`IblFilterPSUniforms` 32 B。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 192 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 64 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`SkyCubePSUniforms` 96 B、`IblFilterPSUniforms` 32 B。
 - D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
 - 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
@@ -158,11 +158,11 @@ assets/
 shaders/
 ├─ scene.slang
 ├─ shadow.slang
-├─ sky.slang
+├─ sky.slang                   # 采样天空立方图的全屏背景
+├─ sky_cube.slang              # 逐面逐 mip 渲染解析天空，生成常驻立方图
 ├─ tonemap.slang
 ├─ shadowmap_debug.slang
 ├─ overlay_line.slang
-├─ ibl_env.slang
 ├─ ibl_filter.slang
 ├─ brdf_lut.slang
 └─ include/{mr_shared,sky_common,ibl_common}.slang
@@ -213,13 +213,14 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | 无头截图 | 通过；720p/1080p 下 10 个 showcase primitive 全部可见，alphaMask/BLEND/双面/自发光/负缩放正常 |
 | 方向光阴影 | 通过；2048² D32、9 个 caster、光空间 15.63×15.63 m；1024/2048/4096 与 PCF 1/2、bias/normal offset 可调；默认参数无可见 acne，bias=0 出现预期条纹；`--shadow-debug` 灰度因子正常 |
 | 阴影调试视图 | 通过；`--shadow-map-debug` 720p/1080p 等比显示 2048² 深度色带（2px 边框、空纹素背景），`--shadow-frustum-debug` 黄色光锥/青色 AABB 线框对齐，两次独立渲染逐像素一致；默认 1080p 输出与 M2-01 基线逐像素一致；Debug `--gpu-debug` 无验证错误；frustum 额外 1 次 draw，帧耗时差异在噪声内 |
-| IBL | 通过；启动时 91 个离屏 pass 生成 env 256²×6 mip / 辐照度 32² / 预过滤 128²×8 mip / BRDF LUT 256²，Release 约 6.5 ms、常驻 1.30 MiB；金属球与粗糙度梯度反射正确，`--no-ibl` 回退半球环境光；两条路径 D3D12 调试层均无 error |
-| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中 IBL 仅预计算一次 |
+| IBL | 通过；启动时 55 个离屏 pass 从天空立方图生成辐照度 32² / 预过滤 128²×8 mip / BRDF LUT 256²，Release 约 8.4–9.1 ms、常驻 1.30 MiB；金属球与粗糙度梯度反射正确，`--no-ibl` 回退半球环境光；两条路径 D3D12 调试层均无 error |
+| 天空立方图 | 通过；`sky_cube` 启动时 48 个 pass（8 mip × 6 面）生成常驻 512²×6 面×8 mip `RGBA16F`（16.00 MiB），Release 约 2.2–3.0 ms；背景与 IBL 共用同一张贴图，`--no-ibl` 与开启 IBL 的天空条带逐字节一致（PSNR = inf）；地平线环绕无接缝、天顶在上；`--shadow-debug` 轮廓无天空穿透，线框叠加仍在天空之上；Debug 与 Release 的 720p 截图有 1 个像素相差 1 LSB（天空采样方向的浮点舍入） |
+| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中天空立方图与 IBL 各只生成一次，离屏目标重建 10 次 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
-| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（IBL pass 已改用 `LOADOP_DONT_CARE` 消除其 91 条） |
+| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（天空立方图与 IBL 的全屏 pass 一律用 `LOADOP_DONT_CARE`，早期 91 条提示已消除） |
 | 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；阴影 9 次额外 draw，关闭阴影差异在噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release） |
-| 性能基线（1920×1080、隐藏、1800 帧、`--novsync`、Release） | 开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧，差异在噪声内；vsync 下稳定 60 FPS |
+| 性能基线（1920×1080、隐藏、1800 帧、`--novsync`、Release） | M2-03 会话：开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧；M2-04 会话：绘制天空 2.51–2.64 ms/帧，临时跳过天空 2.71–2.73 ms/帧。两次会话内差异均在噪声内，跨会话绝对值漂移约 20%（GPU 时钟），只可同会话比较；vsync 下稳定 60 FPS |
 
 已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项（每 2 帧会话为 2 条 color + 4 条 depth-stencil：HDR 颜色目标与主/阴影深度目标各一次）。新增全屏 pass 若覆盖全部纹素，使用 `LOADOP_DONT_CARE` 即可避开该警告并保留快速 clear 路径。
 

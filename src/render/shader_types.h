@@ -42,12 +42,6 @@ struct SceneMaterialPS
 struct SkyPSUniforms
 {
     glm::mat4 inverseViewProjection;
-    glm::vec4 cameraPosition;
-    glm::vec4 lightDirectionIntensity;
-    glm::vec4 lightColor;
-    glm::vec4 skyZenith;
-    glm::vec4 skyHorizon;
-    glm::vec4 groundColor;
 };
 
 struct TonemapPSUniforms
@@ -62,7 +56,7 @@ struct ShadowDebugPSUniforms
     glm::vec4 params;
 };
 
-struct IblEnvPSUniforms
+struct SkyCubePSUniforms
 {
     glm::vec4 face;
     glm::vec4 lightDirectionIntensity;
@@ -87,10 +81,10 @@ static_assert(offsetof(SceneFramePS, shadowParams) == 144);
 static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(sizeof(SceneMaterialPS) == 64);
-static_assert(sizeof(SkyPSUniforms) == 160);
+static_assert(sizeof(SkyPSUniforms) == 64);
 static_assert(sizeof(TonemapPSUniforms) == 16);
 static_assert(sizeof(ShadowDebugPSUniforms) == 16);
-static_assert(sizeof(IblEnvPSUniforms) == 96);
+static_assert(sizeof(SkyCubePSUniforms) == 96);
 static_assert(sizeof(IblFilterPSUniforms) == 32);
 
 }

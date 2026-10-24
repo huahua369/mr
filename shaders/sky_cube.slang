@@ -6,7 +6,7 @@
 //   space3 = pixel uniform buffers. This pass only evaluates the analytic sky,
 //   so it binds no textures.
 [[vk::binding(0, 3)]]
-ConstantBuffer<IblEnvPSUniforms> uniforms : register(b0, space3);
+ConstantBuffer<SkyCubePSUniforms> uniforms : register(b0, space3);
 
 struct VSOutput
 {

@@ -123,7 +123,7 @@ void testShaderUniformLayout()
     static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
     static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
     static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
-    static_assert(std::is_trivially_copyable_v<IblEnvPSUniforms>);
+    static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
     static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
 
     CHECK(sizeof(SceneFrameVS) == 64);
@@ -135,10 +135,10 @@ void testShaderUniformLayout()
     CHECK(offsetof(SceneFramePS, shadowTexel) == 160);
     CHECK(offsetof(SceneFramePS, iblParams) == 176);
     CHECK(sizeof(SceneMaterialPS) == 64);
-    CHECK(sizeof(SkyPSUniforms) == 160);
+    CHECK(sizeof(SkyPSUniforms) == 64);
     CHECK(sizeof(TonemapPSUniforms) == 16);
     CHECK(sizeof(ShadowDebugPSUniforms) == 16);
-    CHECK(sizeof(IblEnvPSUniforms) == 96);
+    CHECK(sizeof(SkyCubePSUniforms) == 96);
     CHECK(sizeof(IblFilterPSUniforms) == 32);
 }
 

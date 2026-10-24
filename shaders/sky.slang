@@ -1,10 +1,17 @@
 #include "mr_shared.slang"
-#include "sky_common.slang"
 
 // SDL_GPU binding contract (D3D12 spaces):
-//   space3 = pixel uniform buffers.
+//   space2 = pixel textures/samplers, space3 = pixel uniform buffers.
+//   The background is the same cubemap the IBL prefilter consumes, so sky and
+//   reflections cannot disagree.
 [[vk::binding(0, 3)]]
 ConstantBuffer<SkyPSUniforms> skyUniforms : register(b0, space3);
+
+[[vk::binding(0, 2)]]
+TextureCube<float4> skyCube : register(t0, space2);
+
+[[vk::binding(1, 2)]]
+SamplerState skySampler : register(s0, space2);
 
 struct VSOutput
 {
@@ -21,7 +28,10 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
 
     // SDL_GPU NDC is +Y up; uv.y = 0 is the top row.
     position.y = -position.y;
-    output.position = float4(position, 0.0, 1.0);
+
+    // The sky is drawn after opaque geometry with a depth test, so it sits on
+    // the far plane and only fills pixels nothing else has written.
+    output.position = float4(position, 1.0, 1.0);
     output.uv = uv;
     return output;
 }
@@ -35,14 +45,5 @@ float4 PSMain(VSOutput input) : SV_Target
     float4 farPoint = mul(skyUniforms.inverseViewProjection, float4(ndc, 1.0, 1.0));
     float3 direction = normalize(farPoint.xyz / farPoint.w - nearPoint.xyz / nearPoint.w);
 
-    float3 color = mrEvaluateSky(
-        direction,
-        skyUniforms.lightDirectionIntensity.xyz,
-        skyUniforms.lightColor.rgb,
-        skyUniforms.lightDirectionIntensity.w,
-        skyUniforms.skyZenith.rgb,
-        skyUniforms.skyHorizon.rgb,
-        skyUniforms.groundColor.rgb);
-
-    return float4(color, 1.0);
+    return float4(skyCube.SampleLevel(skySampler, direction, 0.0).rgb, 1.0);
 }

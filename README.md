@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试与 IBL 已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的环境立方图/辐照度/镜面预过滤/BRDF LUT、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL 与天空盒已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -23,6 +23,16 @@
 金属球与粗糙度梯度特写（1080p）：
 
 ![IBL spheres](docs/images/m2-03-ibl-spheres.png)
+
+### M2-04 天空立方图
+
+背景不再逐像素解析求值，而是采样启动时生成的天空立方图——与 IBL 辐照度/预过滤同源：
+
+![Cubemap sky](docs/images/m2-04-sky.png)
+
+镜面球反射中的地平线带与背景同高、随粗糙度变宽（1080p 裁切）：
+
+![Cubemap sky spheres](docs/images/m2-04-sky-spheres.png)
 
 ## 快速开始
 
@@ -88,18 +98,26 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **顶点**：POSITION/NORMAL/TEXCOORD_0/TANGENT/COLOR_0；缺法线按面积加权生成；缺切线使用导数 TBN；支持 interleaved stride、normalized 属性、sparse accessor、uint8/16/32 索引。
 - **材质**：baseColor、metallic/roughness、normal、occlusion、emissive 贴图与因子；alphaMode OPAQUE/MASK/BLEND；doubleSided；缺图使用默认纹理。
 - **纹理**：PNG/JPEG；颜色贴图 sRGB、数据贴图线性；CPU mip 链（sRGB 感知平均、法线重归一化）；sampler 过滤/wrap 映射与缓存。
-- **渲染**：GGX/Smith/Schlick 直接光 + 环境光（IBL 或半球近似）、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；程序化天空；不透明/半透明分通道。
+- **渲染**：GGX/Smith/Schlick 直接光 + 环境光（IBL 或半球近似）、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；天空立方图背景；不透明/半透明分通道。
 - **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组、透明按视深从远到近、每 draw 推送世界/法线/材质 uniform。
 - **帧与资源**：2 帧在飞、每槽位独立 HDR/D32 目标与 fence；resize 后旧目标按在飞 fence 延迟释放。
 - **诊断**：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/可见/剔除数、FPS 与帧耗时日志；BMP 截图。
 
+## M2 天空立方图（已完成）
+
+- **生成**：启动时用图形管线逐面逐 mip 离屏渲染解析天空（`sky_cube.slang`，与 IBL 共用 `sky_common.slang`），得到常驻的 512²×6 面×8 mip `RGBA16F` 立方图，48 个 pass、Release 约 2.2–3.0 ms、常驻 16.00 MiB。选 512² 是因为 `pow(cosθ,512)` 的太阳盘半强度半径约 3.0°，256² 每面只有约 8 纹素半径会显出块状。
+- **采样**：`sky.slang` 不再逐像素求值，只保留逆 VP 求视线方向 + `SampleLevel(mip 0)`，`SkyPSUniforms` 由 160 B 缩到 64 B（只剩 `inverseViewProjection`）。
+- **与 IBL 同源**：辐照度与镜面预过滤直接以这张天空立方图为源（`cube-linear` 采样器，linear/linear + CLAMP_TO_EDGE、`min_lod = 0`、`max_lod = 1000`），背景与反射不可能不一致；IBL 侧 55 个 pass。
+- **深度与顺序**：天空在不透明批次之后、透明批次之前绘制，全屏三角形输出 NDC `z = 1.0`，管线 `enable_depth_test = true` + `compare_op = LESS_OR_EQUAL` + 关闭深度写，因此只命中仍为清屏深度 1.0 的像素；绘制后重新向 PS 槽 0 推送 `SceneFramePS`，避免天空自己的常量缓冲污染透明批次。
+- **回退**：立方图/采样器/管线/生成任一环节失败时打印 warning 并跳过天空绘制，背景退回 HDR 清景色，IBL 也随之回退半球环境光；`--no-ibl` 不影响天空。
+
 ## M2 图像化环境光 IBL（已完成）
 
-- **预计算**：启动时用图形管线（无计算着色器）离屏渲染 4 组资源——环境立方图 256²×6 面×6 mip（`RGBA16F`，逐面逐 mip 渲染解析天空，与可见背景共用 `sky_common.slang`）、漫反射辐照度立方图 32²（余弦加权半球 128 样本）、镜面预过滤立方图 128²×8 mip（GGX 重要性采样 128 样本、按 NdotL 加权）、BRDF LUT 256²（`R16G16_FLOAT`，256 样本积分 (A,B)）。共 91 个 pass，Release 约 6.5 ms。
+- **预计算**：启动时用图形管线（无计算着色器）离屏渲染 3 组资源——漫反射辐照度立方图 32²（余弦加权半球 128 样本、源 mip 2）、镜面预过滤立方图 128²×8 mip（GGX 重要性采样 128 样本、按 NdotL 加权）、BRDF LUT 256²（`R16G16_FLOAT`，256 样本积分 (A,B)），全部以上一节的天空立方图为源。共 55 个 pass，Release 约 8.4–9.1 ms。
 - **采样**：`iblParams.x` 开启开关、`.y` 为预过滤最大 mip；漫反射用 `albedo × irradiance`（存储值已含 1/π），镜面用 Karis split-sum `prefiltered × (F0·A + B)`，环境 Fresnel 用粗糙度近似避免全黑边缘。
-- **绑定**：scene 片元新增槽位 `t6/s6`（辐照度立方图）、`t7/s7`（预过滤立方图）、`t8/s8`（BRDF LUT），三者共用一个 linear/linear + CLAMP_TO_EDGE 采样器；scene 片元采样器数从 6 增至 9。
-- **回退**：`--no-ibl`，或纹理/管线/预计算任一环节失败时，打印 warning 并退回半球环境光近似；两条路径都会绑定 1×1 占位立方图与 LUT，保证 9 个采样器槽始终合法。
-- **统计**：日志输出各贴图尺寸/mip 数、pass 数、预计算耗时与常驻显存（env 立方图预计算后立即释放，约 1.30 MiB）。
+- **绑定**：scene 片元新增槽位 `t6/s6`（辐照度立方图）、`t7/s7`（预过滤立方图）、`t8/s8`（BRDF LUT），三者与天空通道共用一个 `cube-linear` 采样器；scene 片元采样器数从 6 增至 9。
+- **回退**：`--no-ibl`，或天空立方图/纹理/管线/预计算任一环节失败时，打印 warning 并退回半球环境光近似；两条路径都会绑定 1×1 占位立方图与 LUT，保证 9 个采样器槽始终合法。
+- **统计**：日志输出各贴图尺寸/mip 数、pass 数、预计算耗时与常驻显存（约 1.30 MiB，不含天空立方图的 16.00 MiB）。
 
 ## M2 方向光阴影与调试（已完成）
 - **阴影通道**：2048² `D32_FLOAT` 深度图（可调 256–4096）、方向光正交投影、按场景 AABB 拟合光空间范围、texel snapping 避免抖动；alphaMask 参与投射，BLEND 不投射。
@@ -116,16 +134,19 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 方向光阴影：9 个 caster、光空间 15.63×15.63 m；所有物体的投影方向/接触一致；bias=0 时出现预期 acne，默认参数下地面与曲面均无可见 acne、无明显 peter-panning；1024/2048/4096 图与 PCF 1/2 可切换。
 - 阴影调试：map 视图在 720p/1080p 下正视整张 2048² 深度图（等比、边框、空纹素背景色），frustum 视图的黄色光源视锥与青色场景 AABB 与场景几何对齐；两次独立 frustum 渲染逐像素一致；默认渲染与 M2-01 基线 1080p 逐像素一致；连续 150 帧 map/frustum 会话与 `--gpu-debug` 无验证错误；调试视图不改变 draw 统计的阴影部分（9 次），frustum 额外 1 次 draw。
 - 2 帧在飞验证：600 帧连续运行、40 次连续 resize（目标重建 41 次）、最小化/全屏与截图路径均无验证错误。
-- IBL：`pbr_showcase` 金属球出现天空/地面反射与地平线带，粗糙度球与马赛克立方体反射随粗糙度变宽；`--no-ibl` 下镜面球退化为硬边两色，差异清晰；Debug 与 Release 的 720p IBL 截图逐字节一致（PSNR = inf）。预计算 Release 约 6.5–6.8 ms、91 pass、常驻 1.30 MiB。D3D12 调试层在 IBL 与 `--no-ibl` 两条路径下均无 error（IBL pass 改用 `LOADOP_DONT_CARE` 后消除了 91 条 clear-value 提示）。resize/最大化/最小化/全屏/关闭 3000 帧脚本退出码 0，IBL 仅预计算一次。
+- IBL：`pbr_showcase` 金属球出现天空/地面反射与地平线带，粗糙度球与马赛克立方体反射随粗糙度变宽；`--no-ibl` 下镜面球退化为硬边两色，差异清晰。预计算 Release 约 8.4–9.1 ms、55 pass、常驻 1.30 MiB。D3D12 调试层在 IBL 与 `--no-ibl` 两条路径下均无 error（IBL pass 改用 `LOADOP_DONT_CARE` 后消除了 91 条 clear-value 提示）。resize/最大化/最小化/全屏/关闭 3000 帧脚本退出码 0，IBL 仅预计算一次。
+- 天空立方图：720p/1080p 截图确认地平线环绕一周无接缝、天顶在上地面在下，镜面球反射中的地平线与背景同高；`--shadow-debug` 视图确认几何轮廓无天空穿透、线框叠加仍画在天空之上；`--no-ibl` 与开启 IBL 两次渲染的天空条带（顶部 180 行）逐字节一致（PSNR = inf），天空生成 48 pass、Release 约 2.2–3.0 ms、常驻 16.00 MiB、仅启动时生成一次；D3D12 调试层 0 error，clear-value 提示仍为既有的 2 色 + 4 深度模板；Debug 与 Release 的 720p 默认截图仅 1 个像素相差 1 LSB（天空采样方向的浮点舍入），其余逐字节一致。
 - glTF 夹具覆盖 sparse、interleaved/normalized、uint8 索引、缺法线、缺图片、损坏 accessor、非三角形、必需扩展缺失与 Unicode 路径。
 - 性能基线（1280×720、隐藏窗口、`--novsync`）：M2-01 3000 帧 Debug 约 1.23–1.29 ms/帧、Release 约 1.21–1.31 ms/帧；M2-02 2500 帧 Release 默认约 1.26–1.31 ms/帧、frustum 调试约 1.22–1.36 ms/帧、map 调试约 1.25–1.31 ms/帧，调试开销在测量噪声内。阴影通道 9 次额外 draw，与 `--no-shadows` 差异 <0.06 ms；场景导入约 40–55 ms（Debug）与 6–13 ms（Release）。
-- M2-03 性能基线（1920×1080、隐藏窗口、1800 帧、`--novsync`、Release）：开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧，差异在噪声内；vsync 下稳定 60 FPS。IBL 为一次性启动开销（Release 约 6.5 ms）。
+- M2-03 性能基线（1920×1080、隐藏窗口、1800 帧、`--novsync`、Release）：开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧，差异在噪声内；vsync 下稳定 60 FPS。IBL 为一次性启动开销（当时 91 pass、约 6.5 ms；M2-04 后剩 55 pass、约 8.4–9.1 ms）。
+- M2-04 性能基线（同配置，同会话内对比）：绘制天空约 2.51–2.64 ms/帧、临时跳过天空绘制约 2.71–2.73 ms/帧，天空开销在测量噪声内（深度测试已剔除被几何覆盖的像素）；vsync 下 3000 帧稳定 60 FPS。绝对值与 M2-03 记录的 2.10–2.19 ms 不可直接比较——本机 GPU 时钟在不同会话间漂移约 20%，只有同会话内的开关对比可信。
 
 ## 已知限制
 
 - 阴影为单张固定方向光 shadow map，无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
 - 阴影调试视图只覆盖当前固定光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
-- IBL 环境来自解析天空而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
+- 天空为启动时生成的程序化立方图（512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产，也不支持运行期改变光照。
+- IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
 - 无 MSAA、Bloom/FXAA。
 - 无动画/蒙皮/morph、点光/聚光、KTX2/BasisU、Draco。
 - BLEND 已提前实现：按包围盒中心视深排序并关闭深度写，逐三角形排序/OIT 未做；BLEND 不参与阴影投射。
