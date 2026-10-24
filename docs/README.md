@@ -2,8 +2,7 @@
 
 面向游戏场景的轻量级 3D 渲染器，技术栈为 **SDL3 GPU + Slang + GLM + tinygltf**，依赖由 vcpkg 管理。
 
-> 当前状态：方案设计阶段（2026-10-24）。仅完成依赖清单与设计文档，尚无渲染器实现。
-> 最先落地的是 M1「静态 glTF PBR 场景」，再逐步补齐阴影、IBL、动画与跨平台能力。
+> 当前状态（2026-10-24）：**M0 垂直切片已实现并验证**，可在 Windows D3D12 上渲染带纹理、深度测试与 ACES 色调映射的立方体。M0 硬化项和 M1「静态 glTF PBR 场景」仍在进行，本文档其余部分保留后续里程碑的设计。
 
 ## 目标
 
@@ -11,6 +10,19 @@
 - 基于 SDL3 GPU API，Windows 上优先走 D3D12，后续可扩展到 Vulkan / Metal。
 - 先建立可验证的最小垂直切片（窗口 → 设备 → 着色器 → 模型 → PBR → 色调映射），再扩展功能。
 - 保持模块边界清晰，渲染数据与 GPU 资源生命周期可追踪，避免一次性堆功能。
+
+## 当前实现（M0 垂直切片）
+
+已落地并实测：
+
+- vcpkg manifest + `x64-windows-static` 静态 CRT；CMake preset 构建 `mr_core`、`mr`、`mr_tests`。
+- 构建期 Slang → DXIL + SPIR-V；DXIL 由 D3D12 加载，SPIR-V 目前仅编译校验。
+- SDL3 窗口（可缩放、高 DPI、最小尺寸、F11 无边框全屏）、D3D12 设备、VSYNC 交换链。
+- HDR `R16G16B16A16_FLOAT` + 深度 `D32_FLOAT` 离屏目标，resize 时重建；ACES 色调映射后输出。
+- sRGB 棋盘纹理立方体，24 顶点 / 36 索引、背面剔除、深度测试；`--screenshot` 可无头出图。
+- 窗口 resize、最大化、最小化/恢复、全屏切换与干净退出已做冒烟验证。
+
+已知限制：无 mip 链（掠射角摩尔纹）、DXIL 未签名（依赖 Windows 开发者模式）、SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器、尚未加载 glTF。具体进度见[实施清单](implementation-checklist.md)。
 
 ## 首个可用版本（M1）
 
@@ -24,7 +36,7 @@
 | 着色器 | Slang，构建期离线编译 | 用 vcpkg host 工具 `slangc` 生成 DXIL（D3D12）与 SPIR-V（校验/后续 Vulkan） |
 | 资产格式 | glTF 2.0，GLB 优先 | 图片解码走 tinygltf 内置的 stb 回调，PNG/JPEG 先行 |
 | 数学约定 | 右手系、+Y 向上、深度 `[0,1]` | GLM 使用 RH + ZO 投影；与 glTF 原生坐标一致 |
-| 颜色管线 | 线性光照 + HDR 中间缓冲 | RGBA16F → ACES → sRGB 交换链，具体格式在 M0 验证 |
+| 颜色管线 | 线性光照 + HDR 中间缓冲 | RGBA16F → ACES → 交换链；M0 实测 D3D12 交换链为 `B8G8R8A8_UNORM`，在 tonemap 中手动 sRGB 编码 |
 | 渲染架构 | 前向 PBR（Forward） | 起步简单、易调试；多光源场景再评估 Forward+ |
 | 构建 | C++23、MSVC、Ninja、静态 CRT | vcpkg 使用 `x64-windows-static` 三元组 |
 | 平台范围 | Windows x64 优先 | 代码避免 Win32 泄漏，为 Linux/macOS 保留空间 |
