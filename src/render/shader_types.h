@@ -13,6 +13,11 @@ struct SceneFrameVS
     glm::mat4 viewProjection;
 };
 
+// Per-instance payload for the M2-05 instancing path. It is uploaded as an
+// instance-rate vertex buffer, not a constant buffer: the shaders read it as
+// eight float4 attributes (model columns, then normal columns), so the byte
+// layout is pinned by the pipeline vertex-attribute table in renderer.cpp and
+// by the checks below rather than by a shared struct in mr_shared.slang.
 struct SceneDrawVS
 {
     glm::mat4 model;
@@ -30,6 +35,7 @@ struct SceneFramePS
     glm::vec4 shadowParams;
     glm::vec4 shadowTexel;
     glm::vec4 iblParams;
+    glm::vec4 oitParams;
 };
 
 struct SceneMaterialPS
@@ -49,7 +55,8 @@ struct TonemapPSUniforms
 {
     float exposure;
     std::uint32_t outputSrgb;
-    float padding[2];
+    std::uint32_t oitEnabled;
+    float padding;
 };
 
 struct ShadowDebugPSUniforms
@@ -88,12 +95,14 @@ static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
 
 static_assert(sizeof(SceneFrameVS) == 64);
 static_assert(sizeof(SceneDrawVS) == 128);
+static_assert(offsetof(SceneDrawVS, model) == 0);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
-static_assert(sizeof(SceneFramePS) == 192);
+static_assert(sizeof(SceneFramePS) == 208);
 static_assert(offsetof(SceneFramePS, lightViewProjection) == 80);
 static_assert(offsetof(SceneFramePS, shadowParams) == 144);
 static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
+static_assert(offsetof(SceneFramePS, oitParams) == 192);
 static_assert(sizeof(SceneMaterialPS) == 64);
 static_assert(sizeof(SkyPSUniforms) == 64);
 static_assert(sizeof(TonemapPSUniforms) == 16);

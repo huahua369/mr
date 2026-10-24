@@ -121,6 +121,7 @@ endfunction()
 
 mr_add_shader_variant(scene vertex VSMain)
 mr_add_shader_variant(scene fragment PSMain)
+mr_add_shader_variant(oit fragment PSMain)
 mr_add_shader_variant(shadow vertex VSMain)
 mr_add_shader_variant(shadow fragment PSMain)
 mr_add_shader_variant(sky vertex VSMain)

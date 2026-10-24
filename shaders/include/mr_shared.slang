@@ -8,11 +8,14 @@ struct SceneFrameVS
     float4x4 viewProjection;
 };
 
-struct SceneDrawVS
+// Per-instance transforms arrive as eight float4 vertex attributes holding the
+// column-major C++ matrices byte for byte, so each attribute is one matrix
+// column. float4x4() builds from rows, so transposing the constructed matrix
+// restores the value the per-draw constant buffer carried before instancing.
+float4x4 columnsToMatrix(float4 c0, float4 c1, float4 c2, float4 c3)
 {
-    float4x4 model;
-    float4x4 normalMatrix;
-};
+    return transpose(float4x4(c0, c1, c2, c3));
+}
 
 struct SceneFramePS
 {
@@ -25,6 +28,7 @@ struct SceneFramePS
     float4 shadowParams;            // x: depth bias, y: normal offset (world), z: PCF radius (texels), w: enabled
     float4 shadowTexel;             // x: 1 / shadow map size, y: world units per texel
     float4 iblParams;               // x: enabled, y: prefiltered cubemap max mip
+    float4 oitParams;               // x: weight depth range in world units
 };
 
 struct SceneMaterialPS
@@ -44,7 +48,8 @@ struct TonemapPSUniforms
 {
     float exposure;
     uint outputSrgb;
-    float2 padding;
+    uint oitEnabled;
+    float padding;
 };
 
 struct ShadowDebugPSUniforms
