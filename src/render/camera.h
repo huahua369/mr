@@ -1,0 +1,69 @@
+#pragma once
+
+#include <SDL3/SDL_events.h>
+
+#include <glm/glm.hpp>
+
+struct SDL_Window;
+
+namespace mr {
+
+enum class CameraMode
+{
+    Orbit,
+    Fly
+};
+
+class Camera
+{
+public:
+    void frame(
+        const glm::vec3& boundsMin,
+        const glm::vec3& boundsMax,
+        CameraMode mode = CameraMode::Orbit,
+        float aspect = 16.0f / 9.0f);
+
+    void handleEvent(const SDL_Event& event, SDL_Window* window);
+    void update(float deltaSeconds);
+    void setMode(CameraMode mode, SDL_Window* window);
+    void toggleMode(SDL_Window* window);
+    void releaseMouse(SDL_Window* window);
+
+    glm::mat4 viewMatrix() const;
+    glm::mat4 projectionMatrix(float aspect) const;
+    glm::vec3 position() const;
+    glm::vec3 forward() const;
+
+    CameraMode mode() const { return mode_; }
+    const char* modeName() const;
+    bool mouseCaptured() const { return mouseCaptured_; }
+    float radius() const { return radius_; }
+    float flySpeedScale() const { return flySpeedScale_; }
+
+private:
+    void applyMouseLook(float deltaX, float deltaY);
+    void applyOrbitPan(float deltaX, float deltaY);
+    void setMouseCaptured(SDL_Window* window, bool captured);
+
+    CameraMode mode_ = CameraMode::Orbit;
+
+    glm::vec3 target_{ 0.0f };
+    float distance_ = 5.0f;
+    float yaw_ = 0.61f;
+    float pitch_ = -0.38f;
+
+    glm::vec3 flyPosition_{ 0.0f, 0.0f, 5.0f };
+    float flySpeedScale_ = 1.0f;
+
+    float radius_ = 1.0f;
+    float nearPlane_ = 0.05f;
+    float farPlane_ = 1000.0f;
+
+    bool rotating_ = false;
+    bool panning_ = false;
+    bool mouseCaptured_ = false;
+    float lastMouseX_ = 0.0f;
+    float lastMouseY_ = 0.0f;
+};
+
+}

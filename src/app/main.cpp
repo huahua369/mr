@@ -7,6 +7,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,8 +24,12 @@ struct Options
     bool vsync = true;
     bool hidden = false;
     int frames = 0;
+    int sceneIndex = -1;
+    float exposure = 1.1f;
+    mr::CameraMode cameraMode = mr::CameraMode::Orbit;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
+    std::string modelPath;
     const char* driver = nullptr;
 #ifdef NDEBUG
     bool gpuDebug = false;
@@ -36,9 +41,13 @@ struct Options
 void printUsage()
 {
     std::printf(
-        "mr - SDL3 GPU renderer\n"
+        "mr - SDL3 GPU glTF PBR renderer\n"
         "\n"
         "Usage: mr [options]\n"
+        "  --model FILE         glTF/GLB to load (default: assets/models/pbr_showcase.glb)\n"
+        "  --scene N            scene index in the glTF file (default: the file's default scene)\n"
+        "  --camera MODE        orbit or fly (default: orbit)\n"
+        "  --exposure VALUE     tonemap exposure (default 1.1)\n"
         "  --width N            window width in pixels (default 1280)\n"
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
@@ -51,17 +60,30 @@ void printUsage()
         "  --no-gpu-debug       disable the GPU debug/validation layer\n"
         "  --help               show this help\n"
         "\n"
-        "Keys: Esc quit, F11 toggle fullscreen, F12 save screenshot.bmp next to the executable.\n");
+        "Keys: Esc quit (or release the mouse), F11 fullscreen, F12 screenshot, C camera mode.\n"
+        "Orbit: left-drag rotate, right/middle-drag pan, wheel zoom.\n"
+        "Fly: right-drag capture the mouse, WASD move, Q/E down/up, Shift/Ctrl speed, wheel speed.\n");
 }
 
-bool parseInteger(const char* text, int& value)
+bool parseInteger(const char* text, int& value, int minimum = 1)
 {
     char* end = nullptr;
     const long parsed = std::strtol(text, &end, 10);
-    if (!end || *end != '\0' || parsed <= 0 || parsed > 100000) {
+    if (!end || *end != '\0' || parsed < minimum || parsed > 100000) {
         return false;
     }
     value = static_cast<int>(parsed);
+    return true;
+}
+
+bool parseFloat(const char* text, float& value)
+{
+    char* end = nullptr;
+    const float parsed = std::strtof(text, &end);
+    if (!end || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0f || parsed > 100.0f) {
+        return false;
+    }
+    value = parsed;
     return true;
 }
 
@@ -74,13 +96,15 @@ bool parseOptions(int argc, char** argv, Options& options)
             return false;
         }
 
-        if (argument == "--width" || argument == "--height" || argument == "--frames") {
+        if (argument == "--width" || argument == "--height" || argument == "--frames" ||
+            argument == "--scene") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for %.*s", static_cast<int>(argument.size()), argument.data());
                 return false;
             }
             int value = 0;
-            if (!parseInteger(argv[++index], value)) {
+            const int minimum = argument == "--scene" ? -1 : 1;
+            if (!parseInteger(argv[++index], value, minimum)) {
                 mr::logError("Invalid integer for %.*s", static_cast<int>(argument.size()), argument.data());
                 return false;
             }
@@ -88,8 +112,33 @@ bool parseOptions(int argc, char** argv, Options& options)
                 options.width = value;
             } else if (argument == "--height") {
                 options.height = value;
+            } else if (argument == "--scene") {
+                options.sceneIndex = value;
             } else {
                 options.frames = value;
+            }
+        } else if (argument == "--exposure") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --exposure");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.exposure)) {
+                mr::logError("Invalid exposure value.");
+                return false;
+            }
+        } else if (argument == "--camera") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing mode for --camera");
+                return false;
+            }
+            const std::string_view mode(argv[++index]);
+            if (mode == "orbit") {
+                options.cameraMode = mr::CameraMode::Orbit;
+            } else if (mode == "fly") {
+                options.cameraMode = mr::CameraMode::Fly;
+            } else {
+                mr::logError("Unknown camera mode: %.*s", static_cast<int>(mode.size()), mode.data());
+                return false;
             }
         } else if (argument == "--screenshot") {
             if (index + 1 >= argc) {
@@ -103,6 +152,12 @@ bool parseOptions(int argc, char** argv, Options& options)
                 return false;
             }
             options.assetRoot = argv[++index];
+        } else if (argument == "--model") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing path for --model");
+                return false;
+            }
+            options.modelPath = argv[++index];
         } else if (argument == "--driver") {
             if (index + 1 >= argc) {
                 mr::logError("Missing name for --driver");
@@ -182,12 +237,20 @@ int main(int argc, char** argv)
 
         const std::string assetRoot = options.assetRoot.empty() ? basePath : options.assetRoot;
         const std::string shaderDir = mr::joinPath(basePath, "shaders");
+        const std::string modelPath = options.modelPath.empty()
+            ? mr::joinPath(assetRoot, "assets/models/pbr_showcase.glb")
+            : options.modelPath;
         mr::logInfo("Asset root: %s", assetRoot.c_str());
         mr::logInfo("Shader dir: %s", shaderDir.c_str());
+        mr::logInfo("Model: %s", modelPath.c_str());
 
         mr::RendererConfig rendererConfig;
         rendererConfig.assetRoot = assetRoot;
         rendererConfig.shaderDir = shaderDir;
+        rendererConfig.modelPath = modelPath;
+        rendererConfig.sceneIndex = options.sceneIndex;
+        rendererConfig.exposure = options.exposure;
+        rendererConfig.cameraMode = options.cameraMode;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
@@ -197,13 +260,17 @@ int main(int argc, char** argv)
             return 1;
         }
 
+        if (!options.hidden) {
+            const std::string title = "mr | " + renderer.modelName();
+            SDL_SetWindowTitle(window.handle(), title.c_str());
+        }
+
         bool running = true;
         bool screenshotRequested = options.screenshotPath.has_value();
         std::string pendingScreenshot = options.screenshotPath.value_or(std::string{});
         int renderedFrames = 0;
         int fpsFrames = 0;
         std::uint64_t previousTicks = SDL_GetTicksNS();
-        const std::uint64_t startTicks = previousTicks;
         std::uint64_t fpsStartTicks = previousTicks;
 
         while (running) {
@@ -223,13 +290,25 @@ int main(int argc, char** argv)
                         break;
                     }
                     if (event.key.key == SDLK_ESCAPE) {
-                        running = false;
+                        if (renderer.camera().mouseCaptured()) {
+                            renderer.camera().releaseMouse(window.handle());
+                        } else {
+                            running = false;
+                        }
                     } else if (event.key.key == SDLK_F11) {
                         window.toggleFullscreen();
                     } else if (event.key.key == SDLK_F12) {
                         pendingScreenshot = mr::joinPath(basePath, "screenshot.bmp");
                         screenshotRequested = true;
+                    } else if (event.key.key == SDLK_C) {
+                        renderer.camera().toggleMode(window.handle());
                     }
+                    break;
+                case SDL_EVENT_MOUSE_MOTION:
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                case SDL_EVENT_MOUSE_BUTTON_UP:
+                case SDL_EVENT_MOUSE_WHEEL:
+                    renderer.camera().handleEvent(event, window.handle());
                     break;
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                     mr::logInfo("Window pixel size changed: %dx%d",
@@ -238,6 +317,7 @@ int main(int argc, char** argv)
                     break;
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
                     mr::logInfo("Window focus lost");
+                    renderer.camera().releaseMouse(window.handle());
                     break;
                 case SDL_EVENT_WINDOW_FOCUS_GAINED:
                     mr::logInfo("Window focus gained");
@@ -255,11 +335,11 @@ int main(int argc, char** argv)
             float deltaSeconds = static_cast<float>(nowTicks - previousTicks) / 1'000'000'000.0f;
             previousTicks = nowTicks;
             deltaSeconds = std::min(deltaSeconds, 0.1f);
-            const float elapsedSeconds = static_cast<float>(nowTicks - startTicks) / 1'000'000'000.0f;
+            renderer.camera().update(deltaSeconds);
 
             bool frameFailed = false;
             if (screenshotRequested) {
-                if (!renderer.captureScreenshot(pendingScreenshot, elapsedSeconds, error)) {
+                if (!renderer.captureScreenshot(pendingScreenshot, error)) {
                     mr::logError("Screenshot failed: %s", error.c_str());
                     exitCode = 1;
                     frameFailed = true;
@@ -268,7 +348,7 @@ int main(int argc, char** argv)
                 if (options.screenshotPath) {
                     running = false;
                 }
-            } else if (!renderer.renderFrame(elapsedSeconds, error)) {
+            } else if (!renderer.renderFrame(error)) {
                 mr::logError("Frame failed: %s", error.c_str());
                 exitCode = 1;
                 frameFailed = true;
@@ -287,15 +367,27 @@ int main(int argc, char** argv)
             if (nowTicks - fpsStartTicks >= 1'000'000'000) {
                 const double seconds = static_cast<double>(nowTicks - fpsStartTicks) / 1'000'000'000.0;
                 const double fps = static_cast<double>(fpsFrames) / seconds;
-                mr::logInfo("FPS %.1f | draws %u | frame %.2f ms%s",
+                mr::logInfo(
+                    "FPS %.1f | draws %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
                     fps,
                     renderer.lastDrawCalls(),
+                    renderer.lastVisiblePrimitives(),
+                    renderer.lastCulledPrimitives(),
+                    renderer.camera().modeName(),
                     seconds * 1000.0 / static_cast<double>(std::max(fpsFrames, 1)),
                     renderer.lastFrameSkipped() ? " | minimized" : "");
 
                 if (!options.hidden) {
-                    char title[128];
-                    std::snprintf(title, sizeof(title), "mr | %.1f FPS | %u draws", fps, renderer.lastDrawCalls());
+                    char title[160];
+                    std::snprintf(
+                        title,
+                        sizeof(title),
+                        "mr | %s | %.1f FPS | %u draws | %s%s",
+                        renderer.modelName().c_str(),
+                        fps,
+                        renderer.lastDrawCalls(),
+                        renderer.camera().modeName(),
+                        renderer.camera().mouseCaptured() ? " (captured)" : "");
                     SDL_SetWindowTitle(window.handle(), title);
                 }
 
@@ -307,6 +399,8 @@ int main(int argc, char** argv)
                 break;
             }
         }
+
+        renderer.camera().releaseMouse(window.handle());
     }
 
     SDL_Quit();

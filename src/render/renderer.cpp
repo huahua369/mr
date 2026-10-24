@@ -1,19 +1,27 @@
 #include "render/renderer.h"
 
-#include "asset/texture.h"
 #include "core/log.h"
 #include "platform/window.h"
+#include "render/frustum.h"
 #include "render/shader_types.h"
 
+#include <SDL3/SDL_error.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_surface.h>
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace mr {
 namespace {
@@ -22,14 +30,16 @@ constexpr SDL_GPUTextureFormat kHdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_F
 constexpr SDL_GPUTextureFormat kDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 constexpr SDL_GPUTextureFormat kScreenshotFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 
-struct Vertex
-{
-    glm::vec3 position;
-    glm::vec3 normal;
-    glm::vec2 uv;
-};
+const glm::vec3 kLightDirection = glm::normalize(glm::vec3(-0.5f, -0.85f, 0.35f));
+constexpr float kLightIntensity = 4.4f;
+const glm::vec3 kLightColor(1.0f, 0.94f, 0.85f);
+const glm::vec3 kSkyAmbient(0.22f, 0.28f, 0.38f);
+const glm::vec3 kGroundAmbient(0.060f, 0.065f, 0.075f);
+const glm::vec3 kSkyZenith(0.055f, 0.11f, 0.22f);
+const glm::vec3 kSkyHorizon(0.44f, 0.53f, 0.66f);
+const glm::vec3 kGroundColor(0.055f, 0.062f, 0.075f);
 
-static_assert(sizeof(Vertex) == 32);
+static_assert(sizeof(asset::Vertex) == 64);
 
 bool isSrgbFormat(SDL_GPUTextureFormat format)
 {
@@ -93,6 +103,234 @@ SDL_PropertiesID createPipelineProperties(const char* debugName)
     return properties;
 }
 
+struct MipLevel
+{
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint8_t> pixels;
+};
+
+float srgbToLinear(float value)
+{
+    return value <= 0.04045f
+        ? value / 12.92f
+        : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
+
+float linearToSrgb(float value)
+{
+    return value <= 0.0031308f
+        ? value * 12.92f
+        : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+}
+
+std::uint8_t toByte(float value)
+{
+    return static_cast<std::uint8_t>(
+        std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+std::vector<MipLevel> buildMipChain(
+    const asset::ImageData& image,
+    bool srgb,
+    bool normalMap)
+{
+    std::vector<MipLevel> mips;
+    mips.push_back(MipLevel{ image.width, image.height, image.rgba });
+
+    while (mips.back().width > 1 || mips.back().height > 1) {
+        const MipLevel& source = mips.back();
+        MipLevel destination;
+        destination.width = std::max(1u, source.width / 2);
+        destination.height = std::max(1u, source.height / 2);
+        destination.pixels.resize(
+            static_cast<std::size_t>(destination.width) * destination.height * 4);
+
+        for (std::uint32_t y = 0; y < destination.height; ++y) {
+            for (std::uint32_t x = 0; x < destination.width; ++x) {
+                const std::uint32_t x0 = std::min(x * 2, source.width - 1);
+                const std::uint32_t x1 = std::min(x * 2 + 1, source.width - 1);
+                const std::uint32_t y0 = std::min(y * 2, source.height - 1);
+                const std::uint32_t y1 = std::min(y * 2 + 1, source.height - 1);
+
+                const std::uint32_t offsets[4] = {
+                    (y0 * source.width + x0) * 4,
+                    (y0 * source.width + x1) * 4,
+                    (y1 * source.width + x0) * 4,
+                    (y1 * source.width + x1) * 4,
+                };
+
+                float channels[4] = {};
+                float linearColor[3] = {};
+                float normal[3] = {};
+                for (const std::uint32_t offset : offsets) {
+                    for (int channel = 0; channel < 4; ++channel) {
+                        channels[channel] +=
+                            static_cast<float>(source.pixels[offset + channel]) / 255.0f;
+                    }
+                    if (srgb) {
+                        for (int channel = 0; channel < 3; ++channel) {
+                            linearColor[channel] += srgbToLinear(
+                                static_cast<float>(source.pixels[offset + channel]) / 255.0f);
+                        }
+                    }
+                    if (normalMap) {
+                        for (int channel = 0; channel < 3; ++channel) {
+                            normal[channel] +=
+                                static_cast<float>(source.pixels[offset + channel]) / 255.0f * 2.0f - 1.0f;
+                        }
+                    }
+                }
+                for (float& channel : channels) {
+                    channel *= 0.25f;
+                }
+                for (float& channel : linearColor) {
+                    channel *= 0.25f;
+                }
+
+                std::uint8_t* output = destination.pixels.data() +
+                    (static_cast<std::size_t>(y) * destination.width + x) * 4;
+
+                if (normalMap) {
+                    glm::vec3 vector(normal[0] * 0.25f, normal[1] * 0.25f, normal[2] * 0.25f);
+                    const float length = glm::length(vector);
+                    if (length > 1.0e-6f) {
+                        vector /= length;
+                    } else {
+                        vector = glm::vec3(0.0f, 0.0f, 1.0f);
+                    }
+                    output[0] = toByte(vector.x * 0.5f + 0.5f);
+                    output[1] = toByte(vector.y * 0.5f + 0.5f);
+                    output[2] = toByte(vector.z * 0.5f + 0.5f);
+                    output[3] = toByte(channels[3]);
+                } else if (srgb) {
+                    for (int channel = 0; channel < 3; ++channel) {
+                        output[channel] = toByte(linearToSrgb(linearColor[channel]));
+                    }
+                    output[3] = toByte(channels[3]);
+                } else {
+                    for (int channel = 0; channel < 4; ++channel) {
+                        output[channel] = toByte(channels[channel]);
+                    }
+                }
+            }
+        }
+
+        mips.push_back(std::move(destination));
+    }
+
+    return mips;
+}
+
+std::size_t mipChainBytes(const std::vector<MipLevel>& mips)
+{
+    std::size_t bytes = 0;
+    for (const MipLevel& mip : mips) {
+        bytes += static_cast<std::size_t>(mip.width) * mip.height * 4;
+    }
+    return bytes;
+}
+
+bool createTextureFromMips(
+    gpu::Device& device,
+    SDL_GPUTextureFormat format,
+    const std::vector<MipLevel>& mips,
+    gpu::Texture& texture,
+    std::string& error,
+    const std::string& label)
+{
+    if (mips.empty()) {
+        error = "Texture '" + label + "' has no mip levels.";
+        return false;
+    }
+
+    std::vector<gpu::Device::TextureMipData> views;
+    views.reserve(mips.size());
+    for (const MipLevel& mip : mips) {
+        views.push_back(gpu::Device::TextureMipData{
+            mip.pixels.data(),
+            mip.width,
+            mip.height,
+        });
+    }
+
+    if (!device.createTextureWithRgba8Mips(
+            format,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            views.data(),
+            static_cast<Uint32>(views.size()),
+            texture,
+            error)) {
+        error = "Texture '" + label + "': " + error;
+        return false;
+    }
+    return true;
+}
+
+bool createSolidTexture(
+    gpu::Device& device,
+    SDL_GPUTextureFormat format,
+    const std::array<std::uint8_t, 4>& pixel,
+    gpu::Texture& texture,
+    std::string& error,
+    const char* label)
+{
+    if (!device.createTextureWithPixels(
+            format,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            1,
+            1,
+            pixel.data(),
+            texture,
+            error)) {
+        error = std::string("Default texture '") + label + "': " + error;
+        return false;
+    }
+    return true;
+}
+
+SDL_GPUFilter gltfFilter(int filter)
+{
+    switch (filter) {
+    case 9728:
+    case 9984:
+    case 9986:
+        return SDL_GPU_FILTER_NEAREST;
+    default:
+        return SDL_GPU_FILTER_LINEAR;
+    }
+}
+
+SDL_GPUSamplerMipmapMode gltfMipmapMode(int filter)
+{
+    switch (filter) {
+    case 9984:
+    case 9985:
+    case 9728:
+    case 9729:
+        return SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    default:
+        return SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    }
+}
+
+bool filterUsesMips(int filter)
+{
+    return filter == 9984 || filter == 9985 || filter == 9986 || filter == 9987 || filter == -1;
+}
+
+SDL_GPUSamplerAddressMode gltfAddressMode(int mode)
+{
+    switch (mode) {
+    case 33071:
+        return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    case 33648:
+        return SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
+    default:
+        return SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    }
+}
+
 }
 
 Renderer::~Renderer()
@@ -111,8 +349,33 @@ bool Renderer::initialize(
     device_ = &device;
     window_ = window;
     config_ = config;
+    exposure_ = config.exposure;
 
-    if (!loadShaders(error) || !createPipelines(error) || !createGeometry(error) || !createMaterial(error)) {
+    const auto loadStart = std::chrono::steady_clock::now();
+    if (!loadScene(error)) {
+        shutdown();
+        return false;
+    }
+    const auto loadEnd = std::chrono::steady_clock::now();
+    const double loadMs =
+        std::chrono::duration<double, std::milli>(loadEnd - loadStart).count();
+
+    int initialWidth = 0;
+    int initialHeight = 0;
+    SDL_GetWindowSizeInPixels(window_, &initialWidth, &initialHeight);
+    const float initialAspect =
+        initialWidth > 0 && initialHeight > 0
+        ? static_cast<float>(initialWidth) / static_cast<float>(initialHeight)
+        : 16.0f / 9.0f;
+    camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, initialAspect);
+
+    if (!loadShaders(error) ||
+        !createPipelines(error) ||
+        !uploadGeometry(error) ||
+        !createDefaultTextures(error) ||
+        !createSamplers(error) ||
+        !createImageTextures(error) ||
+        !createMaterialBindings(error)) {
         shutdown();
         return false;
     }
@@ -125,8 +388,20 @@ bool Renderer::initialize(
         return false;
     }
 
-    logInfo("Renderer initialized: %d draw calls per frame, shader format %s",
-        2,
+    opaqueDraws_.reserve(scene_.primitives.size());
+    transparentDraws_.reserve(scene_.primitives.size());
+
+    logInfo("Scene loaded: %s | %zu vertices, %zu indices, %zu primitives, %zu materials, %zu images",
+        scene_.path.c_str(),
+        scene_.vertices.size(),
+        scene_.indices.size(),
+        scene_.primitives.size(),
+        scene_.materials.size(),
+        scene_.images.size());
+    logInfo("Scene import: %.2f ms, GPU upload %.2f MiB",
+        loadMs,
+        static_cast<double>(uploadedBytes_) / (1024.0 * 1024.0));
+    logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
         device_->shaderFormatName());
     return true;
 }
@@ -137,29 +412,72 @@ void Renderer::shutdown()
         SDL_WaitForGPUIdle(device_->handle());
     }
 
+    materialBindings_.clear();
+    imageTextures_.clear();
+    samplerRemap_.clear();
+    samplerEntries_.clear();
+    defaultFlatNormalLinear_.reset();
+    defaultWhiteLinear_.reset();
+    defaultBlackSrgb_.reset();
+    defaultWhiteSrgb_.reset();
+
     screenshotTarget_.reset();
     depthTarget_.reset();
     hdrColorTarget_.reset();
-    linearClampSampler_.reset();
-    checkerTexture_.reset();
-    indexBuffer_.reset();
-    vertexBuffer_.reset();
+
     tonemapScreenshotPipeline_.reset();
     tonemapSwapchainPipeline_.reset();
-    scenePipeline_.reset();
+    skyPipeline_.reset();
+    blendCullNonePipeline_.reset();
+    blendCullBackPipeline_.reset();
+    opaqueCullNonePipeline_.reset();
+    opaqueCullBackPipeline_.reset();
+
     tonemapFragmentShader_.reset();
     tonemapVertexShader_.reset();
+    skyFragmentShader_.reset();
+    skyVertexShader_.reset();
     sceneFragmentShader_.reset();
     sceneVertexShader_.reset();
 
+    indexBuffer_.reset();
+    vertexBuffer_.reset();
+    opaqueDraws_.clear();
+    transparentDraws_.clear();
+    scene_ = {};
+    modelName_.clear();
+    config_ = {};
+    exposure_ = 1.0f;
+    uploadedBytes_ = 0;
     targetWidth_ = 0;
     targetHeight_ = 0;
     screenshotWidth_ = 0;
     screenshotHeight_ = 0;
     lastDrawCalls_ = 0;
+    lastCulledPrimitives_ = 0;
+    lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
     window_ = nullptr;
     device_ = nullptr;
+}
+
+bool Renderer::loadScene(std::string& error)
+{
+    if (config_.modelPath.empty()) {
+        error = "No glTF model was specified.";
+        return false;
+    }
+
+    if (!asset::loadGltf(config_.modelPath, config_.sceneIndex, scene_, error)) {
+        error = "Could not load '" + config_.modelPath + "': " + error;
+        return false;
+    }
+
+    const std::size_t separator = scene_.path.find_last_of("/\\");
+    modelName_ = separator == std::string::npos
+        ? scene_.path
+        : scene_.path.substr(separator + 1);
+    return true;
 }
 
 bool Renderer::loadShaders(std::string& error)
@@ -172,6 +490,8 @@ bool Renderer::loadShaders(std::string& error)
 
     const std::string sceneVertexPath = joinPath(config_.shaderDir, "scene.vert." + extension);
     const std::string sceneFragmentPath = joinPath(config_.shaderDir, "scene.frag." + extension);
+    const std::string skyVertexPath = joinPath(config_.shaderDir, "sky.vert." + extension);
+    const std::string skyFragmentPath = joinPath(config_.shaderDir, "sky.frag." + extension);
     const std::string tonemapVertexPath = joinPath(config_.shaderDir, "tonemap.vert." + extension);
     const std::string tonemapFragmentPath = joinPath(config_.shaderDir, "tonemap.frag." + extension);
 
@@ -180,16 +500,32 @@ bool Renderer::loadShaders(std::string& error)
                SDL_GPU_SHADERSTAGE_VERTEX,
                "VSMain",
                0,
-               1,
+               2,
                sceneVertexShader_,
                error)
         && device_->createShader(
             sceneFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            1,
-            1,
+            5,
+            2,
             sceneFragmentShader_,
+            error)
+        && device_->createShader(
+            skyVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            skyVertexShader_,
+            error)
+        && device_->createShader(
+            skyFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            0,
+            1,
+            skyFragmentShader_,
             error)
         && device_->createShader(
             tonemapVertexPath,
@@ -211,35 +547,103 @@ bool Renderer::loadShaders(std::string& error)
 
 bool Renderer::createPipelines(std::string& error)
 {
+    if (!createScenePipeline(
+            "scene-opaque-cull-back",
+            false,
+            false,
+            opaqueCullBackPipeline_,
+            error)
+        || !createScenePipeline(
+            "scene-opaque-cull-none",
+            false,
+            true,
+            opaqueCullNonePipeline_,
+            error)
+        || !createScenePipeline(
+            "scene-blend-cull-back",
+            true,
+            false,
+            blendCullBackPipeline_,
+            error)
+        || !createScenePipeline(
+            "scene-blend-cull-none",
+            true,
+            true,
+            blendCullNonePipeline_,
+            error)
+        || !createSkyPipeline(error)
+        || !createTonemapPipeline(
+            device_->swapchainFormat(),
+            "tonemap-swapchain",
+            tonemapSwapchainPipeline_,
+            error)
+        || !createTonemapPipeline(
+            kScreenshotFormat,
+            "tonemap-screenshot",
+            tonemapScreenshotPipeline_,
+            error)) {
+        return false;
+    }
+
+    logInfo("Pipelines created: 4 scene variants, sky, 2 tonemap");
+    return true;
+}
+
+bool Renderer::createScenePipeline(
+    const char* debugName,
+    bool blend,
+    bool doubleSided,
+    gpu::GraphicsPipeline& pipeline,
+    std::string& error)
+{
     SDL_GPUVertexBufferDescription vertexBufferDescription{};
     vertexBufferDescription.slot = 0;
-    vertexBufferDescription.pitch = sizeof(Vertex);
+    vertexBufferDescription.pitch = sizeof(asset::Vertex);
     vertexBufferDescription.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
 
-    SDL_GPUVertexAttribute attributes[3]{};
+    SDL_GPUVertexAttribute attributes[5]{};
     attributes[0].location = 0;
     attributes[0].buffer_slot = 0;
     attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-    attributes[0].offset = static_cast<Uint32>(offsetof(Vertex, position));
+    attributes[0].offset = static_cast<Uint32>(offsetof(asset::Vertex, position));
 
     attributes[1].location = 1;
     attributes[1].buffer_slot = 0;
     attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-    attributes[1].offset = static_cast<Uint32>(offsetof(Vertex, normal));
+    attributes[1].offset = static_cast<Uint32>(offsetof(asset::Vertex, normal));
 
     attributes[2].location = 2;
     attributes[2].buffer_slot = 0;
     attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attributes[2].offset = static_cast<Uint32>(offsetof(Vertex, uv));
+    attributes[2].offset = static_cast<Uint32>(offsetof(asset::Vertex, uv));
+
+    attributes[3].location = 3;
+    attributes[3].buffer_slot = 0;
+    attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[3].offset = static_cast<Uint32>(offsetof(asset::Vertex, tangent));
+
+    attributes[4].location = 4;
+    attributes[4].buffer_slot = 0;
+    attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[4].offset = static_cast<Uint32>(offsetof(asset::Vertex, color));
 
     SDL_GPUVertexInputState vertexInputState{};
     vertexInputState.vertex_buffer_descriptions = &vertexBufferDescription;
     vertexInputState.num_vertex_buffers = 1;
     vertexInputState.vertex_attributes = attributes;
-    vertexInputState.num_vertex_attributes = 3;
+    vertexInputState.num_vertex_attributes = 5;
 
     SDL_GPUColorTargetDescription colorTarget{};
     colorTarget.format = kHdrFormat;
+    if (blend) {
+        colorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        colorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        colorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        colorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        colorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        colorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        colorTarget.blend_state.enable_blend = true;
+    }
 
     SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
     targetInfo.color_target_descriptions = &colorTarget;
@@ -253,44 +657,70 @@ bool Renderer::createPipelines(std::string& error)
     pipelineInfo.vertex_input_state = vertexInputState;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
-    // glTF uses CCW front faces; the NDC-to-viewport transform preserves that
-    // orientation, so front faces stay counter-clockwise on the render target.
+    pipelineInfo.rasterizer_state.cull_mode =
+        doubleSided ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.rasterizer_state.enable_depth_clip = true;
     pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
     pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
     pipelineInfo.depth_stencil_state.enable_depth_test = true;
-    pipelineInfo.depth_stencil_state.enable_depth_write = true;
+    pipelineInfo.depth_stencil_state.enable_depth_write = !blend;
     pipelineInfo.target_info = targetInfo;
 
-    SDL_PropertiesID properties = createPipelineProperties("scene");
+    SDL_PropertiesID properties = createPipelineProperties(debugName);
     pipelineInfo.props = properties;
-    SDL_GPUGraphicsPipeline* scenePipeline = SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
     if (properties) {
         SDL_DestroyProperties(properties);
     }
-    if (!scenePipeline) {
-        error = std::string("SDL_CreateGPUGraphicsPipeline failed for the scene pipeline: ") + SDL_GetError();
-        return false;
-    }
-    scenePipeline_ = gpu::GraphicsPipeline(device_->handle(), scenePipeline);
-
-    if (!createTonemapPipeline(
-            device_->swapchainFormat(),
-            "tonemap-swapchain",
-            tonemapSwapchainPipeline_,
-            error)) {
+    if (!handle) {
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + debugName + ": " +
+            SDL_GetError();
         return false;
     }
 
-    if (!createTonemapPipeline(kScreenshotFormat, "tonemap-screenshot", tonemapScreenshotPipeline_, error)) {
+    pipeline = gpu::GraphicsPipeline(device_->handle(), handle);
+    return true;
+}
+
+bool Renderer::createSkyPipeline(std::string& error)
+{
+    SDL_GPUColorTargetDescription colorTarget{};
+    colorTarget.format = kHdrFormat;
+
+    SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
+    targetInfo.color_target_descriptions = &colorTarget;
+    targetInfo.num_color_targets = 1;
+    targetInfo.depth_stencil_format = kDepthFormat;
+    targetInfo.has_depth_stencil_target = true;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.vertex_shader = skyVertexShader_.get();
+    pipelineInfo.fragment_shader = skyFragmentShader_.get();
+    pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    pipelineInfo.depth_stencil_state.enable_depth_test = false;
+    pipelineInfo.depth_stencil_state.enable_depth_write = false;
+    pipelineInfo.target_info = targetInfo;
+
+    SDL_PropertiesID properties = createPipelineProperties("sky");
+    pipelineInfo.props = properties;
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!handle) {
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for sky: ") + SDL_GetError();
         return false;
     }
 
-    logInfo("Pipelines created: scene (HDR %s, depth %s), tonemap (swapchain + screenshot)",
-        "R16G16B16A16_FLOAT",
-        "D32_FLOAT");
+    skyPipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
 }
 
@@ -321,13 +751,15 @@ bool Renderer::createTonemapPipeline(
 
     SDL_PropertiesID properties = createPipelineProperties(debugName);
     pipelineInfo.props = properties;
-    SDL_GPUGraphicsPipeline* handle = SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
     if (properties) {
         SDL_DestroyProperties(properties);
     }
 
     if (!handle) {
-        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + debugName + ": " + SDL_GetError();
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + debugName + ": " +
+            SDL_GetError();
         return false;
     }
 
@@ -335,60 +767,28 @@ bool Renderer::createTonemapPipeline(
     return true;
 }
 
-bool Renderer::createGeometry(std::string& error)
+bool Renderer::uploadGeometry(std::string& error)
 {
-    constexpr float n = -1.0f;
-    constexpr float p = 1.0f;
-
-    const std::array<Vertex, 24> vertices = { {
-        // +Z
-        { { n, n, p }, { 0, 0, 1 }, { 0, 1 } },
-        { { p, n, p }, { 0, 0, 1 }, { 1, 1 } },
-        { { p, p, p }, { 0, 0, 1 }, { 1, 0 } },
-        { { n, p, p }, { 0, 0, 1 }, { 0, 0 } },
-        // -Z
-        { { p, n, n }, { 0, 0, -1 }, { 0, 1 } },
-        { { n, n, n }, { 0, 0, -1 }, { 1, 1 } },
-        { { n, p, n }, { 0, 0, -1 }, { 1, 0 } },
-        { { p, p, n }, { 0, 0, -1 }, { 0, 0 } },
-        // +X
-        { { p, n, p }, { 1, 0, 0 }, { 0, 1 } },
-        { { p, n, n }, { 1, 0, 0 }, { 1, 1 } },
-        { { p, p, n }, { 1, 0, 0 }, { 1, 0 } },
-        { { p, p, p }, { 1, 0, 0 }, { 0, 0 } },
-        // -X
-        { { n, n, n }, { -1, 0, 0 }, { 0, 1 } },
-        { { n, n, p }, { -1, 0, 0 }, { 1, 1 } },
-        { { n, p, p }, { -1, 0, 0 }, { 1, 0 } },
-        { { n, p, n }, { -1, 0, 0 }, { 0, 0 } },
-        // +Y
-        { { n, p, p }, { 0, 1, 0 }, { 0, 1 } },
-        { { p, p, p }, { 0, 1, 0 }, { 1, 1 } },
-        { { p, p, n }, { 0, 1, 0 }, { 1, 0 } },
-        { { n, p, n }, { 0, 1, 0 }, { 0, 0 } },
-        // -Y
-        { { n, n, n }, { 0, -1, 0 }, { 0, 1 } },
-        { { p, n, n }, { 0, -1, 0 }, { 1, 1 } },
-        { { p, n, p }, { 0, -1, 0 }, { 1, 0 } },
-        { { n, n, p }, { 0, -1, 0 }, { 0, 0 } },
-    } };
-
-    std::array<std::uint32_t, 36> indices{};
-    for (std::uint32_t face = 0; face < 6; ++face) {
-        const std::uint32_t base = face * 4;
-        const std::uint32_t offset = face * 6;
-        indices[offset + 0] = base + 0;
-        indices[offset + 1] = base + 1;
-        indices[offset + 2] = base + 2;
-        indices[offset + 3] = base + 0;
-        indices[offset + 4] = base + 2;
-        indices[offset + 5] = base + 3;
+    if (scene_.vertices.empty() || scene_.indices.empty()) {
+        error = "The scene contains no triangle geometry.";
+        return false;
     }
+
+    if (scene_.vertices.size() > std::numeric_limits<Uint32>::max() / sizeof(asset::Vertex) ||
+        scene_.indices.size() > std::numeric_limits<Uint32>::max() / sizeof(std::uint32_t)) {
+        error = "The scene geometry exceeds the 32-bit GPU buffer limits.";
+        return false;
+    }
+
+    const Uint32 vertexBytes =
+        static_cast<Uint32>(scene_.vertices.size() * sizeof(asset::Vertex));
+    const Uint32 indexBytes =
+        static_cast<Uint32>(scene_.indices.size() * sizeof(std::uint32_t));
 
     if (!device_->createBufferWithData(
             SDL_GPU_BUFFERUSAGE_VERTEX,
-            vertices.data(),
-            static_cast<Uint32>(sizeof(vertices)),
+            scene_.vertices.data(),
+            vertexBytes,
             vertexBuffer_,
             error)) {
         return false;
@@ -396,60 +796,265 @@ bool Renderer::createGeometry(std::string& error)
 
     if (!device_->createBufferWithData(
             SDL_GPU_BUFFERUSAGE_INDEX,
-            indices.data(),
-            static_cast<Uint32>(sizeof(indices)),
+            scene_.indices.data(),
+            indexBytes,
             indexBuffer_,
             error)) {
         return false;
     }
 
-    indexCount_ = static_cast<std::uint32_t>(indices.size());
-    logInfo("Cube geometry uploaded: %zu vertices, %u indices, vertex stride %zu bytes",
-        vertices.size(),
-        indexCount_,
-        sizeof(Vertex));
+    uploadedBytes_ += vertexBytes + indexBytes;
+    logInfo("Geometry uploaded: %u vertex bytes, %u index bytes",
+        vertexBytes,
+        indexBytes);
     return true;
 }
 
-bool Renderer::createMaterial(std::string& error)
+bool Renderer::createDefaultTextures(std::string& error)
 {
-    const std::string path = joinPath(config_.assetRoot, "assets/textures/checker.bmp");
+    constexpr std::array<std::uint8_t, 4> white{ 255, 255, 255, 255 };
+    constexpr std::array<std::uint8_t, 4> black{ 0, 0, 0, 255 };
+    constexpr std::array<std::uint8_t, 4> flatNormal{ 128, 128, 255, 255 };
 
-    asset::TextureData texture;
-    if (!asset::loadBmp(path, texture, error)) {
-        return false;
-    }
-
-    if (!device_->createTextureWithPixels(
+    if (!createSolidTexture(
+            *device_,
             SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
-            SDL_GPU_TEXTUREUSAGE_SAMPLER,
-            texture.width,
-            texture.height,
-            texture.rgba.data(),
-            checkerTexture_,
-            error)) {
+            white,
+            defaultWhiteSrgb_,
+            error,
+            "white-srgb")
+        || !createSolidTexture(
+            *device_,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
+            black,
+            defaultBlackSrgb_,
+            error,
+            "black-srgb")
+        || !createSolidTexture(
+            *device_,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            white,
+            defaultWhiteLinear_,
+            error,
+            "white-linear")
+        || !createSolidTexture(
+            *device_,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            flatNormal,
+            defaultFlatNormalLinear_,
+            error,
+            "flat-normal")) {
         return false;
     }
 
-    SDL_GPUSamplerCreateInfo samplerInfo{};
-    samplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
-    samplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
-    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    samplerInfo.min_lod = 0.0f;
-    samplerInfo.max_lod = 1.0f;
-
-    SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device_->handle(), &samplerInfo);
-    if (!sampler) {
-        error = std::string("SDL_CreateGPUSampler failed: ") + SDL_GetError();
-        return false;
-    }
-    linearClampSampler_ = gpu::Sampler(device_->handle(), sampler);
-
-    logInfo("Loaded sRGB checker texture: %s (%ux%u)", path.c_str(), texture.width, texture.height);
+    uploadedBytes_ += 4 * 4;
     return true;
+}
+
+std::size_t Renderer::ensureSampler(
+    const asset::SamplerDesc& description,
+    std::string& error)
+{
+    for (std::size_t index = 0; index < samplerEntries_.size(); ++index) {
+        if (samplerEntries_[index].description == description) {
+            return index;
+        }
+    }
+
+    SDL_GPUSamplerCreateInfo info{};
+    info.min_filter = gltfFilter(description.minFilter);
+    info.mag_filter = gltfFilter(description.magFilter);
+    info.mipmap_mode = gltfMipmapMode(description.minFilter);
+    info.address_mode_u = gltfAddressMode(description.wrapS);
+    info.address_mode_v = gltfAddressMode(description.wrapT);
+    info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    info.min_lod = 0.0f;
+    info.max_lod = filterUsesMips(description.minFilter) ? 1000.0f : 0.0f;
+    info.enable_anisotropy = filterUsesMips(description.minFilter);
+    info.max_anisotropy = 4.0f;
+
+    SDL_GPUSampler* handle = SDL_CreateGPUSampler(device_->handle(), &info);
+    if (!handle) {
+        error = std::string("SDL_CreateGPUSampler failed: ") + SDL_GetError();
+        return std::numeric_limits<std::size_t>::max();
+    }
+
+    SamplerEntry entry;
+    entry.description = description;
+    entry.sampler = gpu::Sampler(device_->handle(), handle);
+    samplerEntries_.push_back(std::move(entry));
+    return samplerEntries_.size() - 1;
+}
+
+bool Renderer::createSamplers(std::string& error)
+{
+    samplerEntries_.reserve(scene_.samplers.size() + 1);
+    samplerRemap_.resize(scene_.samplers.size());
+
+    defaultSamplerIndex_ = ensureSampler(asset::SamplerDesc{}, error);
+    if (defaultSamplerIndex_ == std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+
+    for (std::size_t index = 0; index < scene_.samplers.size(); ++index) {
+        const std::size_t remapped = ensureSampler(scene_.samplers[index], error);
+        if (remapped == std::numeric_limits<std::size_t>::max()) {
+            return false;
+        }
+        samplerRemap_[index] = remapped;
+    }
+
+    logInfo("GPU samplers created: %zu (including the default)", samplerEntries_.size());
+    return true;
+}
+
+bool Renderer::createImageTextures(std::string& error)
+{
+    const std::size_t imageCount = scene_.images.size();
+    std::vector<bool> useSrgb(imageCount, false);
+    std::vector<bool> useLinear(imageCount, false);
+    std::vector<bool> useNormal(imageCount, false);
+
+    auto mark = [imageCount](std::vector<bool>& flags, const asset::TextureRef& reference) {
+        if (reference && reference.image >= 0 &&
+            static_cast<std::size_t>(reference.image) < imageCount) {
+            flags[static_cast<std::size_t>(reference.image)] = true;
+        }
+    };
+
+    for (const asset::Material& material : scene_.materials) {
+        mark(useSrgb, material.baseColorTexture);
+        mark(useSrgb, material.emissiveTexture);
+        mark(useLinear, material.metallicRoughnessTexture);
+        mark(useLinear, material.occlusionTexture);
+        mark(useLinear, material.normalTexture);
+        if (material.normalTexture && material.normalTexture.image >= 0 &&
+            static_cast<std::size_t>(material.normalTexture.image) < imageCount) {
+            useNormal[static_cast<std::size_t>(material.normalTexture.image)] = true;
+        }
+    }
+
+    imageTextures_.clear();
+    imageTextures_.resize(imageCount);
+    std::size_t createdTextures = 0;
+    std::size_t totalMips = 0;
+
+    for (std::size_t index = 0; index < imageCount; ++index) {
+        const asset::ImageData& image = scene_.images[index];
+        if (image.width == 0 || image.height == 0 || image.rgba.empty()) {
+            if (useSrgb[index] || useLinear[index]) {
+                error = "image[" + std::to_string(index) + "] was not decoded.";
+                return false;
+            }
+            continue;
+        }
+
+        const std::string label = "image[" + std::to_string(index) + "]";
+
+        if (useSrgb[index]) {
+            const std::vector<MipLevel> mips = buildMipChain(image, true, false);
+            if (!createTextureFromMips(
+                    *device_,
+                    SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
+                    mips,
+                    imageTextures_[index].srgb,
+                    error,
+                    label + " srgb")) {
+                return false;
+            }
+            uploadedBytes_ += mipChainBytes(mips);
+            totalMips += mips.size();
+            ++createdTextures;
+        }
+
+        if (useLinear[index]) {
+            const std::vector<MipLevel> mips =
+                buildMipChain(image, false, useNormal[index]);
+            if (!createTextureFromMips(
+                    *device_,
+                    SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                    mips,
+                    imageTextures_[index].linear,
+                    error,
+                    label + " linear")) {
+                return false;
+            }
+            uploadedBytes_ += mipChainBytes(mips);
+            totalMips += mips.size();
+            ++createdTextures;
+        }
+    }
+
+    logInfo("GPU textures created: %zu for %zu images, %zu mip levels",
+        createdTextures,
+        imageCount,
+        totalMips);
+    return true;
+}
+
+bool Renderer::createMaterialBindings(std::string& error)
+{
+    (void)error;
+    materialBindings_.resize(scene_.materials.size());
+    for (std::size_t index = 0; index < scene_.materials.size(); ++index) {
+        const asset::Material& material = scene_.materials[index];
+        MaterialBinding& binding = materialBindings_[index];
+
+        binding.slots[0] = TextureSlot{
+            resolveTexture(material.baseColorTexture, true, defaultWhiteSrgb_.get()),
+            resolveSampler(material.baseColorTexture),
+        };
+        binding.slots[1] = TextureSlot{
+            resolveTexture(material.metallicRoughnessTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.metallicRoughnessTexture),
+        };
+        binding.slots[2] = TextureSlot{
+            resolveTexture(material.normalTexture, false, defaultFlatNormalLinear_.get()),
+            resolveSampler(material.normalTexture),
+        };
+        binding.slots[3] = TextureSlot{
+            resolveTexture(material.occlusionTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.occlusionTexture),
+        };
+        binding.slots[4] = TextureSlot{
+            resolveTexture(material.emissiveTexture, true, defaultBlackSrgb_.get()),
+            resolveSampler(material.emissiveTexture),
+        };
+    }
+    return true;
+}
+
+SDL_GPUTexture* Renderer::resolveTexture(
+    const asset::TextureRef& reference,
+    bool srgbSlot,
+    SDL_GPUTexture* fallback) const
+{
+    if (!reference || reference.image < 0 ||
+        static_cast<std::size_t>(reference.image) >= imageTextures_.size()) {
+        return fallback;
+    }
+
+    const ImageTextures& textures = imageTextures_[static_cast<std::size_t>(reference.image)];
+    SDL_GPUTexture* texture = srgbSlot ? textures.srgb.get() : textures.linear.get();
+    return texture ? texture : fallback;
+}
+
+SDL_GPUSampler* Renderer::resolveSampler(const asset::TextureRef& reference) const
+{
+    if (samplerEntries_.empty()) {
+        return nullptr;
+    }
+
+    if (reference && reference.sampler >= 0 &&
+        static_cast<std::size_t>(reference.sampler) < samplerRemap_.size()) {
+        const std::size_t remapped =
+            samplerRemap_[static_cast<std::size_t>(reference.sampler)];
+        if (remapped < samplerEntries_.size()) {
+            return samplerEntries_[remapped].sampler.get();
+        }
+    }
+
+    return samplerEntries_[defaultSamplerIndex_].sampler.get();
 }
 
 bool Renderer::ensureTargets(int width, int height, std::string& error)
@@ -529,9 +1134,11 @@ bool Renderer::ensureScreenshotTarget(int width, int height, std::string& error)
     return true;
 }
 
-bool Renderer::renderFrame(float timeSeconds, std::string& error)
+bool Renderer::renderFrame(std::string& error)
 {
     lastDrawCalls_ = 0;
+    lastCulledPrimitives_ = 0;
+    lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
 
     int width = 0;
@@ -555,7 +1162,11 @@ bool Renderer::renderFrame(float timeSeconds, std::string& error)
     SDL_GPUTexture* swapchainTexture = nullptr;
     Uint32 swapchainWidth = 0;
     Uint32 swapchainHeight = 0;
-    if (!device_->acquireSwapchain(command, &swapchainTexture, &swapchainWidth, &swapchainHeight)) {
+    if (!device_->acquireSwapchain(
+            command,
+            &swapchainTexture,
+            &swapchainWidth,
+            &swapchainHeight)) {
         error = std::string("SDL_AcquireGPUSwapchainTexture failed: ") + SDL_GetError();
         SDL_CancelGPUCommandBuffer(command);
         return false;
@@ -567,7 +1178,7 @@ bool Renderer::renderFrame(float timeSeconds, std::string& error)
         return true;
     }
 
-    renderScene(command, timeSeconds);
+    renderContent(command);
     renderTonemap(
         command,
         swapchainTexture,
@@ -581,7 +1192,7 @@ bool Renderer::renderFrame(float timeSeconds, std::string& error)
     return true;
 }
 
-bool Renderer::captureScreenshot(const std::string& path, float timeSeconds, std::string& error)
+bool Renderer::captureScreenshot(const std::string& path, std::string& error)
 {
     int width = 0;
     int height = 0;
@@ -615,8 +1226,7 @@ bool Renderer::captureScreenshot(const std::string& path, float timeSeconds, std
         return false;
     }
 
-    lastDrawCalls_ = 0;
-    renderScene(command, timeSeconds);
+    renderContent(command);
     renderTonemap(command, screenshotTarget_.get(), tonemapScreenshotPipeline_.get(), true);
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
@@ -688,11 +1298,92 @@ bool Renderer::captureScreenshot(const std::string& path, float timeSeconds, std
     return true;
 }
 
-void Renderer::renderScene(SDL_GPUCommandBuffer* command, float timeSeconds)
+void Renderer::buildDrawList(const glm::mat4& viewProjection)
 {
+    opaqueDraws_.clear();
+    transparentDraws_.clear();
+    lastCulledPrimitives_ = 0;
+
+    Frustum frustum;
+    frustum.fromViewProjection(viewProjection);
+    const glm::vec3 cameraPosition = camera_.position();
+
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        const asset::Primitive& primitive = scene_.primitives[index];
+        if (!frustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
+            ++lastCulledPrimitives_;
+            continue;
+        }
+
+        const glm::vec3 center = (primitive.boundsMin + primitive.boundsMax) * 0.5f;
+        const glm::vec3 offset = center - cameraPosition;
+        const DrawItem item{
+            static_cast<std::uint32_t>(index),
+            glm::dot(offset, offset),
+        };
+
+        if (primitive.alphaMode == asset::AlphaMode::Blend) {
+            transparentDraws_.push_back(item);
+        } else {
+            opaqueDraws_.push_back(item);
+        }
+    }
+
+    std::sort(
+        opaqueDraws_.begin(),
+        opaqueDraws_.end(),
+        [this](const DrawItem& left, const DrawItem& right) {
+            const asset::Primitive& leftPrimitive =
+                scene_.primitives[left.primitive];
+            const asset::Primitive& rightPrimitive =
+                scene_.primitives[right.primitive];
+            if (leftPrimitive.doubleSided != rightPrimitive.doubleSided) {
+                return !leftPrimitive.doubleSided;
+            }
+            if (leftPrimitive.material != rightPrimitive.material) {
+                return leftPrimitive.material < rightPrimitive.material;
+            }
+            return left.primitive < right.primitive;
+        });
+
+    std::sort(
+        transparentDraws_.begin(),
+        transparentDraws_.end(),
+        [](const DrawItem& left, const DrawItem& right) {
+            return left.depthSquared > right.depthSquared;
+        });
+
+    lastVisiblePrimitives_ =
+        static_cast<std::uint32_t>(opaqueDraws_.size() + transparentDraws_.size());
+}
+
+SDL_GPUGraphicsPipeline* Renderer::pipelineFor(bool blend, bool doubleSided) const
+{
+    if (blend) {
+        return doubleSided ? blendCullNonePipeline_.get() : blendCullBackPipeline_.get();
+    }
+    return doubleSided ? opaqueCullNonePipeline_.get() : opaqueCullBackPipeline_.get();
+}
+
+void Renderer::renderContent(SDL_GPUCommandBuffer* command)
+{
+    if (targetWidth_ <= 0 || targetHeight_ <= 0 || !hdrColorTarget_ || !depthTarget_) {
+        return;
+    }
+
+    lastDrawCalls_ = 0;
+
+    const float aspect =
+        static_cast<float>(targetWidth_) / static_cast<float>(targetHeight_);
+    const glm::mat4 view = camera_.viewMatrix();
+    const glm::mat4 projection = camera_.projectionMatrix(aspect);
+    const glm::mat4 viewProjection = projection * view;
+
+    buildDrawList(viewProjection);
+
     SDL_GPUColorTargetInfo colorTarget{};
     colorTarget.texture = hdrColorTarget_.get();
-    colorTarget.clear_color = SDL_FColor{ 0.015f, 0.02f, 0.03f, 1.0f };
+    colorTarget.clear_color = SDL_FColor{ 0.01f, 0.015f, 0.025f, 1.0f };
     colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
@@ -704,8 +1395,26 @@ void Renderer::renderScene(SDL_GPUCommandBuffer* command, float timeSeconds)
     depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 
-    SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
-    SDL_BindGPUGraphicsPipeline(renderPass, scenePipeline_.get());
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
+    if (!renderPass) {
+        return;
+    }
+
+    renderSky(command, renderPass, viewProjection);
+
+    shader::SceneFrameVS frameVS{};
+    frameVS.viewProjection = viewProjection;
+    SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+    shader::SceneFramePS framePS{};
+    framePS.cameraPosition = glm::vec4(camera_.position(), 0.0f);
+    framePS.lightDirectionIntensity =
+        glm::vec4(kLightDirection, kLightIntensity);
+    framePS.lightColor = glm::vec4(kLightColor, 0.0f);
+    framePS.skyAmbient = glm::vec4(kSkyAmbient, 0.0f);
+    framePS.groundAmbient = glm::vec4(kGroundAmbient, 0.0f);
+    SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
 
     SDL_GPUBufferBinding vertexBinding{};
     vertexBinding.buffer = vertexBuffer_.get();
@@ -717,39 +1426,90 @@ void Renderer::renderScene(SDL_GPUCommandBuffer* command, float timeSeconds)
     indexBinding.offset = 0;
     SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
 
-    SDL_GPUTextureSamplerBinding textureBinding{};
-    textureBinding.texture = checkerTexture_.get();
-    textureBinding.sampler = linearClampSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+    SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
 
-    const glm::vec3 cameraPosition(2.8f, 2.1f, 3.4f);
-    const glm::mat4 view = glm::lookAtRH(cameraPosition, glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-    const glm::mat4 projection = glm::perspectiveRH_ZO(
-        glm::radians(60.0f),
-        static_cast<float>(targetWidth_) / static_cast<float>(targetHeight_),
-        0.1f,
-        100.0f);
-    glm::mat4 model = glm::rotate(
-        glm::mat4(1.0f),
-        glm::radians(20.0f) + timeSeconds * 0.35f,
-        glm::vec3(0.0f, 1.0f, 0.0f));
-    model = glm::rotate(model, glm::radians(15.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+    auto drawItem = [&](const DrawItem& item) {
+        const asset::Primitive& primitive = scene_.primitives[item.primitive];
+        const asset::Material& material = scene_.materials[primitive.material];
 
-    shader::SceneVSUniforms vertexUniforms{};
-    vertexUniforms.modelViewProjection = projection * view * model;
-    vertexUniforms.model = model;
+        const bool blend = primitive.alphaMode == asset::AlphaMode::Blend;
+        SDL_GPUGraphicsPipeline* pipeline = pipelineFor(blend, primitive.doubleSided);
+        if (pipeline != currentPipeline) {
+            SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+            currentPipeline = pipeline;
+        }
 
-    shader::ScenePSUniforms fragmentUniforms{};
-    fragmentUniforms.baseColorFactor = glm::vec4(1.0f);
-    fragmentUniforms.cameraPositionExposure = glm::vec4(cameraPosition, 1.1f);
-    fragmentUniforms.lightDirectionIntensity =
-        glm::vec4(glm::normalize(glm::vec3(-0.4f, -0.75f, -0.55f)), 1.0f);
+        const MaterialBinding& binding = materialBindings_[primitive.material];
+        SDL_GPUTextureSamplerBinding textureBindings[5]{};
+        for (int slot = 0; slot < 5; ++slot) {
+            textureBindings[slot].texture = binding.slots[slot].texture;
+            textureBindings[slot].sampler = binding.slots[slot].sampler;
+        }
+        SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 5);
 
-    SDL_PushGPUVertexUniformData(command, 0, &vertexUniforms, sizeof(vertexUniforms));
-    SDL_PushGPUFragmentUniformData(command, 0, &fragmentUniforms, sizeof(fragmentUniforms));
+        shader::SceneDrawVS drawVS{};
+        drawVS.model = primitive.worldTransform;
+        drawVS.normalMatrix = primitive.normalTransform;
+        SDL_PushGPUVertexUniformData(command, 1, &drawVS, sizeof(drawVS));
 
-    SDL_DrawGPUIndexedPrimitives(renderPass, indexCount_, 1, 0, 0, 0);
+        shader::SceneMaterialPS materialPS{};
+        materialPS.baseColorFactor = material.baseColorFactor;
+        materialPS.emissiveFactor = glm::vec4(material.emissiveFactor, 0.0f);
+        float alphaMode = 0.0f;
+        if (material.alphaMode == asset::AlphaMode::Mask) {
+            alphaMode = 1.0f;
+        } else if (material.alphaMode == asset::AlphaMode::Blend) {
+            alphaMode = 2.0f;
+        }
+        materialPS.factors = glm::vec4(
+            material.metallicFactor,
+            material.roughnessFactor,
+            material.alphaCutoff,
+            alphaMode);
+        materialPS.textureParams = glm::vec4(
+            material.normalScale,
+            material.occlusionStrength,
+            0.0f,
+            0.0f);
+        SDL_PushGPUFragmentUniformData(command, 1, &materialPS, sizeof(materialPS));
+
+        SDL_DrawGPUIndexedPrimitives(
+            renderPass,
+            primitive.indexCount,
+            1,
+            primitive.firstIndex,
+            0,
+            0);
+        ++lastDrawCalls_;
+    };
+
+    for (const DrawItem& item : opaqueDraws_) {
+        drawItem(item);
+    }
+    for (const DrawItem& item : transparentDraws_) {
+        drawItem(item);
+    }
+
     SDL_EndGPURenderPass(renderPass);
+}
+
+void Renderer::renderSky(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPURenderPass* renderPass,
+    const glm::mat4& viewProjection)
+{
+    shader::SkyPSUniforms uniforms{};
+    uniforms.inverseViewProjection = glm::inverse(viewProjection);
+    uniforms.cameraPosition = glm::vec4(camera_.position(), 0.0f);
+    uniforms.lightDirectionIntensity = glm::vec4(kLightDirection, kLightIntensity);
+    uniforms.lightColor = glm::vec4(kLightColor, 0.0f);
+    uniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
+    uniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
+    uniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
+
+    SDL_BindGPUGraphicsPipeline(renderPass, skyPipeline_.get());
+    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
     ++lastDrawCalls_;
 }
 
@@ -765,16 +1525,21 @@ void Renderer::renderTonemap(
     colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
-    SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        return;
+    }
+
     SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
 
     SDL_GPUTextureSamplerBinding textureBinding{};
     textureBinding.texture = hdrColorTarget_.get();
-    textureBinding.sampler = linearClampSampler_.get();
+    textureBinding.sampler = samplerEntries_[defaultSamplerIndex_].sampler.get();
     SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
 
     shader::TonemapPSUniforms uniforms{};
-    uniforms.exposure = 1.1f;
+    uniforms.exposure = exposure_;
     uniforms.outputSrgb = encodeSrgb ? 1u : 0u;
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
 

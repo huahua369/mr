@@ -1,6 +1,6 @@
 # 构建与工具链
 
-本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-24）。M0 垂直切片已可构建运行；M1 资产管线等尚未实现的部分按设计保留。
+本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-24）。M0 垂直切片与 M1 静态 glTF PBR 查看器均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
 
 ## 1. 本机环境与实际状态
 
@@ -11,8 +11,8 @@
 | CMake / Ninja | 随 VS 安装；需在 VS Developer 终端中使用（`cl.exe`、`ninja` 在 PATH） |
 | 依赖版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、shader-slang 2026.7.1#1（host） |
 | 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe` |
-| 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + `mr_tests` |
-| 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/` 与 `assets/` 复制到 exe 旁 |
+| 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + 三个测试可执行文件（`mr_tests`/`mr_asset_tests`/`mr_render_tests`） |
+| 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/`、`assets/`（含 `models/`）复制到 exe 旁 |
 | 实测 GPU | NVIDIA GeForce GTX 1650，驱动 32.0.16.2101；D3D12 后端 |
 
 ## 2. vcpkg manifest 方案
@@ -23,7 +23,7 @@
 | --- | --- | --- |
 | `sdl3` | 目标依赖 | 窗口、输入、SDL_GPU、交换链 |
 | `glm` | 目标依赖 | 数学；使用 `glm::glm` |
-| `tinygltf` | 目标依赖 | glTF 2.0 解析；传递引入 nlohmann-json、stb（M1 才接入代码） |
+| `tinygltf` | 目标依赖 | glTF 2.0 解析与 stb 图片解码；传递引入 nlohmann-json、stb |
 | `shader-slang` | **host 依赖** | 构建期 Slang → DXIL/SPIR-V 编译；不链接、不随程序发布 |
 
 补充说明：
@@ -46,7 +46,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 
 - 不要混用 `x64-windows`（`/MD`）与 `x64-windows-static`，否则会出现 `LNK2038`（RuntimeLibrary 不匹配）或进程内多份 CRT。
 - SDL3 静态构建由 `SDL3::SDL3` 自动别名到静态目标；`mr.exe` 的 `dumpbin /dependents` 仅包含系统 DLL（KERNEL32/USER32/GDI32/ole32 等），不含 `MSVCP*.dll`/`VCRUNTIME*.dll`。
-- tinygltf 没有导出的 CMake config；M1 接入时查找 `tiny_gltf.h` 并只在单一编译单元定义实现宏。
+- tinygltf 没有导出的 CMake config；CMake 用 `find_path` 查找 `tiny_gltf.h` 并以 SYSTEM include 接入，`src/asset/tinygltf_impl.cpp` 是唯一定义 `TINYGLTF_IMPLEMENTATION` 的编译单元。
 
 ## 4. CMake 接入（已实现）
 
@@ -64,10 +64,14 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 | --- | --- |
 | `mr_build_options` | INTERFACE：C++23、GLM 宏、`/W4 /permissive- /utf-8` |
 | `mr_shaders` | ALL：调用 `slangc` 生成 DXIL + SPIR-V；`-depfile` 跟踪共享模块 |
-| `mr_core` | 静态库：日志、设备、窗口、纹理、渲染器 |
-| `mr` | 可执行文件：CLI、主循环、事件 |
-| `mr_tests` | 无第三方框架的数学/约定测试；CTest 名称 `mr_math` |
+| `mr_core` | 静态库：日志、设备、窗口、glTF/纹理导入、相机、渲染器 |
+| `mr` | 可执行文件：CLI、主循环、事件、相机输入映射 |
+| `mr_tests` | 数学/着色器布局/绕序测试；CTest 名称 `mr_math` |
+| `mr_asset_tests` | glTF 夹具与导入测试；CTest 名称 `mr_gltf`（宏注入 `MR_ASSET_DIR`/`MR_FIXTURE_DIR`） |
+| `mr_render_tests` | 相机取景/视锥/相机模式测试；CTest 名称 `mr_render` |
 | `mr_runtime_assets` | ALL：始终把构建出的 `shaders/` 与源 `assets/` 复制到 exe 旁 |
+
+三个测试目标均不依赖第三方测试框架；测试直接从源树读取 `assets/` 与 `tests/fixtures/`，不依赖 exe 旁副本。
 
 为支持“只改 Slang 也更新运行时着色器”，`mr_runtime_assets` 是始终运行的 custom target，并依赖 `mr_shaders`；`mr` 依赖 `mr_runtime_assets`。`mr_shaders` 的输出只出现在构建目录，源树不保存产物。
 
@@ -80,7 +84,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 - 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
 - 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
 - 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
-- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，当前为 `scene.vert`、`scene.frag`、`tonemap.vert`、`tonemap.frag` 四组。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`sky`、`tonemap` 的 vert/frag 共六组（12 个文件）。
 
 ### 5.2 实际 CLI 参数
 
@@ -118,8 +122,8 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
 
 SPIR-V 状态：
 
-- 四组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
-- **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0）与 sampler（set 2, binding 1）。Vulkan 运行时适配推迟到 M4，M0 只做编译验证。
+- 六组 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
+- **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8）与 sampler（set 2, binding 1/3/5/7/9）。Vulkan 运行时适配推迟到 M4，M0/M1 只做编译验证。
 
 ### 5.4 构建集成
 
@@ -132,12 +136,13 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移（128/48/16 字节）。
-- D3D12 binding space：顶点 uniform `b0, space1`；像素纹理 `t0, space2`；像素采样器 `s0, space2`；像素 uniform `b0, space3`。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 80 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 160 B、`TonemapPSUniforms` 16 B。
+- D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
-- 顶点属性使用 `TEXCOORDn` 语义并把 index 映射到 SDL 的 location（0=position，1=normal，2=uv）。
-- 颜色空间：checker 纹理使用 `R8G8B8A8_UNORM_SRGB`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码。
-- 默认纹理（白/黑/平坦法线）尚未实现，当前 shader 固定绑定 checker；M1 引入材质系统时补齐。
+- 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。
+- 颜色空间：颜色贴图（baseColor、emissive）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
+- 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
+- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。
 
 ## 6. 资产目录与运行约定
 
@@ -145,18 +150,30 @@ SPIR-V 状态：
 
 ```text
 assets/
+├─ models/
+│  ├─ minimal_cube.glb
+│  ├─ pbr_showcase.glb
+│  └─ 外部 资产/外部场景.gltf
 └─ textures/checker.bmp        # 256x256，四角带方向标记
 shaders/
 ├─ scene.slang
+├─ sky.slang
 ├─ tonemap.slang
 └─ include/mr_shared.slang
+tests/fixtures/                # sparse、interleaved、坏资产等
+tools/generate_test_assets.py  # 生成 showcase / 夹具
 ```
 
-M1 计划增加 `assets/models/`、`assets/environments/`；产物仍只写构建目录。构建期把 `assets/` 与 `shaders/` 复制到 exe 旁，`--asset-root` 可覆盖资产目录；着色器目录固定为 exe 旁 `shaders/`。
+产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。
+
+已实现的 glTF 路径规则：
+
+- 入口文件、外部 `.bin` 与图片 URI 都经 SDL IO 读取，路径以 UTF-8 传递；入口 URI 相对模型文件所在目录解析。
+- 外部文件必须位于模型目录内（`..` 逃逸会被拒绝），入口/外部文件上限 256 MB。
+- GLB 内嵌缓冲/图片优先按二进制块读取；缺文件、坏 accessor、非 TRIANGLES、缺 required 扩展均返回带文件与索引的错误。
+- Windows 路径大小写不敏感；Linux 大小写敏感行为留到 M4 验证。
 
 运行根由 `SDL_GetBasePath` 得到，不依赖当前工作目录。注意：**`SDL_GetBasePath` 返回 SDL 内部缓存的字符串，不能 `SDL_free`**；本项目早期释放它导致 `SDL_Quit` 阶段 double free，现已修正。
-
-M1 的 glTF 路径规则（尚未实现）：入口 URI 相对模型文件解析；外部 bin/图片限制在资产根内；GLB 优先；Linux 大小写敏感。
 
 ## 7. 实际构建与验证
 
@@ -172,7 +189,8 @@ cmake --build --preset x64-release
 ctest --preset x64-release
 
 out\build\x64-debug\bin\mr.exe
-out\build\x64-release\bin\mr.exe --hidden --screenshot out\smoke-release.bmp
+out\build\x64-debug\bin\mr.exe --model assets\models\minimal_cube.glb --hidden --screenshot out\cube.bmp
+out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 ```
 
 实测结果（2026-10-24）：
@@ -182,17 +200,19 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\smoke-release.bmp
 | manifest 解析/安装 | 通过；版本与 baseline 一致 |
 | Debug 配置/构建 | 通过，无 MSVC 警告 |
 | Release 配置/构建 | 通过，无 MSVC 警告 |
-| CTest | Debug 1/1、Release 1/1（`mr_math`） |
+| CTest | Debug 3/3、Release 3/3（`mr_math`、`mr_gltf`、`mr_render`） |
 | D3D12 + DXIL | 通过（Windows 开发者模式加载未签名 DXIL）；GPU GTX 1650，驱动 32.0.16.2101 |
 | 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
-| 无头截图 | 通过；`out/smoke-release.bmp` 正确显示纹理立方体 |
-| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续 2 draw calls，退出码 0 |
+| glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
+| 无头截图 | 通过；720p/1080p 下 10 个 showcase primitive 全部可见，alphaMask/BLEND/双面/自发光/负缩放正常 |
+| resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
-| GPU 验证 | 未见验证错误；存在 D3D12 clear-value 性能警告 |
+| GPU 验证 | `--gpu-debug` 未见验证错误；存在 D3D12 clear-value 性能警告 |
+| 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 2.2–2.9 ms/帧，Release 约 2.8–3.2 ms/帧（GPU/呈现受限，波动大）；导入约 45–55 ms（Debug）/13 ms（Release） |
 
 已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项。
 
-无 mip 链是当前最明显的画质限制：右侧掠射面出现摩尔纹。架构约定 M1 在 CPU 端生成 mip，M3 再评估计算着色器生成。
+M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评估计算着色器生成 mip。性能数字受 GPU 时钟与呈现节流影响明显，测量时统一使用隐藏窗口 + `--novsync` + 固定帧数。
 
 ## 8. 常见问题与预防
 
@@ -205,14 +225,19 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\smoke-release.bmp
 | Release 报 `can't deduce language for input file ''` | 空的生成器表达式被当作输入文件 | 用配置期条件追加 `-g`，不要产生空参数 |
 | 着色器改了但运行仍旧 | 运行时副本未更新 | 保持 always-run 的 `mr_runtime_assets` 复制目标，并依赖 `mr_shaders` |
 | DXIL 编译成功但 D3D12 加载失败 | 未签名/无开发者模式，或 shader model 不受支持 | 开启开发者模式做诊断；发布前接入签名；对照 SDL 错误日志 |
-| Vulkan 启动失败或黑屏（SPIR-V） | Slang 分离纹理/采样器，SDL Vulkan 需 combined image sampler | M0 只做编译校验；运行时适配留到 M4 |
+| Vulkan 启动失败或黑屏（SPIR-V） | Slang 分离纹理/采样器，SDL Vulkan 需 combined image sampler | M0/M1 只做编译校验；运行时适配留到 M4 |
 | shader 编译成功但画面错误 | 绑定 space/location/矩阵/深度约定不一致 | 按 §5.5 与约定测试逐项排查 |
 | 纹理上下颠倒 | 对 SDL_GPU 做了多余的 V 翻转 | SDL_GPU UV 左上原点；加载路径保持不翻转 |
 | 颜色发灰/过曝 | 双重 sRGB 或缺少输出编码 | 确认纹理 sRGB 标记与交换链格式，只编码一次 |
 | 模型正面看不见/法线黑 | 绕序或法线矩阵错误 | 使用 `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除；检查逆转置法线矩阵 |
 | `SDL_Quit` 时 `free` 崩溃 | `SDL_GetBasePath` 返回值被误释放 | 不要 `SDL_free`；只复制字符串 |
 | 设备创建失败 | 驱动/远程桌面/缺少 D3D12 组件 | 更新驱动；安装 Graphics Tools；日志包含 SDL 错误与建议 |
-| 非 ASCII 路径加载失败 | 标准流路径编码 | M1 使用 SDL IO + tinygltf 文件回调；资产根统一 UTF-8 |
+| 多 primitive 模型只有第一块几何正确/其余错位 | 合并顶点缓冲时索引未加 `baseVertex` | 确认每个 primitive 的索引已加上自身顶点基址；`mr_gltf` 会校验各 primitive 的索引范围 |
+| 半透明物体互相穿插或遮挡顺序错误 | 当前只有物体级排序、无逐三角形/OIT | 已知限制；调整物体间距或拆分为多物体，M2 再评估更高方案 |
+| 模型贴图发紫/全黑/缺失 | 外部图片未找到或通道解码失败 | 检查 glTF URI 相对模型目录且未逃逸；看警告日志中的 image 索引与路径 |
+| 模型发灰或过暗 | 颜色贴图误标为线性，或数据贴图误标 sRGB | 只对 baseColor/emissive 使用 sRGB；normal/MR/AO 保持线性；避免手动 gamma |
+| 截图扩展名写 `.png` 但文件打不开 | 截图始终写 BMP，扩展名不参与格式选择 | 使用 `.bmp`，或用图像工具转换 |
+| 非 ASCII 路径加载失败 | 标准流路径编码或资产复制缺失 | 已改用 SDL IO + tinygltf 文件回调；确认 `assets/` 已复制到 exe 旁，或用 `--model`/`--asset-root` 指定 UTF-8 路径 |
 | 构建极慢/依赖重装 | manifest 变更或 triplet 不一致 | 固定 triplet；使用默认二进制缓存；manifest 变更单独提交 |
 
 ## 9. 版本与升级策略

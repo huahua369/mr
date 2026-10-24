@@ -7,17 +7,43 @@
 
 namespace mr::shader {
 
-struct SceneVSUniforms
+struct SceneFrameVS
 {
-    glm::mat4 modelViewProjection;
-    glm::mat4 model;
+    glm::mat4 viewProjection;
 };
 
-struct ScenePSUniforms
+struct SceneDrawVS
+{
+    glm::mat4 model;
+    glm::mat4 normalMatrix;
+};
+
+struct SceneFramePS
+{
+    glm::vec4 cameraPosition;
+    glm::vec4 lightDirectionIntensity;
+    glm::vec4 lightColor;
+    glm::vec4 skyAmbient;
+    glm::vec4 groundAmbient;
+};
+
+struct SceneMaterialPS
 {
     glm::vec4 baseColorFactor;
-    glm::vec4 cameraPositionExposure;
+    glm::vec4 emissiveFactor;
+    glm::vec4 factors;
+    glm::vec4 textureParams;
+};
+
+struct SkyPSUniforms
+{
+    glm::mat4 inverseViewProjection;
+    glm::vec4 cameraPosition;
     glm::vec4 lightDirectionIntensity;
+    glm::vec4 lightColor;
+    glm::vec4 skyZenith;
+    glm::vec4 skyHorizon;
+    glm::vec4 groundColor;
 };
 
 struct TonemapPSUniforms
@@ -27,9 +53,12 @@ struct TonemapPSUniforms
     float padding[2];
 };
 
-static_assert(sizeof(SceneVSUniforms) == 128);
-static_assert(offsetof(SceneVSUniforms, model) == 64);
-static_assert(sizeof(ScenePSUniforms) == 48);
+static_assert(sizeof(SceneFrameVS) == 64);
+static_assert(sizeof(SceneDrawVS) == 128);
+static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
+static_assert(sizeof(SceneFramePS) == 80);
+static_assert(sizeof(SceneMaterialPS) == 64);
+static_assert(sizeof(SkyPSUniforms) == 160);
 static_assert(sizeof(TonemapPSUniforms) == 16);
 
 }

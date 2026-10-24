@@ -115,14 +115,19 @@ void testShaderUniformLayout()
 {
     using namespace mr::shader;
 
-    static_assert(std::is_trivially_copyable_v<SceneVSUniforms>);
-    static_assert(std::is_trivially_copyable_v<ScenePSUniforms>);
+    static_assert(std::is_trivially_copyable_v<SceneFrameVS>);
+    static_assert(std::is_trivially_copyable_v<SceneDrawVS>);
+    static_assert(std::is_trivially_copyable_v<SceneFramePS>);
+    static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
+    static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
     static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
 
-    CHECK(sizeof(SceneVSUniforms) == 128);
-    CHECK(offsetof(SceneVSUniforms, modelViewProjection) == 0);
-    CHECK(offsetof(SceneVSUniforms, model) == 64);
-    CHECK(sizeof(ScenePSUniforms) == 48);
+    CHECK(sizeof(SceneFrameVS) == 64);
+    CHECK(sizeof(SceneDrawVS) == 128);
+    CHECK(offsetof(SceneDrawVS, normalMatrix) == 64);
+    CHECK(sizeof(SceneFramePS) == 80);
+    CHECK(sizeof(SceneMaterialPS) == 64);
+    CHECK(sizeof(SkyPSUniforms) == 160);
     CHECK(sizeof(TonemapPSUniforms) == 16);
 }
 
