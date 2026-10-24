@@ -4,6 +4,8 @@
 #include "gpu/device.h"
 #include "gpu/resources.h"
 #include "render/camera.h"
+#include "render/instance_batch.h"
+#include "render/shader_types.h"
 
 #include <SDL3/SDL_gpu.h>
 
@@ -28,6 +30,8 @@ struct RendererConfig
     bool shadowMapDebug = false;
     bool shadowFrustumDebug = false;
     bool ibl = true;
+    bool instancing = true;
+    bool oit = true;
     int shadowMapSize = 2048;
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
@@ -63,6 +67,9 @@ public:
 
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
     std::uint32_t lastShadowDrawCalls() const { return lastShadowDrawCalls_; }
+    std::uint32_t lastInstances() const { return lastInstances_; }
+    std::uint32_t lastShadowInstances() const { return lastShadowInstances_; }
+    std::uint32_t lastBatches() const { return lastBatches_; }
     std::uint32_t lastCulledPrimitives() const { return lastCulledPrimitives_; }
     std::uint32_t lastVisiblePrimitives() const { return lastVisiblePrimitives_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
@@ -103,6 +110,13 @@ private:
         glm::vec4 color;
     };
 
+    enum class BatchPipeline
+    {
+        Opaque,
+        Blend,
+        Oit
+    };
+
     static constexpr std::size_t kFramesInFlight = 2;
 
     struct FrameResources
@@ -110,6 +124,14 @@ private:
         gpu::Texture hdrColor;
         gpu::Texture depth;
         gpu::Fence fence;
+        // One instance buffer per slot so a slot is only rewritten after its
+        // own fence passed, which is what makes the per-frame repack safe with
+        // two frames in flight.
+        gpu::Buffer instanceBuffer;
+        gpu::TransferBuffer instanceTransfer;
+        // Weighted-blended OIT accumulation, allocated only while OIT is on.
+        gpu::Texture oitAccum;
+        gpu::Texture oitWeights;
     };
 
     struct RetiredTargets
@@ -125,6 +147,7 @@ private:
         const char* debugName,
         bool blend,
         bool doubleSided,
+        bool oitTargets,
         gpu::GraphicsPipeline& pipeline,
         std::string& error);
     bool createSkyPipeline(std::string& error);
@@ -134,6 +157,7 @@ private:
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
+    bool createOitPlaceholders(std::string& error);
     bool precomputeIbl(std::string& error);
     bool runCubeFacePass(
         SDL_GPUCommandBuffer* command,
@@ -162,6 +186,7 @@ private:
         gpu::GraphicsPipeline& pipeline,
         std::string& error);
     bool uploadGeometry(std::string& error);
+    bool createInstanceBuffers(std::string& error);
     bool createDefaultTextures(std::string& error);
     bool createSamplers(std::string& error);
     bool createImageTextures(std::string& error);
@@ -180,13 +205,28 @@ private:
         SDL_GPUTexture* fallback) const;
     SDL_GPUSampler* resolveSampler(const asset::TextureRef& reference) const;
     SDL_GPUGraphicsPipeline* pipelineFor(bool blend, bool doubleSided) const;
+    SDL_GPUGraphicsPipeline* pipelineForOit(bool doubleSided) const;
 
     void buildDrawList(const glm::mat4& viewProjection);
-    void renderContent(
+    bool uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    void renderContent(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    void renderOitPass(
         SDL_GPUCommandBuffer* command,
-        const gpu::Texture& hdrColor,
-        const gpu::Texture& depth);
-    void renderShadowPass(SDL_GPUCommandBuffer* command);
+        FrameResources& frame,
+        const shader::SceneFrameVS& frameVS,
+        const shader::SceneFramePS& framePS);
+    void drawBatches(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass,
+        const std::vector<InstanceBatch>& batches,
+        BatchPipeline kind);
+    void bindSceneResources(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass,
+        const FrameResources& frame,
+        const shader::SceneFrameVS& frameVS,
+        const shader::SceneFramePS& framePS);
+    void renderShadowPass(SDL_GPUCommandBuffer* command, const gpu::Buffer& instanceBuffer);
     void renderSky(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
@@ -196,7 +236,8 @@ private:
         SDL_GPUTexture* sourceColor,
         SDL_GPUTexture* target,
         SDL_GPUGraphicsPipeline* pipeline,
-        bool encodeSrgb);
+        bool encodeSrgb,
+        const FrameResources& frame);
     void renderShadowMapDebug(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* target,
@@ -215,6 +256,7 @@ private:
 
     gpu::Shader sceneVertexShader_;
     gpu::Shader sceneFragmentShader_;
+    gpu::Shader oitFragmentShader_;
     gpu::Shader shadowVertexShader_;
     gpu::Shader shadowFragmentShader_;
     gpu::Shader skyVertexShader_;
@@ -236,6 +278,8 @@ private:
     gpu::GraphicsPipeline opaqueCullNonePipeline_;
     gpu::GraphicsPipeline blendCullBackPipeline_;
     gpu::GraphicsPipeline blendCullNonePipeline_;
+    gpu::GraphicsPipeline oitCullBackPipeline_;
+    gpu::GraphicsPipeline oitCullNonePipeline_;
     gpu::GraphicsPipeline shadowPipeline_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline skyPipeline_;
@@ -281,10 +325,23 @@ private:
     gpu::Texture defaultBlackSrgb_;
     gpu::Texture defaultWhiteLinear_;
     gpu::Texture defaultFlatNormalLinear_;
+    // Bound to the tonemap pass while OIT is off so its three sampler slots
+    // stay populated.
+    gpu::Texture oitPlaceholderAccum_;
+    gpu::Texture oitPlaceholderWeights_;
 
     std::vector<DrawItem> opaqueDraws_;
     std::vector<DrawItem> transparentDraws_;
     std::vector<DrawItem> shadowDraws_;
+    std::vector<InstanceBatch> opaqueBatches_;
+    std::vector<InstanceBatch> transparentBatches_;
+    std::vector<InstanceBatch> shadowBatches_;
+    // Packed per frame as [opaque instances | transparent | shadow casters];
+    // every batch range above indexes into it.
+    std::vector<shader::SceneDrawVS> instanceScratch_;
+    std::uint32_t instanceCapacity_ = 0;
+    bool instancingEnabled_ = true;
+    bool oitEnabled_ = true;
 
     std::array<FrameResources, kFramesInFlight> frames_;
     std::size_t frameSlot_ = 0;
@@ -298,6 +355,9 @@ private:
 
     std::uint32_t lastDrawCalls_ = 0;
     std::uint32_t lastShadowDrawCalls_ = 0;
+    std::uint32_t lastInstances_ = 0;
+    std::uint32_t lastShadowInstances_ = 0;
+    std::uint32_t lastBatches_ = 0;
     std::uint32_t lastCulledPrimitives_ = 0;
     std::uint32_t lastVisiblePrimitives_ = 0;
     bool lastFrameSkipped_ = false;

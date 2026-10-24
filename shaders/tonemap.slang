@@ -9,6 +9,18 @@ Texture2D<float4> hdrTexture : register(t0, space2);
 [[vk::binding(1, 2)]]
 SamplerState hdrSampler : register(s0, space2);
 
+[[vk::binding(2, 2)]]
+Texture2D<float4> oitAccumTexture : register(t1, space2);
+
+[[vk::binding(3, 2)]]
+SamplerState oitAccumSampler : register(s1, space2);
+
+[[vk::binding(4, 2)]]
+Texture2D<float4> oitWeightsTexture : register(t2, space2);
+
+[[vk::binding(5, 2)]]
+SamplerState oitWeightsSampler : register(s2, space2);
+
 struct VSOutput
 {
     float4 position : SV_Position;
@@ -51,6 +63,25 @@ float3 linearToSrgb(float3 color)
 float4 PSMain(VSOutput input) : SV_Target
 {
     float3 hdr = hdrTexture.Sample(hdrSampler, input.uv).rgb;
+
+    if (tonemapUniforms.oitEnabled != 0)
+    {
+        // Resolve the weighted-blended accumulation straight onto the opaque
+        // background. The colour is a weight-averaged premultiplied value, while
+        // the coverage comes from the summed ln(1 - alpha), which reproduces the
+        // sorted-blending revealage exactly. Scaling the averaged colour by
+        // coverage / alphaEst keeps a single layer identical to SRC_ALPHA
+        // blending; see shaders/oit.slang.
+        float4 accum = oitAccumTexture.Sample(oitAccumSampler, input.uv);
+        float2 sums = oitWeightsTexture.Sample(oitWeightsSampler, input.uv).xy;
+        float weightSum = max(sums.x, 1.0e-6);
+        float3 premul = accum.rgb / weightSum;
+        float alphaEst = max(accum.a / weightSum, 1.0e-6);
+        float revealage = exp(max(sums.y, -30.0));
+        float coverage = 1.0 - revealage;
+        hdr = premul * (coverage / alphaEst) + hdr * revealage;
+    }
+
     float3 mapped = acesFilm(hdr * tonemapUniforms.exposure);
 
     if (tonemapUniforms.outputSrgb != 0)

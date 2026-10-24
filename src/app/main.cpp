@@ -36,6 +36,8 @@ struct Options
     float shadowNormalOffset = 2.0f;
     float shadowPcfRadius = 1.0f;
     bool ibl = true;
+    bool instancing = true;
+    bool oit = true;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -66,6 +68,8 @@ void printUsage()
         "  --shadow-normal-offset V  normal offset in shadow texels (default 2.0)\n"
         "  --shadow-pcf-radius V     PCF radius in shadow texels (default 1.0)\n"
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
+        "  --no-instancing      issue one draw per primitive instead of batching instances\n"
+        "  --no-oit             blend transparent draws by object order instead of per fragment\n"
         "  --width N            window width in pixels (default 1280)\n"
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
@@ -186,6 +190,10 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
         } else if (argument == "--no-ibl") {
             options.ibl = false;
+        } else if (argument == "--no-instancing") {
+            options.instancing = false;
+        } else if (argument == "--no-oit") {
+            options.oit = false;
         } else if (argument == "--no-shadows") {
             options.shadows = false;
         } else if (argument == "--shadow-debug") {
@@ -331,6 +339,8 @@ int main(int argc, char** argv)
         rendererConfig.shadowNormalOffsetTexels = options.shadowNormalOffset;
         rendererConfig.shadowPcfRadius = options.shadowPcfRadius;
         rendererConfig.ibl = options.ibl;
+        rendererConfig.instancing = options.instancing;
+        rendererConfig.oit = options.oit;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
@@ -448,10 +458,13 @@ int main(int argc, char** argv)
                 const double seconds = static_cast<double>(nowTicks - fpsStartTicks) / 1'000'000'000.0;
                 const double fps = static_cast<double>(fpsFrames) / seconds;
                 mr::logInfo(
-                    "FPS %.1f | draws %u | shadow %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
+                    "FPS %.1f | draws %u | instances %u | batches %u | shadow draws %u | shadow instances %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
                     fps,
                     renderer.lastDrawCalls(),
+                    renderer.lastInstances(),
+                    renderer.lastBatches(),
                     renderer.lastShadowDrawCalls(),
+                    renderer.lastShadowInstances(),
                     renderer.lastVisiblePrimitives(),
                     renderer.lastCulledPrimitives(),
                     renderer.camera().modeName(),

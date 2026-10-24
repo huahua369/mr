@@ -302,6 +302,35 @@ def vertical_quad(half_width: float, height: float):
     return positions, normals, uvs, indices
 
 
+def translate_geometry(geometry, offset):
+    positions, normals, uvs, indices = geometry
+    moved = [
+        (p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]) for p in positions
+    ]
+    return moved, normals, uvs, indices
+
+
+def join_geometries(geometries):
+    """Concatenate geometries into one primitive, remapping each index range.
+
+    M2-06 needs self-intersecting transparency inside a single draw: per-object
+    sorting cannot fix that case, so the meshes have to be fused here rather
+    than placed on sibling nodes.
+    """
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    indices: list[int] = []
+    for geometry in geometries:
+        part_positions, part_normals, part_uvs, part_indices = geometry
+        base = len(positions)
+        positions.extend(part_positions)
+        normals.extend(part_normals)
+        uvs.extend(part_uvs)
+        indices.extend(index + base for index in part_indices)
+    return positions, normals, uvs, indices
+
+
 def make_albedo() -> bytes:
     image = Image.new("RGB", (256, 256), (42, 48, 58))
     draw = ImageDraw.Draw(image)
@@ -674,6 +703,354 @@ def build_pbr_showcase() -> None:
 
     document = builder.document(roots, "mr test asset generator")
     write_glb(document, bytes(builder.binary), MODEL_DIR / "pbr_showcase.glb")
+
+
+def build_instance_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+
+    albedo_texture = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    alpha_texture = builder.add_texture(builder.add_image(make_alpha(), "alpha"), clamp)
+    ground_texture = builder.add_texture(
+        builder.add_image(make_ground_albedo(), "ground albedo"), repeat
+    )
+
+    cube = builder.add_material(
+        {
+            "name": "Instanced cube",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": albedo_texture},
+                "baseColorFactor": [0.9, 0.85, 0.75, 1.0],
+                "metallicFactor": 0.15,
+                "roughnessFactor": 0.55,
+            },
+        }
+    )
+    sphere = builder.add_material(
+        {
+            "name": "Instanced sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.2, 0.62, 0.66, 1.0],
+                "metallicFactor": 0.9,
+                "roughnessFactor": 0.3,
+            },
+        }
+    )
+    masked = builder.add_material(
+        {
+            "name": "Instanced mask",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": alpha_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+        }
+    )
+    two_sided = builder.add_material(
+        {
+            "name": "Instanced double sided",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.14, 0.58, 0.52, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.42,
+            },
+            "doubleSided": True,
+        }
+    )
+    blended = builder.add_material(
+        {
+            "name": "Instanced blend",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.34, 0.62, 0.88, 0.4],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.12,
+            },
+            "alphaMode": "BLEND",
+            "doubleSided": True,
+        }
+    )
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": ground_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.82,
+            },
+        }
+    )
+
+    cube_positions, cube_normals, cube_uvs, cube_indices = box(0.42)
+    cube_mesh = builder.add_mesh("Shared cube", cube_positions, cube_normals, cube_uvs, cube_indices, cube)
+
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(0.4, segments=24, rings=12)
+    sphere_mesh = builder.add_mesh(
+        "Shared sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, sphere
+    )
+
+    quad_positions, quad_normals, quad_uvs, quad_indices = vertical_quad(0.5, 1.0)
+    masked_mesh = builder.add_mesh(
+        "Shared mask quad", quad_positions, quad_normals, quad_uvs, quad_indices, masked
+    )
+    two_sided_mesh = builder.add_mesh(
+        "Shared double sided quad", quad_positions, quad_normals, quad_uvs, quad_indices, two_sided
+    )
+    blended_mesh = builder.add_mesh(
+        "Shared blend quad", quad_positions, quad_normals, quad_uvs, quad_indices, blended
+    )
+
+    ground_positions, ground_normals, ground_uvs, ground_indices = ground_plane(6.0, 3.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, ground_uvs, ground_indices, ground
+    )
+
+    roots: list[int] = []
+    roots.append(builder.add_node("Ground node", mesh=ground_mesh))
+
+    # A 5x5 grid: one mesh and one material, 25 different transforms, so the
+    # renderer must collapse the whole grid into a single instanced draw.
+    for row in range(5):
+        for column in range(5):
+            angle = math.radians(18.0 * (row + column))
+            size = 0.75 + 0.12 * ((row + column) % 3)
+            roots.append(
+                builder.add_node(
+                    f"Cube {row}-{column}",
+                    mesh=cube_mesh,
+                    translation=(row - 2.0, 0.42 * size, column - 2.0),
+                    rotation=(0.0, math.sin(angle / 2.0), 0.0, math.cos(angle / 2.0)),
+                    scale=(size, size, size),
+                )
+            )
+
+    # Mirrored transforms get their own index range, so this column must batch
+    # apart from the grid above instead of silently disabling instancing.
+    for index in range(3):
+        roots.append(
+            builder.add_node(
+                f"Mirrored cube {index}",
+                mesh=cube_mesh,
+                translation=(-0.8 + index * 0.8, 0.42 * 0.9, -4.2),
+                scale=(-0.9, 0.9, 0.9),
+            )
+        )
+
+    for index in range(8):
+        angle = 2.0 * math.pi * index / 8.0
+        roots.append(
+            builder.add_node(
+                f"Sphere {index}",
+                mesh=sphere_mesh,
+                translation=(3.4 * math.cos(angle), 0.4, 3.4 * math.sin(angle)),
+            )
+        )
+
+    for index in range(4):
+        angle = math.radians(24.0 * index)
+        roots.append(
+            builder.add_node(
+                f"Mask quad {index}",
+                mesh=masked_mesh,
+                translation=(-4.6 + index * 1.1, 0.05, 1.2),
+                rotation=(0.0, math.sin(angle / 2.0), 0.0, math.cos(angle / 2.0)),
+            )
+        )
+
+    for index in range(4):
+        angle = math.radians(30.0 + 22.0 * index)
+        roots.append(
+            builder.add_node(
+                f"Double sided quad {index}",
+                mesh=two_sided_mesh,
+                translation=(1.4 + index * 1.0, 0.05, -3.4),
+                rotation=(0.0, math.sin(angle / 2.0), 0.0, math.cos(angle / 2.0)),
+            )
+        )
+
+    # BLEND draws stay one-per-instance on purpose: merging would reorder them.
+    for index in range(6):
+        angle = math.radians(60.0 * index)
+        roots.append(
+            builder.add_node(
+                f"Blend quad {index}",
+                mesh=blended_mesh,
+                translation=(1.8 * math.cos(angle), 0.05, 4.6 + 0.4 * math.sin(angle)),
+                rotation=(0.0, math.sin(angle / 2.0), 0.0, math.cos(angle / 2.0)),
+            )
+        )
+
+    document = builder.document(roots, "mr test asset generator")
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "instance_showcase.glb")
+
+
+def build_transparency_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+
+    albedo_texture = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    alpha_texture = builder.add_texture(builder.add_image(make_alpha(), "alpha"), clamp)
+    ground_texture = builder.add_texture(
+        builder.add_image(make_ground_albedo(), "ground albedo"), repeat
+    )
+
+    def blend_material(name: str, color: tuple[float, float, float, float], roughness: float) -> int:
+        return builder.add_material(
+            {
+                "name": name,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": list(color),
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": roughness,
+                },
+                "alphaMode": "BLEND",
+                # Both faces carry alpha, so the accumulation path has to blend
+                # them independently instead of trusting one draw order.
+                "doubleSided": True,
+            }
+        )
+
+    cube = builder.add_material(
+        {
+            "name": "Transparent fixture cube",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": albedo_texture},
+                "baseColorFactor": [0.88, 0.86, 0.82, 1.0],
+                "metallicFactor": 0.12,
+                "roughnessFactor": 0.5,
+            },
+        }
+    )
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": ground_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.82,
+            },
+        }
+    )
+    masked = builder.add_material(
+        {
+            "name": "Mask card",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": alpha_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+        }
+    )
+
+    red_shell = blend_material("Intersecting red shell", (0.86, 0.24, 0.2, 0.34), 0.16)
+    blue_shell = blend_material("Overlapping blue sphere", (0.2, 0.42, 0.9, 0.38), 0.14)
+    amber_shell = blend_material("Overlapping amber sphere", (0.95, 0.66, 0.18, 0.38), 0.14)
+    pane_materials = [
+        blend_material(f"Stack pane {index}", (0.2 + 0.18 * index, 0.5, 0.9 - 0.16 * index, 0.26), 0.1)
+        for index in range(5)
+    ]
+    curtain = blend_material("Shadow curtain", (0.55, 0.8, 0.95, 0.45), 0.22)
+
+    cube_positions, cube_normals, cube_uvs, cube_indices = box(0.45)
+    cube_mesh = builder.add_mesh("Cube", cube_positions, cube_normals, cube_uvs, cube_indices, cube)
+
+    shell_geometry = uv_sphere(0.9, segments=32, rings=16)
+    offset_shell = translate_geometry(shell_geometry, (0.62, 0.0, 0.0))
+    # One primitive holding two interpenetrating surfaces: the triangle stream
+    # crosses itself, so no object-level sort key can make this correct.
+    fused_mesh = builder.add_mesh(
+        "Intersecting shells", *join_geometries([shell_geometry, offset_shell]), red_shell
+    )
+
+    single_shell_mesh = builder.add_mesh("Sphere shell", *shell_geometry, blue_shell)
+    amber_mesh = builder.add_mesh("Amber sphere shell", *shell_geometry, amber_shell)
+
+    quad_positions, quad_normals, quad_uvs, quad_indices = vertical_quad(0.55, 1.35)
+    pane_meshes = [
+        builder.add_mesh(
+            f"Stack pane {index}", quad_positions, quad_normals, quad_uvs, quad_indices, material
+        )
+        for index, material in enumerate(pane_materials)
+    ]
+    curtain_positions, curtain_normals, curtain_uvs, curtain_indices = vertical_quad(1.5, 2.2)
+    curtain_mesh = builder.add_mesh(
+        "Shadow curtain", curtain_positions, curtain_normals, curtain_uvs, curtain_indices, curtain
+    )
+    card_positions, card_normals, card_uvs, card_indices = vertical_quad(0.6, 1.2)
+    masked_mesh = builder.add_mesh(
+        "Mask card", card_positions, card_normals, card_uvs, card_indices, masked
+    )
+
+    ground_positions, ground_normals, ground_uvs, ground_indices = ground_plane(6.0, 3.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, ground_uvs, ground_indices, ground
+    )
+
+    # Facing the default orbit camera (35 degree yaw) keeps the pane stack
+    # overlapping on screen, which is what the layering checks need.
+    yaw = math.radians(35.0)
+    camera_facing = (0.0, math.sin(yaw / 2.0), 0.0, math.cos(yaw / 2.0))
+
+    roots: list[int] = []
+    roots.append(builder.add_node("Ground node", mesh=ground_mesh))
+
+    for index, translation in enumerate(
+        ((-4.3, 0.45, -2.6), (-2.1, 0.45, -4.4), (4.1, 0.45, -3.2))
+    ):
+        roots.append(builder.add_node(f"Opaque cube {index}", mesh=cube_mesh, translation=translation))
+
+    roots.append(
+        builder.add_node("Intersecting shells node", mesh=fused_mesh, translation=(-2.6, 1.15, 0.9))
+    )
+
+    # Two nodes whose front and back faces overlap each other: the far side of
+    # the left sphere is nearer than the near side of the right one, so the
+    # object sort order is wrong for part of the image either way.
+    roots.append(
+        builder.add_node("Blue sphere node", mesh=single_shell_mesh, translation=(0.0, 1.15, 0.4))
+    )
+    roots.append(
+        builder.add_node("Amber sphere node", mesh=amber_mesh, translation=(0.95, 1.15, 1.45))
+    )
+
+    for index, mesh in enumerate(pane_meshes):
+        roots.append(
+            builder.add_node(
+                f"Stack pane {index}",
+                mesh=mesh,
+                translation=(2.9, 0.35, -1.6 + index * 0.34),
+                rotation=camera_facing,
+            )
+        )
+
+    # Opaque shadow casters sit behind this pane: the ground shadow has to stay
+    # readable through five accumulated transparent layers.
+    roots.append(
+        builder.add_node(
+            "Shadow curtain node",
+            mesh=curtain_mesh,
+            translation=(-0.4, 0.05, 3.1),
+            rotation=camera_facing,
+        )
+    )
+    roots.append(builder.add_node("Curtain caster", mesh=cube_mesh, translation=(-0.4, 0.45, 4.4)))
+
+    roots.append(
+        builder.add_node(
+            "Mask card node",
+            mesh=masked_mesh,
+            translation=(-4.4, 0.05, 2.4),
+            rotation=camera_facing,
+        )
+    )
+
+    document = builder.document(roots, "mr test asset generator")
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "transparency_showcase.glb")
 
 
 def build_minimal_cube() -> None:
@@ -1092,6 +1469,8 @@ def main() -> None:
     MODELS = MODEL_DIR
     MODELS.mkdir(parents=True, exist_ok=True)
     build_pbr_showcase()
+    build_instance_showcase()
+    build_transparency_showcase()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

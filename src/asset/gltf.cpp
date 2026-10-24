@@ -23,10 +23,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -1035,22 +1037,108 @@ bool transformBounds(
     return true;
 }
 
+// Several nodes may reference the same mesh. Recording the geometry range once
+// gives those primitives identical (firstIndex, indexCount, material) triples,
+// which is what lets the renderer collapse them into one instanced draw.
+// Mirrored transforms need their own range because the winding fix is baked
+// into the index buffer, not computed per instance.
+struct GeometryKey
+{
+    int mesh = -1;
+    int primitive = -1;
+    bool mirrored = false;
+
+    auto operator<=>(const GeometryKey&) const = default;
+};
+
+struct GeometryRange
+{
+    std::uint32_t firstIndex = 0;
+    std::uint32_t indexCount = 0;
+    glm::vec3 boundsMin{ 0.0f };
+    glm::vec3 boundsMax{ 0.0f };
+};
+
+using GeometryCache = std::map<GeometryKey, GeometryRange>;
+
 bool traverseNode(
     const tinygltf::Model& model,
     int nodeIndex,
     const glm::mat4& parentTransform,
     int depth,
     std::vector<std::uint8_t>& nodeState,
+    GeometryCache& geometry,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::string& error);
 
+// Shared tail of appendPrimitive: a freshly decoded range and a cached one
+// differ only in where the geometry came from, never in how the node draws it.
+bool appendDrawable(
+    const tinygltf::Primitive& primitive,
+    const glm::mat4& worldTransform,
+    float determinant,
+    const GeometryRange& range,
+    const std::vector<Material>& materials,
+    std::size_t& fallbackMaterialIndex,
+    Scene& scene,
+    std::string& error)
+{
+    glm::vec3 worldMin;
+    glm::vec3 worldMax;
+    if (!transformBounds(worldTransform, range.boundsMin, range.boundsMax, worldMin, worldMax)) {
+        error = "primitive bounds are not finite after the node transform.";
+        return false;
+    }
+
+    const glm::mat4 normalTransform(
+        glm::mat3(glm::transpose(glm::inverse(glm::mat3(worldTransform)))));
+
+    std::size_t materialIndex = 0;
+    if (primitive.material >= 0) {
+        materialIndex = static_cast<std::size_t>(primitive.material);
+    } else {
+        if (fallbackMaterialIndex == kMissingMaterial) {
+            fallbackMaterialIndex = scene.materials.size();
+            scene.materials.emplace_back();
+        }
+        materialIndex = fallbackMaterialIndex;
+    }
+
+    Primitive drawable;
+    drawable.firstIndex = range.firstIndex;
+    drawable.indexCount = range.indexCount;
+    drawable.material = static_cast<std::uint32_t>(materialIndex);
+    drawable.worldTransform = worldTransform;
+    drawable.normalTransform = normalTransform;
+    drawable.boundsMin = worldMin;
+    drawable.boundsMax = worldMax;
+    drawable.mirrored = determinant < 0.0f;
+    if (!materials.empty() && materialIndex < materials.size()) {
+        drawable.doubleSided = materials[materialIndex].doubleSided;
+        drawable.alphaMode = materials[materialIndex].alphaMode;
+    }
+
+    if (scene.primitives.empty()) {
+        scene.boundsMin = worldMin;
+        scene.boundsMax = worldMax;
+    } else {
+        scene.boundsMin = glm::min(scene.boundsMin, worldMin);
+        scene.boundsMax = glm::max(scene.boundsMax, worldMax);
+    }
+    scene.primitives.push_back(drawable);
+    return true;
+}
+
 bool appendPrimitive(
     const tinygltf::Model& model,
     const tinygltf::Primitive& primitive,
+    int meshIndex,
+    int primitiveIndex,
     const glm::mat4& worldTransform,
     const std::vector<Material>& materials,
     std::size_t& fallbackMaterialIndex,
+    GeometryCache& geometry,
     Scene& scene,
     std::string& error)
 {
@@ -1066,6 +1154,29 @@ bool appendPrimitive(
     }
     if (!primitive.targets.empty()) {
         logWarn("glTF morph targets are ignored in M1.");
+    }
+    if (scene.primitives.size() >= kMaxPrimitives) {
+        error = "the scene exceeds the primitive limit.";
+        return false;
+    }
+
+    const float determinant = glm::determinant(glm::mat3(worldTransform));
+    if (std::abs(determinant) < 1.0e-8f) {
+        error = "node transform is singular and cannot be inverted.";
+        return false;
+    }
+
+    const GeometryKey key{ meshIndex, primitiveIndex, determinant < 0.0f };
+    if (const auto cached = geometry.find(key); cached != geometry.end()) {
+        return appendDrawable(
+            primitive,
+            worldTransform,
+            determinant,
+            cached->second,
+            materials,
+            fallbackMaterialIndex,
+            scene,
+            error);
     }
 
     const auto positionIt = primitive.attributes.find("POSITION");
@@ -1092,10 +1203,6 @@ bool appendPrimitive(
     if (vertexCountSize > kMaxVertices ||
         scene.vertices.size() > kMaxVertices - vertexCountSize) {
         error = "the scene exceeds the vertex limit.";
-        return false;
-    }
-    if (scene.primitives.size() >= kMaxPrimitives) {
-        error = "the scene exceeds the primitive limit.";
         return false;
     }
 
@@ -1270,22 +1377,6 @@ bool appendPrimitive(
         generateNormals(scene, baseVertex, vertexCount, firstIndex, indexCount);
     }
 
-    glm::vec3 worldMin;
-    glm::vec3 worldMax;
-    if (!transformBounds(worldTransform, localMin, localMax, worldMin, worldMax)) {
-        error = "primitive bounds are not finite after the node transform.";
-        return false;
-    }
-
-    const float determinant = glm::determinant(glm::mat3(worldTransform));
-    if (std::abs(determinant) < 1.0e-8f) {
-        error = "node transform is singular and cannot be inverted.";
-        return false;
-    }
-
-    const glm::mat4 normalTransform(
-        glm::mat3(glm::transpose(glm::inverse(glm::mat3(worldTransform)))));
-
     // A negative determinant mirrors world-space winding. Flip the triangles so
     // back-face culling still works with the CCW convention.
     if (determinant < 0.0f) {
@@ -1296,39 +1387,19 @@ bool appendPrimitive(
         }
     }
 
-    std::size_t materialIndex = 0;
-    if (primitive.material >= 0) {
-        materialIndex = static_cast<std::size_t>(primitive.material);
-    } else {
-        if (fallbackMaterialIndex == kMissingMaterial) {
-            fallbackMaterialIndex = scene.materials.size();
-            scene.materials.emplace_back();
-        }
-        materialIndex = fallbackMaterialIndex;
+    const GeometryRange range{ firstIndex, indexCount, localMin, localMax };
+    if (!appendDrawable(
+            primitive,
+            worldTransform,
+            determinant,
+            range,
+            materials,
+            fallbackMaterialIndex,
+            scene,
+            error)) {
+        return false;
     }
-
-    Primitive drawable;
-    drawable.firstIndex = firstIndex;
-    drawable.indexCount = indexCount;
-    drawable.material = static_cast<std::uint32_t>(materialIndex);
-    drawable.worldTransform = worldTransform;
-    drawable.normalTransform = normalTransform;
-    drawable.boundsMin = worldMin;
-    drawable.boundsMax = worldMax;
-    drawable.mirrored = determinant < 0.0f;
-    if (!materials.empty() && materialIndex < materials.size()) {
-        drawable.doubleSided = materials[materialIndex].doubleSided;
-        drawable.alphaMode = materials[materialIndex].alphaMode;
-    }
-
-    if (scene.primitives.empty()) {
-        scene.boundsMin = worldMin;
-        scene.boundsMax = worldMax;
-    } else {
-        scene.boundsMin = glm::min(scene.boundsMin, worldMin);
-        scene.boundsMax = glm::max(scene.boundsMax, worldMax);
-    }
-    scene.primitives.push_back(drawable);
+    geometry.emplace(key, range);
     return true;
 }
 
@@ -1338,6 +1409,7 @@ bool traverseNode(
     const glm::mat4& parentTransform,
     int depth,
     std::vector<std::uint8_t>& nodeState,
+    GeometryCache& geometry,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::string& error)
@@ -1413,9 +1485,12 @@ bool traverseNode(
             if (!appendPrimitive(
                     model,
                     mesh.primitives[primitiveIndex],
+                    node.mesh,
+                    static_cast<int>(primitiveIndex),
                     world,
                     scene.materials,
                     fallbackMaterialIndex,
+                    geometry,
                     scene,
                     error)) {
                 error = "mesh[" + std::to_string(node.mesh) + "] primitive[" +
@@ -1432,6 +1507,7 @@ bool traverseNode(
                 world,
                 depth + 1,
                 nodeState,
+                geometry,
                 scene,
                 fallbackMaterialIndex,
                 error)) {
@@ -1653,6 +1729,7 @@ bool loadGltf(
 
     std::size_t fallbackMaterialIndex = kMissingMaterial;
     std::vector<std::uint8_t> nodeState(model.nodes.size(), 0);
+    GeometryCache geometry;
     const tinygltf::Scene& selectedScene = model.scenes[static_cast<size_t>(sceneIndex)];
     for (const int root : selectedScene.nodes) {
         if (!traverseNode(
@@ -1661,12 +1738,16 @@ bool loadGltf(
                 glm::mat4(1.0f),
                 0,
                 nodeState,
+                geometry,
                 scene,
                 fallbackMaterialIndex,
                 error)) {
             return false;
         }
     }
+    logInfo("Shared geometry: %zu mesh ranges back %zu draws.",
+        geometry.size(),
+        scene.primitives.size());
 
     for (size_t i = 0; i < scene.images.size(); ++i) {
         const tinygltf::Image& image = model.images[i];

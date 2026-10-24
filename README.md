@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL 与天空盒已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批与逐像素半透明合成（OIT）已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -33,6 +33,30 @@
 镜面球反射中的地平线带与背景同高、随粗糙度变宽（1080p 裁切）：
 
 ![Cubemap sky spheres](docs/images/m2-04-sky-spheres.png)
+
+### M2-05 实例化合批
+
+`assets/models/instance_showcase.glb` 有 51 个绘制项但只有 7 段几何——同 mesh+材质的节点以实例流合并，实测 batches 12、draws 14（`--no-instancing` 下为 51/53），画面与逐绘制路径逐字节一致：
+
+![Instanced showcase](docs/images/m2-05-instancing.png)
+
+同一场景的 shadow map 深度视图（6 次 draw 覆盖 45 个投射实例），确认实例变换在光空间落位正确：
+
+![Instanced shadow casters](docs/images/m2-05-shadow-instances.png)
+
+### M2-06 逐像素半透明合成（OIT）
+
+`assets/models/transparency_showcase.glb` 把「物体级排序修不了」的三种情形放进一个场景：两个球壳融进**同一个 primitive** 自相交、蓝/琥珀两球互相穿插、5 层玻璃面板堆叠。默认路径以加权混合 OIT 逐像素累加，`--no-oit` 为物体级远到近排序：
+
+![OIT transparency showcase](docs/images/m2-06-oit.png)
+
+左：OIT；右：`--no-oit`。同一 primitive 的自相交没有物体序可用，穿插对也没有全序，因此右图在重叠带仍保留绘制顺序造成的硬边：
+
+![Self-intersection and interpenetration A/B](docs/images/m2-06-intersect.png)
+
+透明与阴影通道兼容：BLEND 不投射阴影，但透明表面自身照常采样阴影图，地面阴影透过玻璃可读。左：阴影开；右：`--no-shadows`：
+
+![Shadow visible through glass](docs/images/m2-06-shadow-through-glass.png)
 
 ## 快速开始
 
@@ -84,6 +108,8 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--shadow-normal-offset V` | normal offset，单位 shadow texel，0–16，默认 2.0 |
 | `--shadow-pcf-radius V` | PCF 半径，单位 texel，0–3，默认 1.0 |
 | `--no-ibl` | 关闭图像化环境光，回退到半球环境光近似 |
+| `--no-instancing` | 关闭实例化合批，逐 primitive 发一次 draw（用于对比与回归） |
+| `--no-oit` | 关闭逐像素半透明合成，退回 M1 的物体级远到近排序（用于对比与回归） |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
 | `--hidden` / `--frames N` | 隐藏窗口 / 渲染 N 帧后退出，用于冒烟 |
 | `--screenshot FILE` | 离屏渲染一帧到 BMP 后退出 |
@@ -99,9 +125,28 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **材质**：baseColor、metallic/roughness、normal、occlusion、emissive 贴图与因子；alphaMode OPAQUE/MASK/BLEND；doubleSided；缺图使用默认纹理。
 - **纹理**：PNG/JPEG；颜色贴图 sRGB、数据贴图线性；CPU mip 链（sRGB 感知平均、法线重归一化）；sampler 过滤/wrap 映射与缓存。
 - **渲染**：GGX/Smith/Schlick 直接光 + 环境光（IBL 或半球近似）、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；天空立方图背景；不透明/半透明分通道。
-- **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组、透明按视深从远到近、每 draw 推送世界/法线/材质 uniform。
+- **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组并合批实例化、透明按视深从远到近、材质 uniform 逐批次推送。
 - **帧与资源**：2 帧在飞、每槽位独立 HDR/D32 目标与 fence；resize 后旧目标按在飞 fence 延迟释放。
 - **诊断**：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/可见/剔除数、FPS 与帧耗时日志；BMP 截图。
+
+## M2 逐像素半透明 OIT（已完成）
+
+- **为什么不是逐三角形排序**：物体级排序的失败模式是「同一 mesh 自己穿过自己」（没有物体序可用）与「两个物体互相穿插」（不存在全序）；逐三角形排序要每帧按重心深度排全部三角形并重写索引缓冲，对实例流不成立。故选加权混合 OIT：片元级、顺序无关、与实例化天然兼容。
+- **通道结构**：主 HDR 通道只画不透明与天空，透明几何移到其后的独立通道，颜色目标为两张全屏累加贴图（`RGBA16F` 存 `color·α·w, α·w`；`R16G16_FLOAT` 存 `w, ln(1-α)`），混合固定 `ONE/ONE/ADD`、关闭深度写、深度以 `LOADOP_LOAD` 复用主通道结果（主通道深度 `store_op` 因此改为 `STORE`）。合成不新增全屏 pass，折进既有 tonemap 通道。
+- **覆盖度用 `ln(1-α)` 而不是权重平均**：`Σαw/Σw` 是「层数的加权平均 α」，多层玻璃会整体偏淡；真实覆盖 `prod(1-αᵢ)` 取对数变成可加和，于是 `coverage = 1 - exp(max(Σln(1-α), -30))`，颜色按 `coverage/alphaEst` 重缩放。换来两条可单测的代数性质：单层严格等于 `SRC_ALPHA` 混合、等色多层严格等于排序混合。
+- **权重**：`w = clamp(pow(α·0.9+0.1,3)/(0.1+zb²)·0.1, 2e-4, 1)`，`zb = 世界空间视距 / depthRange`，`depthRange = |camera - boundsCenter| + boundsRadius` 每帧经 `SceneFramePS::oitParams.x` 下发（不把常数写进着色器，避免 C++/Slang 各持一份真相）；上界 1 让 300 层 fp16 累加不溢出且与分辨率无关。
+- **与实例化/阴影的关系**：累加与顺序无关，所以透明段第一次可以合批（`--no-oit` 下仍保持「一批一实例 + 远到近」）；`oit.frag` 复用同一份帧/材质常量与九类纹理绑定并走同一 `shadeScene`，透明表面自身照样采样阴影与 IBL，而 `buildDrawList` 依旧把 BLEND 排除在投射列表外。
+- **回退与占位**：`--no-oit` 完全走 M1 路径（`pbr_showcase.glb` 的 720p 截图与 M2-04/M2-05 基线逐字节一致即为判据）；OIT 打开但该帧累加目标缺失时，tonemap 绑定 1×1 占位贴图并置 `oitEnabled = 0`，该帧无透明但画面不坏。
+- **统计**：启动日志 `Transparency:` 一行标明当前是 OIT 还是 `--no-oit` 排序路径。
+
+## M2 实例化合批（已完成）
+
+- **分组键**：`render/instance_batch.h` 是纯函数、可单测；剔除后的绘制列表按 `InstanceKey{firstIndex, indexCount, material, doubleSided}` 归组，key 按首现顺序成为一个批次。阴影管线恒为 cull-none，其键丢弃 `doubleSided` 以换更多合并。
+- **实例数据缓冲**：世界矩阵与法线矩阵不再是 per-draw 常量缓冲，而是 vertex slot 1 的实例速率顶点流（`sizeof(shader::SceneDrawVS) == 128`，8 个 `float4` 列属性，location 5..12）；深度-only 的 shadow 顶点输入只声明 5..8。两个顶点阶段的 `num_uniform_buffers` 由 2 降为 1，绘制改用 `SDL_DrawGPUIndexedPrimitives(..., instanceCount, firstIndex, 0, firstInstance)`。
+- **加载器复用几何**：合批的前提是「同一段索引区间」，所以解码以 `(mesh, primitive, 是否镜像)` 缓存几何区间，重复引用同一 mesh 的节点只追加 drawable、不再重复解码顶点/索引；镜像单独成段（绕序修正烧进索引缓冲）。日志 `Shared geometry: N mesh ranges back M draws` 直接给出复用率。
+- **每帧重打包**：剔除先于分组，「不透明 | 透明 | 阴影投射」三段依次写入同一个 scratch 缓冲并把 `firstInstance` 偏移到当前写入位置，因此视锥剔除不会在缓冲里留空洞；容量 `2 × primitive 数`，每个帧槽一份 vertex + transfer 缓冲，只在该槽 fence 已等待后写入。
+- **透明段是否合批取决于半透明路径**：`--no-oit` 走物体级远到近排序，透明段保持一批一实例（排序即绘制顺序）；OIT 打开后累加与顺序无关，透明段才允许合并（见上一节）。不透明段允许合并，代价是同键批次按首现顺序排布、全局前到后顺序被打乱（只影响 overdraw）。
+- **对比与回退**：`--no-instancing` 让所有段都不合并，用于逐像素回归；实例缓冲/传输缓冲/管线创建失败按初始化错误报错。日志新增 `instances`/`batches`，两者之比即合批率。
 
 ## M2 天空立方图（已完成）
 
@@ -138,8 +183,12 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 天空立方图：720p/1080p 截图确认地平线环绕一周无接缝、天顶在上地面在下，镜面球反射中的地平线与背景同高；`--shadow-debug` 视图确认几何轮廓无天空穿透、线框叠加仍画在天空之上；`--no-ibl` 与开启 IBL 两次渲染的天空条带（顶部 180 行）逐字节一致（PSNR = inf），天空生成 48 pass、Release 约 2.2–3.0 ms、常驻 16.00 MiB、仅启动时生成一次；D3D12 调试层 0 error，clear-value 提示仍为既有的 2 色 + 4 深度模板；Debug 与 Release 的 720p 默认截图仅 1 个像素相差 1 LSB（天空采样方向的浮点舍入），其余逐字节一致。
 - glTF 夹具覆盖 sparse、interleaved/normalized、uint8 索引、缺法线、缺图片、损坏 accessor、非三角形、必需扩展缺失与 Unicode 路径。
 - 性能基线（1280×720、隐藏窗口、`--novsync`）：M2-01 3000 帧 Debug 约 1.23–1.29 ms/帧、Release 约 1.21–1.31 ms/帧；M2-02 2500 帧 Release 默认约 1.26–1.31 ms/帧、frustum 调试约 1.22–1.36 ms/帧、map 调试约 1.25–1.31 ms/帧，调试开销在测量噪声内。阴影通道 9 次额外 draw，与 `--no-shadows` 差异 <0.06 ms；场景导入约 40–55 ms（Debug）与 6–13 ms（Release）。
+- 实例化合批：新夹具 `assets/models/instance_showcase.glb`（51 draw / 6 材质 / 7 段共享几何：25 立方体网格 + 8 球 + 3 镜像立方体 + 4 MASK + 4 双面 + 6 BLEND + 地面）实测 batches 12、draws 14，`--no-instancing` 为 batches 51、draws 53，阴影段 45 投射 → 6 draw；`pbr_showcase.glb` 的 720p Release 截图与合批前的 M2-04 基线**逐字节一致**（证明实例流的矩阵还原等价于原常量缓冲），新夹具的合批与逐绘制两张截图亦逐字节一致；`--shadow-map-debug` 视图确认实例在光空间位置正确；Debug 开验证层 3000 帧 + resize/最大化/最小化/全屏/关闭脚本对默认模型与新夹具各一次，退出码 0、0 验证错误；`--shadow-debug`/`--shadow-map-debug`/`--shadow-frustum-debug`/`--no-ibl`/`--no-shadows` 全部正常退出；CTest 3/3（`mr_render` 新增分组、payload 顺序、单实例模式、确定性与区域偏移检查）。
 - M2-03 性能基线（1920×1080、隐藏窗口、1800 帧、`--novsync`、Release）：开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧，差异在噪声内；vsync 下稳定 60 FPS。IBL 为一次性启动开销（当时 91 pass、约 6.5 ms；M2-04 后剩 55 pass、约 8.4–9.1 ms）。
 - M2-04 性能基线（同配置，同会话内对比）：绘制天空约 2.51–2.64 ms/帧、临时跳过天空绘制约 2.71–2.73 ms/帧，天空开销在测量噪声内（深度测试已剔除被几何覆盖的像素）；vsync 下 3000 帧稳定 60 FPS。绝对值与 M2-03 记录的 2.10–2.19 ms 不可直接比较——本机 GPU 时钟在不同会话间漂移约 20%，只有同会话内的开关对比可信。
+- M2-05 合批效果（Release、隐藏窗口、`--novsync`）：51 draw 的 `instance_showcase` 在 720p 下约 1.53 ms/帧 vs `--no-instancing` 约 1.66 ms/帧；937 实例压力资产（2 网格 2 材质）draws 939→4、shadow draws 937→2，720p 约 1.40–1.42 vs 1.50–1.60 ms/帧，320×180 低填充约 0.95 vs 1.09 ms/帧（1052 vs 914 FPS，约 −13%）——收益主要在 draw 数与 CPU 提交上，填充率主导时帧时间差异被稀释。
+- 逐像素半透明 OIT：新夹具 `assets/models/transparency_showcase.glb`（15 primitive / 12 材质 / 12 段共享几何：单 primitive 内自相交的双球壳、互相穿插的蓝/琥珀球、5 层面板堆、遮住阴影的帘、MASK 卡片、不透明投射体）实测 batches 12、draws 14、shadow draws 3（6 个 caster，BLEND 不投射）。720p 下 OIT 与 `--no-oit` 有 14456 个像素不同（单通道最大 35、通道和最大 85，PSNR 48.08 dB），差异集中在穿插与多层堆叠带；开关阴影全帧 2625 个像素不同（2622 个通道和 >8），落在玻璃覆盖的地面阴影带上。回归判据：`pbr_showcase.glb` 的 `--no-oit` Release 720p 截图与 M2-04/M2-05 基线**逐字节一致**，OIT 与同一基线仅 315 个像素、单通道 ≤1 LSB（PSNR 87.54 dB）。`mr_render` 新增参考实现检查：单层 == `SRC_ALPHA`、等色 5 层 == 排序混合、权重随距离/α 单调且界内、累加顺序无关、退化包围盒的深度尺度下界。Debug 开验证层 3000 帧与窗口状态脚本（8 次尺寸切换、目标重建 9 次）退出码 0、0 验证错误；cdb 挂 D3D12 调试层复测 6 帧：0 validation error，clear-value 警告仍为每帧 1 条 color + 2 条 depth-stencil（两张累加目标清成全零，不新增）；`--no-oit`/`--no-instancing`/`--no-shadows`/`--no-ibl`/`--shadow-map-debug` 组合全部正常退出。
+- M2-06 性能（Release、隐藏窗口、`--novsync`）：默认 `pbr_showcase.glb` 两条路径差异在噪声内（720p 1.36–1.57 vs 1.37–1.57 ms/帧；1080p 2.61/3.30 vs 2.60/3.29 ms/帧）；一次性 300 层重叠压力资产 draws 303→4，720p 1.97–1.98 vs 1.98–2.04 ms/帧，1080p 3.66–3.72 vs 3.57–3.61 ms/帧（+3%，仅同会话内可比）。额外显存为两张全屏目标（12 B/px）× 2 帧在飞：720p 约 21.1 MiB、1080p 约 47.5 MiB。
 
 ## 已知限制
 
@@ -149,7 +198,8 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
 - 无 MSAA、Bloom/FXAA。
 - 无动画/蒙皮/morph、点光/聚光、KTX2/BasisU、Draco。
-- BLEND 已提前实现：按包围盒中心视深排序并关闭深度写，逐三角形排序/OIT 未做；BLEND 不参与阴影投射。
+- 半透明：默认加权混合 OIT（不做逐三角形排序）。它是近似——异色多层按「权重平均 + 精确覆盖度」合成，不等于真前到后；fp16 累加极亮自发光的多层可能丢精度；累加目标固定全分辨率，无低分辨率透明链路，也未与 MSAA 交互验证；BLEND 仍不参与阴影投射。`--no-oit` 退回 M1 的物体级远到近排序。
+- 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw，不影响画面结果）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖需 M2-08。
 - 缺切线时使用屏幕空间导数 TBN，尚未接入 MikkTSpace。
 - 10 分钟长稳、通用管线缓存与 Debug 断言仍为 M0 硬化缺口；运行期目标已使用 fence 延迟释放。
 - DXIL 未签名，依赖 Windows 开发者模式加载；SPIR-V 仅做编译校验，Vulkan 运行路径未适配。
