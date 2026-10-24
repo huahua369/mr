@@ -136,13 +136,13 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 192 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 64 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`SkyCubePSUniforms` 96 B、`IblFilterPSUniforms` 32 B。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验可平凡拷贝与大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 192 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 64 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`SkyCubePSUniforms` 96 B、`IblFilterPSUniforms` 32 B。这些断言只写在头文件里（结构的唯一定义处），测试不再用运行期数值复述——重复的一份期望值会在字段变化后失效并漂移（见 §8）。
 - D3D12 binding space：顶点 `b0/b1, space1`（帧/绘制）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2`。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
 - 顶点属性使用 `TEXCOORD0..4` 语义并映射到 SDL location 0..4（position、normal、uv、tangent、color）；`SceneDrawVS` 携带 model 与逆转置法线矩阵。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
 - 颜色空间：颜色贴图（baseColor、emissive）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
 - 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
-- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）、sky、2 条 tonemap、2 条 shadow-map debug 全屏管线（交换链/截图格式，无深度附件）与 1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试/写入）。
+- scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）、sky、2 条 tonemap、2 条 shadow-map debug 全屏管线（交换链/截图格式，无深度附件）、1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试/写入）、1 条天空立方图生成管线（`RGBA16F` 立方图颜色目标）与 2 条 IBL 预计算管线（滤波、BRDF LUT）。
 
 ## 6. 资产目录与运行约定
 
@@ -199,6 +199,8 @@ out\build\x64-debug\bin\mr.exe --model assets\models\minimal_cube.glb --hidden -
 out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 ```
 
+`out/configure-*.bat`、`out/build-*.bat`、`out/test-*.bat` 是同一套命令的封装（内部先 `VsDevCmd.bat` 再执行 preset）。`test-*.bat` **先构建再 ctest，构建失败即以非零码退出且不跑测试**：单独调用 `ctest` 会在上一次构建中断时继续执行残留的旧测试二进制，从而报告「全部通过」。同理，把构建输出直接管道给 `grep`/`tail` 会让 shell 只看到过滤命令的退出码，验证时必须 `> log 2>&1` 后读 `$?`。
+
 实测结果（2026-10-24）：
 
 | 项目 | 结果 |
@@ -218,6 +220,7 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中天空立方图与 IBL 各只生成一次，离屏目标重建 10 次 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
+| 测试入口自洽性 | 通过；`out/test-*.bat` 现为「构建 + ctest」串联。反向验证：把 `SceneFramePS` 的布局断言临时改回旧值 176，Debug 构建退出码 2 且 `mr_core`、`mr_tests` 两个目标同时 `FAILED`，`test-debug.bat` 在进入 ctest 前退出码 1（日志中无 `Test project` 行）；改回 192 后 Debug/Release 构建退出码 0、各自 `3/3 tests passed`（两套配置的 `test_math.cpp.obj` 与 `mr_tests.exe` 均确认重新编译/链接） |
 | GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（天空立方图与 IBL 的全屏 pass 一律用 `LOADOP_DONT_CARE`，早期 91 条提示已消除） |
 | 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；阴影 9 次额外 draw，关闭阴影差异在噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release） |
 | 性能基线（1920×1080、隐藏、1800 帧、`--novsync`、Release） | M2-03 会话：开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧；M2-04 会话：绘制天空 2.51–2.64 ms/帧，临时跳过天空 2.71–2.73 ms/帧。两次会话内差异均在噪声内，跨会话绝对值漂移约 20%（GPU 时钟），只可同会话比较；vsync 下稳定 60 FPS |
@@ -253,6 +256,9 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评�
 | 模型发灰或过暗 | 颜色贴图误标为线性，或数据贴图误标 sRGB | 只对 baseColor/emissive 使用 sRGB；normal/MR/AO 保持线性；避免手动 gamma |
 | 截图扩展名写 `.png` 但文件打不开 | 截图始终写 BMP，扩展名不参与格式选择 | 使用 `.bmp`，或用图像工具转换 |
 | 非 ASCII 路径加载失败 | 标准流路径编码或资产复制缺失 | 已改用 SDL IO + tinygltf 文件回调；确认 `assets/` 已复制到 exe 旁，或用 `--model`/`--asset-root` 指定 UTF-8 路径 |
+| `mr_math` 断言漂移（报 `sizeof(SceneFramePS) == 80`，头文件实际 176/192） | 同一组期望值在 `src/render/shader_types.h` 与 `tests/test_math.cpp` 各写一份，M2-01 加阴影字段时只同步了头文件 | 布局断言只保留在结构定义处的头文件里（编译期，任何包含它的 TU 都会校验），测试不再用运行期数值复述；实测把断言改回旧值会让 `mr_core` 与 `mr_tests` 同时 `FAILED`（构建退出码 2），不依赖测试是否被执行 |
+| 测试「全部通过」但跑的是旧二进制 | 上一次 `cmake --build` 失败或中途中断（如 `ninja: build stopped`），测试目标没有重新编译/链接，而 `ctest` 单独执行仍用残留产物 | `out/test-*.bat` 改为先构建再 ctest，构建失败直接以非零码退出、不跑测试 |
+| 构建失败却拿到退出码 0 | `cmake --build ... \| grep/tail` 之后 shell 只看到过滤命令的退出码 | 构建输出重定向到日志（`> out/xxx.log 2>&1`）后读 `$?`/`errorlevel`，再用 grep 查日志内容 |
 | 构建极慢/依赖重装 | manifest 变更或 triplet 不一致 | 固定 triplet；使用默认二进制缓存；manifest 变更单独提交 |
 
 ## 9. 版本与升级策略

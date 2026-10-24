@@ -298,11 +298,11 @@ M3 增量：
 | brdf_lut PS | 无 | — | 积分只依赖 uv 与编译期样本数，因此既不绑定纹理也不绑定 uniform 缓冲 |
 
 - SPIR-V 映射：顶点 UBO set 1、像素 UBO set 3、纹理与采样器 set 2；矩阵统一 `column_major`，GLM 列主序直接上传，无转置。
-- 顶点属性：`TEXCOORD0..4` → location 0..4，依次为 position（float3）、normal（float3）、uv（float2）、tangent（float4）、color（float4）；规范顶点 `Vertex` 与 `static_assert` 校验的大小/偏移见 `src/render/shader_types.h` 与 `tests/test_math.cpp`。
+- 顶点属性：`TEXCOORD0..4` → location 0..4，依次为 position（float3）、normal（float3）、uv（float2）、tangent（float4）、color（float4）。布局不靠手写数字：属性偏移由 `offsetof(asset::Vertex, …)` 生成、`renderer.cpp` 有 `static_assert(sizeof(asset::Vertex) == 64)`；uniform 结构的大小/偏移在 `src/render/shader_types.h` 的结构定义处 `static_assert`，测试不复述这些数字。
 - 材质缺图使用默认纹理；只有 alphaMode（不透明/混合）与双面（背面剔除开关）形成 4 条 scene 管线变体，另加 1 条 depth-only 阴影管线、sky、2 条 tonemap（是否手动 sRGB）、2 条 shadow-map debug 全屏管线（交换链/截图格式）、1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试），以及 1 条天空立方图生成管线（`RGBA16F` 立方图颜色目标）与 2 条 IBL 预计算全屏管线（滤波、BRDF LUT，目标分别为 `RGBA16F` 立方图与 `R16G16_FLOAT` 2D）。alphaMask 在片元中 `discard`，不单独生成管线。
 - **SPIR-V 兼容性限制**：SDL_GPU Vulkan 使用合并图像采样器，Slang 当前输出分离的 texture/sampler binding，因此 SPIR-V 运行路径留到 M4 适配，不能把“编译通过”当作 Vulkan 可运行。
 - 绑定失败或 shader 布局不匹配时，管线创建阶段立即报错；加载失败日志包含路径、stage/entry 与 SDL 错误。
-- 着色器共享结构体与常量集中在 `shaders/include/mr_shared.slang`，C++ 侧 `shader_types.h` 逐字段对应并 `static_assert` 大小/偏移；禁止各 shader 重复定义。
+- 着色器共享结构体与常量集中在 `shaders/include/mr_shared.slang`，C++ 侧 `shader_types.h` 逐字段对应并在**结构定义处**用 `static_assert` 校验可平凡拷贝与大小/偏移；禁止各 shader 重复定义结构体，也禁止测试再写一份运行期期望值（两份数字会在字段变动时漂移，见构建文档 §8）。
 - 不做运行时编译或热重载，正式渲染链不链接任何 shader 编译器。
 
 ### 5.7 方向光阴影与调试视图（M2-01/M2-02，已实现）
@@ -492,6 +492,8 @@ M3 增量：
 14. IBL（M2-03）：启动时以离屏 pass 生成辐照度 32²、预过滤 128²×8 mip 与 256² BRDF LUT，常驻约 1.30 MiB；M2-04 之前还包含 env 立方图 256²×6 mip（共 91 pass、Release 约 6.5 ms），现在改读常驻天空立方图，剩 55 pass、Release 8.4–9.1 ms。1080p 截图下金属球出现天空/地面反射与地平线带，粗糙度球与马赛克立方体反射随粗糙度变宽；`--no-ibl` 时镜面球退化为硬边两色；Debug 与 Release 的 720p IBL 截图逐字节一致（PSNR = inf）。D3D12 调试层在两条路径下均无 error（IBL pass 改用 `LOADOP_DONT_CARE` 后消除了 91 条 clear-value 提示）；resize/最大化/最小化/全屏/关闭 3000 帧脚本退出码 0 且 IBL 只预计算一次；Release 1920×1080 `--novsync` 约 2.10–2.19 ms/帧，与 `--no-ibl` 的 2.10–2.15 ms/帧差异在噪声内。
 
 15. 天空立方图（M2-04）：`sky_cube.slang` 启动时 48 个 pass（8 mip × 6 面）生成常驻 512²×6 面×8 mip `RGBA16F`（16.00 MiB、Release 2.2–3.0 ms），背景与 IBL 卷积共用它。720p/1080p 截图确认地平线环绕无接缝、天顶在上；`--shadow-debug` 轮廓无天空穿透，线框叠加仍在天空之上；`--no-ibl` 与开启 IBL 的天空条带逐字节一致（PSNR = inf）。Release 1920×1080 `--novsync`/1800 帧：绘制天空 2.51–2.64 ms/帧、跳过天空 2.71–2.73 ms/帧，差异在噪声内（本机跨会话绝对值漂移约 20%，仅同会话可比）；3000 帧窗口稳定性脚本退出码 0，立方图只生成一次。Debug 与 Release 的 720p 截图有 1 个像素相差 1 LSB（天空采样方向的浮点舍入），不再是逐字节一致。
+
+16. `mr_math` 布局断言失败的根因（复盘）：`tests/test_math.cpp` 与 `src/render/shader_types.h` 各保存一份 uniform 布局期望值，M2-01 给 `SceneFramePS` 加阴影字段（80→176，M2-03 加 IBL 后 192）时只同步了头文件；旧的一份运行期 `CHECK(sizeof(SceneFramePS) == 80)` 一直留在测试里。它之所以长期「通过」：M2-01 期间一次 Debug 构建在 `renderer.cpp` 处 `ninja: build stopped`（SDL_GPUViewport 字段名错误），测试目标没有重新编译链接，随后单独跑的 `ctest` 用的仍是上一版二进制。现已把期望值收敛到头文件（编译期，所有 TU 包含即校验），测试删除重复检查，并把 `out/test-*.bat` 改为先构建再 ctest、构建失败即退出。反向验证：把头文件断言临时改成 176，Debug 构建退出码 2（`mr_core` 与 `mr_tests` 同时 FAILED），`test-debug.bat` 未进入 ctest 即退出码 1；恢复后 Debug/Release 均 `3/3 tests passed`。
 
 遗留风险与未完成项：
 
