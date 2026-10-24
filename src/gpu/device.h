@@ -64,6 +64,21 @@ public:
         Texture& texture,
         std::string& error) const;
 
+    struct TextureMipData
+    {
+        const void* pixels = nullptr;
+        Uint32 width = 0;
+        Uint32 height = 0;
+    };
+
+    bool createTextureWithRgba8Mips(
+        SDL_GPUTextureFormat format,
+        SDL_GPUTextureUsageFlags usage,
+        const TextureMipData* mips,
+        Uint32 mipCount,
+        Texture& texture,
+        std::string& error) const;
+
 private:
     SDL_GPUDevice* device_ = nullptr;
     SDL_Window* window_ = nullptr;

@@ -1,10 +1,12 @@
 # mr
 
-面向游戏场景的轻量级 3D 渲染器（开发中）。
+面向游戏场景的轻量级 3D 渲染器。
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-24）：**M0 垂直切片已实现并验证**。在 Windows D3D12 上渲染带 sRGB 棋盘纹理、深度测试和 ACES 色调映射的立方体，支持 resize、最小化、全屏切换与截图。M0 硬化项（DXIL 签名、2 帧在飞等）和 M1 glTF PBR 尚未完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与半球环境光，经 HDR + ACES 输出；具备轨道/飞行相机、视锥剔除、截图和统计。M0 的若干硬化项（2 帧在飞、DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+
+![M1 showcase](docs/images/m1-showcase.png)
 
 ## 快速开始
 
@@ -22,17 +24,66 @@ Release 与无头截图：
 ```bat
 cmake --preset x64-release
 cmake --build --preset x64-release
-out\build\x64-release\bin\mr.exe --hidden --screenshot out\smoke.bmp
+ctest --preset x64-release
+out\build\x64-release\bin\mr.exe --hidden --screenshot out\m1-release.bmp
 ```
 
-按键：Esc 退出，F11 切换全屏，F12 保存 `screenshot.bmp`。
+默认加载 `assets/models/pbr_showcase.glb`。也可以指定自己的模型：
+
+```bat
+out\build\x64-debug\bin\mr.exe --model assets\models\minimal_cube.glb
+out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景.gltf" --camera fly
+```
+
+### 相机与按键
+
+- `Esc`：退出；飞行模式下先释放鼠标。`F11`：无边框全屏。`F12`：保存 `screenshot.bmp`。`C`：切换轨道/飞行相机。
+- 轨道：左键拖动旋转，右键/中键拖动平移，滚轮缩放。
+- 飞行：右键拖动捕获鼠标，`WASD` 移动，`Q/E` 下降/上升，`Shift/Ctrl` 调速，滚轮调速。
+
+### 主要 CLI
+
+| 参数 | 说明 |
+| --- | --- |
+| `--model FILE` | 加载 `.glb`/`.gltf`，默认为内置 PBR showcase |
+| `--scene N` | 选择 glTF 场景索引；缺省使用文件默认场景 |
+| `--camera orbit\|fly` | 初始相机模式，默认 orbit |
+| `--exposure VALUE` | ACES 曝光，默认 1.1 |
+| `--width/--height N` | 初始像素尺寸，默认 1280×720 |
+| `--hidden` / `--frames N` | 隐藏窗口 / 渲染 N 帧后退出，用于冒烟 |
+| `--screenshot FILE` | 离屏渲染一帧到 BMP 后退出 |
+| `--asset-root DIR` | 资产根，默认 exe 所在目录 |
+| `--driver NAME` | 指定 SDL_GPU 驱动，如 `direct3d12`、`vulkan` |
+| `--gpu-debug` / `--no-gpu-debug` | 强制开启/关闭 GPU 验证层；Debug 默认开启 |
+| `--novsync` | 关闭垂直同步 |
+
+## M1 能力
+
+- **glTF 2.0**：GLB/GLTF、默认/指定 scene、父子节点、TRS 与 matrix、多 mesh/primitive；GLB 内嵌与外部 bin/图片；含空格与中文的路径。
+- **顶点**：POSITION/NORMAL/TEXCOORD_0/TANGENT/COLOR_0；缺法线按面积加权生成；缺切线使用导数 TBN；支持 interleaved stride、normalized 属性、sparse accessor、uint8/16/32 索引。
+- **材质**：baseColor、metallic/roughness、normal、occlusion、emissive 贴图与因子；alphaMode OPAQUE/MASK/BLEND；doubleSided；缺图使用默认纹理。
+- **纹理**：PNG/JPEG；颜色贴图 sRGB、数据贴图线性；CPU mip 链（sRGB 感知平均、法线重归一化）；sampler 过滤/wrap 映射与缓存。
+- **渲染**：GGX/Smith/Schlick 直接光 + 半球环境光、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；程序化天空；不透明/半透明分通道。
+- **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组、透明按视深从远到近、每 draw 推送世界/法线/材质 uniform。
+- **诊断**：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/可见/剔除数、FPS 与帧耗时日志；BMP 截图。
+
+## 验证现状（2026-10-24）
+
+- Debug/Release 干净构建通过；CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）。
+- D3D12 + DXIL、GTX 1650（驱动 32.0.16.2101）；`--gpu-debug` 运行无验证错误。
+- 1280×720 与 1920×1080 截图确认 10 个 showcase primitive 全部可见，alphaMask、BLEND、双面、自发光、负缩放与 mip 正常。
+- glTF 夹具覆盖 sparse、interleaved/normalized、uint8 索引、缺法线、缺图片、损坏 accessor、非三角形、必需扩展缺失与 Unicode 路径。
+- 性能基线（1280×720、隐藏窗口、`--novsync`）：Debug 约 2.2–2.9 ms/帧，Release 约 2.8–3.2 ms/帧（GPU/呈现受限，波动较大）；场景导入约 45–55 ms（Debug）与 13 ms（Release）。
 
 ## 已知限制
 
-- 纹理只有 1 级 mip，掠射角存在明显摩尔纹；mip 链按计划在 M1 实现。
-- DXIL 产物未签名，当前依赖 Windows 开发者模式加载；正式签名在 M4 处理。
-- SPIR-V 仅做编译校验；SDL_GPU Vulkan 需要合并图像采样器，运行时适配在 M4。
-- 尚未加载 glTF；立方体为内置几何。
+- 无阴影、IBL、MSAA、Bloom/FXAA；金属只靠直接光与半球环境光，观感偏暗。
+- 无动画/蒙皮/morph、点光/聚光、KTX2/BasisU、Draco。
+- BLEND 已提前实现：按包围盒中心视深排序并关闭深度写，逐三角形排序/OIT 未做。
+- 缺切线时使用屏幕空间导数 TBN，尚未接入 MikkTSpace。
+- 2 帧在飞/fence 回收、延迟销毁队列、10 分钟长稳仍为 M0 硬化缺口。
+- DXIL 未签名，依赖 Windows 开发者模式加载；SPIR-V 仅做编译校验，Vulkan 运行路径未适配。
+- 截图格式为 BMP；10/16 位 HDR 显示与色彩管理未做。
 
 ## 文档
 

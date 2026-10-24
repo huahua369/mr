@@ -5,7 +5,9 @@
 #include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_properties.h>
 
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 
 namespace mr::gpu {
@@ -333,8 +335,37 @@ bool Device::createTextureWithPixels(
     Texture& texture,
     std::string& error) const
 {
+    const TextureMipData mip{ rgbaPixels, width, height };
+    return createTextureWithRgba8Mips(format, usage, &mip, 1, texture, error);
+}
+
+bool Device::createTextureWithRgba8Mips(
+    SDL_GPUTextureFormat format,
+    SDL_GPUTextureUsageFlags usage,
+    const TextureMipData* mips,
+    Uint32 mipCount,
+    Texture& texture,
+    std::string& error) const
+{
     if (!device_) {
         error = "Cannot create a texture without a GPU device.";
+        return false;
+    }
+    if (!mips || mipCount == 0 || mips[0].width == 0 || mips[0].height == 0) {
+        error = "Texture upload requires at least one non-empty mip level.";
+        return false;
+    }
+
+    std::size_t totalBytes = 0;
+    for (Uint32 level = 0; level < mipCount; ++level) {
+        if (!mips[level].pixels || mips[level].width == 0 || mips[level].height == 0) {
+            error = "Texture mip level " + std::to_string(level) + " is empty.";
+            return false;
+        }
+        totalBytes += static_cast<std::size_t>(mips[level].width) * mips[level].height * 4;
+    }
+    if (totalBytes > std::numeric_limits<Uint32>::max()) {
+        error = "Texture upload exceeds the maximum transfer buffer size.";
         return false;
     }
 
@@ -342,10 +373,10 @@ bool Device::createTextureWithPixels(
     textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
     textureInfo.format = format;
     textureInfo.usage = usage;
-    textureInfo.width = width;
-    textureInfo.height = height;
+    textureInfo.width = mips[0].width;
+    textureInfo.height = mips[0].height;
     textureInfo.layer_count_or_depth = 1;
-    textureInfo.num_levels = 1;
+    textureInfo.num_levels = mipCount;
     textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
     SDL_GPUTexture* textureHandle = SDL_CreateGPUTexture(device_, &textureInfo);
     if (!textureHandle) {
@@ -353,12 +384,9 @@ bool Device::createTextureWithPixels(
         return false;
     }
 
-    const Uint32 rowBytes = width * 4;
-    const Uint32 byteSize = rowBytes * height;
-
     SDL_GPUTransferBufferCreateInfo transferInfo{};
     transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = byteSize;
+    transferInfo.size = static_cast<Uint32>(totalBytes);
     SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
     if (!transfer) {
         SDL_ReleaseGPUTexture(device_, textureHandle);
@@ -373,7 +401,15 @@ bool Device::createTextureWithPixels(
         error = lastError("SDL_MapGPUTransferBuffer failed");
         return false;
     }
-    std::memcpy(mapped, rgbaPixels, byteSize);
+
+    auto* destinationBytes = static_cast<std::uint8_t*>(mapped);
+    std::size_t offset = 0;
+    for (Uint32 level = 0; level < mipCount; ++level) {
+        const std::size_t levelBytes =
+            static_cast<std::size_t>(mips[level].width) * mips[level].height * 4;
+        std::memcpy(destinationBytes + offset, mips[level].pixels, levelBytes);
+        offset += levelBytes;
+    }
     SDL_UnmapGPUTransferBuffer(device_, transfer);
 
     SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
@@ -385,24 +421,28 @@ bool Device::createTextureWithPixels(
     }
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    SDL_GPUTextureTransferInfo source{};
-    source.transfer_buffer = transfer;
-    source.offset = 0;
-    source.pixels_per_row = width;
-    source.rows_per_layer = height;
+    offset = 0;
+    for (Uint32 level = 0; level < mipCount; ++level) {
+        SDL_GPUTextureTransferInfo source{};
+        source.transfer_buffer = transfer;
+        source.offset = static_cast<Uint32>(offset);
+        source.pixels_per_row = mips[level].width;
+        source.rows_per_layer = mips[level].height;
 
-    SDL_GPUTextureRegion destination{};
-    destination.texture = textureHandle;
-    destination.mip_level = 0;
-    destination.layer = 0;
-    destination.x = 0;
-    destination.y = 0;
-    destination.z = 0;
-    destination.w = width;
-    destination.h = height;
-    destination.d = 1;
+        SDL_GPUTextureRegion destination{};
+        destination.texture = textureHandle;
+        destination.mip_level = level;
+        destination.layer = 0;
+        destination.x = 0;
+        destination.y = 0;
+        destination.z = 0;
+        destination.w = mips[level].width;
+        destination.h = mips[level].height;
+        destination.d = 1;
 
-    SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
+        SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
+        offset += static_cast<std::size_t>(mips[level].width) * mips[level].height * 4;
+    }
     SDL_EndGPUCopyPass(copyPass);
 
     SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);

@@ -2,7 +2,7 @@
 
 本文是渲染器的技术分析，回答「用什么、怎么分层、数据怎么流动、哪些约定必须先固定、风险在哪里」。具体任务与验收标准见 [实施清单](implementation-checklist.md)，构建细节见 [构建与工具链](build-and-toolchain.md)。
 
-> 状态说明（2026-10-24）：M0 垂直切片已落地（窗口、D3D12、DXIL、HDR、纹理立方体、截图、窗口稳定性冒烟）。本文保留 M1+ 的目标设计；尚未实现的条目以清单勾选状态为准。
+> 状态说明（2026-10-24）：M0 垂直切片与 M1 静态 glTF PBR 查看器已落地（窗口、D3D12、DXIL、glTF 导入、PBR + 材质贴图、HDR/ACES、相机与剔除、截图、窗口冒烟）。本文同时记录已实现行为与后续目标；尚未实现的条目以清单勾选状态为准。
 
 ## 1. 目标
 
@@ -24,7 +24,8 @@
 | 能力 | M0 基础 | M1 静态 PBR（MVP） | M2 游戏核心 | M3 动画与规模 | M4 跨平台/发布 |
 | --- | --- | --- | --- | --- | --- |
 | 窗口/输入/高 DPI/全屏 | ✓ |  |  |  |  |
-| SDL_GPU 设备/交换链/帧在飞 | ✓ |  |  |  |  |
+| SDL_GPU 设备/交换链 | ✓ |  |  |  |  |
+| 2 帧在飞/fence 回收 | **未实现（遗留）** |  |  |  |  |
 | 着色器离线编译与加载 | DXIL + SPIR-V 校验 |  |  |  | MSL/Metal |
 | 深度缓冲/相机 | ✓ | ✓ |  |  |  |
 | 视锥剔除 |  | ✓ |  |  |  |
@@ -32,8 +33,11 @@
 | PBR 金属度-粗糙度贴图 |  | ✓ |  |  |  |
 | HDR 中间缓冲 + ACES |  | ✓ |  |  |  |
 | 方向光 + 半球环境光 |  | ✓ |  |  |  |
+| CPU mip/默认纹理/sampler 缓存 |  | ✓ |  |  |  |
+| alphaMask / alpha BLEND / 双面 |  | ✓ |  |  |  |
 | 方向光阴影/PCF |  |  | ✓ |  |  |
-| 实例化/透明排序 |  |  | ✓ |  |  |
+| 实例化 |  |  | ✓ |  |  |
+| 透明排序 |  | ✓（物体级） |  |  |  |
 | IBL（辐照度 + 预过滤镜面 + BRDF LUT） |  |  | ✓ |  |  |
 | KHR_lights_punctual / 点光聚光 |  |  | ✓ |  |  |
 | MSAA 离屏解析 |  |  | ✓ |  |  |
@@ -42,7 +46,7 @@
 | 异步加载/LOD/KTX2 |  |  |  | ✓ |  |
 | Vulkan/Linux、Metal/macOS |  |  |  |  | ✓ |
 
-M1 即「首个可用版本」；M2/M3 是「游戏渲染核心」。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
+M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。**2 帧在飞/fence 回收未随 M0 完成**，是当前最明确的底层遗留项。M2/M3 是「游戏渲染核心」。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
 
 ## 3. 技术选型分析
 
@@ -78,7 +82,7 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 - 固定编译期宏：`GLM_FORCE_RADIANS`、`GLM_FORCE_DEPTH_ZERO_TO_ONE`，**不启用** `GLM_FORCE_LEFT_HANDED`（glTF 数据是右手系，强行切左手会污染资产与四元数语义）。
 - 相机使用 RH 视图矩阵 + `perspectiveRH_ZO` 投影，直接匹配 SDL_GPU 的 `[0,1]` 深度和 +Y 向上的 NDC。
 - 矩阵内存布局为 GLM 默认的列主序；Slang 侧统一使用 `column_major` 声明，避免「CPU 转置 / 着色器转置」二选一造成隐性错误。
-- 单位：米；角度：弧度；FOV 默认 60°（垂直）。当前 M0 示例 near 0.1 m / far 100 m；M1 相机参数可配置。
+- 单位：米；角度：弧度；FOV 固定 60°（垂直）。M1 相机的裁剪面按场景包围盒半径推导：`near = max(0.02, radius × 0.005)`，`far = max(1000, radius × 500)`，避免小模型深度精度浪费与大场景远裁。
 
 ### 3.4 glTF：tinygltf
 
@@ -86,7 +90,7 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 - tinygltf 只负责语法解析与图片回调，不负责 GPU 资源。导入器必须把 glTF 的通用表示转换为渲染器自己的规范顶点布局、材质与场景结构。
 - 图片解码使用 tinygltf 默认的 stb 回调（PNG/JPEG），满足首期需求；KTX2/BasisU、Draco 后续里程碑单独引入。
 - 关键处理点：accessor 的 stride/offset/normalized/sparse、节点 TRS/矩阵、primitive 的索引类型、材质纹理的色彩空间、alphaMode、doubleSided、UV 集、POSITION min/max 包围盒。
-- 安全边界：对文件大小、外部文件大小、accessor 越界、图片尺寸/通道做检查；glTF 的 URI 解析必须基于资产根目录，禁止逃逸到任意路径。
+- 安全边界：对文件大小、外部文件大小、accessor 越界、图片尺寸/通道做检查；glTF 外部 URI 相对模型文件目录解析，禁止逃逸到该目录之外。
 
 ### 3.5 依赖与构建形态
 
@@ -100,39 +104,36 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 
 ```mermaid
 flowchart TB
-    App[app<br/>入口/循环/输入/CLI] --> Render[render<br/>帧编排/通道/绘制列表]
-    Render --> Scene[scene<br/>节点/相机/灯光/材质实例]
-    Render --> Asset[asset<br/>glTF 导入/纹理/资产注册]
-    Render --> GPU[gpu<br/>设备/资源/管线/上传]
-    Scene --> Math[math<br/>变换/相机/视锥/AABB]
-    Asset --> GPU
-    Asset --> Math
-    GPU --> Platform[platform<br/>SDL3 窗口/事件/计时/路径]
-    App --> Platform
-    Core[core<br/>日志/断言/哈希/内存] -.-> App
-    Core -.-> Render
-    Core -.-> Asset
-    Core -.-> GPU
+    App[app<br/>入口/CLI/主循环/输入] --> Render[render<br/>帧编排/通道/绘制列表/相机]
+    App --> Platform[platform<br/>SDL3 窗口/事件/路径]
+    Render --> Asset[asset<br/>glTF 导入/图片解码/CPU 场景]
+    Render --> GPU[gpu<br/>设备/RAII 资源]
+    Render --> Platform
+    Asset --> Core[core<br/>日志]
+    GPU --> Core
+    Render --> Core
+    App --> Core
 ```
-
-依赖规则：
-
-1. 只允许自上向下依赖；`platform` 不得反向依赖渲染或资产模块。
-2. 只有 `gpu` 模块可以直接包含 `SDL_gpu.h`；只有 `platform` 模块可以直接包含其余 SDL 平台头。
-3. `asset` 不依赖 `scene`/`render`；`scene` 不依赖具体渲染通道。
-4. 所有跨层数据使用值类型、句柄或只读视图，不用裸指针在层间传递生命周期。
 
 ### 4.2 模块职责
 
-| 模块 | 职责 | 明确不负责 |
+| 模块 | 当前职责 | 明确不负责 |
 | --- | --- | --- |
-| `core` | 日志、断言、错误类型、哈希、帧分配器、字符串/路径工具 | 任何渲染/窗口逻辑 |
-| `platform` | SDL 初始化、窗口、事件、输入、高 DPI、计时、基础路径 | GPU 设备、渲染资源 |
-| `gpu` | GPU 设备/交换链、buffer/texture/sampler/pipeline/shader 封装、帧上下文、上传、延迟销毁、GPU 能力查询 | glTF、材质语义、场景遍历 |
-| `asset` | glTF 解析、规范网格/材质/节点、图片解码、资产缓存、GPU 上传策略 | 场景实例、光照、绘制排序 |
-| `scene` | 节点层级、TRS/世界变换、相机、灯光、视锥剔除、包围盒 | 具体管线与通道 |
-| `render` | 渲染目标、通道顺序、绘制列表、管线选择/缓存、uniform 组装、色调映射、统计 | 窗口创建、文件解析 |
-| `app` | 主入口、CLI/配置、场景引导、相机控制、主循环、退出顺序 | 底层资源释放细节 |
+| `core` | `SDL_Log` 封装、日志级别与格式化 | 渲染、窗口、资产解析 |
+| `platform` | SDL 视频初始化、窗口、事件转发、基础路径 | GPU 设备、资源、相机 |
+| `gpu` | 设备创建/查询、buffer/texture/sampler/shader/pipeline 的 RAII 包装、上传辅助 | glTF、材质语义、通道编排 |
+| `asset` | glTF 解析与规范化、accessor/节点/材质转换、图片解码、CPU `Scene` | GPU 资源、光照、绘制排序 |
+| `render` | 相机与视锥、渲染目标、管线创建、绘制列表、uniform 组装、天空、色调映射、截图与统计 | 窗口创建、文件解析 |
+| `app` | 入口、CLI、SDL 事件循环、相机输入映射、退出顺序 | 资源释放细节、glTF 细节 |
+
+`src/scene` 与 `src/math` 尚未拆分：当前场景数据在 `asset::Scene`，相机/视锥在 `render`，矩阵直接用 GLM。等 M2 引入灯光/实例/动画后，再按实际边界拆出独立模块，避免为目录对称提前抽象。
+
+实际分层（2026-10-24）：
+
+1. `app` 负责 SDL 初始化、CLI、事件与主循环；`platform` 只封装窗口与路径；`render` 负责相机、视锥、渲染器与 GPU 通道编排。
+2. **SDL_GPU 没有被完全包裹在 `gpu` 内**：`gpu` 提供设备与 RAII 资源，`render::Renderer` 直接调用 `SDL_BeginGPURenderPass` 等 API。这是为保持 M0/M1 的显式通道编排而接受的例外；未把 SDL_GPU 类型泄漏到 `app`/`asset`。
+3. `asset` 只产出 CPU 侧 `Scene`（网格、材质、图片、sampler 描述），不依赖 GPU；GPU 上传由 `render::Renderer` 完成。
+4. 跨层数据使用值类型与容器传递，GPU 资源由 RAII 独占持有；上传/截图在设备空闲或 fence 后释放 staging。
 
 ### 4.3 当前目录与后续规划
 
@@ -144,23 +145,31 @@ mr/
 ├─ CMakeLists.txt
 ├─ CMakePresets.json
 ├─ assets/
+│  ├─ models/
+│  │  ├─ minimal_cube.glb
+│  │  ├─ pbr_showcase.glb
+│  │  └─ 外部 资产/外部场景.gltf
 │  └─ textures/checker.bmp
 ├─ shaders/
-│  ├─ scene.slang
+│  ├─ scene.slang        # 4 个管线变体共用
+│  ├─ sky.slang
 │  ├─ tonemap.slang
 │  └─ include/mr_shared.slang
 ├─ src/
 │  ├─ app/main.cpp
-│  ├─ core/            # log
-│  ├─ platform/        # window
-│  ├─ gpu/             # device、RAII resources
-│  ├─ asset/           # BMP 纹理加载
-│  └─ render/          # renderer、shader_types
-├─ tests/test_math.cpp
+│  ├─ core/log.*
+│  ├─ platform/window.*
+│  ├─ gpu/device.*、resources.h
+│  ├─ asset/gltf.*、texture.*、tinygltf_impl.cpp
+│  └─ render/renderer.*、camera.*、frustum.h、shader_types.h
+├─ tests/
+│  ├─ test_math.cpp、test_gltf.cpp、test_render.cpp
+│  └─ fixtures/          # sparse、interleaved、坏资产等
+├─ tools/generate_test_assets.py
 └─ docs/
 ```
 
-M1 计划新增 `src/scene/`、`src/math/`、`assets/models/` 与导入器测试。旧模板 `sample/` 与根 `include/` 不参与构建，后续清理；不纳入 M0 验收。
+构建期生成 `scene.{vert,frag}`、`sky.{vert,frag}`、`tonemap.{vert,frag}` 的 DXIL/SPIR-V 六组产物；运行期使用 stage 后缀 `vert`/`frag`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
 
 ## 5. 运行时设计
 
@@ -194,14 +203,11 @@ sequenceDiagram
         R->>G: cancel command buffer
         R-->>App: 跳过渲染
     end
-    App->>App: 更新相机/场景/世界变换/剔除/绘制列表
-    R->>G: copy pass（本帧动态上传，如有）
-    R->>G: 阴影通道（M2）
-    R->>G: 主 HDR 通道（不透明 + 天空）
-    R->>G: 半透明通道（M2）
-    R->>G: 后处理（Bloom/FXAA，M3）+ ACES → 交换链
+    App->>App: 更新相机/构建绘制列表（含视锥剔除与排序）
+    R->>G: 主 HDR 通道：天空 → 不透明 → 半透明
+    R->>G: tonemap 通道（ACES + 可选 sRGB）→ 交换链
     R->>G: submit + present
-    R->>G: 等待第 N-2 帧 fence，回收资源
+    Note over R,G: 当前单命令缓冲、无帧在飞 fence；截图时等待 GPU 空闲
 ```
 
 固定约定：
@@ -212,36 +218,37 @@ sequenceDiagram
 - 帧间隔使用高精度计时器并做上限钳制（例如 100 ms），避免断点/挂起后物理式跳变；失焦时可暂停更新。
 - VSync 默认开启；提供 `--novsync` 之类的诊断选项（具体 CLI 在 M0 冻结）。
 
-当前实现状态：最小化时跳过并取消命令缓冲，dt 钳制与 FPS 统计已实现；普通帧为单 command buffer 提交，**2 帧在飞与 fence 回收尚未实现**（M0-15 未完成）。截图路径使用独立 command buffer，并通过 fence 同步等待回读完成。
+当前实现状态：最小化时跳过并取消命令缓冲，dt 钳制与 FPS 统计已实现；普通帧为单 command buffer、单帧提交；**2 帧在飞 + fence 回收 + 延迟销毁尚未实现**（M0-15/16 未完成）。截图路径使用独立 command buffer，并通过 fence 同步等待回读完成。M1 的几何/纹理上传只发生在初始化阶段，加载完成后等待一次 GPU 空闲即可释放 staging，因此暂未暴露在飞资源竞争。
 
 ### 5.3 GPU 资源生命周期
 
-- **RAII 封装 + 延迟销毁**：所有 SDL_GPU 资源由句柄/独占包装持有；释放请求进入延迟队列，在该资源的最后使用帧 fence 完成后真正销毁。
-- **管线缓存**：管线创建昂贵，按固定 key 缓存并复用；绝不逐 draw/逐帧创建。
-- **采样器缓存**：按「过滤 + wrap + 比较模式 + 各向异性」键值缓存。
-- **默认资源**：1×1 白色、1×1 黑色、1×1 平坦法线、默认 sampler，用于消除材质缺图时的着色器分支。
-- **资源统计**：Debug 构建记录 buffer/texture 字节数、管线数量、每帧绘制数与剔除数，作为性能回归基线。
+- **RAII 封装（已实现）**：`gpu::Texture`、`gpu::Sampler`、`gpu::Shader`、`gpu::Pipeline` 等独占包装，析构即释放；**延迟销毁队列尚未实现**，resize/关闭时以 `SDL_WaitForGPUIdle` 兜底。
+- **管线创建策略（已实现）**：初始化时一次性创建 4 条 scene 变体（不透明/混合 × 背面剔除/双面）+ sky + 2 条 tonemap（sRGB 输出开关），运行期按索引选择；尚无通用 key → pipeline 缓存（M0-18 遗留）。
+- **采样器缓存（已实现）**：按过滤/wrap/各向异性去重；glTF sampler 经 remap 表映射到共享条目，另含默认 sampler。
+- **默认资源（已实现）**：1×1 sRGB 白/黑、线性白/平坦法线，按材质槽位回退，避免着色器分支。
+- **资源统计（部分实现）**：记录上传字节、draw/visible/culled、帧耗时；常驻 buffer/texture 总字节与 GPU 计时接口未实现（M0-21 遗留）。
 
 ### 5.4 上传策略
 
 - 静态资产：在加载阶段通过 transfer buffer 一次性上传顶点/索引/纹理；上传完成 fence 后释放 staging 资源。
 - 动态数据：优先 SDL_GPU 的 push uniform；较大的逐帧数据使用帧 uniform buffer，按设备对齐要求分区，避免每 draw 单独分配。
-- 纹理：上传时处理行对齐；M1 在 CPU 端生成完整 mip 链（box filter），M3 评估计算着色器生成 mip。
-- 所有拷贝/上传必须发生在明确的 copy pass 中，不与采样同一纹理的渲染通道冲突（使用独立离屏目标规避读写冲突）。
+- 纹理（已实现）：RGBA8 上传并处理行对齐；CPU 生成完整 mip 链——颜色图做 sRGB 感知的平均，法线图在降采样后重新归一化；每张图按材质槽需要创建 sRGB/线性两份 GPU 纹理，共用 mip 数据。M3 再评估计算着色器生成 mip。
+- 所有拷贝/上传发生在明确的 copy pass 中，不与采样同一纹理的渲染通道冲突；HDR 目标只作为渲染目标，tonemap 采样时已结束该 pass。
 
 ### 5.5 渲染通道
 
-M1（静态 PBR）：
+M1（静态 PBR，已实现）：
 
-1. **天空/清屏**：先绘制全屏渐变/天空（不写深度），或清屏后绘制；HDR 目标为 RGBA16F，深度 D32_FLOAT。
-2. **不透明通道**：按管线/材质/深度排序，深度测试+写入；PBR 直接光照（方向光 + 半球环境光）、贴图、法线贴图、alphaMask、可选双面。
-3. **色调映射**：全屏 pass，曝光 → ACES → 输出到交换链；根据交换链格式决定是否需要手动 sRGB 编码。
+1. **主 HDR 通道**：清屏后先画全屏程序化天空（顶点着色器生成三角形，深度写关闭），再画不透明与半透明几何；颜色目标 RGBA16F，深度 D32_FLOAT。
+2. **不透明**：按双面/材质排序，深度测试 + 写入；PBR 直接光照（方向光 + 半球环境光）、五类贴图、法线贴图、顶点色、alphaMask、双面法线翻转。
+3. **半透明**：按世界 AABB 中心视深从远到近，关闭深度写，SRC_ALPHA/ONE_MINUS_SRC_ALPHA；不做逐三角形排序。
+4. **色调映射**：全屏 pass，曝光 → ACES → 根据交换链格式决定是否手动 sRGB 编码。
 
 M2 增量：
 
 - 阴影通道（方向光深度图，PCF + normal offset/bias）。
 - 不透明通道采样阴影与 IBL；天空盒/环境贴图。
-- 半透明通道（按视深从远到近、关闭深度写）。
+- 逐三角形透明排序仍不做；如需更高质量再评估 OIT。
 - MSAA 离屏解析（Bloom/FXAA 留到 M3）。
 
 M3 增量：
@@ -253,20 +260,32 @@ M3 增量：
 
 ### 5.6 着色器、绑定与管线约定
 
-M0 已固化的规则：
+已固化并实测的规则（M0/M1）：
 
 - 入口点命名：`VSMain`、`PSMain`（计算阶段预留 `CSMain`）；`slangc` 用 `-entry` 显式指定，按入口与阶段分别生成产物。
-- 编译产物：DXIL `<name>.<stage>.dxil`、SPIR-V `<name>.<stage>.spv`；构建目录生成，不进版本库；Debug 构建附带调试信息。
+- 着色器组：`scene`、`sky`、`tonemap` 各一对 vert/frag，运行时加载 `scene.vert`、`scene.frag` 等六个文件；构建目录另有 `-g` Debug 产物，不进版本库。
 - 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V。当前 SPIR-V 仅编译校验。
 - **DXIL 可加载性**：实测 `slangc` 产物未签名，开发者模式下 D3D12 可加载；签名与生产验证仍未完成（M4）。加载失败必须在管线创建阶段立即报错。
-- 绑定映射（已实测）：D3D12 顶点 uniform `b0, space1`、像素纹理 `t0, space2`、像素采样器 `s0, space2`、像素 uniform `b0, space3`；对应 SPIR-V set 1（顶点 UBO）、set 2（纹理/采样器）、set 3（像素 UBO）。顶点属性用 `TEXCOORDn` 语义，index 对应 SDL location。
+- **绑定表（D3D12 space / Slang 声明 / C++ 结构）**：
+
+| 阶段 | 槽位 | 资源 | 大小/内容 |
+| --- | --- | --- | --- |
+| VS | `b0, space1` | `SceneFrameVS` | 64 B：`viewProjection` |
+| VS | `b1, space1` | `SceneDrawVS` | 128 B：`model`、`normalMatrix` |
+| PS | `b0, space3` | `SceneFramePS` | 80 B：相机位置、方向光方向/强度、光色、天空/地面环境光 |
+| PS | `b1, space3` | `SceneMaterialPS` | 64 B：baseColor/emissive 因子、metallic/roughness/alphaCutoff/alphaMode、法线缩放/occlusion 强度 |
+| PS | `t0..t4, space2` | 五类材质纹理 | baseColor、metallicRoughness、normal、occlusion、emissive |
+| PS | `s0..s4, space2` | 对应 sampler | 每槽独立 sampler，可回退默认采样器 |
+| sky PS | `b0, space3` | `SkyPSUniforms` | 160 B：逆 VP、相机、光照、天顶/地平线/地面颜色 |
+| tonemap PS | `b0, space3` / `t0,s0 space2` | `TonemapPSUniforms` + HDR 纹理 | 16 B：曝光、是否手动 sRGB 编码 |
+
+- SPIR-V 映射：顶点 UBO set 1、像素 UBO set 3、纹理与采样器 set 2；矩阵统一 `column_major`，GLM 列主序直接上传，无转置。
+- 顶点属性：`TEXCOORD0..4` → location 0..4，依次为 position（float3）、normal（float3）、uv（float2）、tangent（float4）、color（float4）；规范顶点 `Vertex` 与 `static_assert` 校验的大小/偏移见 `src/render/shader_types.h` 与 `tests/test_math.cpp`。
+- 材质缺图使用默认纹理；只有 alphaMode（不透明/混合）与双面（背面剔除开关）形成 4 条 scene 管线变体，另加 sky 与 2 条 tonemap（是否手动 sRGB）。alphaMask 在片元中 `discard`，不单独生成管线。
 - **SPIR-V 兼容性限制**：SDL_GPU Vulkan 使用合并图像采样器，Slang 当前输出分离的 texture/sampler binding，因此 SPIR-V 运行路径留到 M4 适配，不能把“编译通过”当作 Vulkan 可运行。
-- 资源槽位冻结一次：帧常量、绘制常量、材质常量、光源数据、材质纹理、阴影图/环境图、采样器；确认 SDL_GPU pipeline 的 uniform/sampler/storage 数量与 Slang 声明完全一致。
-- **矩阵布局**：GLM 列主序；Slang 统一 `column_major` 并采用与之一致的乘法顺序；用一个纯色渐变/单位矩阵测试资产验证，不靠试错。
-- **切片策略**：材质缺图使用默认纹理，而不是给 shader 增加分支；仅对 alphaMode、法线贴图开关等必要维度用 Slang 的编译期参数/generics 做特化，并缓存管线。
-- 绑定失败或 shader 布局不匹配时，Debug 构建必须在启动阶段报错，不进入渲染。
-- 着色器共享结构体与常量集中在 `shaders/include` 的 Slang 模块中，C++ 侧用 `static_assert` 校验大小/对齐；禁止各 shader 重复定义。
-- 首期不做运行时编译或热重载，正式渲染链不链接任何 shader 编译器。
+- 绑定失败或 shader 布局不匹配时，管线创建阶段立即报错；加载失败日志包含路径、stage/entry 与 SDL 错误。
+- 着色器共享结构体与常量集中在 `shaders/include/mr_shared.slang`，C++ 侧 `shader_types.h` 逐字段对应并 `static_assert` 大小/偏移；禁止各 shader 重复定义。
+- 不做运行时编译或热重载，正式渲染链不链接任何 shader 编译器。
 
 ## 6. glTF 资产管线
 
@@ -275,11 +294,11 @@ M0 已固化的规则：
 ```text
 .glTF/.GLB
   → tinygltf 解析（JSON/二进制缓冲、URI 回调、图片回调）
-  → 导入器规范化（节点、网格 primitive、材质、纹理、包围盒）
-  → 资产注册表（按规范化路径缓存 CPU 数据与 GPU 资源）
-  → 场景实例（节点层级 + 资产句柄 + 灯光/相机）
-  → 绘制列表（可见网格 primitive + 材质 + 管线键）
-  → 各渲染通道
+  → 导入器规范化（节点世界矩阵、网格 primitive、材质、图片、sampler、包围盒）
+  → asset::Scene（扁平顶点/索引 + 带世界/法线矩阵的 primitive + material/image/sampler）
+  → Renderer GPU 上传（顶点/索引、每图 sRGB/线性纹理、sampler 去重）
+  → 每帧绘制列表（视锥剔除 + 不透明/半透明排序）
+  → HDR 通道（天空/不透明/半透明）→ tonemap
 ```
 
 ### 6.2 导入规范
@@ -289,16 +308,15 @@ M0 已固化的规则：
 - 规范顶点布局（首期）：位置 `float3`、法线 `float3`、切线 `float4`、UV0 `float2`、顶点色 `float4`；缺省属性填默认值。
 - 索引统一转换为 `uint32`，简化管线；代价是显存增大，M3 再按需压缩。
 - 只接受三角形列表（`TRIANGLES`）；strip/fan/其他 primitive mode 先拒绝并给出明确日志。
-- 处理 accessor 的 `byteOffset`、`byteStride`、normalized、sparse；缺法线时按面积加权生成；缺切线时首期用屏幕空间导数构造 TBN 并记录与 glTF 规范 MikkTSpace 的偏差，M2 评估引入 MikkTSpace。
-- 从 POSITION accessor 的 min/max 得局部 AABB；缺失时遍历计算。负缩放节点需按 glTF 的 determinant 规则处理绕序/法线，M1 至少检测并记录警告。
-- 图片上传前按材质槽决定 sRGB 与线性；同一图片被多材质引用时去重。
+- 处理 accessor 的 `byteOffset`、`byteStride`、normalized、sparse；缺法线时按面积加权生成；缺切线时留空，由片元着色器用屏幕空间导数构造 TBN（与 glTF 规范 MikkTSpace 的偏差已记录，M2 评估引入 MikkTSpace）。
+- 从 POSITION accessor 的 min/max 得局部 AABB；缺失时遍历计算。负 determinant 节点在导入时翻转每个 primitive 的三角形绕序，并记录警告；法线使用逆转置矩阵，双面材质在片元中按 `SV_IsFrontFace` 翻转。
+- 图片在 CPU 侧按槽位生成 sRGB/线性两份 GPU 纹理；同一图片被多材质引用时共享，行对齐与 mip 见 §5.4。
 
 **节点与场景**
 
 - 支持 `scene`/`scenes` 选择；默认使用 `scene` 或第一个场景。
-- 节点变换统一存 TRS（对 `matrix` 形式在导入时分解；遇到剪切/非均匀负缩放时明确警告）。
-- 世界矩阵按层级更新；M3 动画直接在 TRS 上插值。
-- 多 primitive 的 mesh 展开为多个绘制项，共享同一节点的世界变换与包围盒。
+- 节点保留 `matrix` 或 TRS 生成的世界矩阵；遇到剪切变换时警告（法线用逆转置），负缩放按 determinant 翻转绕序。M3 动画再改为在 TRS 上插值。
+- 世界矩阵按层级递归计算，深度上限 64；多 primitive 的 mesh 展开为多个绘制项，共享同一节点的世界变换与包围盒。
 
 **材质与纹理**
 
@@ -309,15 +327,16 @@ M0 已固化的规则：
 | `normalTexture` / `scale` | 线性；TBN 与 Y 方向约定须与 SDL_GPU 纹理坐标一致 |
 | `occlusionTexture` / `strength` | 线性，取 R 通道；与 MR 常打包为同一图 |
 | `emissiveFactor` / `emissiveTexture` | 因子线性；纹理 sRGB；M2 支持 emissive strength 扩展 |
-| `alphaMode` | M1：OPAQUE/MASK；BLEND 放 M2 并做排序 |
-| `doubleSided` | 关闭背面剔除；双面光照按 gl_FrontFacing 翻转法线 |
-| `sampler` | 过滤/wrap 映射为 SDL_GPU sampler 缓存键；缺省 repeat/linear |
+| `alphaMode` | 已实现 OPAQUE/MASK/BLEND；BLEND 使用混合管线、关闭深度写、按视深排序 |
+| `doubleSided` | 关闭背面剔除；双面光照按 `SV_IsFrontFace` 翻转法线 |
+| `sampler` | 过滤/wrap 映射为 SDL_GPU sampler 缓存键；缺省 repeat/linear；未引用的 sampler 回退默认 |
+| `texCoord` | 仅支持 UV0；引用 UV1 时警告并回退到 UV0（M2 评估） |
 
 **纹理坐标与色彩空间**
 
 - glTF 图片原点与 SDL_GPU 纹理坐标原点都在左上角，**不做 V 翻转**；用 checker/UV 网格资产验证。
 - 颜色贴图（baseColor、emissive）用 sRGB 纹理格式，数据贴图（normal、MR、AO）用线性格式；不要同时做手动 gamma 与硬件 sRGB 转换，避免双重编码。
-- 首期仅支持 UV0；材质引用 UV1 时警告并回退，M2 评估支持。
+- CPU mip 对 sRGB 贴图先解码到线性再平均，避免暗部被压暗；法线 mip 重新归一化；M3 再评估 GPU 生成。
 
 **扩展策略**
 
@@ -328,36 +347,35 @@ M0 已固化的规则：
 
 ### 6.3 资产注册表与缓存
 
-- key 为「规范化绝对路径 + 资产类型」；同一资产多次引用共享一份 GPU 资源。
-- 每种资产明确 CPU 数据保留策略：网格的包围盒/拓扑元数据保留，顶点/索引 CPU 副本上传后可释放；动画数据保留；图片解码数据上传后释放。
-- GPU 资源由注册表拥有；场景只持有句柄；销毁顺序在设备空闲后执行。
-- 异步加载（M3）之前，加载阶段允许阻塞，但必须有进度/耗时日志。
+当前（M1）没有按路径键控的资产注册表：一次只加载一个模型，`asset::Scene` 直接拥有 CPU 顶点、索引、图片与 sampler 描述；渲染器上传后仍保留 CPU 副本（`scene_.images` 未释放）。图片按索引共享 sRGB/线性 GPU 纹理，sampler 全局去重，重复引用不会重复上传。加载是阻塞的，日志记录场景统计、导入耗时与上传字节。
+
+目标（M2/M3 需要多模型、实例与异步加载时）：key 改为「规范化路径 + 资产类型」；GPU 资源由注册表拥有，场景持有句柄；顶点/索引与图片 CPU 副本在上传完成后释放；卸载/替换走设备空闲或 fence 后的延迟销毁。异步加载之前，加载阶段允许阻塞，但必须有耗时日志。
 
 ## 7. 场景、光照与剔除
 
-- **场景图**：节点父子关系 + 世界矩阵；相机与灯光是节点上的组件式数据（但不需要引入完整 ECS）。
-- **相机**：主相机 + 可切换的编辑器相机；支持透视投影，正交投影留给阴影/后续。
-- **灯光**：M1 单方向光 + 半球环境光；M2 支持 glTF 点光/聚光（限制数量，超出时按重要性截断并警告）；M3 评估 Forward+。
-- **绘制列表**：每个可见 mesh primitive 一条；包含世界矩阵、法线矩阵、材质句柄、AABB、管线键、实例数据。不透明项按管线 → 深度排序；半透明项按视深从远到近。
-- **剔除**：CPU 视锥剔除（世界 AABB 的 8 角点）；阴影通道可复用同一套剔除逻辑但换光源视锥；M3 再加入 GPU 剔除/遮挡剔除。
-- **包围盒**：从 POSITION min/max 得到局部 AABB，节点变换后取 8 角点包围；蒙皮/变形目标的包围盒在 M3 另行扩展。
+- **场景图（已实现）**：glTF 节点递归展开为多个绘制项，导入期计算世界矩阵与包围盒；没有独立 ECS/组件系统，灯光与相机目前不在场景图中。
+- **相机（已实现）**：单个透视相机，60° 垂直 FOV，轨道与飞行两种模式；轨道支持旋转/平移/滚轮缩放，飞行支持 WASD/QE、相对鼠标、Shift/Ctrl 调速与俯仰限制 ±89°；失焦释放鼠标。初始取景按场景 AABB 自动适配，正交投影留给阴影。
+- **灯光（已实现）**：固定方向光 + 半球天空/地面环境光，参数在渲染器常量中；尚无 glTF 灯光。M2 支持 `KHR_lights_punctual` 并限制数量，M3 评估 Forward+。
+- **绘制列表（已实现）**：每个可见 primitive 一条，含首个索引/索引数、世界矩阵、法线矩阵、材质/纹理/sampler、AABB、双面与 alphaMode。不透明项按双面 → 材质排序，半透明项按世界 AABB 中心视深从远到近；容器复用，运行期不逐帧分配。
+- **剔除（已实现）**：CPU 6 平面视锥剔除（世界 AABB 8 角点），统计 visible/culled；阴影通道可复用同一逻辑换光源视锥；M3 再加入 GPU 剔除/遮挡剔除。
+- **包围盒（已实现）**：从 POSITION min/max 得局部 AABB（缺失时遍历计算），节点变换后取 8 角点包围；蒙皮/变形目标的包围盒在 M3 另行扩展。
 
 ## 8. 坐标、绕序与矩阵契约
 
-这是最容易产生「模型上下颠倒/法线反了/阴影抖动」的区域，必须在 M0 用测试资产固定：
+这是最容易产生「模型上下颠倒/法线反了/阴影抖动」的区域，必须在 M0/M1 用测试资产与单元测试固定：
 
 | 项目 | 约定 |
 | --- | --- |
 | glTF 世界 | 右手系，+Y 向上，+Z 为资产正面，-Z 为相机观察方向，单位米 |
 | SDL_GPU NDC | x/y ∈ [-1,1]，+Y 向上；深度 z ∈ [0,1] |
 | SDL_GPU 视口/纹理 UV | 左上原点，+Y 向下 |
-| 投影 | `glm::perspectiveRH_ZO`；深度 0..1；近平面 0.1 m，远平面 1000 m |
+| 投影 | `glm::perspectiveRH_ZO`；深度 0..1；裁剪面按场景包围盒推导（见 §3.3），默认下限 near 0.02 m / far 1000 m |
 | 视图 | `glm::lookAtRH`；不启用 `GLM_FORCE_LEFT_HANDED` |
 | 纹理 V | 不翻转；glTF 与 SDL_GPU 都是左上原点 |
-| 顶点绕序 | glTF 正 determinant 为逆时针正面。实测在 GLM RH + `perspectiveRH_ZO` + CCW 外向几何下使用 `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + `SDL_GPU_CULLMODE_BACK`；NDC 的 CCW 经视口变换后在渲染目标上仍为 CCW |
+| 顶点绕序 | glTF 正 determinant 为逆时针正面。实测在 GLM RH + `perspectiveRH_ZO` + CCW 外向几何下使用 `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + `SDL_GPU_CULLMODE_BACK`；NDC 的 CCW 经视口变换后在渲染目标上仍为 CCW。负 determinant 节点在导入时翻转索引 |
 | 矩阵存储 | GLM 列主序；Slang `column_major` 声明；统一乘法顺序 |
 | 法线 | 模型空间 → 世界空间使用逆转置法线矩阵；双面材质在片元中翻转 |
-| 半透明 | M2 按视深排序，关闭深度写；不做 OIT |
+| 半透明 | M1 已实现：按世界 AABB 中心视深从远到近、关闭深度写；不做逐三角形排序/OIT |
 
 **反 Z（reversed-Z）暂不采用**：标准 0..1 深度更直接，M1 先保证正确性；若大场景深度精度不足，M2 在相机/投影/深度比较/清屏值四处统一评估切换，避免零散修改。
 
@@ -367,16 +385,17 @@ M0 已固化的规则：
 - 主颜色目标使用 RGBA16F HDR，保留高光与自发光超出 1.0 的值。
 - 色调映射：曝光（EV）→ ACES 近似 → 输出；M1 即固定为这条链路，避免后期再改所有材质的输出假设。
 - 交换链可能是 sRGB，也可能是 UNORM。M0 实测 D3D12 交换链为 `B8G8R8A8_UNORM`，因此在 tonemap 末端做一次精确 sRGB 编码；若未来后端返回 sRGB 交换链，则输出线性值交由硬件编码。**二者只能选其一。**
-- Alpha：M1 只支持 OPAQUE/MASK；M2 的 BLEND 需要单独排序并注意 HDR 混合。
-- 截图（M1 可做诊断）：从交换链/离屏目标下载并保存 PNG；注意行对齐与垂直方向。
+- Alpha：OPAQUE/MASK/BLEND 均可用；BLEND 在 HDR 中直接混合，按物体级排序并关闭深度写，已知会有逐三角形穿插。
+- 截图（已实现）：通过独立 command buffer 从离屏 RGBA8 目标回读并保存 **BMP**；处理行对齐与上下方向，不经过交换链，因此无头模式可用。
 
 ## 10. 性能策略
 
 - **减少 CPU 开销**：视锥剔除、按管线/材质排序、实例化（M2）、避免每帧堆分配（帧分配器）、避免逐 draw 管线创建。
 - **减少 GPU 开销**：不透明前到后排序、mip/anisotropy、可选的深度预通道、阴影图尺寸与更新频率控制、Bloom 使用低分辨率链路。
 - **着色器变体最小化**：默认纹理代替分支；只保留 alphaMode、法线贴图等必要维度；管线 cache key 统一。
-- **纹理与带宽**：M1 CPU mip；M3 GPU mip/KTX2；大纹理由资产规范约束（最大尺寸、sRGB/线性标注）。
-- **度量**：CPU 帧耗时、提交耗时、绘制/剔除计数、GPU 计时（在 SDL_GPU 支持的前提下使用时间戳查询）；Debug 构建启用验证层。性能目标在选定参考硬件后补齐，当前记为待定。
+- **纹理与带宽**：M1 已用 CPU mip；M3 评估 GPU mip/KTX2；图片单边上限 8192、每模型最多 128 张。
+- **度量（部分实现）**：draw/visible/culled、FPS、帧耗时、上传字节与导入耗时会周期性输出；GPU 时间戳接口未接入。Debug 构建默认启用验证层。
+- **M1 基线（GTX 1650，1280×720，隐藏窗口、`--novsync`）**：Debug 约 2.2–2.9 ms/帧，Release 约 2.8–3.2 ms/帧（GPU/呈现受限，序列噪声大）；场景导入约 45–55 ms（Debug）与 13 ms（Release）。性能目标待选定参考硬件后再冻结。
 
 ## 11. 风险登记
 
@@ -395,32 +414,38 @@ M0 已固化的规则：
 | Windows 非 ASCII 路径/打包资产根目录 | 中 | 中 | 使用 SDL IO 读取入口文件 + 自定义 tinygltf 文件回调；统一资产根；Linux 大小写敏感测试 |
 | 无 GPU 的低配/远程环境 | 低 | 中 | 设备创建失败给出诊断；暂不承诺软件光栅/WARP 路径 |
 
-## 12. M0 验证结果与遗留问题
+## 12. M0/M1 验证结果与遗留问题
 
 已验证（2026-10-24）：
 
-1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
+1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 6 组 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
 2. Windows 上 SDL_GPU 实际选择 D3D12；交换链为 `B8G8R8A8_UNORM`、SDR 合成、VSYNC。
-3. 绕序对应关系：CCW 正面 + `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除，纹理方向与深度均正确。
-4. GLM 列主序与 Slang `column_major` 直接匹配；uniform 大小/偏移有 `static_assert`，渲染结果正确，无额外 padding 问题。
+3. 绕序对应关系：CCW 正面 + `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除，纹理方向与深度均正确；负缩放节点翻转索引后显示正确。
+4. GLM 列主序与 Slang `column_major` 直接匹配；六组 uniform 大小/偏移有 `static_assert`，渲染结果正确，无额外 padding 问题。
 5. resize、最大化、最小化/恢复、全屏切换可重建离屏目标并恢复渲染；切换瞬间可能跳帧，稳定后正常。
 6. `x64-windows-static` 链接一致，exe 无 MSVC 运行库 DLL 依赖；`slangc` 位于项目内 host tools。
-7. RGBA16F 颜色目标、D32_FLOAT 深度、sRGB 纹理与 BMP 截图链路已验证。
-8. glTF 导入、图片回调与 UTF-8 路径尚未接入（M1）。
+7. RGBA16F 颜色目标、D32_FLOAT 深度、sRGB/线性双纹理、CPU mip 与 BMP 截图链路已验证；checker 掠射面摩尔纹消失。
+8. glTF 导入已接入：GLB/GLTF、外部 URI、GLB 内嵌资源、sparse、interleaved/normalized、uint8/16/32 索引、缺法线生成、负缩放、Unicode/空格路径；夹具同时覆盖损坏 accessor、缺图片、非三角形与不支持的 required 扩展。
+9. `pbr_showcase.glb` 的 10 个 primitive 在 720p/1080p 截图全部可见：金属/粗糙度球、法线贴图、贴图立方体、alphaMask、自发光、双面卡片、BLEND 卡片、负缩放节点与地面。BLEND 通过像素值对比确认 `SRC_ALPHA` 生效。
+10. Debug/Release CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）；Debug `--gpu-debug` 无验证错误。
+11. **多 primitive 索引教训**：glTF 索引是 primitive 局部的，合并到单一顶点/索引缓冲时必须加 `baseVertex`，否则后续 primitive 会引用首个网格的顶点。导入器已修正，`mr_gltf` 断言每个 primitive 的索引落在自身顶点区间。
+12. 性能基线：1280×720 隐藏窗口/`--novsync` 下 Debug 约 2.2–2.9 ms/帧、Release 约 2.8–3.2 ms/帧；导入约 45–55 ms（Debug）/13 ms（Release）。
 
 遗留风险与未完成项：
 
 - DXIL 签名与无开发者模式加载未验证，发布路径缺失。
 - SPIR-V 与 SDL Vulkan 的合并图像采样器不兼容，Vulkan 运行留到 M4。
-- 2 帧在飞/fence 回收、延迟销毁、管线缓存、默认纹理尚未实现。
-- 无 mip 链导致掠射角摩尔纹；mip 计划在 M1。
-- 尚未完成 10 分钟长稳；D3D12 clear-value 性能警告仍存在。
+- 2 帧在飞/fence 回收、延迟销毁队列、通用管线缓存、Debug 断言与 10 分钟长稳尚未完成；当前以单帧提交 + 空闲等待兜底。
+- BLEND 只有物体级排序、无 OIT；缺切线仍用导数 TBN；无阴影/IBL/MSAA/Bloom。
+- 没有按路径键控的资产注册表，CPU 图像数据上传后未释放；M2 引入多模型时补。
+- 尚未用真实 Khronos 样例做回归，showcase 为自有生成资产；M2 引入阴影/IBL 时补外部样例与许可证记录。
+- D3D12 clear-value 性能警告仍存在（执行警告，非验证错误）。
 
 ## 13. 里程碑映射
 
-- **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试。
-- **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + 剔除 + 相机 + 截图）。
-- **M2**：阴影、IBL/天空盒、实例化、半透明、点光/聚光、MSAA。
+- **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；帧在飞/延迟销毁/签名遗留）。
+- **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
+- **M2**：阴影、IBL/天空盒、实例化、点光/聚光、MSAA、材质扩展。
 - **M3**：骨骼动画/变形、异步加载、LOD、GPU mip、Bloom/FXAA、KTX2、调试可视化。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 

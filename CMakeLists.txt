@@ -27,6 +27,18 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
 
+# tinygltf v3 has no exported CMake package; resolve its headers through vcpkg.
+find_path(MR_TINYGLTF_INCLUDE_DIR
+  NAMES tiny_gltf.h
+  HINTS
+    "${VCPKG_INSTALLED_DIR}/x64-windows-static/include"
+    "$ENV{VCPKG_ROOT}/installed/x64-windows-static/include"
+)
+if(NOT MR_TINYGLTF_INCLUDE_DIR)
+  message(FATAL_ERROR "tiny_gltf.h not found. Install tinygltf through vcpkg.")
+endif()
+message(STATUS "mr: tinygltf headers = ${MR_TINYGLTF_INCLUDE_DIR}")
+
 # Slang is a host dependency and is only used at build time.
 if(NOT SLANGC_EXECUTABLE)
   find_program(SLANGC_EXECUTABLE
@@ -109,6 +121,8 @@ endfunction()
 
 mr_add_shader_variant(scene vertex VSMain)
 mr_add_shader_variant(scene fragment PSMain)
+mr_add_shader_variant(sky vertex VSMain)
+mr_add_shader_variant(sky fragment PSMain)
 mr_add_shader_variant(tonemap vertex VSMain)
 mr_add_shader_variant(tonemap fragment PSMain)
 
@@ -119,13 +133,17 @@ add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 # ---------------------------------------------------------------------------
 
 add_library(mr_core STATIC
+  src/asset/gltf.cpp
   src/asset/texture.cpp
+  src/asset/tinygltf_impl.cpp
   src/core/log.cpp
   src/gpu/device.cpp
   src/platform/window.cpp
+  src/render/camera.cpp
   src/render/renderer.cpp
 )
 target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(mr_core SYSTEM PRIVATE "${MR_TINYGLTF_INCLUDE_DIR}")
 target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm)
 
 add_executable(mr src/app/main.cpp)
@@ -152,3 +170,15 @@ add_executable(mr_tests tests/test_math.cpp)
 target_link_libraries(mr_tests PRIVATE mr_build_options glm::glm)
 target_include_directories(mr_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME mr_math COMMAND mr_tests)
+
+add_executable(mr_asset_tests tests/test_gltf.cpp)
+target_link_libraries(mr_asset_tests PRIVATE mr_core glm::glm)
+target_compile_definitions(mr_asset_tests PRIVATE
+  MR_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+  MR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+)
+add_test(NAME mr_gltf COMMAND mr_asset_tests)
+
+add_executable(mr_render_tests tests/test_render.cpp)
+target_link_libraries(mr_render_tests PRIVATE mr_core glm::glm)
+add_test(NAME mr_render COMMAND mr_render_tests)

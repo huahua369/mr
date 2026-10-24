@@ -1,12 +1,16 @@
 #pragma once
 
+#include "asset/gltf.h"
 #include "gpu/device.h"
 #include "gpu/resources.h"
+#include "render/camera.h"
 
 #include <SDL3/SDL_gpu.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mr {
 
@@ -14,6 +18,10 @@ struct RendererConfig
 {
     std::string shaderDir;
     std::string assetRoot;
+    std::string modelPath;
+    int sceneIndex = -1;
+    float exposure = 1.0f;
+    CameraMode cameraMode = CameraMode::Orbit;
 };
 
 class Renderer
@@ -32,50 +40,135 @@ public:
         std::string& error);
     void shutdown();
 
-    bool renderFrame(float timeSeconds, std::string& error);
-    bool captureScreenshot(const std::string& path, float timeSeconds, std::string& error);
+    bool renderFrame(std::string& error);
+    bool captureScreenshot(const std::string& path, std::string& error);
+
+    Camera& camera() { return camera_; }
+    const Camera& camera() const { return camera_; }
+    const asset::Scene& scene() const { return scene_; }
+    const std::string& modelName() const { return modelName_; }
+
+    void setExposure(float exposure) { exposure_ = exposure; }
+    float exposure() const { return exposure_; }
 
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
+    std::uint32_t lastCulledPrimitives() const { return lastCulledPrimitives_; }
+    std::uint32_t lastVisiblePrimitives() const { return lastVisiblePrimitives_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
 
 private:
+    struct SamplerEntry
+    {
+        asset::SamplerDesc description;
+        gpu::Sampler sampler;
+    };
+
+    struct ImageTextures
+    {
+        gpu::Texture srgb;
+        gpu::Texture linear;
+    };
+
+    struct TextureSlot
+    {
+        SDL_GPUTexture* texture = nullptr;
+        SDL_GPUSampler* sampler = nullptr;
+    };
+
+    struct MaterialBinding
+    {
+        TextureSlot slots[5];
+    };
+
+    struct DrawItem
+    {
+        std::uint32_t primitive = 0;
+        float depthSquared = 0.0f;
+    };
+
+    bool loadScene(std::string& error);
     bool loadShaders(std::string& error);
     bool createPipelines(std::string& error);
+    bool createScenePipeline(
+        const char* debugName,
+        bool blend,
+        bool doubleSided,
+        gpu::GraphicsPipeline& pipeline,
+        std::string& error);
+    bool createSkyPipeline(std::string& error);
     bool createTonemapPipeline(
         SDL_GPUTextureFormat format,
         const char* debugName,
         gpu::GraphicsPipeline& pipeline,
         std::string& error);
-    bool createGeometry(std::string& error);
-    bool createMaterial(std::string& error);
+    bool uploadGeometry(std::string& error);
+    bool createDefaultTextures(std::string& error);
+    bool createSamplers(std::string& error);
+    bool createImageTextures(std::string& error);
+    bool createMaterialBindings(std::string& error);
     bool ensureTargets(int width, int height, std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
-    void renderScene(SDL_GPUCommandBuffer* command, float timeSeconds);
+
+    std::size_t ensureSampler(const asset::SamplerDesc& description, std::string& error);
+    SDL_GPUTexture* resolveTexture(
+        const asset::TextureRef& reference,
+        bool srgbSlot,
+        SDL_GPUTexture* fallback) const;
+    SDL_GPUSampler* resolveSampler(const asset::TextureRef& reference) const;
+    SDL_GPUGraphicsPipeline* pipelineFor(bool blend, bool doubleSided) const;
+
+    void buildDrawList(const glm::mat4& viewProjection);
+    void renderContent(SDL_GPUCommandBuffer* command);
+    void renderSky(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass,
+        const glm::mat4& viewProjection);
     void renderTonemap(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* target,
         SDL_GPUGraphicsPipeline* pipeline,
-        bool targetSrgb);
+        bool encodeSrgb);
 
     gpu::Device* device_ = nullptr;
     SDL_Window* window_ = nullptr;
     RendererConfig config_;
+    asset::Scene scene_;
+    Camera camera_;
+    std::string modelName_;
+    float exposure_ = 1.0f;
+    std::size_t uploadedBytes_ = 0;
 
     gpu::Shader sceneVertexShader_;
     gpu::Shader sceneFragmentShader_;
+    gpu::Shader skyVertexShader_;
+    gpu::Shader skyFragmentShader_;
     gpu::Shader tonemapVertexShader_;
     gpu::Shader tonemapFragmentShader_;
 
-    gpu::GraphicsPipeline scenePipeline_;
+    gpu::GraphicsPipeline opaqueCullBackPipeline_;
+    gpu::GraphicsPipeline opaqueCullNonePipeline_;
+    gpu::GraphicsPipeline blendCullBackPipeline_;
+    gpu::GraphicsPipeline blendCullNonePipeline_;
+    gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
 
     gpu::Buffer vertexBuffer_;
     gpu::Buffer indexBuffer_;
-    std::uint32_t indexCount_ = 0;
 
-    gpu::Texture checkerTexture_;
-    gpu::Sampler linearClampSampler_;
+    std::vector<SamplerEntry> samplerEntries_;
+    std::size_t defaultSamplerIndex_ = 0;
+    std::vector<std::size_t> samplerRemap_;
+    std::vector<ImageTextures> imageTextures_;
+    std::vector<MaterialBinding> materialBindings_;
+
+    gpu::Texture defaultWhiteSrgb_;
+    gpu::Texture defaultBlackSrgb_;
+    gpu::Texture defaultWhiteLinear_;
+    gpu::Texture defaultFlatNormalLinear_;
+
+    std::vector<DrawItem> opaqueDraws_;
+    std::vector<DrawItem> transparentDraws_;
 
     gpu::Texture hdrColorTarget_;
     gpu::Texture depthTarget_;
@@ -87,6 +180,8 @@ private:
     int screenshotHeight_ = 0;
 
     std::uint32_t lastDrawCalls_ = 0;
+    std::uint32_t lastCulledPrimitives_ = 0;
+    std::uint32_t lastVisiblePrimitives_ = 0;
     bool lastFrameSkipped_ = false;
 };
 

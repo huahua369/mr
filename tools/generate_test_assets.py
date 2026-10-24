@@ -1,0 +1,1102 @@
+#!/usr/bin/env python3
+"""Generate the small, license-free glTF assets used by mr tests and the default scene."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import struct
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL_DIR = ROOT / "assets" / "models"
+FIXTURE_DIR = ROOT / "tests" / "fixtures"
+
+COMPONENT_FLOAT = 5126
+COMPONENT_UINT8 = 5121
+COMPONENT_UINT16 = 5123
+COMPONENT_UINT32 = 5125
+TARGET_ARRAY_BUFFER = 34962
+TARGET_ELEMENT_ARRAY_BUFFER = 34963
+
+
+class GltfBuilder:
+    def __init__(self) -> None:
+        self.binary = bytearray()
+        self.accessors: list[dict] = []
+        self.buffer_views: list[dict] = []
+        self.meshes: list[dict] = []
+        self.nodes: list[dict] = []
+        self.materials: list[dict] = []
+        self.images: list[dict] = []
+        self.textures: list[dict] = []
+        self.samplers: list[dict] = []
+        self.scenes: list[dict] = []
+
+    def add_view(self, data: bytes, target: int | None = None, byte_stride: int | None = None) -> int:
+        while len(self.binary) % 4:
+            self.binary.append(0)
+        view: dict = {
+            "buffer": 0,
+            "byteOffset": len(self.binary),
+            "byteLength": len(data),
+        }
+        if target is not None:
+            view["target"] = target
+        if byte_stride is not None:
+            view["byteStride"] = byte_stride
+        self.binary.extend(data)
+        self.buffer_views.append(view)
+        return len(self.buffer_views) - 1
+
+    def add_accessor(
+        self,
+        view: int,
+        component_type: int,
+        count: int,
+        type_name: str,
+        *,
+        byte_offset: int = 0,
+        normalized: bool = False,
+        minimum: list[float] | None = None,
+        maximum: list[float] | None = None,
+    ) -> int:
+        accessor: dict = {
+            "bufferView": view,
+            "byteOffset": byte_offset,
+            "componentType": component_type,
+            "count": count,
+            "type": type_name,
+        }
+        if normalized:
+            accessor["normalized"] = True
+        if minimum is not None:
+            accessor["min"] = minimum
+        if maximum is not None:
+            accessor["max"] = maximum
+        self.accessors.append(accessor)
+        return len(self.accessors) - 1
+
+    def add_image(self, png: bytes, name: str, mime: str = "image/png") -> int:
+        view = self.add_view(png)
+        self.images.append({"name": name, "bufferView": view, "mimeType": mime})
+        return len(self.images) - 1
+
+    def add_sampler(self, *, repeat: bool = True) -> int:
+        wrap = 10497 if repeat else 33071
+        self.samplers.append(
+            {
+                "magFilter": 9729,
+                "minFilter": 9987,
+                "wrapS": wrap,
+                "wrapT": wrap,
+            }
+        )
+        return len(self.samplers) - 1
+
+    def add_texture(self, image: int, sampler: int) -> int:
+        self.textures.append({"sampler": sampler, "source": image})
+        return len(self.textures) - 1
+
+    def add_material(self, material: dict) -> int:
+        self.materials.append(material)
+        return len(self.materials) - 1
+
+    def add_mesh(
+        self,
+        name: str,
+        positions: list[tuple[float, float, float]],
+        normals: list[tuple[float, float, float]] | None,
+        uvs: list[tuple[float, float]] | None,
+        indices: list[int],
+        material: int,
+    ) -> int:
+        position_bytes = b"".join(struct.pack("<3f", *p) for p in positions)
+        position_view = self.add_view(position_bytes, TARGET_ARRAY_BUFFER)
+        minimum = [min(p[i] for p in positions) for i in range(3)]
+        maximum = [max(p[i] for p in positions) for i in range(3)]
+        attributes = {
+            "POSITION": self.add_accessor(
+                position_view,
+                COMPONENT_FLOAT,
+                len(positions),
+                "VEC3",
+                minimum=minimum,
+                maximum=maximum,
+            )
+        }
+
+        if normals is not None:
+            normal_bytes = b"".join(struct.pack("<3f", *n) for n in normals)
+            normal_view = self.add_view(normal_bytes, TARGET_ARRAY_BUFFER)
+            attributes["NORMAL"] = self.add_accessor(
+                normal_view, COMPONENT_FLOAT, len(normals), "VEC3"
+            )
+        if uvs is not None:
+            uv_bytes = b"".join(struct.pack("<2f", *uv) for uv in uvs)
+            uv_view = self.add_view(uv_bytes, TARGET_ARRAY_BUFFER)
+            attributes["TEXCOORD_0"] = self.add_accessor(
+                uv_view, COMPONENT_FLOAT, len(uvs), "VEC2"
+            )
+
+        if max(indices) < 65536:
+            index_bytes = b"".join(struct.pack("<H", i) for i in indices)
+            component_type = COMPONENT_UINT16
+        else:
+            index_bytes = b"".join(struct.pack("<I", i) for i in indices)
+            component_type = COMPONENT_UINT32
+        index_view = self.add_view(index_bytes, TARGET_ELEMENT_ARRAY_BUFFER)
+        index_accessor = self.add_accessor(
+            index_view, component_type, len(indices), "SCALAR"
+        )
+
+        primitive = {
+            "attributes": attributes,
+            "indices": index_accessor,
+            "material": material,
+            "mode": 4,
+        }
+        self.meshes.append({"name": name, "primitives": [primitive]})
+        return len(self.meshes) - 1
+
+    def add_node(
+        self,
+        name: str,
+        *,
+        mesh: int | None = None,
+        translation: tuple[float, float, float] | None = None,
+        rotation: tuple[float, float, float, float] | None = None,
+        scale: tuple[float, float, float] | None = None,
+        children: list[int] | None = None,
+    ) -> int:
+        node: dict = {"name": name}
+        if mesh is not None:
+            node["mesh"] = mesh
+        if translation is not None:
+            node["translation"] = list(translation)
+        if rotation is not None:
+            node["rotation"] = list(rotation)
+        if scale is not None:
+            node["scale"] = list(scale)
+        if children:
+            node["children"] = children
+        self.nodes.append(node)
+        return len(self.nodes) - 1
+
+    def document(self, root_nodes: list[int], generator: str) -> dict:
+        self.scenes.append({"name": "Scene", "nodes": root_nodes})
+        return {
+            "asset": {"version": "2.0", "generator": generator},
+            "scene": 0,
+            "scenes": self.scenes,
+            "nodes": self.nodes,
+            "meshes": self.meshes,
+            "materials": self.materials,
+            "textures": self.textures,
+            "images": self.images,
+            "samplers": self.samplers,
+            "accessors": self.accessors,
+            "bufferViews": self.buffer_views,
+            "buffers": [{"byteLength": len(self.binary)}],
+        }
+
+
+def write_glb(document: dict, binary: bytes, path: Path) -> None:
+    json_chunk = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    json_chunk += b" " * ((4 - len(json_chunk) % 4) % 4)
+    binary_chunk = binary + b"\x00" * ((4 - len(binary) % 4) % 4)
+    total = 12 + 8 + len(json_chunk) + 8 + len(binary_chunk)
+    payload = struct.pack("<4sII", b"glTF", 2, total)
+    payload += struct.pack("<I4s", len(json_chunk), b"JSON") + json_chunk
+    payload += struct.pack("<I4s", len(binary_chunk), b"BIN\x00") + binary_chunk
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+
+
+def uv_sphere(radius: float, segments: int = 48, rings: int = 24):
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    for ring in range(rings + 1):
+        theta = math.pi * ring / rings
+        sin_theta = math.sin(theta)
+        cos_theta = math.cos(theta)
+        for segment in range(segments + 1):
+            phi = 2.0 * math.pi * segment / segments
+            direction = (
+                sin_theta * math.cos(phi),
+                cos_theta,
+                sin_theta * math.sin(phi),
+            )
+            positions.append(tuple(component * radius for component in direction))
+            normals.append(direction)
+            uvs.append((segment / segments, ring / rings))
+
+    indices: list[int] = []
+    stride = segments + 1
+    for ring in range(rings):
+        for segment in range(segments):
+            a = ring * stride + segment
+            d = a + 1
+            b = a + stride
+            c = b + 1
+            indices.extend((a, d, b, b, d, c))
+    return positions, normals, uvs, indices
+
+
+def box(half_size: float):
+    faces = [
+        ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        ((0.0, 0.0, -1.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)),
+        ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+        ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+        ((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    indices: list[int] = []
+    for normal, tangent, bitangent in faces:
+        base = len(positions)
+        for tu, tv in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+            positions.append(
+                (
+                    (normal[0] + tangent[0] * tu + bitangent[0] * tv) * half_size,
+                    (normal[1] + tangent[1] * tu + bitangent[1] * tv) * half_size,
+                    (normal[2] + tangent[2] * tu + bitangent[2] * tv) * half_size,
+                )
+            )
+            normals.append(normal)
+            uvs.append(((tu + 1.0) * 0.5, (1.0 - tv) * 0.5))
+        indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
+    return positions, normals, uvs, indices
+
+
+def ground_plane(size: float, tiles: float):
+    positions = [
+        (-size, 0.0, -size),
+        (-size, 0.0, size),
+        (size, 0.0, size),
+        (size, 0.0, -size),
+    ]
+    normals = [(0.0, 1.0, 0.0)] * 4
+    uvs = [(0.0, 0.0), (0.0, tiles), (tiles, tiles), (tiles, 0.0)]
+    indices = [0, 1, 2, 0, 2, 3]
+    return positions, normals, uvs, indices
+
+
+def vertical_quad(half_width: float, height: float):
+    positions = [
+        (-half_width, 0.0, 0.0),
+        (half_width, 0.0, 0.0),
+        (half_width, height, 0.0),
+        (-half_width, height, 0.0),
+    ]
+    normals = [(0.0, 0.0, 1.0)] * 4
+    uvs = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+    indices = [0, 1, 2, 0, 2, 3]
+    return positions, normals, uvs, indices
+
+
+def make_albedo() -> bytes:
+    image = Image.new("RGB", (256, 256), (42, 48, 58))
+    draw = ImageDraw.Draw(image)
+    palette = [
+        (204, 120, 72),
+        (88, 138, 150),
+        (214, 192, 142),
+        (96, 112, 128),
+        (178, 86, 82),
+        (120, 154, 104),
+    ]
+    for ty in range(8):
+        for tx in range(8):
+            color = palette[(tx * 3 + ty * 5 + (tx ^ ty)) % len(palette)]
+            if (tx + ty) % 4 == 0:
+                color = tuple(min(255, c + 24) for c in color)
+            x0 = tx * 32
+            y0 = ty * 32
+            draw.rectangle((x0, y0, x0 + 31, y0 + 31), fill=color)
+            draw.rectangle((x0, y0, x0 + 31, y0 + 31), outline=(24, 28, 34), width=2)
+            if (tx * 7 + ty * 3) % 5 == 0:
+                draw.ellipse((x0 + 7, y0 + 7, x0 + 25, y0 + 25), fill=(236, 226, 208))
+    for i in range(0, 256, 16):
+        draw.line((i, 0, 255 - i, 255), fill=(255, 255, 255, 40), width=1)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_ground_albedo() -> bytes:
+    image = Image.new("RGB", (256, 256), (72, 76, 84))
+    draw = ImageDraw.Draw(image)
+    cell = 64
+    for ty in range(4):
+        for tx in range(4):
+            shade = 86 + ((tx + ty) % 2) * 8 + ((tx * 5 + ty * 3) % 4) * 3
+            x0 = tx * cell
+            y0 = ty * cell
+            draw.rectangle(
+                (x0, y0, x0 + cell - 1, y0 + cell - 1),
+                fill=(shade + 4, shade + 7, shade + 12),
+            )
+            draw.rectangle(
+                (x0, y0, x0 + cell - 1, y0 + cell - 1),
+                outline=(48, 51, 57),
+                width=2,
+            )
+            draw.rectangle(
+                (x0 + 8, y0 + 8, x0 + cell - 9, y0 + cell - 9),
+                outline=(shade + 18, shade + 21, shade + 26),
+                width=1,
+            )
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_orm() -> bytes:
+    image = Image.new("RGB", (256, 256))
+    pixels = image.load()
+    for y in range(256):
+        for x in range(256):
+            tile_x = x // 32
+            tile_y = y // 32
+            border = min(x % 32, 31 - (x % 32), y % 32, 31 - (y % 32))
+            ao = 1.0 if border > 3 else 0.55
+            roughness = 0.18 + 0.7 * (((tile_x * 5 + tile_y * 3) % 7) / 6.0)
+            metallic = 0.92 if (tile_x * 2 + tile_y) % 3 == 0 else 0.08
+            pixels[x, y] = (
+                int(ao * 255),
+                int(roughness * 255),
+                int(metallic * 255),
+            )
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_normal() -> bytes:
+    image = Image.new("RGB", (256, 256))
+    pixels = image.load()
+    frequency = 4.0
+
+    def height(u: float, v: float) -> float:
+        return (
+            0.45 * math.sin(2.0 * math.pi * frequency * u) *
+            math.sin(2.0 * math.pi * frequency * v)
+            + 0.25 * math.cos(2.0 * math.pi * frequency * 2.0 * (u + v))
+        )
+
+    step = 1.0 / 256.0
+    strength = 1.8
+    for y in range(256):
+        for x in range(256):
+            u = x / 256.0
+            v = y / 256.0
+            dx = (height(u + step, v) - height(u - step, v)) / (2.0 * step)
+            dy = (height(u, v + step) - height(u, v - step)) / (2.0 * step)
+            nx = -dx * strength
+            ny = -dy * strength
+            nz = 1.0
+            length = math.sqrt(nx * nx + ny * ny + nz * nz)
+            pixels[x, y] = (
+                int((nx / length * 0.5 + 0.5) * 255),
+                int((ny / length * 0.5 + 0.5) * 255),
+                int((nz / length * 0.5 + 0.5) * 255),
+            )
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_alpha() -> bytes:
+    image = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((24, 24, 232, 232), fill=(232, 142, 58, 255))
+    draw.ellipse((64, 64, 192, 192), fill=(250, 235, 208, 255))
+    draw.ellipse((100, 100, 156, 156), fill=(60, 128, 140, 255))
+    for angle in range(0, 360, 30):
+        radians = math.radians(angle)
+        x = 128 + math.cos(radians) * 104
+        y = 128 + math.sin(radians) * 104
+        draw.ellipse((x - 10, y - 10, x + 10, y + 10), fill=(40, 44, 52, 255))
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_emissive() -> bytes:
+    image = Image.new("RGB", (128, 128), (10, 6, 4))
+    draw = ImageDraw.Draw(image)
+    for i in range(0, 128, 16):
+        intensity = 120 + (i * 7) % 135
+        draw.rectangle((i, 0, i + 7, 127), fill=(intensity, int(intensity * 0.45), int(intensity * 0.12)))
+        draw.rectangle((0, i, 127, i + 7), fill=(intensity, int(intensity * 0.45), int(intensity * 0.12)))
+    draw.ellipse((32, 32, 96, 96), fill=(255, 220, 150))
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def build_pbr_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+
+    albedo_image = builder.add_image(make_albedo(), "albedo")
+    normal_image = builder.add_image(make_normal(), "normal")
+    orm_image = builder.add_image(make_orm(), "orm")
+    alpha_image = builder.add_image(make_alpha(), "alpha")
+    emissive_image = builder.add_image(make_emissive(), "emissive")
+    ground_image = builder.add_image(make_ground_albedo(), "ground albedo")
+
+    albedo_texture = builder.add_texture(albedo_image, repeat)
+    normal_texture = builder.add_texture(normal_image, repeat)
+    orm_texture = builder.add_texture(orm_image, repeat)
+    alpha_texture = builder.add_texture(alpha_image, clamp)
+    emissive_texture = builder.add_texture(emissive_image, clamp)
+    ground_texture = builder.add_texture(ground_image, repeat)
+
+    gold = builder.add_material(
+        {
+            "name": "Gold",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.71, 0.29, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.16,
+            },
+        }
+    )
+    rough_metal = builder.add_material(
+        {
+            "name": "Rough metal",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.62, 0.63, 0.66, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.62,
+            },
+        }
+    )
+    matte = builder.add_material(
+        {
+            "name": "Matte red",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.66, 0.08, 0.06, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.85,
+            },
+        }
+    )
+    textured = builder.add_material(
+        {
+            "name": "Textured PBR",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": albedo_texture},
+                "metallicRoughnessTexture": {"index": orm_texture},
+                "metallicFactor": 1.0,
+                "roughnessFactor": 1.0,
+            },
+            "normalTexture": {"index": normal_texture, "scale": 0.5},
+            "occlusionTexture": {"index": orm_texture, "strength": 1.0},
+        }
+    )
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": ground_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.82,
+            },
+        }
+    )
+    alpha_blend = builder.add_material(
+        {
+            "name": "Blend glass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.34, 0.62, 0.88, 0.45],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.12,
+            },
+            "alphaMode": "BLEND",
+            "doubleSided": True,
+        }
+    )
+    alpha_mask = builder.add_material(
+        {
+            "name": "Alpha mask",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": alpha_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+        }
+    )
+    double_sided = builder.add_material(
+        {
+            "name": "Double sided",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.14, 0.58, 0.52, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.42,
+            },
+            "doubleSided": True,
+        }
+    )
+    emissive_material = builder.add_material(
+        {
+            "name": "Emissive",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.08, 0.05, 0.03, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.5,
+            },
+            "emissiveFactor": [1.0, 0.5, 0.2],
+            "emissiveTexture": {"index": emissive_texture},
+        }
+    )
+    mirror = builder.add_material(
+        {
+            "name": "Mirrored",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.18, 0.42, 0.82, 1.0],
+                "metallicFactor": 0.35,
+                "roughnessFactor": 0.22,
+            },
+        }
+    )
+
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(1.0)
+    sphere_meshes = [
+        builder.add_mesh("Gold sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, gold),
+        builder.add_mesh("Rough sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, rough_metal),
+        builder.add_mesh("Matte sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, matte),
+    ]
+
+    cube_positions, cube_normals, cube_uvs, cube_indices = box(0.7)
+    textured_cube = builder.add_mesh(
+        "Textured cube", cube_positions, cube_normals, cube_uvs, cube_indices, textured
+    )
+    emissive_cube = builder.add_mesh(
+        "Emissive cube", cube_positions[:24], cube_normals, cube_uvs, cube_indices, emissive_material
+    )
+    mirrored_cube = builder.add_mesh(
+        "Mirrored cube", cube_positions, cube_normals, cube_uvs, cube_indices, mirror
+    )
+
+    ground_positions, ground_normals, ground_uvs, ground_indices = ground_plane(5.5, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, ground_uvs, ground_indices, ground
+    )
+    quad_positions, quad_normals, quad_uvs, quad_indices = vertical_quad(0.85, 2.0)
+    alpha_quad = builder.add_mesh(
+        "Alpha quad", quad_positions, quad_normals, quad_uvs, quad_indices, alpha_mask
+    )
+    double_quad = builder.add_mesh(
+        "Double sided quad", quad_positions, quad_normals, quad_uvs, quad_indices, double_sided
+    )
+    blend_quad = builder.add_mesh(
+        "Blend quad", quad_positions, quad_normals, quad_uvs, quad_indices, alpha_blend
+    )
+
+    half_angle = math.radians(12.0)
+    roots: list[int] = []
+
+    roots.append(builder.add_node("Gold node", mesh=sphere_meshes[0], translation=(-3.2, 1.0, 0.0)))
+    roots.append(builder.add_node("Rough node", mesh=sphere_meshes[1], translation=(0.0, 1.0, 0.0)))
+    roots.append(builder.add_node("Matte node", mesh=sphere_meshes[2], translation=(3.2, 1.0, 0.0)))
+    roots.append(builder.add_node("Ground node", mesh=ground_mesh))
+
+    parent = builder.add_node(
+        "Textured parent",
+        translation=(-1.9, 1.1, 3.3),
+        rotation=(0.0, math.sin(half_angle), 0.0, math.cos(half_angle)),
+        children=[],
+    )
+    child = builder.add_node("Textured child", mesh=textured_cube)
+    builder.nodes[parent]["children"] = [child]
+    roots.append(parent)
+
+    roots.append(
+        builder.add_node("Alpha node", mesh=alpha_quad, translation=(0.2, 0.15, 3.2))
+    )
+    roots.append(
+        builder.add_node(
+            "Double sided node",
+            mesh=double_quad,
+            translation=(4.8, 0.15, 2.8),
+            rotation=(0.0, math.sin(math.radians(70.0)), 0.0, math.cos(math.radians(70.0))),
+        )
+    )
+    roots.append(
+        builder.add_node(
+            "Blend node",
+            mesh=blend_quad,
+            translation=(5.0, 0.15, 4.2),
+            rotation=(0.0, math.sin(math.radians(35.0)), 0.0, math.cos(math.radians(35.0))),
+        )
+    )
+    roots.append(
+        builder.add_node(
+            "Emissive node",
+            mesh=emissive_cube,
+            translation=(2.8, 0.55, 2.6),
+            scale=(0.55, 0.55, 0.55),
+        )
+    )
+    roots.append(
+        builder.add_node(
+            "Mirrored node",
+            mesh=mirrored_cube,
+            translation=(-4.6, 0.7, 1.7),
+            scale=(-0.7, 0.7, 0.7),
+        )
+    )
+
+    document = builder.document(roots, "mr test asset generator")
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "pbr_showcase.glb")
+
+
+def build_minimal_cube() -> None:
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {
+            "name": "Orange",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.35, 0.08, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.45,
+            },
+        }
+    )
+    positions, normals, uvs, indices = box(0.75)
+    mesh = builder.add_mesh("Cube", positions, normals, uvs, indices, material)
+    root = builder.add_node("Cube node", mesh=mesh)
+    document = builder.document([root], "mr test asset generator")
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "minimal_cube.glb")
+
+
+def build_external_asset() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    albedo_image = builder.add_image(make_albedo(), "external albedo")
+    albedo_texture = builder.add_texture(albedo_image, repeat)
+    material = builder.add_material(
+        {
+            "name": "External texture",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": albedo_texture},
+                "metallicFactor": 0.2,
+                "roughnessFactor": 0.55,
+            },
+        }
+    )
+    positions, normals, uvs, indices = box(0.8)
+    mesh = builder.add_mesh("Cube", positions, normals, uvs, indices, material)
+    root = builder.add_node("External cube", mesh=mesh)
+    document = builder.document([root], "mr test asset generator")
+
+    directory = MODEL_DIR / "外部 资产"
+    directory.mkdir(parents=True, exist_ok=True)
+    bin_name = "网格 数据.bin"
+    image_name = "纹理 图像.png"
+    (directory / bin_name).write_bytes(bytes(builder.binary))
+    image = builder.images[albedo_image]
+    view = builder.buffer_views[image["bufferView"]]
+    start = view["byteOffset"]
+    png = bytes(builder.binary[start : start + view["byteLength"]])
+    (directory / image_name).write_bytes(png)
+
+    document = json.loads(json.dumps(document, ensure_ascii=False))
+    document["buffers"][0]["uri"] = "网格%20数据.bin"
+    for image_document in document["images"]:
+        image_document.pop("bufferView", None)
+        image_document.pop("mimeType", None)
+        image_document["uri"] = "纹理%20图像.png"
+
+    path = directory / "外部场景.gltf"
+    path.write_text(json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def data_uri(data: bytes) -> str:
+    return "data:application/octet-stream;base64," + base64.b64encode(data).decode("ascii")
+
+
+def build_fixtures() -> None:
+    FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
+
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {"name": "Default", "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8}}
+    )
+    positions, normals, uvs, indices = box(0.5)
+    mesh = builder.add_mesh("Cube", positions, normals, uvs, indices, material)
+    root = builder.add_node("Cube", mesh=mesh)
+    document = builder.document([root], "mr fixtures")
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "minimal_cube.glb")
+
+    positions = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    position_bytes = b"".join(struct.pack("<3f", *p) for p in positions)
+    index_bytes = struct.pack("<3H", 0, 1, 2)
+    buffer = bytearray()
+    buffer.extend(position_bytes)
+    buffer.extend(index_bytes)
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0},
+                        "indices": 1,
+                        "material": 0,
+                        "mode": 5,
+                    }
+                ]
+            }
+        ],
+        "materials": [{"name": "Default"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-1.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0],
+            },
+            {"bufferView": 1, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(position_bytes)},
+            {"buffer": 0, "byteOffset": len(position_bytes), "byteLength": len(index_bytes)},
+        ],
+        "buffers": [{"byteLength": len(buffer), "uri": data_uri(bytes(buffer))}],
+    }
+    (FIXTURE_DIR / "triangles_strip.gltf").write_text(
+        json.dumps(document, indent=2), encoding="utf-8"
+    )
+
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                        "indices": 2,
+                        "material": 0,
+                    }
+                ]
+            }
+        ],
+        "materials": [
+            {
+                "name": "Broken",
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+            }
+        ],
+        "textures": [{"source": 0}],
+        "images": [{"uri": "不存在的纹理.png"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-1.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0],
+            },
+            {"bufferView": 2, "componentType": COMPONENT_FLOAT, "count": 3, "type": "VEC2"},
+            {"bufferView": 1, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+            {"buffer": 0, "byteOffset": 44, "byteLength": 24},
+        ],
+        "buffers": [
+            {
+                "byteLength": 68,
+                "uri": data_uri(
+                    position_bytes
+                    + struct.pack("<3H", 0, 1, 2)
+                    + struct.pack("<6f", 0, 0, 1, 0, 0, 1)
+                ),
+            }
+        ],
+    }
+    (FIXTURE_DIR / "missing_image.gltf").write_text(
+        json.dumps(document, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0},
+                        "indices": 1,
+                        "material": 0,
+                    }
+                ]
+            }
+        ],
+        "materials": [{"name": "Default"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 4,
+                "type": "VEC3",
+            },
+            {"bufferView": 1, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 12},
+            {"buffer": 0, "byteOffset": 12, "byteLength": 6},
+        ],
+        "buffers": [{"byteLength": 18, "uri": data_uri(bytes(18))}],
+    }
+    (FIXTURE_DIR / "bad_accessor.gltf").write_text(
+        json.dumps(document, indent=2), encoding="utf-8"
+    )
+
+    document = {
+        "asset": {"version": "2.0"},
+        "extensionsRequired": ["KHR_draco_mesh_compression"],
+        "extensionsUsed": ["KHR_draco_mesh_compression"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{}],
+    }
+    (FIXTURE_DIR / "required_extension.gltf").write_text(
+        json.dumps(document, indent=2), encoding="utf-8"
+    )
+
+    sparse_positions = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    sparse_values = b"".join(struct.pack("<3f", *p) for p in sparse_positions)
+    base_positions = bytes(36)
+    sparse_indices = struct.pack("<3H", 0, 1, 2)
+    triangle_indices = struct.pack("<3H", 0, 1, 2)
+    buffer = base_positions + sparse_indices + b"\x00\x00" + sparse_values + triangle_indices
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0},
+                        "indices": 1,
+                        "material": 0,
+                    }
+                ]
+            }
+        ],
+        "materials": [{"name": "Sparse"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+                "sparse": {
+                    "count": 3,
+                    "indices": {"bufferView": 1, "componentType": COMPONENT_UINT16},
+                    "values": {"bufferView": 2},
+                },
+            },
+            {"bufferView": 3, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+            {"buffer": 0, "byteOffset": 44, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 80, "byteLength": 6},
+        ],
+        "buffers": [{"byteLength": len(buffer), "uri": data_uri(buffer)}],
+    }
+    (FIXTURE_DIR / "sparse.gltf").write_text(
+        json.dumps(document, indent=2), encoding="utf-8"
+    )
+
+    positions = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    position_bytes = b"".join(struct.pack("<3f", *p) for p in positions)
+    index_bytes = struct.pack("<3H", 0, 1, 2)
+    buffer = position_bytes + index_bytes
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0},
+                        "indices": 1,
+                        "material": 0,
+                    }
+                ]
+            }
+        ],
+        "materials": [{"name": "No normals"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-1.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0],
+            },
+            {"bufferView": 1, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+        ],
+        "buffers": [{"byteLength": len(buffer), "uri": data_uri(buffer)}],
+    }
+    (FIXTURE_DIR / "missing_normals.gltf").write_text(
+        json.dumps(document, indent=2), encoding="utf-8"
+    )
+
+    stride = 32
+    interleaved = bytearray()
+    interleaved_vertices = [
+        ((-1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0, 0), (255, 255, 255, 255)),
+        ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (65535, 0), (255, 128, 0, 255)),
+        ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0, 65535), (64, 0, 255, 128)),
+    ]
+    for index, (position, normal, uv, color) in enumerate(interleaved_vertices):
+        interleaved.extend(struct.pack("<3f", *position))
+        interleaved.extend(struct.pack("<3f", *normal))
+        interleaved.extend(struct.pack("<2H", *uv))
+        interleaved.extend(struct.pack("<4B", *color))
+        assert len(interleaved) == stride * (index + 1)
+    interleaved_indices = struct.pack("<3B", 0, 1, 2)
+    interleaved_buffer = bytes(interleaved) + interleaved_indices
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": 0,
+                            "NORMAL": 1,
+                            "TEXCOORD_0": 2,
+                            "COLOR_0": 3,
+                        },
+                        "indices": 4,
+                        "material": 0,
+                    }
+                ]
+            }
+        ],
+        "materials": [{"name": "Interleaved"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "byteOffset": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-1.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0],
+            },
+            {
+                "bufferView": 0,
+                "byteOffset": 12,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+            },
+            {
+                "bufferView": 0,
+                "byteOffset": 24,
+                "componentType": COMPONENT_UINT16,
+                "count": 3,
+                "type": "VEC2",
+                "normalized": True,
+            },
+            {
+                "bufferView": 0,
+                "byteOffset": 28,
+                "componentType": COMPONENT_UINT8,
+                "count": 3,
+                "type": "VEC4",
+                "normalized": True,
+            },
+            {"bufferView": 1, "componentType": COMPONENT_UINT8, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": 0,
+                "byteLength": len(interleaved),
+                "byteStride": stride,
+                "target": TARGET_ARRAY_BUFFER,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": len(interleaved),
+                "byteLength": len(interleaved_indices),
+                "target": TARGET_ELEMENT_ARRAY_BUFFER,
+            },
+        ],
+        "buffers": [{"byteLength": len(interleaved_buffer), "uri": data_uri(interleaved_buffer)}],
+    }
+    (FIXTURE_DIR / "interleaved_normalized.gltf").write_text(
+        json.dumps(document, indent=2), encoding="utf-8"
+    )
+
+
+def main() -> None:
+    MODELS = MODEL_DIR
+    MODELS.mkdir(parents=True, exist_ok=True)
+    build_pbr_showcase()
+    build_minimal_cube()
+    build_external_asset()
+    build_fixtures()
+    print(f"Generated glTF assets under {MODEL_DIR} and {FIXTURE_DIR}")
+
+
+if __name__ == "__main__":
+    main()

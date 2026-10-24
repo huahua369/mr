@@ -1,6 +1,6 @@
 # 实施清单
 
-本清单是编码阶段的唯一进度入口。**截至 2026-10-24 已完成 M0 垂直切片（窗口 + D3D12 + Slang + HDR + 纹理立方体）**；勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。
+本清单是编码阶段的唯一进度入口。**截至 2026-10-24 已完成 M0 垂直切片与 M1 静态 glTF PBR 查看器**；勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、2 帧在飞等硬化项仍按原计划留在后续里程碑。
 
 - 优先级：`P0` 阻断 M0；`P1` 达到 M1（MVP）；`P2` 游戏核心；`P3` 规模化与跨平台。
 - 每个阶段末尾有独立验收标准；阶段验收通过才进入下一阶段的主线开发。
@@ -26,7 +26,7 @@
 
 - [x] `P0` **M0-10 SDL 生命周期**：初始化视频/事件子系统，异常路径有清晰错误；退出顺序可重复执行。
 - [x] `P0` **M0-11 窗口**：可缩放、高 DPI 感知、最小尺寸、标题、VSync 开关；支持无边框全屏切换。
-- [ ] `P0` **M0-12 事件处理**：关闭/退出、窗口尺寸变化、最小化/恢复、焦点变化、键盘/鼠标；窗口关闭不能卡死主循环。（部分完成：关闭、尺寸、焦点、键盘与最小化/恢复事件已处理；鼠标事件待 M1 相机接入）
+- [x] `P0` **M0-12 事件处理**：关闭/退出、窗口尺寸变化、最小化/恢复、焦点变化、键盘/鼠标；窗口关闭不能卡死主循环。（M1 已接入轨道/飞行相机鼠标事件、相对模式捕获与失焦释放）
 - [x] `P0` **M0-13 GPU 设备创建**：Windows 首选 D3D12；Debug 构建开启调试层/验证；记录实际驱动；失败时打印可行建议（驱动、远程桌面、Graphics Tools）。
 - [x] `P0` **M0-14 交换链**：claim/释放、格式查询、呈现模式、acquire；最小化时跳过并正确取消命令缓冲；像素尺寸变化后重建离屏目标。
 - [ ] `P0` **M0-15 帧循环与帧在飞**：2 帧在飞、fence 回收、dt 钳制、暂停/失焦策略、FPS 统计。（部分完成：dt 钳制、最小化跳过、FPS 统计已实现；普通帧为单帧提交，2 帧在飞与 fence 回收未实现）
@@ -34,15 +34,15 @@
 - [ ] `P0` **M0-17 上传路径**：transfer buffer、行对齐、纹理/缓冲上传；上传完成后按 fence 释放 staging；一次上传多个资源不越界。（部分完成：buffer/texture 上传、fence 等待与 staging 释放已验证；多资源批量上传未覆盖）
 - [ ] `P0` **M0-18 管线缓存**：shader 模块与 pipeline 按 key 缓存；key 覆盖 shader、顶点布局、光栅/深度/混合、目标格式与采样数。（部分完成：当前固定 3 条管线只在初始化时创建；尚无按 key 的缓存系统）
 - [x] `P0` **M0-19 渲染目标管理**：HDR 颜色（RGBA16F）+ D32_FLOAT 深度；resize 重建；释放顺序正确。
-- [ ] `P0` **M0-20 默认资源**：白/黑/平坦法线纹理与默认 sampler；供后续材质缺图使用。
-- [ ] `P0` **M0-21 调试与统计**：验证层日志零错误；资源字节数、draw call、剔除数、帧耗时统计；GPU 计时先留接口。（部分完成：draw call、帧耗时与验证层零错误已验证；资源字节、剔除统计与 GPU 计时接口未实现）
+- [x] `P0` **M0-20 默认资源**：白/黑/平坦法线纹理与默认 sampler；供后续材质缺图使用。（1×1 sRGB 白/黑、线性白/平坦法线与默认 sampler 已实现，材质缺图按槽位回退）
+- [ ] `P0` **M0-21 调试与统计**：验证层日志零错误；资源字节数、draw call、剔除数、帧耗时统计；GPU 计时先留接口。（部分完成：draw call、可见/剔除数、上传字节、帧耗时与验证层零错误已验证；常驻资源总字节与 GPU 计时接口未实现）
 - [ ] `P0` **M0-22 干净关闭**：等待 GPU 空闲、释放资源、销毁设备/窗口；Debug 下无 SDL/GPU 资源泄漏报告。（部分完成：等待 GPU 空闲、释放与干净退出已验证；尚未启用 SDL/GPU 泄漏检测，无法出具泄漏报告）
 
 ### 约定验证（必须做，不可跳过）
 
 - [x] `P0` **M0-23 数学常量与测试**：`GLM_FORCE_RADIANS`/`GLM_FORCE_DEPTH_ZERO_TO_ONE`；`perspectiveRH_ZO` 深度落点测试；视图矩阵朝向测试；列主序上传约定测试。
-- [ ] `P0` **M0-24 纹理与 UV 测试**：加载 sRGB checker 纹理，确认不翻转 V、无双重 gamma、mip/采样正确。（部分完成：UV 方向与单次 sRGB 编码已由截图确认；纹理只有 1 级 mip，掠射角摩尔纹，mip 链待 M1）
-- [ ] `P0` **M0-25 绕序测试**：双面/单面网格验证 front_face/cull_mode；确认负缩放资产的可见性与法线处理策略。（部分完成：已实测 `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + `CULLMODE_BACK`，负缩放 determinant 测试通过；glTF 负缩放运行路径待 M1）
+- [x] `P0` **M0-24 纹理与 UV 测试**：加载 sRGB checker 纹理，确认不翻转 V、无双重 gamma、mip/采样正确。（M1 已补 CPU mip 链：sRGB 感知降采样、法线重归一化；checker 与 showcase 截图确认 UV 方向、单次编码与掠射面质量）
+- [x] `P0` **M0-25 绕序测试**：双面/单面网格验证 front_face/cull_mode；确认负缩放资产的可见性与法线处理策略。（showcase 同时包含单面/双面/负缩放节点；导入器按世界矩阵 determinant 翻转镜像三角形并记录警告，截图与 `mr_gltf` 夹具验证）
 - [x] `P0` **M0-26 第一个场景**：深度测试 + 透视相机 + 纹理立方体；可截图诊断；确认交换链 sRGB/UNORM 输出正确。
 - [ ] `P0` **M0-27 稳定性测试**：连续 resize、反复最小化/恢复、Alt-Tab、全屏切换、退出重开；不崩溃、不花屏、验证层无错误。（部分完成：resize、最大化、最小化/恢复、全屏切换与 WM_CLOSE 冒烟通过；未做 Alt-Tab 专项、重复退出重开与 10 分钟长稳）
 
@@ -65,9 +65,9 @@
 | DXIL 签名/验证 | **未完成**；DXIL 未签名，在 Windows 开发者模式下可被 D3D12 加载；正式签名推迟到 M4 |
 | SPIR-V 编译校验 | 通过（仅编译；运行时 Vulkan 路径未适配） |
 
-已通过的实测：Debug/Release `ctest` 1/1；D3D12 + DXIL；交换链 `B8G8R8A8_UNORM`、SDR、VSYNC；GPU 为 NVIDIA GeForce GTX 1650（驱动 32.0.16.2101）；D3D12 调试层无验证错误（存在 clear-value 性能警告，见[构建与工具链](build-and-toolchain.md) §7/§8）。
+已通过的实测（M0 时点）：Debug/Release `ctest` 1/1（M1 已增至 3/3）；D3D12 + DXIL；交换链 `B8G8R8A8_UNORM`、SDR、VSYNC；GPU 为 NVIDIA GeForce GTX 1650（驱动 32.0.16.2101）；D3D12 调试层无验证错误（存在 clear-value 性能警告，见[构建与工具链](build-and-toolchain.md) §7/§8）。
 
-进入 M1 前应关闭的 M0 缺口：DXIL 签名路径、2 帧在飞/fence 回收、延迟销毁、管线缓存、默认纹理、Debug 断言、10 分钟长稳；mip 链按计划在 M1 完成。
+M0 遗留缺口现状：默认纹理与 mip 链已在 M1 关闭；DXIL 签名路径、2 帧在飞/fence 回收、延迟销毁、管线缓存、Debug 断言与 10 分钟长稳仍未关闭，按最快可落地顺序在 M1 后补做（签名留到 M4 发布前）。
 
 ## M1 静态 glTF PBR 查看器（MVP）
 
@@ -75,29 +75,40 @@
 
 ### 资产导入
 
-- [ ] `P1` **M1-01 加载入口**：`.glb` 与 `.gltf`；通过 SDL IO 读取入口文件、自定义 tinygltf 文件回调；处理外部 bin/图片相对 URI 与 GLB 内嵌资源。
-- [ ] `P1` **M1-02 accessor 解析**：byteOffset/byteStride/componentType/type/normalized/sparse；边界检查；uint8/uint16/uint32 索引统一转 uint32。
-- [ ] `P1` **M1-03 规范顶点布局**：POSITION/NORMAL/TEXCOORD_0/TANGENT/COLOR_0；缺省填充；缺法线时生成；缺切线时用导数 TBN 并记录与 MikkTSpace 的差异。
-- [ ] `P1` **M1-04 primitive 范围**：仅 TRIANGLES；多 primitive/mesh 展开；拒绝 strip/fan 并给出明确错误；计算 POSITION AABB。
-- [ ] `P1` **M1-05 节点与场景**：scene 选择、父子层级、TRS 与 matrix 形式、世界矩阵；检测并警告剪切/负缩放。
-- [ ] `P1` **M1-06 材质映射**：baseColor、metallic/roughness、normal、occlusion、emissive、alphaMode、doubleSided；纹理色彩空间按槽位区分；缺图走默认纹理。
-- [ ] `P1` **M1-07 纹理链路**：tinygltf/stb 解码 PNG/JPEG；sRGB/线性格式；CPU mip；sampler 映射与缓存；相同图片去重；行对齐上传。
-- [ ] `P1` **M1-08 资产注册表**：路径规范化、同资产共享、CPU/GPU 生命周期策略、加载耗时与统计日志。
-- [ ] `P1` **M1-09 扩展策略**：required 不支持则失败，used 不支持则警告；为 Draco/KTX2 等产出具名错误；建立支持矩阵文档。
-- [ ] `P1` **M1-10 导入测试**：最小 GLB、外部 URI、缺法线、sparse、损坏访问器、非 TRIANGLES、缺图片等夹具；坏资产不得崩溃。
-- [ ] `P1` **M1-11 安全与健壮性**：外部文件大小上限、图片尺寸上限、越界访问防护、资产根目录约束；日志包含资产名与索引。
+- [x] `P1` **M1-01 加载入口**：`.glb` 与 `.gltf`；通过 SDL IO 读取入口文件、自定义 tinygltf 文件回调；处理外部 bin/图片相对 URI 与 GLB 内嵌资源。
+- [x] `P1` **M1-02 accessor 解析**：byteOffset/byteStride/componentType/type/normalized/sparse；边界检查；uint8/uint16/uint32 索引统一转 uint32。（夹具覆盖 interleaved stride、normalized uint16 UV/uint8 颜色、uint8 索引与 sparse）
+- [x] `P1` **M1-03 规范顶点布局**：POSITION/NORMAL/TEXCOORD_0/TANGENT/COLOR_0；缺省填充；缺法线时生成；缺切线时用导数 TBN 并记录与 MikkTSpace 的差异。（缺切线走屏幕空间导数 TBN；MikkTSpace 一致性差异见[架构分析](architecture.md) §6.2）
+- [x] `P1` **M1-04 primitive 范围**：仅 TRIANGLES；多 primitive/mesh 展开；拒绝 strip/fan 并给出明确错误；计算 POSITION AABB。
+- [x] `P1` **M1-05 节点与场景**：scene 选择、父子层级、TRS 与 matrix 形式、世界矩阵；检测并警告剪切/负缩放。（matrix 节点直接参与世界矩阵；负 determinant 翻转索引绕序并记录警告）
+- [x] `P1` **M1-06 材质映射**：baseColor、metallic/roughness、normal、occlusion、emissive、alphaMode、doubleSided；纹理色彩空间按槽位区分；缺图走默认纹理。
+- [x] `P1` **M1-07 纹理链路**：tinygltf/stb 解码 PNG/JPEG；sRGB/线性格式；CPU mip；sampler 映射与缓存；相同图片去重；行对齐上传。（同一 image 按 sRGB/线性各建一份 GPU 纹理，材质槽共享；sampler 按过滤/wrap 缓存）
+- [ ] `P1` **M1-08 资产注册表**：路径规范化、同资产共享、CPU/GPU 生命周期策略、加载耗时与统计日志。（部分完成：加载耗时/上传字节日志、图片与 sampler 去重、场景内共享已实现；尚无跨模型、按路径键控的资产注册表，CPU 几何与图像数据在上传后仍保留）
+- [x] `P1` **M1-09 扩展策略**：required 不支持则失败，used 不支持则警告；为 Draco/KTX2 等产出具名错误；建立支持矩阵文档。（支持矩阵见本节末；错误信息包含扩展名与提示）
+- [x] `P1` **M1-10 导入测试**：最小 GLB、外部 URI、缺法线、sparse、损坏访问器、非 TRIANGLES、缺图片等夹具；坏资产不得崩溃。（另含 required 扩展、interleaved/normalized、Unicode 路径夹具，见 `tests/fixtures/`）
+- [x] `P1` **M1-11 安全与健壮性**：外部文件大小上限、图片尺寸上限、越界访问防护、资产根目录约束；日志包含资产名与索引。（入口/外部文件 256 MB、图片 128 张且单边 ≤8192、顶点 8M、索引 24M、primitive 65536、节点深度 64；URI 逃逸模型目录被拒绝）
 
 ### 渲染
 
-- [ ] `P1` **M1-12 PBR 着色器**：金属度-粗糙度、GGX/Smith/Schlick、方向光 + 半球环境光、法线贴图、顶点色、alphaMask、双面法线翻转；线性光照。
-- [ ] `P1` **M1-13 HDR 与色调映射**：RGBA16F 目标；曝光 + ACES；按交换链格式做一次正确输出编码；灰阶/高光测试图验证。
-- [ ] `P1` **M1-14 天空**：全屏天空渐变（或等效背景），不写深度；不干扰后续不透明绘制。
-- [ ] `P1` **M1-15 绘制列表**：按管线/材质/深度排序；每 draw 更新世界/法线矩阵与材质数据；避免每帧堆分配。
-- [ ] `P1` **M1-16 视锥剔除**：从相机视图投影构造 6 平面；世界 AABB 与视锥测试；统计剔除数与剩余 draw call。
-- [ ] `P1` **M1-17 相机**：透视相机；自由飞行（WASD + 鼠标/相对模式）与轨道相机；速度调制、俯仰限制、滚轮缩放；窗口失焦时释放鼠标。
-- [ ] `P1` **M1-18 CLI/配置**：模型路径、场景索引、VSync、初始相机/曝光等最小参数；无参数时加载内置默认场景或明确提示。
-- [ ] `P1` **M1-19 截图**：保存当前帧到文件；验证行对齐/朝向；用于回归与问题定位。
-- [ ] `P1` **M1-20 验证与统计**：Debug 验证层零错误；加载耗时、GPU 上传字节、draw call、FPS 输出。
+- [x] `P1` **M1-12 PBR 着色器**：金属度-粗糙度、GGX/Smith/Schlick、方向光 + 半球环境光、法线贴图、顶点色、alphaMask、双面法线翻转；线性光照。
+- [x] `P1` **M1-13 HDR 与色调映射**：RGBA16F 目标；曝光 + ACES；按交换链格式做一次正确输出编码；灰阶/高光测试图验证。（B8G8R8A8_UNORM 交换链在 tonemap 末端手动 sRGB 编码；高光与自发光截图验证）
+- [x] `P1` **M1-14 天空**：全屏天空渐变（或等效背景），不写深度；不干扰后续不透明绘制。（程序化天空，绘制在不透明几何之前）
+- [x] `P1` **M1-15 绘制列表**：按管线/材质/深度排序；每 draw 更新世界/法线矩阵与材质数据；避免每帧堆分配。（不透明按双面/材质分组，半透明按 AABB 中心视深从远到近；列表与 uniform 暂存复用成员容器）
+- [x] `P1` **M1-16 视锥剔除**：从相机视图投影构造 6 平面；世界 AABB 与视锥测试；统计剔除数与剩余 draw call。
+- [x] `P1` **M1-17 相机**：透视相机；自由飞行（WASD + 鼠标/相对模式）与轨道相机；速度调制、俯仰限制、滚轮缩放；窗口失焦时释放鼠标。
+- [x] `P1` **M1-18 CLI/配置**：模型路径、场景索引、VSync、初始相机/曝光等最小参数；无参数时加载内置默认场景或明确提示。（另含 `--width/--height/--frames/--hidden/--screenshot/--asset-root/--driver/--gpu-debug`）
+- [x] `P1` **M1-19 截图**：保存当前帧到文件；验证行对齐/朝向；用于回归与问题定位。（BMP，`--screenshot` 离屏与 F12 均复用同一条回读路径）
+- [x] `P1` **M1-20 验证与统计**：Debug 验证层零错误；加载耗时、GPU 上传字节、draw call、FPS 输出。
+
+### M1 扩展支持矩阵
+
+| 扩展 | 状态 | 行为 |
+| --- | --- | --- |
+| glTF 2.0 核心（含 sparse/accessor/normalized） | 支持 | 完整导入 |
+| `KHR_materials_*`（emissive_strength、texture_transform 等） | 未支持 | `extensionsUsed` 时警告并忽略；`extensionsRequired` 时失败 |
+| `KHR_lights_punctual` | 未支持 | 同上；点光/聚光计划 M2 |
+| `KHR_texture_basisu` / KTX2 | 未支持 | 失败并提示改用 PNG/JPEG |
+| `KHR_draco_mesh_compression` | 未支持 | 失败并提示导出未压缩几何 |
+| `KHR_mesh_quantization` | 未支持 | required 时失败；M3 评估 |
 
 ### M1 验收标准
 
@@ -107,6 +118,19 @@
 - 相对路径与含空格/中文的资产路径可加载；错误资产给出清晰错误而非崩溃。
 - 性能记录形成基线（同一机器、同一模型、Debug/Release 各一份），作为 M2 的对比起点。
 
+### M1 实施快照（2026-10-24）
+
+| 验收标准 | 状态 |
+| --- | --- |
+| 代表性模型正确显示 | 通过；`assets/models/pbr_showcase.glb`（10 primitive，PBR 球/贴图立方体/alphaMask/自发光/双面/BLEND/负缩放/地面）与 `minimal_cube.glb` 在 720p/1080p 截图全部可见。showcase 由 `tools/generate_test_assets.py` 生成，属于自有资产，未使用 Khronos 样例 |
+| 金属度/粗糙度、alphaMask、doubleSided | 通过；金属球高光与粗糙度梯度可辨；alphaMask 镂空、双面卡片与 BLEND 卡片（像素级验证 SRC_ALPHA 混合）正常 |
+| 1080p 相机/剔除/窗口稳定 | 通过；轨道/飞行、失焦释放鼠标、resize/最小化/全屏冒烟正常，draw/visible/culled 统计输出 |
+| 空格/中文路径与错误资产 | 通过；`tests/test_gltf.cpp` 加载 `外部 资产/外部场景.gltf`；strip/fan、损坏 accessor、缺图片、缺 required 扩展均返回带上下文的错误 |
+| 性能基线 | 1280×720、隐藏窗口、`--novsync`：Debug 约 2.2–2.9 ms/帧，Release 约 2.8–3.2 ms/帧（GPU/呈现受限，波动大）；导入约 45–55 ms（Debug）/13 ms（Release） |
+| 测试与验证 | Debug/Release `ctest` 3/3（`mr_math`、`mr_gltf`、`mr_render`）；`--gpu-debug` 无验证错误；仅输出预期的负缩放警告 |
+
+遗留：无阴影/IBL/MSAA/Bloom；无动画/蒙皮/点光；BLEND 只有物体级排序（无逐三角形/OIT）；缺切线仍用导数 TBN；2 帧在飞/延迟销毁/10 分钟长稳与 DXIL 签名仍属 M0/M4 硬化项。
+
 ## M2 游戏渲染核心
 
 - [ ] `P2` **M2-01 方向光阴影**：2048² D32_FLOAT、光源正交投影、texel snapping、normal offset/bias、PCF；参数可调；阴影稳定无抖动。
@@ -114,7 +138,7 @@
 - [ ] `P2` **M2-03 IBL**：环境立方图、漫反射辐照度、镜面预过滤、BRDF LUT；金属球/粗糙度梯度验收；失败时回退环境光。
 - [ ] `P2` **M2-04 天空盒**：立方体贴图天空；与 IBL 一致；深度/朝向正确。
 - [ ] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。
-- [ ] `P2` **M2-06 半透明**：BLEND 材质单独通道，按视深从远到近排序，关闭深度写；与 alphaMask 区分。
+- [ ] `P2` **M2-06 半透明增强**：物体级远到近排序、单独通道与关闭深度写已在 M1 完成；M2 评估逐三角形排序或 OIT，处理自相交/穿插，并补充与阴影通道的兼容。
 - [ ] `P2` **M2-07 点光/聚光**：`KHR_lights_punctual` 映射；数量上限与截断策略；能量/曝光参数核对。
 - [ ] `P2` **M2-08 材质扩展**：`KHR_texture_transform`、`KHR_materials_emissive_strength`；缺省行为兼容。
 - [ ] `P2` **M2-09 MSAA**：离屏采样数可配，resolve 到 HDR 目标；验证深度/法线边缘与性能代价。
@@ -170,27 +194,27 @@
 
 ### 单元测试
 
-- [ ] `P2` 数学：RH/ZO 投影深度、视图方向、TRS/世界矩阵、视锥/AABB、负缩放 determinant。（部分完成：M0 已覆盖投影深度、视图方向、列主序布局与负缩放 determinant；TRS/视锥/AABB 待 M1）
-- [ ] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。
-- [ ] `P2` 资产路径：相对 URI、空格/中文、大小写、资产根逃逸。
+- [x] `P2` 数学：RH/ZO 投影深度、视图方向、TRS/世界矩阵、视锥/AABB、负缩放 determinant。（投影/视图/列主序/绕序在 `mr_math`；相机取景、视锥剔除在 `mr_render`；世界矩阵与负缩放由 `mr_gltf` 的镜像节点与 AABB 校验覆盖）
+- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形与 required 扩展）
+- [ ] `P2` 资产路径：相对 URI、空格/中文、大小写、资产根逃逸。（部分完成：空格/中文路径与外部 URI 已测；资产根逃逸在加载器中拒绝但无专门夹具；大小写敏感需 Linux 环境）
 - [ ] `P3` 动画采样：step/linear/cubic、循环边界、骨骼矩阵合成。
 - [ ] `P3` 管线键/材质变体：相同输入命中缓存，不同输入不误命中。
 
 ### 集成与视觉验证
 
-- [ ] `P1` 纹理/UV/法线/绕序测试场景截图。（部分完成：M0 截图已确认纹理方向、绕序与深度；法线可视化与双面网格待补）
-- [ ] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。
-- [ ] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。
-- [ ] `P2` 阴影/IBL/透明/实例化场景截图与已知限制记录。
+- [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
+- [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
+- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`）
+- [ ] `P2` 阴影/IBL/透明/实例化场景截图与已知限制记录。（部分完成：BLEND 透明已提前实现并有截图与像素验证；阴影/IBL/实例化待 M2）
 - [ ] `P3` 动画模型与规模场景截图/性能数据。
 
 ### 每次合并前门禁
 
-- [ ] Debug 与 Release 构建通过；单元测试通过。
-- [ ] GPU 验证层无错误（允许的已知警告需登记）。
-- [ ] 窗口 resize/最小化/退出冒烟测试通过。
-- [ ] 无新增未登记的资源泄漏；无未登记的性能回退。
-- [ ] 文档（支持矩阵/已知限制/配置项）随功能同步更新。
+- [x] Debug 与 Release 构建通过；单元测试通过。（CTest 3/3）
+- [x] GPU 验证层无错误（允许的已知警告需登记）。（`--gpu-debug` 无验证错误；clear-value 性能警告仍登记在构建文档）
+- [x] 窗口 resize/最小化/退出冒烟测试通过。（M1 阶段复测通过）
+- [ ] 无新增未登记的资源泄漏；无未登记的性能回退。（部分完成：性能基线已记录；泄漏检测未启用，无法自动化确认）
+- [x] 文档（支持矩阵/已知限制/配置项）随功能同步更新。
 
 ## 完成定义（DoD）
 

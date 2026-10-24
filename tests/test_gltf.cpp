@@ -1,0 +1,235 @@
+#include "asset/gltf.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* message)
+{
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        ++failures;
+    }
+}
+
+bool load(const std::string& path, mr::asset::Scene& scene, std::string& error)
+{
+    if (!mr::asset::loadGltf(path, -1, scene, error)) {
+        std::fprintf(stderr, "load failed for %s: %s\n", path.c_str(), error.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool unitLength(const glm::vec3& value)
+{
+    return std::abs(glm::length(value) - 1.0f) < 1.0e-3f;
+}
+
+void testMinimalCube()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_ASSET_DIR) + "/models/minimal_cube.glb", scene, error), "minimal cube loads");
+    check(scene.primitives.size() == 1, "minimal cube has one primitive");
+    check(scene.materials.size() == 1, "minimal cube has one material");
+    check(scene.images.empty(), "minimal cube has no images");
+    check(scene.vertices.size() == 24, "minimal cube has 24 vertices");
+    check(scene.indices.size() == 36, "minimal cube has 36 indices");
+    check(scene.boundsMin.x < scene.boundsMax.x, "minimal cube bounds are valid");
+    if (!scene.primitives.empty()) {
+        check(scene.primitives[0].indexCount == 36, "minimal cube primitive covers all indices");
+    }
+}
+
+void testShowcase()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_ASSET_DIR) + "/models/pbr_showcase.glb", scene, error), "showcase loads");
+    check(scene.primitives.size() == 10, "showcase has ten primitives");
+    check(scene.materials.size() == 10, "showcase has ten materials");
+    check(scene.images.size() == 6, "showcase has six images");
+
+    bool hasMask = false;
+    bool hasBlend = false;
+    bool hasDoubleSided = false;
+    bool hasMirrored = false;
+    std::uint32_t previousMaxIndex = 0;
+    for (std::size_t primitiveIndex = 0; primitiveIndex < scene.primitives.size(); ++primitiveIndex) {
+        const mr::asset::Primitive& primitive = scene.primitives[primitiveIndex];
+        hasMask = hasMask || primitive.alphaMode == mr::asset::AlphaMode::Mask;
+        hasBlend = hasBlend || primitive.alphaMode == mr::asset::AlphaMode::Blend;
+        hasDoubleSided = hasDoubleSided || primitive.doubleSided;
+        hasMirrored = hasMirrored || primitive.mirrored;
+        check(primitive.material < scene.materials.size(), "showcase primitive material index is valid");
+        check(primitive.indexCount % 3 == 0, "showcase primitive index count is a triangle multiple");
+        check(primitive.boundsMin.x <= primitive.boundsMax.x, "showcase primitive bounds are valid");
+
+        std::uint32_t minIndex = UINT32_MAX;
+        std::uint32_t maxIndex = 0;
+        for (std::uint32_t i = 0; i < primitive.indexCount; ++i) {
+            const std::uint32_t index = scene.indices[primitive.firstIndex + i];
+            minIndex = std::min(minIndex, index);
+            maxIndex = std::max(maxIndex, index);
+        }
+        check(maxIndex < scene.vertices.size(), "showcase primitive indices are in range");
+        if (primitiveIndex > 0) {
+            check(minIndex > previousMaxIndex, "showcase primitives reference their own vertex range");
+        }
+        previousMaxIndex = maxIndex;
+    }
+    check(hasMask, "showcase includes an alpha mask material");
+    check(hasBlend, "showcase includes an alpha blend material");
+    check(hasDoubleSided, "showcase includes a double-sided material");
+    check(hasMirrored, "showcase includes a mirrored node");
+
+    for (const mr::asset::Material& material : scene.materials) {
+        const mr::asset::TextureRef refs[] = {
+            material.baseColorTexture,
+            material.metallicRoughnessTexture,
+            material.normalTexture,
+            material.occlusionTexture,
+            material.emissiveTexture,
+        };
+        for (const mr::asset::TextureRef& ref : refs) {
+            check(!ref || ref.image < static_cast<int>(scene.images.size()),
+                "showcase texture image index is valid");
+        }
+    }
+
+    for (const mr::asset::ImageData& image : scene.images) {
+        check(image.width > 0 && image.height > 0, "showcase image has a size");
+        check(image.rgba.size() == static_cast<size_t>(image.width) * image.height * 4,
+            "showcase image pixels are RGBA8");
+    }
+
+    for (const mr::asset::Vertex& vertex : scene.vertices) {
+        check(unitLength(vertex.normal), "showcase normals are unit length");
+        if (vertex.tangent.w != 0.0f) {
+            check(unitLength(glm::vec3(vertex.tangent)), "showcase tangents are unit length");
+            check(vertex.tangent.w == 1.0f || vertex.tangent.w == -1.0f, "showcase tangent handedness is valid");
+        }
+    }
+}
+
+void testExternalScene()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    const std::string path = std::string(MR_ASSET_DIR) + "/models/外部 资产/外部场景.gltf";
+    check(load(path, scene, error), "external scene loads from a path with spaces and non-ASCII characters");
+    check(scene.primitives.size() == 1, "external scene has one primitive");
+    check(scene.images.size() == 1, "external scene has one image");
+    if (!scene.images.empty()) {
+        check(scene.images[0].width > 0, "external image decodes");
+    }
+}
+
+void testSparseAccessor()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/sparse.gltf", scene, error), "sparse accessor loads");
+    check(scene.vertices.size() == 3, "sparse accessor has three vertices");
+
+    bool hasLeft = false;
+    bool hasRight = false;
+    bool hasTop = false;
+    for (const mr::asset::Vertex& vertex : scene.vertices) {
+        hasLeft = hasLeft || (vertex.position.x == -1.0f && vertex.position.y == 0.0f);
+        hasRight = hasRight || (vertex.position.x == 1.0f && vertex.position.y == 0.0f);
+        hasTop = hasTop || (vertex.position.x == 0.0f && vertex.position.y == 1.0f);
+    }
+    check(hasLeft && hasRight && hasTop, "sparse accessor overrides every position");
+}
+
+void testMissingNormals()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/missing_normals.gltf", scene, error), "geometry without normals loads");
+    check(!scene.vertices.empty(), "generated normal geometry has vertices");
+    for (const mr::asset::Vertex& vertex : scene.vertices) {
+        check(unitLength(vertex.normal), "missing normals are generated unit length");
+    }
+}
+
+void testInterleavedNormalizedAttributes()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/interleaved_normalized.gltf", scene, error),
+        "interleaved normalized attributes load");
+    check(scene.vertices.size() == 3, "interleaved fixture has three vertices");
+    check(scene.indices.size() == 3, "interleaved fixture has three indices");
+    if (scene.vertices.size() != 3 || scene.indices.size() != 3) {
+        return;
+    }
+
+    check(scene.indices[0] == 0 && scene.indices[1] == 1 && scene.indices[2] == 2,
+        "uint8 indices decode in order");
+
+    const mr::asset::Vertex& left = scene.vertices[0];
+    const mr::asset::Vertex& right = scene.vertices[1];
+    const mr::asset::Vertex& top = scene.vertices[2];
+
+    check(left.position.x == -1.0f && left.position.y == 0.0f, "strided positions decode from offset 0");
+    check(right.position.x == 1.0f && right.position.y == 0.0f, "strided positions honor byteStride");
+    check(top.position.x == 0.0f && top.position.y == 1.0f, "strided third position is correct");
+    check(unitLength(right.normal) && right.normal.z > 0.99f, "strided normals decode correctly");
+
+    check(std::abs(right.uv.x - 1.0f) < 1.0e-6f && right.uv.y == 0.0f,
+        "normalized uint16 UV decodes to 1.0");
+    check(top.uv.x == 0.0f && std::abs(top.uv.y - 1.0f) < 1.0e-6f,
+        "normalized uint16 UV decodes the V axis");
+
+    check(std::abs(right.color.r - 1.0f) < 1.0e-6f, "uint8 color red normalizes to 1.0");
+    check(std::abs(right.color.g - 128.0f / 255.0f) < 1.0e-6f, "uint8 color green normalizes to 128/255");
+    check(right.color.b == 0.0f && right.color.a == 1.0f, "uint8 color blue and alpha are correct");
+    check(std::abs(top.color.a - 128.0f / 255.0f) < 1.0e-6f, "uint8 color alpha normalizes");
+}
+
+void expectFailure(const char* file, const char* message)
+{
+    mr::asset::Scene scene;
+    std::string error;
+    const std::string path = std::string(MR_FIXTURE_DIR) + "/" + file;
+    check(!mr::asset::loadGltf(path, -1, scene, error), message);
+    check(!error.empty(), "failure reports an error message");
+}
+
+void testFailures()
+{
+    expectFailure("triangles_strip.gltf", "triangle strips are rejected");
+    expectFailure("missing_image.gltf", "missing external image is rejected");
+    expectFailure("bad_accessor.gltf", "out-of-range accessor is rejected");
+    expectFailure("required_extension.gltf", "unsupported required extension is rejected");
+    expectFailure("does_not_exist.glb", "missing file is rejected");
+}
+
+}
+
+int main()
+{
+    testMinimalCube();
+    testShowcase();
+    testExternalScene();
+    testSparseAccessor();
+    testMissingNormals();
+    testInterleavedNormalizedAttributes();
+    testFailures();
+
+    if (failures != 0) {
+        std::fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("all glTF checks passed\n");
+    return 0;
+}
