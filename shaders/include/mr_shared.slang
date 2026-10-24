@@ -24,6 +24,7 @@ struct SceneFramePS
     float4x4 lightViewProjection;   // world -> directional shadow clip space
     float4 shadowParams;            // x: depth bias, y: normal offset (world), z: PCF radius (texels), w: enabled
     float4 shadowTexel;             // x: 1 / shadow map size, y: world units per texel
+    float4 iblParams;               // x: enabled, y: prefiltered cubemap max mip
 };
 
 struct SceneMaterialPS
@@ -55,4 +56,20 @@ struct TonemapPSUniforms
 struct ShadowDebugPSUniforms
 {
     float4 params; // x: encode sRGB
+};
+
+struct IblEnvPSUniforms
+{
+    float4 face;                    // x: cubemap face index (0..5)
+    float4 lightDirectionIntensity; // xyz: direction the light travels, w: intensity
+    float4 lightColor;
+    float4 skyZenith;
+    float4 skyHorizon;
+    float4 groundColor;
+};
+
+struct IblFilterPSUniforms
+{
+    float4 faceParams;   // x: face, y: roughness, z: environment mip to sample
+    float4 sourceParams; // x: mode (0 irradiance, 1 prefiltered specular), y: unused
 };

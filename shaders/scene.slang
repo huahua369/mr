@@ -45,6 +45,21 @@ Texture2D<float> shadowMap : register(t5, space2);
 [[vk::binding(11, 2)]]
 SamplerState shadowSampler : register(s5, space2);
 
+[[vk::binding(12, 2)]]
+TextureCube<float4> irradianceCube : register(t6, space2);
+[[vk::binding(13, 2)]]
+SamplerState irradianceSampler : register(s6, space2);
+
+[[vk::binding(14, 2)]]
+TextureCube<float4> prefilteredCube : register(t7, space2);
+[[vk::binding(15, 2)]]
+SamplerState prefilteredSampler : register(s7, space2);
+
+[[vk::binding(16, 2)]]
+Texture2D<float4> brdfLut : register(t8, space2);
+[[vk::binding(17, 2)]]
+SamplerState brdfLutSampler : register(s8, space2);
+
 struct VSInput
 {
     [[vk::location(0)]] float3 position : TEXCOORD0;
@@ -119,6 +134,11 @@ float geometrySmith(float3 normal, float3 toView, float3 toLight, float roughnes
 float3 fresnelSchlick(float cosTheta, float3 f0)
 {
     return f0 + (1.0 - f0) * pow(1.0 - cosTheta, 5.0);
+}
+
+float3 fresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
+{
+    return f0 + (max(float3(1.0 - roughness), f0) - f0) * pow(1.0 - cosTheta, 5.0);
 }
 
 struct TangentFrame
@@ -264,10 +284,31 @@ float4 PSMain(PSInput input) : SV_Target
     float3 diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
     float3 direct = (diffuseWeight * baseColor.rgb / PI + specular) * radiance * nDotL * shadow;
 
-    float3 ambientIrradiance = lerp(framePS.groundAmbient.rgb, framePS.skyAmbient.rgb,
-        0.5 + 0.5 * shadingNormal.y);
-    float3 ambientDiffuse = diffuseWeight * baseColor.rgb * ambientIrradiance;
-    float3 ambientSpecular = f0 * ambientIrradiance * (1.0 - roughness) * (1.0 - roughness);
+    float3 ambientDiffuse;
+    float3 ambientSpecular;
+    if (framePS.iblParams.x > 0.5)
+    {
+        // Split-sum approximation: the environment is convolved offline into a
+        // cosine-weighted irradiance cube, a GGX-prefiltered radiance cube and
+        // the residual GGX/Smith Fresnel integral in the BRDF LUT.
+        float viewCosine = saturate(dot(shadingNormal, toView));
+        float3 irradiance = irradianceCube.Sample(irradianceSampler, shadingNormal).rgb;
+        float3 ambientFresnel = fresnelSchlickRoughness(viewCosine, f0, roughness);
+        float3 reflection = reflect(-toView, shadingNormal);
+        float3 prefiltered = prefilteredCube.SampleLevel(
+            prefilteredSampler, reflection, roughness * framePS.iblParams.y).rgb;
+        float2 brdf = brdfLut.Sample(brdfLutSampler, float2(viewCosine, roughness)).rg;
+
+        ambientDiffuse = (1.0 - ambientFresnel) * (1.0 - metallic) * baseColor.rgb * irradiance;
+        ambientSpecular = prefiltered * (f0 * brdf.x + brdf.y);
+    }
+    else
+    {
+        float3 ambientIrradiance = lerp(framePS.groundAmbient.rgb, framePS.skyAmbient.rgb,
+            0.5 + 0.5 * shadingNormal.y);
+        ambientDiffuse = diffuseWeight * baseColor.rgb * ambientIrradiance;
+        ambientSpecular = f0 * ambientIrradiance * (1.0 - roughness) * (1.0 - roughness);
+    }
     float3 ambient = (ambientDiffuse + ambientSpecular) * occlusion;
 
     float3 emissive = emissiveTexture.Sample(emissiveSampler, input.uv).rgb *

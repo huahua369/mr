@@ -27,6 +27,7 @@ struct RendererConfig
     bool shadowDebug = false;
     bool shadowMapDebug = false;
     bool shadowFrustumDebug = false;
+    bool ibl = true;
     int shadowMapSize = 2048;
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
@@ -129,6 +130,23 @@ private:
     bool createSkyPipeline(std::string& error);
     bool createShadowPipeline(std::string& error);
     bool createShadowResources(std::string& error);
+    bool createIblResources(std::string& error);
+    bool createIblPlaceholders(std::string& error);
+    bool precomputeIbl(std::string& error);
+    bool runIblCubeFacePass(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPUTexture* target,
+        Uint32 face,
+        Uint32 level,
+        Uint32 levelSize,
+        SDL_GPUGraphicsPipeline* pipeline,
+        const void* uniforms,
+        std::size_t uniformSize,
+        const SDL_GPUTextureSamplerBinding* samplerBindings,
+        Uint32 samplerBindingCount,
+        std::string& error);
+    bool runBrdfLutPass(SDL_GPUCommandBuffer* command, Uint32 size, std::string& error);
+    void releaseIblResources();
     bool uploadShadowDebugLines(std::string& error);
     bool createOverlayLinePipeline(std::string& error);
     void updateShadowMatrix();
@@ -203,6 +221,12 @@ private:
     gpu::Shader shadowMapDebugFragmentShader_;
     gpu::Shader overlayLineVertexShader_;
     gpu::Shader overlayLineFragmentShader_;
+    gpu::Shader iblEnvVertexShader_;
+    gpu::Shader iblEnvFragmentShader_;
+    gpu::Shader iblFilterVertexShader_;
+    gpu::Shader iblFilterFragmentShader_;
+    gpu::Shader brdfLutVertexShader_;
+    gpu::Shader brdfLutFragmentShader_;
 
     gpu::GraphicsPipeline opaqueCullBackPipeline_;
     gpu::GraphicsPipeline opaqueCullNonePipeline_;
@@ -215,6 +239,9 @@ private:
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
     gpu::GraphicsPipeline shadowMapDebugSwapchainPipeline_;
     gpu::GraphicsPipeline shadowMapDebugScreenshotPipeline_;
+    gpu::GraphicsPipeline iblEnvPipeline_;
+    gpu::GraphicsPipeline iblFilterPipeline_;
+    gpu::GraphicsPipeline brdfLutPipeline_;
 
     gpu::Buffer vertexBuffer_;
     gpu::Buffer indexBuffer_;
@@ -230,6 +257,14 @@ private:
     float shadowBias_ = 0.0015f;
     float shadowNormalOffsetTexels_ = 2.0f;
     float shadowPcfRadius_ = 1.0f;
+
+    gpu::Texture envCube_;
+    gpu::Texture irradianceCube_;
+    gpu::Texture prefilteredCube_;
+    gpu::Texture brdfLut_;
+    gpu::Sampler iblSampler_;
+    bool iblEnabled_ = false;
+    float iblPrefilterMaxMip_ = 0.0f;
 
     std::vector<SamplerEntry> samplerEntries_;
     std::size_t defaultSamplerIndex_ = 0;
