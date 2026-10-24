@@ -7,6 +7,7 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -86,6 +87,21 @@ private:
         float depthSquared = 0.0f;
     };
 
+    static constexpr std::size_t kFramesInFlight = 2;
+
+    struct FrameResources
+    {
+        gpu::Texture hdrColor;
+        gpu::Texture depth;
+        gpu::Fence fence;
+    };
+
+    struct RetiredTargets
+    {
+        std::vector<gpu::Texture> textures;
+        std::size_t pendingFences = 0;
+    };
+
     bool loadScene(std::string& error);
     bool loadShaders(std::string& error);
     bool createPipelines(std::string& error);
@@ -108,6 +124,10 @@ private:
     bool createMaterialBindings(std::string& error);
     bool ensureTargets(int width, int height, std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
+    bool waitForFence(gpu::Fence& fence, std::string& error);
+    bool waitForAllFences(std::string& error);
+    void retireTargets(std::vector<gpu::Texture>&& textures);
+    void releaseRetiredTargets();
 
     std::size_t ensureSampler(const asset::SamplerDesc& description, std::string& error);
     SDL_GPUTexture* resolveTexture(
@@ -118,13 +138,17 @@ private:
     SDL_GPUGraphicsPipeline* pipelineFor(bool blend, bool doubleSided) const;
 
     void buildDrawList(const glm::mat4& viewProjection);
-    void renderContent(SDL_GPUCommandBuffer* command);
+    void renderContent(
+        SDL_GPUCommandBuffer* command,
+        const gpu::Texture& hdrColor,
+        const gpu::Texture& depth);
     void renderSky(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
         const glm::mat4& viewProjection);
     void renderTonemap(
         SDL_GPUCommandBuffer* command,
+        SDL_GPUTexture* sourceColor,
         SDL_GPUTexture* target,
         SDL_GPUGraphicsPipeline* pipeline,
         bool encodeSrgb);
@@ -170,8 +194,9 @@ private:
     std::vector<DrawItem> opaqueDraws_;
     std::vector<DrawItem> transparentDraws_;
 
-    gpu::Texture hdrColorTarget_;
-    gpu::Texture depthTarget_;
+    std::array<FrameResources, kFramesInFlight> frames_;
+    std::size_t frameSlot_ = 0;
+    std::vector<RetiredTargets> retiredTargets_;
     gpu::Texture screenshotTarget_;
 
     int targetWidth_ = 0;
