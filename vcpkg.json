@@ -1,0 +1,15 @@
+{
+  "name": "mr",
+  "version-semver": "0.1.0",
+  "description": "Game-oriented 3D renderer built with SDL3 GPU, Slang, GLM and tinygltf.",
+  "builtin-baseline": "45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4",
+  "dependencies": [
+    "sdl3",
+    "glm",
+    "tinygltf",
+    {
+      "name": "shader-slang",
+      "host": true
+    }
+  ]
+}
