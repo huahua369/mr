@@ -2,6 +2,26 @@
 
 // Depth-only directional shadow pass. Alpha-masked casters discard against the
 // base color texture so their cutout silhouette is preserved.
+#if MR_SKINNING
+[[vk::binding(0, 0)]]
+StructuredBuffer<float4x4> skinPalette : register(t0, space0);
+#endif
+#if MR_MORPH
+// Vertex storage buffers bind densely from slot 0, so the morph registers move
+// up one slot when the palette is present.
+#if MR_SKINNING
+[[vk::binding(1, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t1, space0);
+[[vk::binding(2, 0)]]
+StructuredBuffer<float4> morphState : register(t2, space0);
+#else
+[[vk::binding(0, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t0, space0);
+[[vk::binding(1, 0)]]
+StructuredBuffer<float4> morphState : register(t1, space0);
+#endif
+#endif
+
 [[vk::binding(0, 1)]]
 ConstantBuffer<SceneFrameVS> frameVS : register(b0, space1);
 
@@ -19,12 +39,25 @@ struct VSInput
     [[vk::location(2)]] float2 uv : TEXCOORD2;
     [[vk::location(4)]] float4 color : TEXCOORD4;
 
+#if MR_SKINNING
+    [[vk::location(5)]] uint4 joints : TEXCOORD5;
+    [[vk::location(6)]] float4 weights : TEXCOORD6;
+#if !MR_MORPH
+    [[vk::location(7)]] uint skinOffset : TEXCOORD7;
+#endif
+#else
     // Instance-rate slot 1: the model matrix columns. The depth-only pass needs
     // no shading basis, so the normal matrix stays on the CPU side.
     [[vk::location(5)]] float4 modelColumn0 : TEXCOORD5;
     [[vk::location(6)]] float4 modelColumn1 : TEXCOORD6;
     [[vk::location(7)]] float4 modelColumn2 : TEXCOORD7;
     [[vk::location(8)]] float4 modelColumn3 : TEXCOORD8;
+#endif
+#if MR_MORPH
+    // skinOffset (skinned variants only) and morphOffset, in float4 units.
+    [[vk::location(13)]] uint2 morphBlock : TEXCOORD13;
+    uint vertexId : SV_VertexID;
+#endif
 };
 
 struct VSOutput
@@ -38,9 +71,57 @@ struct VSOutput
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
+#if MR_MORPH
+    // Depth-only casting needs the displaced position alone; the delta layout
+    // puts POSITION first, so the stride only moves the entry start.
+    float3 localPosition = input.position;
+    if (input.morphBlock.y != 0xffffffffu)
+    {
+        uint4 header = asuint(morphState[input.morphBlock.y]);
+        uint targetCount = header.z & 0xffffu;
+        uint strideInFloat4 = (header.z >> 16u) + 1u;
+        uint entry = (input.vertexId - header.y) * targetCount;
+        float3 displaced = localPosition;
+        for (uint target = 0u; target < targetCount; ++target)
+        {
+            float4 words = morphState[input.morphBlock.y + 1u + target / 4u];
+            uint lane = target & 3u;
+            float weight = lane == 0u ? words.x
+                : lane == 1u ? words.y
+                : lane == 2u ? words.z
+                : words.w;
+            if (weight > 0.0)
+            {
+                displaced += weight *
+                    morphDeltas[header.x + (entry + target) * strideInFloat4].xyz;
+            }
+        }
+        localPosition = displaced;
+    }
+#else
+    float3 localPosition = input.position;
+#endif
+#if MR_SKINNING
+#if MR_MORPH
+    uint skinOffset = input.morphBlock.x;
+#else
+    uint skinOffset = input.skinOffset;
+#endif
+    float4x4 skin = (float4x4)0.0;
+    for (int influence = 0; influence < 4; ++influence)
+    {
+        if (input.weights[influence] > 0.0)
+        {
+            skin += input.weights[influence] *
+                skinPalette[skinOffset + input.joints[influence]];
+        }
+    }
+    float4 worldPosition = mul(skin, float4(localPosition, 1.0));
+#else
     float4x4 model = columnsToMatrix(
         input.modelColumn0, input.modelColumn1, input.modelColumn2, input.modelColumn3);
-    float4 worldPosition = mul(model, float4(input.position, 1.0));
+    float4 worldPosition = mul(model, float4(localPosition, 1.0));
+#endif
     output.position = mul(frameVS.viewProjection, worldPosition);
     output.uv = input.uv;
     output.color = input.color;

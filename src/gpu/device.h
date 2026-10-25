@@ -46,7 +46,8 @@ public:
         Uint32 numSamplers,
         Uint32 numUniformBuffers,
         Shader& shader,
-        std::string& error) const;
+        std::string& error,
+        Uint32 numStorageBuffers = 0) const;
 
     bool createBufferWithData(
         SDL_GPUBufferUsageFlags usage,

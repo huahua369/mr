@@ -6,6 +6,7 @@
 
 #include <glm/glm.hpp>
 
+#include "animation.h"
 #include "texture_transform.h"
 
 namespace mr::asset {
@@ -55,6 +56,22 @@ struct PunctualLight
     float range = 0.0f;
     float innerConeCos = 1.0f;
     float outerConeCos = 0.0f;
+    int node = -1;
+};
+
+// One entry per glTF node. Only nodes in the selected scene are traversed and
+// have a valid worldTransform; the rest keep inScene=false.
+struct SceneNode
+{
+    std::string name;
+    int parent = -1;
+    bool inScene = false;
+    bool hasMatrix = false;
+    glm::mat4 localMatrix{ 1.0f };
+    glm::vec3 translation{ 0.0f };
+    glm::quat rotation{ 1.0f, 0.0f, 0.0f, 0.0f };
+    glm::vec3 scale{ 1.0f };
+    glm::mat4 worldTransform{ 1.0f };
 };
 
 struct Material
@@ -84,6 +101,61 @@ struct Vertex
     glm::vec2 uv{ 0.0f };
     glm::vec4 tangent{ 0.0f };
     glm::vec4 color{ 1.0f };
+    // Local joint indices into the primitive's skin, already pruned and
+    // normalized at import. Unskinned vertices keep zero weights.
+    glm::uvec4 joints{ 0u };
+    glm::vec4 weights{ 0.0f };
+};
+
+// A glTF skin. Joint indices point at SceneNode entries; the inverse bind
+// matrices are in the same order and always present (missing input becomes
+// identity).
+struct Skin
+{
+    std::vector<int> joints;
+    std::vector<glm::mat4> inverseBindMatrices;
+    bool valid = true;
+};
+
+// Which attributes a primitive's morph targets provide. The value is also the
+// packed stride in float4 units minus one, so the shader never branches per
+// target: absent attributes are stored as zero deltas.
+enum class MorphLayout : std::uint8_t
+{
+    Position = 0,
+    PositionNormal = 1,
+    PositionNormalTangent = 2
+};
+
+// Morph deltas of one geometry range, shared by every node that draws it.
+// Entry (localVertex * targetCount + target) * strideInFloat4() holds
+// dPosition, then dNormal and dTangent when the layout carries them.
+// `declaredTargetCount` is the glTF target count, which is what the weight
+// vector is sized against; `targetCount` is how many survived the cap and is
+// all the shader may index.
+struct MorphGeometry
+{
+    std::uint32_t vertexBase = 0;
+    std::uint32_t vertexCount = 0;
+    std::uint32_t declaredTargetCount = 0;
+    std::uint32_t targetCount = 0;
+    MorphLayout layout = MorphLayout::Position;
+    std::vector<glm::vec4> deltas;
+
+    std::uint32_t strideInFloat4() const
+    {
+        return static_cast<std::uint32_t>(layout) + 1u;
+    }
+};
+
+// Slice of the flat morph weight vector that belongs to one node. Both
+// Scene::morphWeightDefaults and AnimationPose::weights use this layout.
+struct MorphWeightRange
+{
+    std::uint32_t offset = 0;
+    std::uint32_t count = 0;
+
+    bool valid() const { return count > 0; }
 };
 
 struct Primitive
@@ -92,10 +164,35 @@ struct Primitive
     std::uint32_t indexCount = 0;
     std::uint32_t material = 0;
 
+    // Contiguous vertex range of the geometry block. The morph path maps the
+    // global SV_VertexID back to a local index with `baseVertex`.
+    std::uint32_t baseVertex = 0;
+    std::uint32_t vertexCount = 0;
+
+    int node = -1;
+    // The node transform is kept for the unskinned fallback (--no-skinning);
+    // the skinned GPU path ignores it per the glTF specification.
     glm::mat4 worldTransform{ 1.0f };
     glm::mat4 normalTransform{ 1.0f };
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };
+    glm::vec3 localBoundsMin{ 0.0f };
+    glm::vec3 localBoundsMax{ 0.0f };
+
+    // -1 for static primitives. Valid entries own per-joint local bounds of
+    // the vertices each joint influences, used to rebuild a conservative
+    // world AABB from the current palette.
+    int skin = -1;
+    std::vector<glm::vec3> jointBoundsMin;
+    std::vector<glm::vec3> jointBoundsMax;
+
+    // -1 when the geometry has no morph targets. `morphWeightBase` is this
+    // primitive's offset inside the owning node's weight slice
+    // (Scene::nodeMorphWeights + Scene::morphWeightDefaults) and
+    // `morphWeightCount` the targets its mesh primitive declares.
+    int morph = -1;
+    std::uint32_t morphWeightBase = 0;
+    std::uint32_t morphWeightCount = 0;
 
     bool mirrored = false;
     bool doubleSided = false;
@@ -124,6 +221,15 @@ struct Scene
     std::vector<ImageData> images;
     std::vector<SamplerDesc> samplers;
     std::vector<PunctualLight> lights;
+    std::vector<SceneNode> nodes;
+    std::vector<int> nodeOrder;
+    std::vector<Animation> animations;
+    std::vector<Skin> skins;
+    std::vector<MorphGeometry> morphs;
+    // One range per node whose mesh declares morph targets; nodes without them
+    // keep an empty entry. The flat defaults come from mesh.weights.
+    std::vector<MorphWeightRange> nodeMorphWeights;
+    std::vector<float> morphWeightDefaults;
 
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };

@@ -215,7 +215,8 @@ bool Device::createShader(
     Uint32 numSamplers,
     Uint32 numUniformBuffers,
     Shader& shader,
-    std::string& error) const
+    std::string& error,
+    Uint32 numStorageBuffers) const
 {
     if (!device_) {
         error = "Cannot create a shader without a GPU device.";
@@ -237,6 +238,7 @@ bool Device::createShader(
     createInfo.stage = stage;
     createInfo.num_samplers = numSamplers;
     createInfo.num_uniform_buffers = numUniformBuffers;
+    createInfo.num_storage_buffers = numStorageBuffers;
 
     SDL_GPUShader* handle = SDL_CreateGPUShader(device_, &createInfo);
     SDL_free(fileData);

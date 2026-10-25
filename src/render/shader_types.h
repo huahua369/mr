@@ -20,10 +20,18 @@ struct SceneFrameVS
 // eight float4 attributes (model columns, then normal columns), so the byte
 // layout is pinned by the pipeline vertex-attribute table in renderer.cpp and
 // by the checks below rather than by a shared struct in mr_shared.slang.
+// The trailing skinOffset is only read by the skinned pipelines, which index
+// the palette storage buffer with it; static pipelines leave it unused.
+// morphOffset indexes the morph state buffer in float4 units and is read by
+// the morph pipelines as the .y of the same uint2 attribute that carries
+// skinOffset; 0xffffffff means "draw the base geometry".
 struct SceneDrawVS
 {
     glm::mat4 model;
     glm::mat4 normalMatrix;
+    std::uint32_t skinOffset = 0;
+    std::uint32_t morphOffset = 0xffffffffu;
+    std::uint32_t padding[2]{};
 };
 
 struct SceneFramePS
@@ -121,9 +129,11 @@ static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
 static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
 
 static_assert(sizeof(SceneFrameVS) == 64);
-static_assert(sizeof(SceneDrawVS) == 128);
+static_assert(sizeof(SceneDrawVS) == 144);
 static_assert(offsetof(SceneDrawVS, model) == 0);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
+static_assert(offsetof(SceneDrawVS, skinOffset) == 128);
+static_assert(offsetof(SceneDrawVS, morphOffset) == 132);
 static_assert(sizeof(SceneFramePS) == 208);
 static_assert(offsetof(SceneFramePS, lightViewProjection) == 80);
 static_assert(offsetof(SceneFramePS, shadowParams) == 144);

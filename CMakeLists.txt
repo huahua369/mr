@@ -120,9 +120,15 @@ function(mr_add_shader_variant shader_name stage entry)
 endfunction()
 
 mr_add_shader_variant(scene vertex VSMain)
+mr_add_shader_variant(scene_morph vertex VSMain)
+mr_add_shader_variant(scene_skin vertex VSMain)
+mr_add_shader_variant(scene_skin_morph vertex VSMain)
 mr_add_shader_variant(scene fragment PSMain)
 mr_add_shader_variant(oit fragment PSMain)
 mr_add_shader_variant(shadow vertex VSMain)
+mr_add_shader_variant(shadow_morph vertex VSMain)
+mr_add_shader_variant(shadow_skin vertex VSMain)
+mr_add_shader_variant(shadow_skin_morph vertex VSMain)
 mr_add_shader_variant(shadow fragment PSMain)
 mr_add_shader_variant(sky vertex VSMain)
 mr_add_shader_variant(sky fragment PSMain)
@@ -146,7 +152,10 @@ add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 # ---------------------------------------------------------------------------
 
 add_library(mr_core STATIC
+  src/asset/animation.cpp
   src/asset/gltf.cpp
+  src/asset/morph.cpp
+  src/asset/skinning.cpp
   src/asset/texture.cpp
   src/asset/tinygltf_impl.cpp
   src/core/log.cpp

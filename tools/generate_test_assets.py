@@ -35,6 +35,8 @@ class GltfBuilder:
         self.textures: list[dict] = []
         self.samplers: list[dict] = []
         self.scenes: list[dict] = []
+        self.animations: list[dict] = []
+        self.skins: list[dict] = []
         self.document_extensions: dict = {}
 
     def add_view(self, data: bytes, target: int | None = None, byte_stride: int | None = None) -> int:
@@ -115,7 +117,14 @@ class GltfBuilder:
         indices: list[int],
         material: int,
         tangents: list[tuple[float, float, float, float]] | None = None,
+        joint_sets: list[list[tuple[int, int, int, int]]] | None = None,
+        weight_sets: list[list[tuple[int, int, int, int]]] | None = None,
     ) -> int:
+        if (joint_sets is None) != (weight_sets is None):
+            raise ValueError("joint_sets and weight_sets must be provided together")
+        if joint_sets is not None and weight_sets is not None:
+            if len(joint_sets) != len(weight_sets):
+                raise ValueError("joint_sets and weight_sets must have the same length")
         position_bytes = b"".join(struct.pack("<3f", *p) for p in positions)
         position_view = self.add_view(position_bytes, TARGET_ARRAY_BUFFER)
         minimum = [min(p[i] for p in positions) for i in range(3)]
@@ -149,6 +158,28 @@ class GltfBuilder:
             attributes["TANGENT"] = self.add_accessor(
                 tangent_view, COMPONENT_FLOAT, len(tangents), "VEC4"
             )
+        if joint_sets is not None and weight_sets is not None:
+            for set_index, (joint_rows, weight_rows) in enumerate(
+                zip(joint_sets, weight_sets)
+            ):
+                if len(joint_rows) != len(positions) or len(weight_rows) != len(positions):
+                    raise ValueError("joint and weight sets need one row per vertex")
+                joint_bytes = b"".join(struct.pack("<4B", *row) for row in joint_rows)
+                joint_view = self.add_view(joint_bytes, TARGET_ARRAY_BUFFER)
+                attributes[f"JOINTS_{set_index}"] = self.add_accessor(
+                    joint_view, COMPONENT_UINT8, len(joint_rows), "VEC4"
+                )
+                weight_bytes = b"".join(
+                    struct.pack("<4B", *row) for row in weight_rows
+                )
+                weight_view = self.add_view(weight_bytes, TARGET_ARRAY_BUFFER)
+                attributes[f"WEIGHTS_{set_index}"] = self.add_accessor(
+                    weight_view,
+                    COMPONENT_UINT8,
+                    len(weight_rows),
+                    "VEC4",
+                    normalized=True,
+                )
 
         if max(indices) < 65536:
             index_bytes = b"".join(struct.pack("<H", i) for i in indices)
@@ -178,25 +209,135 @@ class GltfBuilder:
         translation: tuple[float, float, float] | None = None,
         rotation: tuple[float, float, float, float] | None = None,
         scale: tuple[float, float, float] | None = None,
+        matrix: list[float] | None = None,
+        skin: int | None = None,
         children: list[int] | None = None,
     ) -> int:
         node: dict = {"name": name}
         if mesh is not None:
             node["mesh"] = mesh
+        if skin is not None:
+            node["skin"] = skin
         if translation is not None:
             node["translation"] = list(translation)
         if rotation is not None:
             node["rotation"] = list(rotation)
         if scale is not None:
             node["scale"] = list(scale)
+        if matrix is not None:
+            node["matrix"] = list(matrix)
         if children:
             node["children"] = children
         self.nodes.append(node)
         return len(self.nodes) - 1
 
+    def add_skin(
+        self,
+        joints: list[int],
+        inverse_bind_matrices: list[list[float]] | None = None,
+    ) -> int:
+        """Add a skin. Matrices are column-major, matching glTF/GLM."""
+        skin: dict = {"joints": list(joints)}
+        if inverse_bind_matrices is not None:
+            if len(inverse_bind_matrices) != len(joints):
+                raise ValueError("one inverse bind matrix is required per joint")
+            data = b"".join(
+                struct.pack("<16f", *matrix) for matrix in inverse_bind_matrices
+            )
+            view = self.add_view(data)
+            skin["inverseBindMatrices"] = self.add_accessor(
+                view, COMPONENT_FLOAT, len(inverse_bind_matrices), "MAT4"
+            )
+        self.skins.append(skin)
+        return len(self.skins) - 1
+
+    def add_animation(
+        self,
+        name: str,
+        tracks: list[dict],
+    ) -> int:
+        """Add a clip.
+
+        Each track is {"node", "path", "times", "values", "interpolation"}.
+        values holds one tuple per key, or three (in-tangent, value, out-tangent)
+        per key for CUBICSPLINE; weights tracks use plain floats, one per target
+        per key and may set "weight_targets" for more than one target.
+        """
+        samplers: list[dict] = []
+        channels: list[dict] = []
+        for track in tracks:
+            path = track["path"]
+            times = track["times"]
+            values = track["values"]
+            interpolation = track.get("interpolation", "LINEAR")
+            per_key = int(track.get("weight_targets", 1)) if path == "weights" else 1
+            if interpolation == "CUBICSPLINE":
+                expected = len(times) * 3 * per_key
+            else:
+                expected = len(times) * per_key
+            if len(values) != expected:
+                raise ValueError(
+                    f"{name}/{path}: {len(values)} values for {len(times)} keys ({interpolation})"
+                )
+
+            time_bytes = b"".join(struct.pack("<f", float(time)) for time in times)
+            time_view = self.add_view(time_bytes)
+            time_accessor = self.add_accessor(
+                time_view,
+                COMPONENT_FLOAT,
+                len(times),
+                "SCALAR",
+                minimum=[min(times)],
+                maximum=[max(times)],
+            )
+
+            if path == "rotation":
+                components = 4
+                type_name = "VEC4"
+                rows = [tuple(float(component) for component in value) for value in values]
+            elif path in ("translation", "scale"):
+                components = 3
+                type_name = "VEC3"
+                rows = [tuple(float(component) for component in value) for value in values]
+            else:
+                components = 1
+                type_name = "SCALAR"
+                rows = [(float(value),) for value in values]
+            if any(len(row) != components for row in rows):
+                raise ValueError(f"{name}/{path}: expected {components} components per value")
+
+            value_bytes = b"".join(
+                struct.pack("<" + "f" * components, *row) for row in rows
+            )
+            value_view = self.add_view(value_bytes)
+            value_accessor = self.add_accessor(
+                value_view,
+                COMPONENT_FLOAT,
+                len(rows),
+                type_name,
+            )
+            samplers.append(
+                {
+                    "input": time_accessor,
+                    "output": value_accessor,
+                    "interpolation": interpolation,
+                }
+            )
+            channels.append(
+                {
+                    "sampler": len(samplers) - 1,
+                    "target": {"node": track["node"], "path": path},
+                }
+            )
+
+        self.animations.append(
+            {"name": name, "samplers": samplers, "channels": channels}
+        )
+        return len(self.animations) - 1
+
     def document(self, root_nodes: list[int], generator: str) -> dict:
         self.scenes.append({"name": "Scene", "nodes": root_nodes})
-        return {
+        document = {
             "asset": {"version": "2.0", "generator": generator},
             "scene": 0,
             "scenes": self.scenes,
@@ -210,6 +351,11 @@ class GltfBuilder:
             "bufferViews": self.buffer_views,
             "buffers": [{"byteLength": len(self.binary)}],
         }
+        if self.animations:
+            document["animations"] = self.animations
+        if self.skins:
+            document["skins"] = self.skins
+        return document
 
 
 def write_glb(document: dict, binary: bytes, path: Path) -> None:
@@ -1387,6 +1533,903 @@ def build_lights_showcase() -> None:
     document["extensionsUsed"] = ["KHR_lights_punctual"]
     document["extensions"] = builder.document_extensions
     write_glb(document, bytes(builder.binary), MODEL_DIR / "lights_showcase.glb")
+
+
+def skinned_column(
+    center_x: float,
+    height: float,
+    joint_heights: list[float],
+    base_radius: float = 0.26,
+    segments: int = 16,
+    rings_per_joint: int = 6,
+):
+    """Capped cylinder tapered along +Y with two-influence smooth skin weights.
+
+    Positions are authored in skin bind space (the mesh node stays at identity),
+    so the bind pose is identical with and without the GPU skinning path.
+    """
+    rings = (len(joint_heights) - 1) * rings_per_joint
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    joints: list[tuple[int, int, int, int]] = []
+    weights: list[tuple[int, int, int, int]] = []
+    indices: list[int] = []
+
+    def influences(y: float) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+        for index in range(len(joint_heights) - 1):
+            upper = joint_heights[index + 1]
+            if y <= upper or index == len(joint_heights) - 2:
+                span = upper - joint_heights[index]
+                t = min(max((y - joint_heights[index]) / span, 0.0), 1.0)
+                t = t * t * (3.0 - 2.0 * t)
+                first = round((1.0 - t) * 255.0)
+                return (index, index + 1, 0, 0), (first, 255 - first, 0, 0)
+        last = len(joint_heights) - 1
+        return (last, 0, 0, 0), (255, 0, 0, 0)
+
+    for ring in range(rings + 1):
+        y = height * ring / rings
+        radius = base_radius * (1.0 - 0.22 * y / height)
+        ring_joints, ring_weights = influences(y)
+        for segment in range(segments + 1):
+            phi = 2.0 * math.pi * segment / segments
+            direction = (math.cos(phi), 0.0, math.sin(phi))
+            positions.append(
+                (
+                    center_x + direction[0] * radius,
+                    y,
+                    direction[2] * radius,
+                )
+            )
+            normals.append(direction)
+            uvs.append((segment / segments, y / height))
+            joints.append(ring_joints)
+            weights.append(ring_weights)
+
+    stride = segments + 1
+    for ring in range(rings):
+        for segment in range(segments):
+            a = ring * stride + segment
+            b = a + 1
+            c = a + stride
+            d = c + 1
+            indices.extend((a, c, b, b, c, d))
+
+    for cap in (0, 1):
+        y = 0.0 if cap == 0 else height
+        normal = (0.0, -1.0 if cap == 0 else 1.0, 0.0)
+        cap_joints, cap_weights = influences(y)
+        center = len(positions)
+        positions.append((center_x, y, 0.0))
+        normals.append(normal)
+        uvs.append((0.5, 0.5))
+        joints.append(cap_joints)
+        weights.append(cap_weights)
+        first_ring_vertex = len(positions)
+        for segment in range(segments + 1):
+            phi = 2.0 * math.pi * segment / segments
+            positions.append(
+                (
+                    center_x + math.cos(phi) * base_radius * (1.0 - 0.22 * cap),
+                    y,
+                    math.sin(phi) * base_radius * (1.0 - 0.22 * cap),
+                )
+            )
+            normals.append(normal)
+            uvs.append((0.5 + 0.5 * math.cos(phi), 0.5 + 0.5 * math.sin(phi)))
+            joints.append(cap_joints)
+            weights.append(cap_weights)
+        for segment in range(segments):
+            a = first_ring_vertex + segment
+            b = a + 1
+            if cap == 0:
+                indices.extend((center, a, b))
+            else:
+                indices.extend((center, b, a))
+
+    return positions, normals, uvs, indices, joints, weights
+
+
+def morph_delta_accessor(
+    builder: GltfBuilder,
+    rows,
+    *,
+    type_name: str = "VEC3",
+    count: int | None = None,
+    component_type: int = COMPONENT_FLOAT,
+    normalized: bool = False,
+) -> int:
+    """One accessor of morph deltas. `count` may disagree with `len(rows)` to
+    build the malformed-accessor cases the importer has to reject."""
+    components = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[type_name]
+    pack = "<" + ("f" if component_type == COMPONENT_FLOAT else "B") * components
+    data = b"".join(
+        struct.pack(
+            pack, *[(float(v) if component_type == COMPONENT_FLOAT else int(v)) for v in row]
+        )
+        for row in rows
+    )
+    view = builder.add_view(data, TARGET_ARRAY_BUFFER)
+    return builder.add_accessor(
+        view,
+        component_type,
+        len(rows) if count is None else count,
+        type_name,
+        normalized=normalized,
+    )
+
+
+def build_skinning_showcase() -> None:
+    """M3-02 fixture: two independently skinned columns bend outward at t=1.5,
+    one carries a non-skinned marker on its terminal joint, and the static
+    ground/pillar dominate the animated bounds so framing is pose-independent."""
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Matte ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.32, 0.35, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.92,
+            },
+        }
+    )
+    teal = builder.add_material(
+        {
+            "name": "Teal skin",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.12, 0.48, 0.55, 1.0],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.42,
+            },
+        }
+    )
+    copper = builder.add_material(
+        {
+            "name": "Copper skin",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.72, 0.36, 0.16, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.38,
+            },
+        }
+    )
+    stone = builder.add_material(
+        {
+            "name": "Stone pillar",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.57, 0.6, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+        }
+    )
+    marker = builder.add_material(
+        {
+            "name": "Joint marker",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.95, 0.55, 0.18, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.35,
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(3.6, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    box_positions, box_normals, box_uvs, box_indices = box(0.45)
+    pillar_mesh = builder.add_mesh(
+        "Stone pillar", box_positions, box_normals, box_uvs, box_indices, stone
+    )
+    marker_positions, marker_normals, marker_uvs, marker_indices = uv_sphere(
+        0.1, segments=16, rings=8
+    )
+    marker_mesh = builder.add_mesh(
+        "Joint marker", marker_positions, marker_normals, marker_uvs, marker_indices, marker
+    )
+
+    joint_heights = [0.0, 0.9, 1.8, 2.7]
+    height = joint_heights[-1]
+    columns = [(-1.6, "Teal", teal), (1.6, "Copper", copper)]
+    column_data = []
+    for center_x, name, material in columns:
+        positions, normals, uvs, indices, joints, weights = skinned_column(
+            center_x, height, joint_heights
+        )
+        mesh = builder.add_mesh(
+            f"{name} column",
+            positions,
+            normals,
+            uvs,
+            indices,
+            material,
+            joint_sets=[joints],
+            weight_sets=[weights],
+        )
+        root = builder.add_node(f"{name} root joint", translation=(center_x, 0.0, 0.0))
+        chain = [root]
+        for joint_index in range(1, len(joint_heights)):
+            parent = builder.nodes[chain[-1]]
+            parent["children"] = [len(builder.nodes)]
+            chain.append(builder.add_node(
+                f"{name} joint {joint_index}",
+                translation=(0.0, joint_heights[joint_index] - joint_heights[joint_index - 1], 0.0),
+            ))
+        inverse_binds = []
+        for joint_index in range(len(joint_heights)):
+            inverse_binds.append(
+                [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    -center_x, -joint_heights[joint_index], 0.0, 1.0,
+                ]
+            )
+        skin = builder.add_skin(chain, inverse_binds)
+        mesh_node = builder.add_node(f"{name} skinned mesh", mesh=mesh, skin=skin)
+        column_data.append((chain, mesh_node))
+
+    marker_node = builder.add_node(
+        "Joint marker", mesh=marker_mesh, translation=(0.0, 0.22, 0.0)
+    )
+    builder.nodes[column_data[0][0][-1]]["children"] = [marker_node]
+
+    roots: list[int] = [builder.add_node("Ground", mesh=ground_mesh)]
+    roots.append(
+        builder.add_node(
+            "Pillar",
+            mesh=pillar_mesh,
+            translation=(2.7, 1.6, -2.7),
+            scale=(0.15, 3.2, 0.15),
+        )
+    )
+    for chain, mesh_node in column_data:
+        roots.append(chain[0])
+        roots.append(mesh_node)
+
+    directional_direction = (0.4, -1.0, 0.35)
+    sun_node = builder.add_node("Sun node", rotation=quat_from_direction(directional_direction))
+    warm_node = builder.add_node("Warm lamp")
+    roots.extend((sun_node, warm_node))
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.95, 0.88], "intensity": 1.6},
+        {
+            "name": "Warm lamp",
+            "type": "point",
+            "color": [1.0, 0.6, 0.25],
+            "intensity": 24.0,
+            "range": 8.0,
+        },
+    ]
+    add_punctual_lights(
+        builder,
+        definitions,
+        [
+            (0, sun_node, None, directional_direction),
+            (1, warm_node, (0.0, 2.3, 0.9), None),
+        ],
+    )
+
+    def rotation_z(degrees: float) -> tuple[float, float, float, float]:
+        half = math.radians(degrees) * 0.5
+        return (0.0, 0.0, math.sin(half), math.cos(half))
+
+    times = [0.0, 0.75, 1.5, 2.25, 3.0]
+    angles = [
+        [0.0, 8.0, 24.0, 8.0, 0.0],
+        [0.0, 10.0, 28.0, 10.0, 0.0],
+        [0.0, 12.0, 32.0, 12.0, 0.0],
+        [-0.0, -6.0, -20.0, -6.0, -0.0],
+        [-0.0, -8.0, -24.0, -8.0, -0.0],
+        [-0.0, -10.0, -28.0, -10.0, -0.0],
+    ]
+    tracks = []
+    for column_index, (chain, _) in enumerate(column_data):
+        for joint_index in range(1, len(chain)):
+            degrees = angles[column_index * 3 + joint_index - 1]
+            tracks.append(
+                {
+                    "node": chain[joint_index],
+                    "path": "rotation",
+                    "times": times,
+                    "values": [rotation_z(degree) for degree in degrees],
+                }
+            )
+    builder.add_animation("showcase", tracks)
+
+    document = builder.document(roots, "mr test asset generator")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "skinning_showcase.glb")
+
+
+def build_morph_showcase() -> None:
+    """M3-03 fixture: one base sphere is reused by morph objects covering the 16,
+    32 and 48 byte delta layouts, a skinned column morphs on top of its palette,
+    and one mesh carries a malformed target that has to be dropped while keeping
+    its slot. The single weights clip is all-zero at t=0, drives exactly one
+    target to full at t=1.5 and a normalized multi-target blend at t=2.25; the
+    static ground and pillars dominate the conservative bounds, so every pose
+    frames identically and pixel diffs stay on the deformed bodies."""
+    builder = GltfBuilder()
+
+    def add_surface(name, color, roughness, metallic=0.0):
+        return builder.add_material(
+            {
+                "name": name,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [*color, 1.0],
+                    "metallicFactor": metallic,
+                    "roughnessFactor": roughness,
+                },
+            }
+        )
+
+    ground = add_surface("Matte ground", (0.3, 0.32, 0.35), 0.92)
+    pillar = add_surface("Stone pillar", (0.55, 0.57, 0.6), 0.7)
+    clay = add_surface("Clay squash", (0.75, 0.35, 0.28), 0.55)
+    jade = add_surface("Jade bulge", (0.18, 0.55, 0.42), 0.5)
+    chalk = add_surface("Chalk lobes", (0.86, 0.86, 0.78), 0.65)
+    copper = add_surface("Copper blend", (0.78, 0.42, 0.16), 0.4, 0.35)
+    slate = add_surface("Slate fallback", (0.35, 0.4, 0.52), 0.45)
+    teal = add_surface("Teal column", (0.12, 0.48, 0.55), 0.42, 0.05)
+
+    def dot(a, b):
+        return sum(x * y for x, y in zip(a, b))
+
+    def normalize(vector):
+        length = math.sqrt(dot(vector, vector))
+        return tuple(component / length for component in vector) if length > 1.0e-9 else (0.0, 0.0, 0.0)
+
+    radius = 0.55
+    segments, rings = 24, 16
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        radius, segments=segments, rings=rings
+    )
+    sphere_tangents = uv_sphere_tangents(segments, rings)
+
+    def scale_target(scale, *, normal=True):
+        """Anisotropic radial scale. The normal delta is the inverse-transpose
+        direction minus the base, so lit shading follows the squash."""
+        positions = [
+            (point[0] * (scale[0] - 1.0), point[1] * (scale[1] - 1.0), point[2] * (scale[2] - 1.0))
+            for point in sphere_positions
+        ]
+        target = {"POSITION": morph_delta_accessor(builder, positions)}
+        if normal:
+            deltas = []
+            for base in sphere_normals:
+                tilted = normalize(
+                    (base[0] / scale[0], base[1] / scale[1], base[2] / scale[2])
+                )
+                deltas.append(
+                    (tilted[0] - base[0], tilted[1] - base[1], tilted[2] - base[2])
+                )
+            target["NORMAL"] = morph_delta_accessor(builder, deltas)
+        return target
+
+    def lobe_target(direction, sigma, amplitude, *, normal=True, tangent=None):
+        """Gaussian bulge around `direction`, pushed out along the local normal.
+        The normal follows the meridional gradient of the displacement."""
+        unit = normalize(direction)
+        positions = []
+        normals = []
+        tangents = []
+        for base in sphere_normals:
+            cosine = max(-1.0, min(1.0, dot(unit, base)))
+            angle = math.acos(cosine)
+            falloff = math.exp(-(angle * angle) / (2.0 * sigma * sigma))
+            shift = amplitude * falloff
+            positions.append((base[0] * shift, base[1] * shift, base[2] * shift))
+            side = normalize(tuple(u - base[i] * cosine for i, u in enumerate(unit)))
+            slope = -amplitude * falloff * angle / (sigma * sigma)
+            displaced = normalize(
+                tuple(
+                    radius * base[i] - slope * side[i]
+                    for i in range(3)
+                )
+            )
+            normals.append(
+                (displaced[0] - base[0], displaced[1] - base[1], displaced[2] - base[2])
+            )
+            if tangent is not None:
+                strength = tangent * falloff
+                tangents.append((side[0] * strength, side[1] * strength, side[2] * strength))
+        target = {"POSITION": morph_delta_accessor(builder, positions)}
+        if normal:
+            target["NORMAL"] = morph_delta_accessor(builder, normals)
+        if tangent is not None:
+            target["TANGENT"] = morph_delta_accessor(builder, tangents)
+        return target
+
+    def add_sphere_mesh(name, material, targets):
+        mesh = builder.add_mesh(
+            name,
+            sphere_positions,
+            sphere_normals,
+            sphere_uvs,
+            sphere_indices,
+            material,
+            tangents=sphere_tangents,
+        )
+        builder.meshes[mesh]["primitives"][0]["targets"] = targets
+        builder.meshes[mesh]["weights"] = [0.0] * len(targets)
+        return mesh
+
+    squash_mesh = add_sphere_mesh(
+        "Squash stretch",
+        clay,
+        [scale_target((1.45, 0.55, 1.45), normal=False), scale_target((0.62, 1.75, 0.62), normal=False)],
+    )
+    bulge_mesh = add_sphere_mesh(
+        "Bulge flatten",
+        jade,
+        [scale_target((1.5, 0.7, 1.5)), scale_target((0.75, 1.4, 0.75))],
+    )
+    lobe_mesh = add_sphere_mesh(
+        "Four lobes",
+        chalk,
+        [
+            lobe_target(direction, 0.55, 0.32, tangent=0.18)
+            for direction in ((1.0, 0.25, 0.0), (-1.0, 0.25, 0.0), (0.0, 0.25, 1.0), (0.0, 0.25, -1.0))
+        ],
+    )
+    blend_mesh = add_sphere_mesh(
+        "Blend set",
+        copper,
+        [
+            scale_target((1.6, 0.5, 1.6)),
+            scale_target((0.55, 1.8, 0.55)),
+            lobe_target((0.0, 1.0, 0.35), 0.6, 0.3),
+            lobe_target((0.35, -1.0, 0.0), 0.6, 0.26),
+        ],
+    )
+    fallback_mesh = add_sphere_mesh(
+        "Dropped first target",
+        slate,
+        [
+            {
+                # Two rows for a 425 vertex primitive: the whole target is dropped,
+                # but its slot survives, so weights[0] must never move the mesh.
+                "POSITION": morph_delta_accessor(builder, [(0.0, 0.5, 0.0), (0.5, 0.0, 0.5)], count=2),
+                "NORMAL": morph_delta_accessor(builder, [(0.0, 1.0, 0.0)] * len(sphere_positions)),
+            },
+            scale_target((0.8, 1.5, 0.8)),
+        ],
+    )
+
+    joint_heights = [0.0, 0.6, 1.2]
+    column_height = joint_heights[-1]
+    column_positions, column_normals, column_uvs, column_indices, column_joints, column_weights = (
+        skinned_column(0.0, column_height, joint_heights)
+    )
+    bulge_amplitude = 0.26
+
+    def column_target():
+        positions = []
+        normals = []
+        for point, base in zip(column_positions, column_normals):
+            angle = math.pi * point[1] / column_height
+            bulge = bulge_amplitude * math.sin(angle) ** 2
+            slope = bulge_amplitude * (math.pi / column_height) * math.sin(2.0 * angle)
+            positions.append((base[0] * bulge, 0.0, base[2] * bulge))
+            if abs(base[1]) > 0.9:
+                normals.append((0.0, 0.0, 0.0))
+            else:
+                tilted = normalize((base[0], -2.0 * slope * base[0] * base[2], base[2]))
+                normals.append(
+                    (tilted[0] - base[0], tilted[1] - base[1], tilted[2] - base[2])
+                )
+        return {
+            "POSITION": morph_delta_accessor(builder, positions),
+            "NORMAL": morph_delta_accessor(builder, normals),
+        }
+
+    column_mesh = builder.add_mesh(
+        "Morphing column",
+        column_positions,
+        column_normals,
+        column_uvs,
+        column_indices,
+        teal,
+        joint_sets=[column_joints],
+        weight_sets=[column_weights],
+    )
+    builder.meshes[column_mesh]["primitives"][0]["targets"] = [column_target()]
+    builder.meshes[column_mesh]["weights"] = [0.0]
+
+    root_positions, root_normals, root_uvs, root_indices = ground_plane(3.6, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", root_positions, root_normals, root_uvs, root_indices, ground
+    )
+    box_positions, box_normals, box_uvs, box_indices = box(0.45)
+    pillar_mesh = builder.add_mesh(
+        "Stone pillar", box_positions, box_normals, box_uvs, box_indices, pillar
+    )
+
+    row = [-2.3, -1.15, 0.0, 1.15, 2.3]
+    squash_node = builder.add_node("Squash node", mesh=squash_mesh, translation=(row[0], 0.62, 1.35))
+    bulge_node = builder.add_node("Bulge node", mesh=bulge_mesh, translation=(row[1], 0.62, 1.55))
+    lobe_node = builder.add_node("Lobe node", mesh=lobe_mesh, translation=(row[2], 0.62, 1.7))
+    blend_node = builder.add_node("Blend node", mesh=blend_mesh, translation=(row[3], 0.62, 1.55))
+    fallback_node = builder.add_node(
+        "Dropped target node", mesh=fallback_mesh, translation=(row[4], 0.62, 1.35)
+    )
+
+    root = builder.add_node("Column root joint")
+    chain = [root]
+    for joint_index in range(1, len(joint_heights)):
+        builder.nodes[chain[-1]]["children"] = [len(builder.nodes)]
+        chain.append(
+            builder.add_node(
+                f"Column joint {joint_index}",
+                translation=(0.0, joint_heights[joint_index] - joint_heights[joint_index - 1], 0.0),
+            )
+        )
+    inverse_binds = [
+        [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, -joint_heights[joint_index], 0.0, 1.0,
+        ]
+        for joint_index in range(len(joint_heights))
+    ]
+    column_skin = builder.add_skin(chain, inverse_binds)
+    column_node = builder.add_node("Morphing column mesh", mesh=column_mesh, skin=column_skin)
+
+    roots = [builder.add_node("Ground", mesh=ground_mesh)]
+    for center_x in (-2.9, 2.9):
+        roots.append(
+            builder.add_node(
+                f"Pillar {center_x}",
+                mesh=pillar_mesh,
+                translation=(center_x, 1.6, -2.6),
+                scale=(0.15, 3.2, 0.15),
+            )
+        )
+    roots.extend(
+        [squash_node, bulge_node, lobe_node, blend_node, fallback_node, chain[0], column_node]
+    )
+
+    directional_direction = (0.4, -1.0, 0.35)
+    sun_node = builder.add_node("Sun node", rotation=quat_from_direction(directional_direction))
+    warm_node = builder.add_node("Warm lamp")
+    roots.extend((sun_node, warm_node))
+    add_punctual_lights(
+        builder,
+        [
+            {"name": "Key sun", "type": "directional", "color": [1.0, 0.95, 0.88], "intensity": 1.6},
+            {
+                "name": "Warm lamp",
+                "type": "point",
+                "color": [1.0, 0.6, 0.25],
+                "intensity": 24.0,
+                "range": 8.0,
+            },
+        ],
+        [
+            (0, sun_node, None, directional_direction),
+            (1, warm_node, (0.0, 2.3, 0.4), None),
+        ],
+    )
+
+    def rotation_z(degrees: float):
+        half = math.radians(degrees) * 0.5
+        return (0.0, 0.0, math.sin(half), math.cos(half))
+
+    times = [0.0, 0.75, 1.5, 2.25, 3.0]
+    weight_tracks = [
+        (squash_node, [[0.0, 0.0], [0.4, 0.0], [0.0, 0.0], [0.0, 0.6], [0.0, 0.0]]),
+        (bulge_node, [[0.0, 0.0], [0.0, 0.35], [0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]),
+        (
+            lobe_node,
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.6, 0.35, 0.2, 0.75],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+        ),
+        (
+            blend_node,
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.2, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.3, 0.7, 0.4, 0.5],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+        ),
+        (fallback_node, [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [0.0, 0.0]]),
+        (column_node, [[0.0], [0.0], [0.0], [0.5], [0.0]]),
+    ]
+    tracks = [
+        {
+            "node": node,
+            "path": "weights",
+            "times": times,
+            "values": [weight for key in keys for weight in key],
+            "weight_targets": len(keys[0]),
+        }
+        for node, keys in weight_tracks
+    ]
+    column_angles = [[0.0, 7.0, 15.0, 7.0, 0.0], [0.0, -5.0, -12.0, -5.0, 0.0]]
+    for joint_index, angles in enumerate(column_angles, start=1):
+        tracks.append(
+            {
+                "node": chain[joint_index],
+                "path": "rotation",
+                "times": times,
+                "values": [rotation_z(angle) for angle in angles],
+            }
+        )
+    builder.add_animation("showcase", tracks)
+
+    document = builder.document(roots, "mr test asset generator")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "morph_showcase.glb")
+
+
+def build_animation_showcase() -> None:
+    """M3-01 fixture: every clip starts at the node defaults, and the static
+    ground plus the pillar dominate the animated extents so the t=0 pose uses
+    the same camera and shadow fit as --no-animation."""
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Matte ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.32, 0.35, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    orbit = builder.add_material(
+        {
+            "name": "Orbit cube",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.16, 0.55, 0.62, 1.0],
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.35,
+            },
+        }
+    )
+    bounce = builder.add_material(
+        {
+            "name": "Bounce sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.85, 0.42, 0.12, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+        }
+    )
+    step = builder.add_material(
+        {
+            "name": "Step box",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.48, 0.3, 0.75, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.45,
+            },
+        }
+    )
+    slab = builder.add_material(
+        {
+            "name": "Tilt slab",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.7, 0.72, 0.66, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.5,
+            },
+        }
+    )
+    marker = builder.add_material(
+        {
+            "name": "Warm marker",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.0, 0.0, 0.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+            "emissiveFactor": [4.0, 2.2, 0.8],
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(6.0, 3.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    box_positions, box_normals, box_uvs, box_indices = box(0.45)
+    cube_mesh = builder.add_mesh(
+        "Cube", box_positions, box_normals, box_uvs, box_indices, orbit
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(0.5, segments=40, rings=20)
+    sphere_mesh = builder.add_mesh(
+        "Sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, bounce
+    )
+    step_mesh = builder.add_mesh(
+        "Step box", box_positions, box_normals, box_uvs, box_indices, step
+    )
+    slab_mesh = builder.add_mesh(
+        "Tilt slab", box_positions, box_normals, box_uvs, box_indices, slab
+    )
+    marker_positions, marker_normals, marker_uvs, marker_indices = uv_sphere(0.1, segments=16, rings=8)
+    marker_mesh = builder.add_mesh(
+        "Marker", marker_positions, marker_normals, marker_uvs, marker_indices, marker
+    )
+
+    def rotation_y(degrees: float) -> tuple[float, float, float, float]:
+        half = math.radians(degrees) * 0.5
+        return (0.0, math.sin(half), 0.0, math.cos(half))
+
+    def rotation_z(degrees: float) -> tuple[float, float, float, float]:
+        half = math.radians(degrees) * 0.5
+        return (0.0, 0.0, math.sin(half), math.cos(half))
+
+    bounce_base = (0.0, 0.55, 0.0)
+    warm_base = (-1.4, 1.8, 0.8)
+    warm_offset = (-0.7, 2.2, 1.3)
+    directional_direction = (0.4, -1.0, 0.35)
+
+    roots: list[int] = [builder.add_node("Ground", mesh=ground_mesh)]
+    roots.append(
+        builder.add_node(
+            "Pillar",
+            mesh=cube_mesh,
+            translation=(3.6, 1.6, -3.6),
+            scale=(0.15, 3.2, 0.15),
+        )
+    )
+
+    orbit_pivot = builder.add_node("Orbit pivot", translation=(0.0, 0.5, 0.0), children=[])
+    orbit_cube = builder.add_node(
+        "Orbit cube",
+        mesh=cube_mesh,
+        translation=(1.8, 0.0, 0.0),
+        scale=(0.55, 0.55, 0.55),
+    )
+    builder.nodes[orbit_pivot]["children"] = [orbit_cube]
+    roots.append(orbit_pivot)
+
+    bounce_node = builder.add_node("Bounce sphere", mesh=sphere_mesh, translation=bounce_base)
+    step_node = builder.add_node(
+        "Step box", mesh=step_mesh, translation=(-2.2, 0.8, -1.2)
+    )
+    tilt_node = builder.add_node(
+        "Tilt slab",
+        mesh=slab_mesh,
+        translation=(2.3, 0.6, -1.5),
+        scale=(0.9, 0.25, 0.6),
+    )
+    warm_node = builder.add_node("Warm marker", mesh=marker_mesh, translation=warm_base)
+    sun_node = builder.add_node("Sun node", rotation=quat_from_direction(directional_direction))
+    roots.extend((bounce_node, step_node, tilt_node, warm_node, sun_node))
+
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.95, 0.88], "intensity": 1.6},
+        {
+            "name": "Animated warm",
+            "type": "point",
+            "color": [1.0, 0.6, 0.25],
+            "intensity": 24.0,
+            "range": 8.0,
+        },
+    ]
+    add_punctual_lights(
+        builder,
+        definitions,
+        [
+            (0, sun_node, None, directional_direction),
+            (1, warm_node, warm_base, None),
+        ],
+    )
+
+    bounce_times = [0.0, 1.5, 3.0, 4.5, 6.0]
+    bounce_heights = [0.55, 2.3, 0.55, 1.4, 0.55]
+    bounce_rising = 2.3333
+    bounce_falling = -2.3333
+    bounce_tangents = [
+        ((0.0, 0.0, 0.0), (0.0, bounce_rising, 0.0)),
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        ((0.0, bounce_falling, 0.0), (0.0, 1.1333, 0.0)),
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        ((0.0, -1.1333, 0.0), (0.0, 0.0, 0.0)),
+    ]
+    bounce_values = []
+    for height, (in_tangent, out_tangent) in zip(bounce_heights, bounce_tangents):
+        bounce_values.extend((in_tangent, (0.0, height, 0.0), out_tangent))
+
+    builder.add_animation(
+        "showcase",
+        [
+            {
+                "node": orbit_pivot,
+                "path": "rotation",
+                "times": [0.0, 1.5, 3.0, 4.5, 6.0],
+                "values": [
+                    rotation_y(0.0),
+                    rotation_y(90.0),
+                    rotation_y(180.0),
+                    rotation_y(270.0),
+                    rotation_y(360.0),
+                ],
+            },
+            {
+                "node": bounce_node,
+                "path": "translation",
+                "times": bounce_times,
+                "values": bounce_values,
+                "interpolation": "CUBICSPLINE",
+            },
+            {
+                "node": step_node,
+                "path": "scale",
+                "times": [0.0, 1.5, 3.0, 4.5, 6.0],
+                "values": [
+                    (1.0, 1.0, 1.0),
+                    (1.6, 1.6, 1.6),
+                    (1.0, 1.0, 1.0),
+                    (0.65, 0.65, 0.65),
+                    (1.0, 1.0, 1.0),
+                ],
+                "interpolation": "STEP",
+            },
+            {
+                "node": tilt_node,
+                "path": "rotation",
+                "times": [0.0, 3.0, 6.0],
+                "values": [rotation_z(0.0), rotation_z(25.0), rotation_z(0.0)],
+            },
+            {
+                "node": warm_node,
+                "path": "translation",
+                "times": [0.0, 3.0, 6.0],
+                "values": [warm_base, warm_offset, warm_base],
+            },
+        ],
+    )
+    builder.add_animation(
+        "idle",
+        [
+            {
+                "node": orbit_pivot,
+                "path": "rotation",
+                "times": [0.0, 1.5, 3.0],
+                "values": [rotation_y(0.0), rotation_y(45.0), rotation_y(0.0)],
+            },
+            {
+                "node": bounce_node,
+                "path": "scale",
+                "times": [0.0, 1.5, 3.0],
+                "values": [(1.0, 1.0, 1.0), (1.08, 1.08, 1.08), (1.0, 1.0, 1.0)],
+            },
+            {
+                "node": warm_node,
+                "path": "translation",
+                "times": [0.0, 1.5, 3.0],
+                "values": [
+                    warm_base,
+                    (-1.1, 1.95, 1.0),
+                    warm_base,
+                ],
+            },
+        ],
+    )
+
+    document = builder.document(roots, "mr test asset generator")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "animation_showcase.glb")
 
 
 def build_benchmark_showcase() -> None:
@@ -2611,6 +3654,650 @@ def build_fixtures() -> None:
     write_light_failure("light_bad_type.gltf", [{"type": "area"}], 0)
 
 
+def build_skinning_sampling() -> None:
+    """Controlled skinning fixture: two-joint chain with known inverse bind
+    matrices, UINT8 joints, normalized UINT8 weights, an extra ignored influence
+    set, an all-zero-weight vertex, a skin without inverseBindMatrices and two
+    nodes that must fall back to static rendering."""
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {
+            "name": "Default",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8},
+        }
+    )
+    positions = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    normals = [(0.0, 0.0, 1.0)] * 3
+    uvs = [(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)]
+    joints0 = [(0, 0, 0, 0), (0, 1, 77, 0), (0, 0, 0, 0)]
+    weights0 = [(255, 0, 0, 0), (128, 100, 27, 0), (0, 0, 0, 0)]
+    joints1 = [(0, 0, 0, 0)] * 3
+    weights1 = [(0, 0, 0, 0)] * 3
+    mesh = builder.add_mesh(
+        "Skinned triangle",
+        positions,
+        normals,
+        uvs,
+        [0, 1, 2],
+        material,
+        joint_sets=[joints0, joints1],
+        weight_sets=[weights0, weights1],
+    )
+    static_mesh = builder.add_mesh(
+        "Static triangle", positions, normals, uvs, [0, 1, 2], material
+    )
+
+    root = builder.add_node("Root joint", children=[])
+    joint = builder.add_node("Joint 1", translation=(0.0, 1.0, 0.0))
+    builder.nodes[root]["children"] = [joint]
+    ghost = builder.add_node("Ghost joint", translation=(0.0, 0.0, 9.0))
+
+    identity = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    joint_inverse_bind = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, -1.0, 0.0, 1.0,
+    ]
+    skin0 = builder.add_skin([root, joint], [identity, joint_inverse_bind])
+    skin1 = builder.add_skin([root])
+    skin2 = builder.add_skin([ghost, root], [identity, identity])
+
+    skinned_node = builder.add_node(
+        "Skinned node", mesh=mesh, skin=skin0, translation=(5.0, 0.0, 0.0)
+    )
+    no_ibm_node = builder.add_node(
+        "No IBM node", mesh=mesh, skin=skin1, translation=(-5.0, 0.0, 0.0)
+    )
+    ghost_skin_node = builder.add_node(
+        "Ghost skin node", mesh=mesh, skin=skin2, translation=(0.0, 0.0, 5.0)
+    )
+    bad_skin_node = builder.add_node(
+        "Bad skin node", mesh=mesh, skin=99, translation=(0.0, -5.0, 0.0)
+    )
+    missing_attributes_node = builder.add_node(
+        "Missing attributes node", mesh=static_mesh, skin=skin0, translation=(0.0, 0.0, -5.0)
+    )
+
+    document = builder.document(
+        [root, skinned_node, no_ibm_node, ghost_skin_node, bad_skin_node, missing_attributes_node],
+        "mr test asset generator",
+    )
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "skinning_sampling.glb")
+
+
+def build_morph_sampling() -> None:
+    """Controlled morph target fixture: the 16/32/48 byte delta layouts, weight
+    defaults and clamping, the per-primitive target cap, invalid/absolute/unknown
+    delta attributes, non-finite deltas, normal- and tangent-only targets, a
+    multi-primitive mesh, morph combined with skinning, two nodes sharing one
+    mesh, a duplicate mesh at a different vertex base and weights channels for
+    every interpolation."""
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {
+            "name": "Default",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8},
+        }
+    )
+
+    def delta_accessor(rows, **kwargs) -> int:
+        return morph_delta_accessor(builder, rows, **kwargs)
+
+    def add_morph_mesh(
+        name: str,
+        positions,
+        *,
+        normals=None,
+        uvs=None,
+        tangents=None,
+        targets: list[dict] | None,
+        weights: list[float] | None,
+        extras: dict | None = None,
+        joint_sets=None,
+        weight_sets=None,
+    ) -> int:
+        mesh = builder.add_mesh(
+            name,
+            positions,
+            normals,
+            uvs,
+            [0, 1, 2],
+            material,
+            tangents=tangents,
+            joint_sets=joint_sets,
+            weight_sets=weight_sets,
+        )
+        primitive = builder.meshes[mesh]["primitives"][0]
+        if targets is not None:
+            primitive["targets"] = targets
+        if extras is not None:
+            primitive["extras"] = extras
+        if weights is not None:
+            builder.meshes[mesh]["weights"] = weights
+        return mesh
+
+    triangle = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 2.0, 0.0)]
+    triangle_normals = [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)]
+    triangle_uvs = [(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)]
+    triangle_tangents = [(1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, -1.0), (0.0, 0.0, 1.0, 1.0)]
+
+    # 48 byte deltas: POSITION + NORMAL + TANGENT for two targets.
+    full_targets = [
+        {
+            "POSITION": delta_accessor([(1.0, 0.0, 0.0), (0.0, 2.0, 0.0), (0.0, 0.0, 4.0)]),
+            "NORMAL": delta_accessor([(0.0, 1.0, 0.0), (0.0, -2.0, 0.0), (0.0, 0.0, -1.0)]),
+            "TANGENT": delta_accessor([(2.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]),
+        },
+        {
+            "POSITION": delta_accessor([(0.0, 0.0, 1.0), (1.0, 1.0, 1.0), (-2.0, 0.0, 0.0)]),
+            "NORMAL": delta_accessor([(0.0, 0.0, 0.0), (0.0, 0.0, 3.0), (0.0, 0.0, 0.0)]),
+            "TANGENT": delta_accessor([(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 4.0, 0.0)]),
+        },
+    ]
+    full_mesh = add_morph_mesh(
+        "Morph full",
+        triangle,
+        normals=triangle_normals,
+        uvs=triangle_uvs,
+        tangents=triangle_tangents,
+        targets=full_targets,
+        weights=[0.5, 0.0],
+    )
+    # Same content in a second mesh so the two blocks share nothing but values.
+    duplicate_mesh = add_morph_mesh(
+        "Morph full duplicate",
+        triangle,
+        normals=triangle_normals,
+        uvs=triangle_uvs,
+        tangents=triangle_tangents,
+        targets=full_targets,
+        weights=[0.5, 0.0],
+    )
+
+    position_mesh = add_morph_mesh(
+        "Morph position only",
+        [(0.0, -2.0, 0.0), (2.0, -2.0, 0.0), (1.0, 0.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {"POSITION": delta_accessor([(0.0, 0.0, 1.0), (0.0, 0.0, 2.0), (0.0, 0.0, 3.0)])}
+        ],
+        weights=[1.0],
+    )
+
+    normal_mesh = add_morph_mesh(
+        "Morph position normal",
+        [(0.0, 0.0, -3.0), (1.0, 0.0, -3.0), (0.0, 1.0, -3.0)],
+        normals=[(0.0, 1.0, 0.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {
+                "POSITION": delta_accessor([(0.0, 1.0, 0.0), (0.0, 2.0, 0.0), (0.0, 3.0, 0.0)]),
+                "NORMAL": delta_accessor([(0.0, -2.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]),
+            }
+        ],
+        weights=[0.0],
+    )
+
+    capped_mesh = add_morph_mesh(
+        "Morph capped",
+        [(4.0, 0.0, 0.0), (5.0, 0.0, 0.0), (4.0, 1.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {"POSITION": delta_accessor([(float(target), 0.0, 0.0)] * 3)}
+            for target in range(17)
+        ],
+        weights=[2.0, -1.0, 0.5, 0.25] + [0.0] * 13,
+    )
+
+    bad_position_mesh = add_morph_mesh(
+        "Morph bad position",
+        [(0.0, 0.0, 4.0), (1.0, 0.0, 4.0), (0.0, 1.0, 4.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {
+                # Two rows for a three-vertex primitive drops the whole target.
+                "POSITION": delta_accessor([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], count=2),
+                "NORMAL": delta_accessor([(0.0, 1.0, 0.0)] * 3),
+            },
+            {
+                "POSITION": delta_accessor([(0.0, 1.0, 0.0), (0.0, 0.0, 2.0), (1.0, 1.0, 1.0)]),
+                "NORMAL": delta_accessor([(2.0, 0.0, 0.0)] * 3),
+            },
+        ],
+        weights=None,
+    )
+
+    bad_normal_mesh = add_morph_mesh(
+        "Morph bad normal",
+        [(6.0, 0.0, 0.0), (7.0, 0.0, 0.0), (6.0, 1.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {
+                "POSITION": delta_accessor([(1.0, 1.0, 1.0)] * 3),
+                # Normalized integers are absolute-quantized values: attribute dropped.
+                "NORMAL": delta_accessor(
+                    [(0, 128, 0), (0, 255, 0), (1, 2, 3)],
+                    component_type=COMPONENT_UINT8,
+                    normalized=True,
+                ),
+            },
+            {
+                "POSITION": delta_accessor([(0.0, 0.0, 1.0)] * 3),
+                "NORMAL": delta_accessor([(0.0, 0.0, 2.0)] * 3),
+            },
+        ],
+        weights=[1.0, 0.0],
+    )
+
+    absolute_mesh = add_morph_mesh(
+        "Morph absolute",
+        [(2.0, 0.0, 4.0), (3.0, 0.0, 4.0), (2.0, 1.0, 4.0)],
+        normals=[(0.0, 1.0, 0.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {
+                "POSITION": delta_accessor([(0.0, 5.0, 0.0)] * 3),
+                "NORMAL": delta_accessor([(0.0, 0.0, 2.0)] * 3),
+            }
+        ],
+        weights=[1.0],
+        extras={"targetAttributes": {"POSITION": ["Absolute"], "NORMAL": ["Relative"]}},
+    )
+
+    unknown_mesh = add_morph_mesh(
+        "Morph unknown attribute",
+        [(3.0, 4.0, 0.0), (4.0, 4.0, 0.0), (3.0, 5.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {
+                "POSITION": delta_accessor([(0.0, 1.0, 0.0)] * 3),
+                "TEXCOORD_0": delta_accessor([(0.0, 1.0), (1.0, 1.0), (0.5, 0.0)], type_name="VEC2"),
+            }
+        ],
+        weights=[1.0],
+    )
+
+    nonfinite_mesh = add_morph_mesh(
+        "Morph non-finite",
+        [(5.0, 4.0, 0.0), (6.0, 4.0, 0.0), (5.0, 5.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {
+                "POSITION": delta_accessor(
+                    [
+                        (1.0, 0.0, 0.0),
+                        (float("nan"), float("inf"), float("-inf")),
+                        (0.0, 0.0, 2.0),
+                    ]
+                )
+            }
+        ],
+        weights=[1.0],
+    )
+
+    normal_only_mesh = add_morph_mesh(
+        "Morph normal only",
+        [(-4.0, 0.0, 0.0), (-3.0, 0.0, 0.0), (-4.0, 1.0, 0.0)],
+        normals=[(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+        uvs=triangle_uvs,
+        targets=[{"NORMAL": delta_accessor([(0.0, 2.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)])}],
+        weights=[1.0],
+    )
+
+    tangent_only_mesh = add_morph_mesh(
+        "Morph tangent only",
+        [(-5.0, 0.0, -3.0), (-4.0, 0.0, -3.0), (-5.0, 1.0, -3.0)],
+        normals=[(0.0, 1.0, 0.0)] * 3,
+        uvs=triangle_uvs,
+        tangents=triangle_tangents,
+        targets=[
+            {"TANGENT": delta_accessor([(0.0, 3.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)])}
+        ],
+        weights=[1.0],
+    )
+
+    # A mesh whose two primitives split the mesh weight vector 1 + 2.
+    split_a = add_morph_mesh(
+        "Morph split first",
+        [(0.0, -4.0, 0.0), (1.0, -4.0, 0.0), (0.0, -3.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {"POSITION": delta_accessor([(0.0, 0.0, 1.0), (0.0, 0.0, 2.0), (0.0, 0.0, 3.0)])}
+        ],
+        weights=None,
+    )
+    split_b = add_morph_mesh(
+        "Morph split second",
+        [(2.0, -4.0, 0.0), (3.0, -4.0, 0.0), (2.0, -3.0, 0.0)],
+        normals=[(0.0, 0.0, 1.0)] * 3,
+        uvs=triangle_uvs,
+        targets=[
+            {"POSITION": delta_accessor([(1.0, 0.0, 0.0)] * 3)},
+            {"POSITION": delta_accessor([(0.0, 1.0, 0.0)] * 3)},
+        ],
+        weights=None,
+    )
+    builder.meshes[split_a]["primitives"].append(builder.meshes[split_b]["primitives"][0])
+    del builder.meshes[split_b]
+    builder.meshes[split_a]["weights"] = [0.5, 0.25, 1.0]
+    split_mesh = split_a
+
+    skin_triangle_mesh = add_morph_mesh(
+        "Morph skinned",
+        triangle,
+        normals=triangle_normals,
+        uvs=triangle_uvs,
+        targets=[{"POSITION": delta_accessor([(0.0, 1.0, 0.0), (0.0, 2.0, 0.0), (0.0, 3.0, 0.0)])}],
+        weights=[1.0],
+        joint_sets=[[(0, 0, 0, 0), (0, 1, 0, 0), (1, 0, 0, 0)]],
+        weight_sets=[[(255, 0, 0, 0), (128, 127, 0, 0), (255, 0, 0, 0)]],
+    )
+
+    static_mesh = builder.add_mesh(
+        "Static triangle",
+        [(0.0, 4.0, 4.0), (1.0, 4.0, 4.0), (0.0, 5.0, 4.0)],
+        [(0.0, 0.0, 1.0)] * 3,
+        triangle_uvs,
+        [0, 1, 2],
+        material,
+    )
+
+    full_node = builder.add_node("Morph full node", mesh=full_mesh)
+    shared_node = builder.add_node("Morph shared node", mesh=full_mesh, translation=(0.0, 0.0, 8.0))
+    position_node = builder.add_node("Position only node", mesh=position_mesh)
+    normal_node = builder.add_node("Position normal node", mesh=normal_mesh)
+    matrix_node = builder.add_node(
+        "Matrix morph node",
+        mesh=normal_mesh,
+        matrix=[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 6.0, 0.0, 1.0,
+        ],
+    )
+    capped_node = builder.add_node("Capped node", mesh=capped_mesh)
+    bad_position_node = builder.add_node("Bad position node", mesh=bad_position_mesh)
+    bad_normal_node = builder.add_node("Bad normal node", mesh=bad_normal_mesh)
+    absolute_node = builder.add_node("Absolute target node", mesh=absolute_mesh)
+    unknown_node = builder.add_node("Unknown attribute node", mesh=unknown_mesh)
+    nonfinite_node = builder.add_node("Non-finite node", mesh=nonfinite_mesh)
+    normal_only_node = builder.add_node("Normal only node", mesh=normal_only_mesh)
+    tangent_only_node = builder.add_node("Tangent only node", mesh=tangent_only_mesh)
+    duplicate_node = builder.add_node("Duplicate node", mesh=duplicate_mesh, translation=(0.0, 3.0, 0.0))
+    split_node = builder.add_node("Split primitive node", mesh=split_mesh)
+    static_node = builder.add_node("Static node", mesh=static_mesh)
+
+    identity = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    arm0 = builder.add_node("Morph arm 0")
+    arm1 = builder.add_node("Morph arm 1")
+    builder.nodes[arm0]["children"] = [arm1]
+    skin = builder.add_skin([arm0, arm1], [identity, identity])
+    skin_node = builder.add_node("Skin morph node", mesh=skin_triangle_mesh, skin=skin)
+
+    builder.add_animation(
+        "weights_linear",
+        [
+            {
+                "node": full_node,
+                "path": "weights",
+                "times": [0.0, 1.0],
+                "values": [0.0, 0.0, 1.0, 0.5],
+                "weight_targets": 2,
+            },
+        ],
+    )
+    builder.add_animation(
+        "weights_step",
+        [
+            {
+                "node": position_node,
+                "path": "weights",
+                "times": [0.0, 1.0, 2.0],
+                "values": [0.2, 0.8, 0.4],
+                "interpolation": "STEP",
+            },
+        ],
+    )
+    builder.add_animation(
+        "weights_cubic",
+        [
+            {
+                "node": normal_node,
+                "path": "weights",
+                "times": [0.0, 2.0],
+                "values": [0.0, 0.0, 3.0, 0.0, 1.0, 0.0],
+                "interpolation": "CUBICSPLINE",
+            },
+        ],
+    )
+    builder.add_animation(
+        "weights_matrix",
+        [
+            {
+                "node": matrix_node,
+                "path": "weights",
+                "times": [0.0, 1.0],
+                "values": [0.0, 1.0],
+            },
+        ],
+    )
+    builder.add_animation(
+        "weights_capped",
+        [
+            {
+                "node": capped_node,
+                "path": "weights",
+                "times": [0.0, 1.0],
+                "values": [0.0] * 17 + [float(index) / 10.0 for index in range(17)],
+                "weight_targets": 17,
+            },
+        ],
+    )
+    builder.add_animation(
+        "weights_mixed",
+        [
+            {
+                # Two weights per key are required for this node; the channel
+                # is skipped and must not extend the clip duration.
+                "node": full_node,
+                "path": "weights",
+                "times": [0.0, 100.0],
+                "values": [0.0, 1.0],
+            },
+            {
+                "node": position_node,
+                "path": "weights",
+                "times": [0.0, 1.0],
+                "values": [0.0, 0.25],
+            },
+        ],
+    )
+    builder.add_animation(
+        "weights_without_morph",
+        [
+            {
+                "node": static_node,
+                "path": "weights",
+                "times": [0.0, 1.0],
+                "values": [0.0, 1.0],
+            },
+        ],
+    )
+
+    document = builder.document(
+        [
+            full_node,
+            shared_node,
+            position_node,
+            normal_node,
+            matrix_node,
+            capped_node,
+            bad_position_node,
+            bad_normal_node,
+            absolute_node,
+            unknown_node,
+            nonfinite_node,
+            normal_only_node,
+            tangent_only_node,
+            duplicate_node,
+            split_node,
+            arm0,
+            skin_node,
+            static_node,
+        ],
+        "mr test asset generator",
+    )
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "morph_sampling.glb")
+
+
+def build_animation_sampling() -> None:
+    """Controlled sampling fixture: known STEP/LINEAR/CUBICSPLINE values, a
+    shortest-path rotation, a parent/child hierarchy and channels that must be
+    skipped without extending the clip duration."""
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {
+            "name": "Default",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8},
+        }
+    )
+    positions, normals, uvs, indices = box(0.3)
+    mesh = builder.add_mesh("Cube", positions, normals, uvs, indices, material)
+
+    root = builder.add_node(
+        "Root", mesh=mesh, translation=(1.0, 2.0, 3.0), children=[]
+    )
+    child = builder.add_node(
+        "Child", mesh=mesh, translation=(0.0, 1.0, 0.0), scale=(2.0, 2.0, 2.0)
+    )
+    builder.nodes[root]["children"] = [child]
+    step_node = builder.add_node("Step node", mesh=mesh)
+    cubic_node = builder.add_node("Cubic node", mesh=mesh)
+    matrix_node = builder.add_node(
+        "Matrix node",
+        mesh=mesh,
+        matrix=[
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 4.0, 1.0,
+        ],
+    )
+    orphan = builder.add_node("Orphan", mesh=mesh, translation=(9.0, 9.0, 9.0))
+
+    turn = math.radians(200.0) * 0.5
+    builder.add_animation(
+        "sampling",
+        [
+            {
+                "node": root,
+                "path": "translation",
+                "times": [0.0, 1.0],
+                "values": [(1.0, 2.0, 3.0), (5.0, 4.0, 3.0)],
+            },
+            {
+                "node": child,
+                "path": "rotation",
+                "times": [0.0, 1.0],
+                "values": [(0.0, 0.0, 0.0, 1.0), (0.0, 2.0 * math.sin(turn), 0.0, 2.0 * math.cos(turn))],
+            },
+            {
+                "node": child,
+                "path": "scale",
+                "times": [0.0, 2.0],
+                "values": [(2.0, 2.0, 2.0), (1.0, 1.0, 1.0)],
+            },
+            {
+                "node": step_node,
+                "path": "translation",
+                "times": [0.0, 1.0, 2.0],
+                "values": [(0.0, 0.0, 0.0), (3.0, 0.0, 0.0), (0.0, 0.0, 0.0)],
+                "interpolation": "STEP",
+            },
+            {
+                "node": cubic_node,
+                "path": "translation",
+                "times": [0.0, 1.0],
+                "values": [
+                    (0.0, 0.0, 0.0),
+                    (0.0, 0.0, 0.0),
+                    (6.0, 0.0, 0.0),
+                    (-6.0, 0.0, 0.0),
+                    (2.0, 0.0, 0.0),
+                    (0.0, 0.0, 0.0),
+                ],
+                "interpolation": "CUBICSPLINE",
+            },
+            {
+                "node": matrix_node,
+                "path": "translation",
+                "times": [0.0, 100.0],
+                "values": [(4.0, 4.0, 4.0), (4.0, 4.0, 4.0)],
+            },
+            {
+                "node": root,
+                "path": "translation",
+                "times": [0.0, 100.0],
+                "values": [(9.0, 9.0, 9.0), (9.0, 9.0, 9.0)],
+            },
+            {
+                "node": root,
+                "path": "weights",
+                "times": [0.0, 100.0],
+                "values": [0.0, 1.0],
+            },
+            {
+                "node": root,
+                "path": "custom",
+                "times": [0.0, 100.0],
+                "values": [0.0, 1.0],
+            },
+            {
+                "node": orphan,
+                "path": "translation",
+                "times": [0.0, 100.0],
+                "values": [(9.0, 9.0, 9.0), (9.0, 9.0, 9.0)],
+            },
+        ],
+    )
+    builder.add_animation(
+        "static",
+        [
+            {
+                "node": step_node,
+                "path": "scale",
+                "times": [0.0, 1.0],
+                "values": [(1.0, 1.0, 1.0), (1.0, 1.0, 1.0)],
+                "interpolation": "STEP",
+            },
+        ],
+    )
+
+    document = builder.document(
+        [root, step_node, cubic_node, matrix_node], "mr animation fixtures"
+    )
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "animation_sampling.glb")
+
+
 def main() -> None:
     MODELS = MODEL_DIR
     MODELS.mkdir(parents=True, exist_ok=True)
@@ -2618,6 +4305,9 @@ def main() -> None:
     build_instance_showcase()
     build_transparency_showcase()
     build_lights_showcase()
+    build_animation_showcase()
+    build_skinning_showcase()
+    build_morph_showcase()
     build_light_probe()
     build_benchmark_showcase()
     build_oit_layers_stress()
@@ -2627,6 +4317,9 @@ def main() -> None:
     build_minimal_cube()
     build_external_asset()
     build_fixtures()
+    build_animation_sampling()
+    build_skinning_sampling()
+    build_morph_sampling()
     print(f"Generated glTF assets under {MODEL_DIR} and {FIXTURE_DIR}")
 
 
