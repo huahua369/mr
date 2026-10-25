@@ -32,6 +32,8 @@ struct RendererConfig
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    bool skinning = true;
+    bool morph = true;
     int msaa = 4;
     bool gltfLights = true;
     float lightScale = 1.0f;
@@ -39,6 +41,12 @@ struct RendererConfig
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
     float shadowPcfRadius = 1.0f;
+    bool animation = true;
+    std::string animationSelection;
+    float animationTime = 0.0f;
+    float animationSpeed = 1.0f;
+    bool animationPaused = false;
+    bool animationLoop = true;
 };
 
 class Renderer
@@ -77,6 +85,22 @@ public:
     std::uint32_t lastCulledPrimitives() const { return lastCulledPrimitives_; }
     std::uint32_t lastVisiblePrimitives() const { return lastVisiblePrimitives_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
+
+    bool hasAnimation() const { return animationIndex_ >= 0; }
+    int animationIndex() const { return animationIndex_; }
+    const std::string& animationName() const { return animationName_; }
+    float animationTime() const { return animationTime_; }
+    float animationDuration() const { return animationDuration_; }
+    float animationSpeed() const { return animationSpeed_; }
+    bool animationPaused() const { return animationPaused_; }
+    bool animationLoop() const { return animationLoop_; }
+    void setAnimationPaused(bool paused);
+    void toggleAnimationPaused();
+    void setAnimationLoop(bool loop);
+    void toggleAnimationLoop();
+    void seekAnimation(float time);
+    void resetAnimation();
+    void advanceAnimation(float deltaSeconds);
 
     double lastRecordMilliseconds() const { return lastRecordMs_; }
     int msaaSamples() const { return msaaSamples_; }
@@ -126,6 +150,60 @@ private:
         Oit
     };
 
+    // The vertex stage is selected by the two orthogonal features, so each
+    // shading state needs one pipeline per variant the scene actually uses.
+    enum class VertexVariant : std::uint8_t
+    {
+        Static = 0,
+        Morph = 1,
+        Skin = 2,
+        SkinMorph = 3
+    };
+
+    static constexpr std::size_t kVertexVariants = 4;
+    static constexpr std::size_t kBatchPipelines = 3;
+    static constexpr std::size_t kScenePipelineSlots =
+        kVertexVariants * kBatchPipelines * 2;
+    static constexpr std::uint8_t kNoVariantBound = 0xff;
+
+    // Debug-name suffix; empty for the static variant so the pre-M3 pipelines
+    // keep the names the docs and captures already use.
+    static constexpr const char* variantSuffix(VertexVariant variant)
+    {
+        switch (variant) {
+        case VertexVariant::Static:
+            return "";
+        case VertexVariant::Morph:
+            return "-morph";
+        case VertexVariant::Skin:
+            return "-skin";
+        case VertexVariant::SkinMorph:
+            return "-skin-morph";
+        }
+        return "";
+    }
+
+    static constexpr std::size_t scenePipelineSlot(VertexVariant variant, BatchPipeline kind)
+    {
+        return (static_cast<std::size_t>(variant) * kBatchPipelines +
+            static_cast<std::size_t>(kind)) * 2;
+    }
+
+    static constexpr VertexVariant variantFor(bool skinned, bool morphed)
+    {
+        if (skinned) {
+            return morphed ? VertexVariant::SkinMorph : VertexVariant::Skin;
+        }
+        return morphed ? VertexVariant::Morph : VertexVariant::Static;
+    }
+
+    static constexpr std::uint8_t variantBit(VertexVariant variant)
+    {
+        return static_cast<std::uint8_t>(1u << static_cast<std::uint8_t>(variant));
+    }
+
+    static constexpr std::uint32_t kNoMorphBlock = 0xffffffffu;
+
     static constexpr std::size_t kFramesInFlight = 2;
 
     struct FrameResources
@@ -141,6 +219,14 @@ private:
         // two frames in flight.
         gpu::Buffer instanceBuffer;
         gpu::TransferBuffer instanceTransfer;
+        // Concatenated world-space joint palettes read by the skinned vertex
+        // shaders. Only allocated when the scene has a usable skinned node.
+        gpu::Buffer skinPaletteBuffer;
+        gpu::TransferBuffer skinPaletteTransfer;
+        // Per-morph-draw header and weights, rewritten every frame like the
+        // palette. Only allocated when a morph pipeline is used.
+        gpu::Buffer morphStateBuffer;
+        gpu::TransferBuffer morphStateTransfer;
         // Weighted-blended OIT accumulation, allocated only while OIT is on.
         // The msaa* variants are resolve sources when MSAA is enabled.
         gpu::Texture oitAccum;
@@ -156,6 +242,7 @@ private:
     };
 
     bool loadScene(std::string& error);
+    void selectVertexVariants();
     bool loadShaders(std::string& error);
     bool createPipelines(std::string& error);
     bool createScenePipeline(
@@ -163,12 +250,29 @@ private:
         bool blend,
         bool doubleSided,
         bool oitTargets,
+        VertexVariant variant,
         gpu::GraphicsPipeline& pipeline,
         std::string& error);
     bool createSkyPipeline(std::string& error);
     bool createSkyCubeResources(std::string& error);
     bool generateSkyCube(std::string& error);
-    bool createShadowPipeline(std::string& error);
+    bool createShadowPipeline(
+        const char* debugName,
+        VertexVariant variant,
+        gpu::GraphicsPipeline& pipeline,
+        std::string& error);
+    bool initializeSkinning(std::string& error);
+    void resetPoseToBind();
+    void refreshSkinPalettes();
+    bool createSkinPaletteBuffers(std::string& error);
+    bool uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    void initializeMorph();
+    void refreshMorphWeights();
+    bool createMorphBuffers(std::string& error);
+    bool uploadMorphData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    bool primitiveMorphed(std::size_t primitiveIndex) const;
+    VertexVariant primitiveVariant(std::size_t primitiveIndex) const;
+    void recomputeSceneBounds();
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
@@ -193,7 +297,10 @@ private:
     bool uploadShadowDebugLines(std::string& error);
     bool createOverlayLinePipeline(std::string& error);
     void prepareLights();
-    void updateShadowMatrix();
+    void updateShadowMatrix(bool logDetails = false);
+    bool initializeAnimation(std::string& error);
+    void applyAnimationTime(float time);
+    void refreshSelectedLights();
     bool createFullscreenPipeline(
         SDL_GPUShader* vertexShader,
         SDL_GPUShader* fragmentShader,
@@ -220,8 +327,14 @@ private:
         bool srgbSlot,
         SDL_GPUTexture* fallback) const;
     SDL_GPUSampler* resolveSampler(const asset::TextureRef& reference) const;
-    SDL_GPUGraphicsPipeline* pipelineFor(bool blend, bool doubleSided) const;
-    SDL_GPUGraphicsPipeline* pipelineForOit(bool doubleSided) const;
+    SDL_GPUGraphicsPipeline* pipelineFor(
+        bool blend, bool doubleSided, VertexVariant variant) const;
+    SDL_GPUGraphicsPipeline* pipelineForOit(bool doubleSided, VertexVariant variant) const;
+    void bindVariantStorage(
+        SDL_GPURenderPass* renderPass,
+        const FrameResources& frame,
+        VertexVariant variant,
+        std::uint8_t& boundVariant) const;
 
     void buildDrawList(const glm::mat4& viewProjection);
     bool uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
@@ -234,6 +347,7 @@ private:
     void drawBatches(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
+        const FrameResources& frame,
         const std::vector<InstanceBatch>& batches,
         BatchPipeline kind);
     void bindSceneResources(
@@ -242,7 +356,7 @@ private:
         const FrameResources& frame,
         const shader::SceneFrameVS& frameVS,
         const shader::SceneFramePS& framePS);
-    void renderShadowPass(SDL_GPUCommandBuffer* command, const gpu::Buffer& instanceBuffer);
+    void renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& frame);
     void renderSky(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
@@ -270,10 +384,13 @@ private:
     float exposure_ = 1.0f;
     std::size_t uploadedBytes_ = 0;
 
-    gpu::Shader sceneVertexShader_;
+    // Indexed by VertexVariant. An entry stays empty when the scene needs no
+    // such combination, which is how a static asset keeps loading and building
+    // exactly the shaders and pipelines it draws with.
+    std::array<gpu::Shader, kVertexVariants> sceneVertexShaders_;
+    std::array<gpu::Shader, kVertexVariants> shadowVertexShaders_;
     gpu::Shader sceneFragmentShader_;
     gpu::Shader oitFragmentShader_;
-    gpu::Shader shadowVertexShader_;
     gpu::Shader shadowFragmentShader_;
     gpu::Shader skyVertexShader_;
     gpu::Shader skyFragmentShader_;
@@ -290,13 +407,11 @@ private:
     gpu::Shader brdfLutVertexShader_;
     gpu::Shader brdfLutFragmentShader_;
 
-    gpu::GraphicsPipeline opaqueCullBackPipeline_;
-    gpu::GraphicsPipeline opaqueCullNonePipeline_;
-    gpu::GraphicsPipeline blendCullBackPipeline_;
-    gpu::GraphicsPipeline blendCullNonePipeline_;
-    gpu::GraphicsPipeline oitCullBackPipeline_;
-    gpu::GraphicsPipeline oitCullNonePipeline_;
-    gpu::GraphicsPipeline shadowPipeline_;
+    // Indexed by scenePipelineSlot(variant, kind) + doubleSided, and by
+    // variant for the depth-only pass. Slots the scene never draws with stay
+    // empty, so a static asset builds 6 scene pipelines and 1 shadow pipeline.
+    std::array<gpu::GraphicsPipeline, kScenePipelineSlots> scenePipelines_;
+    std::array<gpu::GraphicsPipeline, kVertexVariants> shadowPipelines_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
@@ -309,6 +424,9 @@ private:
 
     gpu::Buffer vertexBuffer_;
     gpu::Buffer indexBuffer_;
+    // Static morph deltas, uploaded once with the geometry and read by every
+    // morph pipeline. Empty when the scene has no usable targets.
+    gpu::Buffer morphDeltasBuffer_;
     gpu::Buffer overlayLineBuffer_;
     std::uint32_t overlayLineVertexCount_ = 0;
 
@@ -333,6 +451,9 @@ private:
     std::size_t selectedLightCount_ = 0;
     std::size_t droppedLightsByRange_ = 0;
     std::size_t droppedLightsByLimit_ = 0;
+    std::size_t keyLightSourceIndex_ = static_cast<std::size_t>(-1);
+    std::vector<std::size_t> selectedLightIndices_;
+    float lightScale_ = 1.0f;
 
     gpu::Texture skyCube_;
     gpu::Texture irradianceCube_;
@@ -370,11 +491,71 @@ private:
     std::uint32_t instanceCapacity_ = 0;
     bool instancingEnabled_ = true;
     bool oitEnabled_ = true;
+    bool skinningEnabled_ = true;
+
+    struct SkinPaletteRange
+    {
+        int node = -1;
+        int skin = -1;
+        std::uint32_t offset = 0;
+        std::uint32_t matrixCount = 0;
+    };
+
+    static constexpr std::uint32_t kNoSkinPalette = 0xffffffffu;
+
+    // One contiguous range per skinned mesh node; every primitive of the node
+    // shares it. primitivePaletteOffsets_ is indexed like scene_.primitives and
+    // holds kNoSkinPalette for static or fallen-back primitives.
+    std::vector<SkinPaletteRange> skinPaletteRanges_;
+    std::vector<std::uint32_t> primitivePaletteOffsets_;
+    std::vector<glm::mat4> skinPaletteScratch_;
+    std::uint32_t skinPaletteMatrixCount_ = 0;
+
+    // Morph state. Blocks are packed in float4 units: [header, weights...],
+    // where the header holds the raw bits of (deltaBase, vertexBase,
+    // targetCount | layout << 16, reserved) and is written once with the
+    // buffer; refreshMorphWeights() rewrites only the weight words.
+    // morphBlockRanges_ is indexed like scene_.primitives and keeps
+    // stateOffset == kNoMorphBlock for a primitive without morph geometry;
+    // the stateOffset is the morphOffset carried per instance.
+    struct MorphBlockRange
+    {
+        std::uint32_t stateOffset = kNoMorphBlock;
+        // Targets the shader may index, after import dropped or capped them.
+        std::uint32_t targetCount = 0;
+        // Declared slice the weights are normalized over; >= targetCount.
+        std::uint32_t weightCount = 0;
+        std::uint32_t weightBase = 0;
+    };
+
+    bool morphEnabled_ = true;
+    std::uint8_t neededVariants_ = variantBit(VertexVariant::Static);
+    std::vector<MorphBlockRange> morphBlockRanges_;
+    std::vector<glm::vec4> morphDeltaScratch_;
+    std::vector<glm::vec4> morphStateScratch_;
+    std::vector<std::uint32_t> morphDeltaBases_;
+    std::uint32_t morphStateFloat4Count_ = 0;
+    std::uint32_t morphDrawCount_ = 0;
+    std::uint32_t morphTargetTotal_ = 0;
     int msaaSamples_ = 1;
     SDL_GPUSampleCount sampleCount_ = SDL_GPU_SAMPLECOUNT_1;
     bool msaaMemoryWarningLogged_ = false;
 
     bool msaaEnabled() const { return msaaSamples_ > 1; }
+
+    int animationIndex_ = -1;
+    std::string animationName_;
+    float animationTime_ = 0.0f;
+    float animationDuration_ = 0.0f;
+    float animationSpeed_ = 1.0f;
+    bool animationPaused_ = false;
+    bool animationLoop_ = true;
+    asset::AnimationPose animationPose_;
+    std::vector<std::int8_t> primitiveWindingSigns_;
+    bool windingChangeWarned_ = false;
+    bool singularNormalWarned_ = false;
+    bool collapsedLightWarned_ = false;
+    bool nonFiniteBoundsWarned_ = false;
 
     std::array<FrameResources, kFramesInFlight> frames_;
     std::size_t frameSlot_ = 0;

@@ -1,10 +1,16 @@
 #include "asset/gltf.h"
+#include "asset/morph.h"
+#include "asset/skinning.h"
+
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -30,6 +36,171 @@ bool load(const std::string& path, mr::asset::Scene& scene, std::string& error)
 bool unitLength(const glm::vec3& value)
 {
     return std::abs(glm::length(value) - 1.0f) < 1.0e-3f;
+}
+
+bool nearly(float actual, float expected, float epsilon = 1.0e-4f)
+{
+    return std::abs(actual - expected) <= epsilon;
+}
+
+bool vecNearly(const glm::vec3& actual, const glm::vec3& expected, float epsilon = 1.0e-4f)
+{
+    return nearly(actual.x, expected.x, epsilon) &&
+        nearly(actual.y, expected.y, epsilon) &&
+        nearly(actual.z, expected.z, epsilon);
+}
+
+bool matNearly(const glm::mat4& actual, const glm::mat4& expected, float epsilon = 1.0e-4f)
+{
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < 4; ++row) {
+            if (!nearly(actual[column][row], expected[column][row], epsilon)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int findNode(const mr::asset::Scene& scene, const char* name)
+{
+    for (std::size_t index = 0; index < scene.nodes.size(); ++index) {
+        if (scene.nodes[index].name == name) {
+            return static_cast<int>(index);
+        }
+    }
+    return -1;
+}
+
+const mr::asset::Primitive* primitiveFor(
+    const mr::asset::Scene& scene,
+    const char* nodeName,
+    std::size_t occurrence = 0)
+{
+    const int node = findNode(scene, nodeName);
+    if (node < 0) {
+        return nullptr;
+    }
+    std::size_t seen = 0;
+    for (const mr::asset::Primitive& primitive : scene.primitives) {
+        if (primitive.node != node) {
+            continue;
+        }
+        if (seen++ == occurrence) {
+            return &primitive;
+        }
+    }
+    return nullptr;
+}
+
+const mr::asset::MorphGeometry* morphFor(const mr::asset::Scene& scene, const mr::asset::Primitive* primitive)
+{
+    if (primitive == nullptr || primitive->morph < 0 ||
+        static_cast<std::size_t>(primitive->morph) >= scene.morphs.size()) {
+        return nullptr;
+    }
+    return &scene.morphs[static_cast<std::size_t>(primitive->morph)];
+}
+
+// Mirrors the packed layout the vertex shader indexes.
+glm::vec4 storedDelta(
+    const mr::asset::MorphGeometry& morph,
+    std::uint32_t vertex,
+    std::uint32_t target,
+    std::uint32_t slot)
+{
+    const std::size_t stride = morph.strideInFloat4();
+    const std::size_t entry =
+        (static_cast<std::size_t>(vertex) * morph.targetCount + target) * stride + slot;
+    return entry < morph.deltas.size() ? morph.deltas[entry] : glm::vec4(0.0f);
+}
+
+bool deltasNearly(
+    const mr::asset::MorphGeometry& morph,
+    std::uint32_t vertex,
+    std::uint32_t target,
+    std::uint32_t slot,
+    const glm::vec3& expected)
+{
+    return vecNearly(glm::vec3(storedDelta(morph, vertex, target, slot)), expected);
+}
+
+const mr::asset::Animation* findAnimation(const mr::asset::Scene& scene, const char* name)
+{
+    for (const mr::asset::Animation& animation : scene.animations) {
+        if (animation.name == name) {
+            return &animation;
+        }
+    }
+    return nullptr;
+}
+
+const mr::asset::MorphWeightRange* weightRangeFor(
+    const mr::asset::Scene& scene,
+    const char* nodeName)
+{
+    const int node = findNode(scene, nodeName);
+    if (node < 0 || static_cast<std::size_t>(node) >= scene.nodeMorphWeights.size()) {
+        return nullptr;
+    }
+    const mr::asset::MorphWeightRange& range = scene.nodeMorphWeights[static_cast<std::size_t>(node)];
+    if (!range.valid() ||
+        static_cast<std::size_t>(range.offset) + range.count > scene.morphWeightDefaults.size()) {
+        return nullptr;
+    }
+    return &range;
+}
+
+bool sliceNearly(
+    const mr::asset::Scene& scene,
+    const mr::asset::MorphWeightRange* range,
+    std::size_t index,
+    float expected)
+{
+    return range != nullptr && index < range->count &&
+        nearly(scene.morphWeightDefaults[range->offset + index], expected);
+}
+
+bool poseSliceNearly(
+    const std::vector<float>& weights,
+    const mr::asset::MorphWeightRange* range,
+    std::size_t index,
+    float expected)
+{
+    return range != nullptr && index < range->count &&
+        static_cast<std::size_t>(range->offset) + index < weights.size() &&
+        nearly(weights[range->offset + index], expected);
+}
+
+std::size_t inSceneNodeCount(const mr::asset::Scene& scene)
+{
+    std::size_t count = 0;
+    for (const mr::asset::SceneNode& node : scene.nodes) {
+        count += node.inScene ? 1 : 0;
+    }
+    return count;
+}
+
+bool parentOrderIsTopological(const mr::asset::Scene& scene)
+{
+    std::vector<int> position(scene.nodes.size(), -1);
+    for (std::size_t index = 0; index < scene.nodeOrder.size(); ++index) {
+        const int node = scene.nodeOrder[index];
+        if (node < 0 || static_cast<std::size_t>(node) >= scene.nodes.size()) {
+            return false;
+        }
+        position[static_cast<std::size_t>(node)] = static_cast<int>(index);
+    }
+    for (std::size_t index = 0; index < scene.nodes.size(); ++index) {
+        const mr::asset::SceneNode& node = scene.nodes[index];
+        if (node.inScene && node.parent >= 0) {
+            if (position[static_cast<std::size_t>(node.parent)] >= static_cast<int>(index) ||
+                position[static_cast<std::size_t>(node.parent)] >= position[index]) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void testMinimalCube()
@@ -244,6 +415,981 @@ void testPunctualLights()
     check(unlit.lights.empty(), "assets without KHR_lights_punctual have no lights");
 }
 
+void testAnimationShowcase()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_ASSET_DIR) + "/models/animation_showcase.glb", scene, error),
+        "animation showcase loads");
+    check(scene.animations.size() == 2, "animation showcase has two clips");
+    if (scene.animations.size() != 2) {
+        return;
+    }
+
+    const mr::asset::Animation& showcase = scene.animations[0];
+    const mr::asset::Animation& idle = scene.animations[1];
+    check(showcase.name == "showcase" && idle.name == "idle",
+        "animation showcase clips keep their names");
+    check(nearly(showcase.duration, 6.0f), "showcase clip duration is six seconds");
+    check(nearly(idle.duration, 3.0f), "idle clip duration is three seconds");
+    check(showcase.channels.size() == 5, "showcase clip imports all five tracks");
+    check(idle.channels.size() == 3, "idle clip imports all three tracks");
+    check(scene.lights.size() == 2, "animation showcase has two punctual lights");
+
+    check(scene.nodeOrder.size() == inSceneNodeCount(scene),
+        "every in-scene node appears once in the traversal order");
+    check(scene.nodeOrder.size() == scene.nodes.size(),
+        "animation showcase has no orphan nodes");
+    check(parentOrderIsTopological(scene), "parents precede children in the traversal order");
+
+    mr::asset::AnimationPose pose;
+    bool t0MatchesDefaults = true;
+    for (const mr::asset::Animation* clip : { &showcase, &idle }) {
+        mr::asset::evaluateAnimationPose(scene, *clip, 0.0f, pose);
+        for (std::size_t index = 0; index < scene.nodes.size(); ++index) {
+            if (scene.nodes[index].inScene) {
+                t0MatchesDefaults = t0MatchesDefaults &&
+                    matNearly(pose.world[index], scene.nodes[index].worldTransform);
+            }
+        }
+    }
+    check(t0MatchesDefaults, "both clips start at the node default pose");
+
+    const int bounce = findNode(scene, "Bounce sphere");
+    const int orbit = findNode(scene, "Orbit pivot");
+    const int orbitCube = findNode(scene, "Orbit cube");
+    check(bounce >= 0 && orbit >= 0 && orbitCube >= 0, "animation showcase nodes are named");
+    check(scene.nodes[orbitCube].parent == orbit, "orbit cube is a child of the orbit pivot");
+
+    mr::asset::evaluateAnimationPose(scene, showcase, 1.5f, pose);
+    if (bounce >= 0) {
+        check(nearly(pose.world[static_cast<std::size_t>(bounce)][3].y, 2.3f, 1.0e-3f),
+            "cubic bounce reaches its peak at 1.5 s");
+    }
+    if (orbit >= 0 && orbitCube >= 0) {
+        const glm::vec3 cubeWorld(pose.world[static_cast<std::size_t>(orbitCube)][3]);
+        check(nearly(cubeWorld.y, 0.5f), "orbit child keeps the pivot height");
+        check(nearly(glm::length(glm::vec2(cubeWorld.x, cubeWorld.z)), 1.8f, 1.0e-3f),
+            "orbit child keeps its radius around the pivot");
+        check(nearly(std::abs(pose.rotations[static_cast<std::size_t>(orbit)].w), std::cos(glm::radians(45.0f))),
+            "orbit pivot turns a quarter at 1.5 s");
+    }
+
+    for (const mr::asset::PunctualLight& light : scene.lights) {
+        check(light.node >= 0 && static_cast<std::size_t>(light.node) < scene.nodes.size(),
+            "every light points at an imported node");
+    }
+}
+
+void testAnimationSampling()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/animation_sampling.glb", scene, error),
+        "animation sampling fixture loads");
+    check(scene.animations.size() == 2, "sampling fixture keeps two clips");
+    if (scene.animations.size() != 2) {
+        return;
+    }
+
+    const mr::asset::Animation& sampling = scene.animations[0];
+    const mr::asset::Animation& held = scene.animations[1];
+    check(sampling.name == "sampling" && held.name == "static",
+        "sampling clip names are imported");
+    check(nearly(sampling.duration, 2.0f),
+        "invalid channels do not extend the clip duration");
+    check(sampling.channels.size() == 5, "invalid and duplicate channels are skipped");
+    check(nearly(held.duration, 1.0f) && held.channels.size() == 1,
+        "second clip keeps its single channel");
+
+    std::size_t stepChannels = 0;
+    std::size_t cubicChannels = 0;
+    std::size_t linearChannels = 0;
+    for (const mr::asset::AnimationChannel& channel : sampling.channels) {
+        stepChannels += channel.sampler.interpolation == mr::asset::AnimationInterpolation::Step ? 1 : 0;
+        cubicChannels += channel.sampler.interpolation == mr::asset::AnimationInterpolation::CubicSpline ? 1 : 0;
+        linearChannels += channel.sampler.interpolation == mr::asset::AnimationInterpolation::Linear ? 1 : 0;
+    }
+    check(stepChannels == 1 && cubicChannels == 1 && linearChannels == 3,
+        "sampling clip preserves the three interpolation modes");
+
+    bool foundRotationChannel = false;
+    bool rotationKeysNormalized = true;
+    for (const mr::asset::AnimationChannel& channel : sampling.channels) {
+        if (channel.path != mr::asset::AnimationPath::Rotation) {
+            continue;
+        }
+        foundRotationChannel = true;
+        for (const glm::vec4& value : channel.sampler.values) {
+            rotationKeysNormalized = rotationKeysNormalized &&
+                nearly(glm::length(value), 1.0f);
+        }
+    }
+    check(foundRotationChannel && rotationKeysNormalized,
+        "rotation keys are normalized during import");
+
+    const int root = findNode(scene, "Root");
+    const int child = findNode(scene, "Child");
+    const int stepNode = findNode(scene, "Step node");
+    const int cubicNode = findNode(scene, "Cubic node");
+    const int matrixNode = findNode(scene, "Matrix node");
+    int orphan = -1;
+    for (std::size_t index = 0; index < scene.nodes.size(); ++index) {
+        if (!scene.nodes[index].inScene) {
+            orphan = static_cast<int>(index);
+            break;
+        }
+    }
+    check(root >= 0 && child >= 0 && stepNode >= 0 && cubicNode >= 0 &&
+        matrixNode >= 0 && orphan >= 0, "sampling fixture nodes are imported");
+    if (root < 0 || child < 0 || stepNode < 0 || cubicNode < 0 ||
+        matrixNode < 0 || orphan < 0) {
+        return;
+    }
+    check(scene.nodes[static_cast<std::size_t>(child)].parent == root,
+        "child node is parented to the root");
+    check(!scene.nodes[static_cast<std::size_t>(orphan)].inScene,
+        "orphan node is outside the selected scene");
+    check(scene.nodes[static_cast<std::size_t>(matrixNode)].hasMatrix,
+        "matrix node keeps its matrix transform");
+    check(scene.nodeOrder.size() == inSceneNodeCount(scene),
+        "sampling traversal covers exactly the in-scene nodes");
+    check(parentOrderIsTopological(scene), "sampling traversal orders parents first");
+
+    mr::asset::AnimationPose pose;
+    bool t0MatchesDefaults = true;
+    mr::asset::evaluateAnimationPose(scene, sampling, 0.0f, pose);
+    for (std::size_t index = 0; index < scene.nodes.size(); ++index) {
+        if (scene.nodes[index].inScene) {
+            t0MatchesDefaults = t0MatchesDefaults &&
+                matNearly(pose.world[index], scene.nodes[index].worldTransform);
+        }
+    }
+    check(t0MatchesDefaults, "sampling clip t=0 matches the default transforms");
+
+    mr::asset::evaluateAnimationPose(scene, sampling, 0.5f, pose);
+    check(vecNearly(pose.translations[static_cast<std::size_t>(root)], glm::vec3(3.0f)),
+        "linear translation reaches the midpoint of its segment at 0.5 s");
+    check(vecNearly(pose.translations[static_cast<std::size_t>(stepNode)], glm::vec3(0.0f)),
+        "STEP keeps the left key before the next time");
+    check(nearly(pose.translations[static_cast<std::size_t>(cubicNode)].x, 2.5f, 1.0e-3f),
+        "CUBICSPLINE Hermite evaluation matches the reference value");
+    check(vecNearly(pose.scales[static_cast<std::size_t>(child)], glm::vec3(1.75f)),
+        "linear scale interpolation uses the midpoint value");
+
+    const glm::quat childRotation = pose.rotations[static_cast<std::size_t>(child)];
+    check(nearly(childRotation.w, 0.766044f, 1.0e-3f) &&
+        nearly(childRotation.y, -0.642788f, 1.0e-3f),
+        "rotation takes the shortest path to the 200 degree key");
+    check(nearly(glm::length(childRotation), 1.0f), "sampled rotation stays normalized");
+
+    const glm::vec4 childWorld = pose.world[static_cast<std::size_t>(child)][3];
+    check(vecNearly(glm::vec3(childWorld), glm::vec3(3.0f, 4.0f, 3.0f), 1.0e-3f),
+        "child world transform composes parent translation and local offset");
+    check(nearly(glm::length(glm::vec3(pose.world[static_cast<std::size_t>(child)][0])), 1.75f, 1.0e-3f),
+        "child world basis inherits the sampled scale");
+    check(vecNearly(glm::vec3(pose.world[static_cast<std::size_t>(matrixNode)][3]),
+        glm::vec3(0.0f, 0.0f, 4.0f)),
+        "matrix nodes ignore TRS animation channels");
+
+    mr::asset::evaluateAnimationPose(scene, sampling, 1.5f, pose);
+    check(vecNearly(pose.translations[static_cast<std::size_t>(stepNode)], glm::vec3(3.0f, 0.0f, 0.0f)),
+        "STEP switches to the right key after the key time");
+    check(nearly(pose.translations[static_cast<std::size_t>(cubicNode)].x, 2.0f),
+        "cubic curve ends on its final key");
+
+    mr::asset::evaluateAnimationPose(scene, sampling, -1.0f, pose);
+    check(vecNearly(pose.translations[static_cast<std::size_t>(root)], glm::vec3(1.0f, 2.0f, 3.0f)) &&
+        nearly(pose.translations[static_cast<std::size_t>(cubicNode)].x, 0.0f),
+        "times before the first key clamp to the first key");
+    mr::asset::evaluateAnimationPose(scene, sampling, 10.0f, pose);
+    check(vecNearly(pose.translations[static_cast<std::size_t>(root)], glm::vec3(5.0f, 4.0f, 3.0f)) &&
+        nearly(pose.translations[static_cast<std::size_t>(cubicNode)].x, 2.0f) &&
+        vecNearly(pose.translations[static_cast<std::size_t>(stepNode)], glm::vec3(0.0f)),
+        "times past the last key clamp to the last key");
+}
+
+void testSkinning()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/skinning_sampling.glb", scene, error),
+        "skinning fixture loads");
+    check(scene.skins.size() == 3, "skinning fixture imports three skins");
+    check(scene.primitives.size() == 5, "skinning fixture imports five primitives");
+    check(scene.vertices.size() == 15, "skinning fixture imports five vertex copies");
+    if (scene.skins.size() != 3 || scene.primitives.size() != 5 ||
+        scene.vertices.size() != 15) {
+        return;
+    }
+
+    const mr::asset::Skin& skin0 = scene.skins[0];
+    const mr::asset::Skin& skin1 = scene.skins[1];
+    check(skin0.valid && skin0.joints.size() == 2,
+        "two-joint skin is valid");
+    check(skin1.valid && skin1.joints.size() == 1,
+        "skin without inverse bind matrices is valid");
+    if (skin0.joints.size() != 2 || skin1.joints.size() != 1) {
+        return;
+    }
+    check(matNearly(skin0.inverseBindMatrices[0], glm::mat4(1.0f)),
+        "identity inverse bind matrix is imported");
+    check(matNearly(skin0.inverseBindMatrices[1], glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -1.0f, 0.0f))),
+        "joint inverse bind matrix keeps its translation");
+    check(matNearly(skin1.inverseBindMatrices[0], glm::mat4(1.0f)),
+        "missing inverse bind matrices default to identity");
+
+    check(scene.primitives[0].skin == 0, "skinned node keeps its skin");
+    check(scene.primitives[1].skin == 1, "second skinned node keeps its skin");
+    check(scene.primitives[2].skin == -1, "node with an out-of-scene joint falls back to static");
+    check(scene.primitives[3].skin == -1, "out-of-range skin index falls back to static");
+    check(scene.primitives[4].skin == -1, "mesh without skin attributes falls back to static");
+
+    const mr::asset::Vertex& rigid = scene.vertices[0];
+    const mr::asset::Vertex& blended = scene.vertices[1];
+    const mr::asset::Vertex& zero = scene.vertices[2];
+    check(rigid.joints == glm::uvec4(0u) && rigid.weights == glm::vec4(1.0f, 0.0f, 0.0f, 0.0f),
+        "single-influence vertex is imported as a unit weight");
+    check(blended.joints.x == 0u && blended.joints.y == 1u &&
+            blended.joints.z == 0u && blended.joints.w == 0u,
+        "invalid joint influences are dropped");
+    check(nearly(blended.weights.x, 128.0f / 228.0f) &&
+            nearly(blended.weights.y, 100.0f / 228.0f) &&
+            blended.weights.z == 0.0f && blended.weights.w == 0.0f,
+        "pruned weights are renormalized");
+    check(zero.joints == glm::uvec4(0u) && zero.weights == glm::vec4(1.0f, 0.0f, 0.0f, 0.0f),
+        "all-zero weights fall back to joint zero");
+
+    const mr::asset::Vertex& oneJointBlend = scene.vertices[4];
+    check(oneJointBlend.joints == glm::uvec4(0u) &&
+            oneJointBlend.weights == glm::vec4(1.0f, 0.0f, 0.0f, 0.0f),
+        "influences beyond a skin's joint count are dropped");
+    for (std::size_t index = 9; index < 15; ++index) {
+        check(scene.vertices[index].weights == glm::vec4(0.0f),
+            "static fallback primitives keep zero skin weights");
+    }
+
+    check(vecNearly(scene.primitives[0].boundsMin, glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+            vecNearly(scene.primitives[0].boundsMax, glm::vec3(1.0f, 1.0f, 0.0f)),
+        "skinned bounds ignore the skinned mesh node transform");
+    check(vecNearly(scene.primitives[1].boundsMin, glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+            vecNearly(scene.primitives[1].boundsMax, glm::vec3(1.0f, 1.0f, 0.0f)),
+        "skins without inverse bind matrices keep the bind pose");
+    check(vecNearly(scene.primitives[2].boundsMin, glm::vec3(-1.0f, 0.0f, 5.0f)) &&
+            vecNearly(scene.primitives[2].boundsMax, glm::vec3(1.0f, 1.0f, 5.0f)),
+        "joint-out-of-scene fallback uses the node transform");
+    check(vecNearly(scene.primitives[3].boundsMin, glm::vec3(-1.0f, -5.0f, 0.0f)) &&
+            vecNearly(scene.primitives[3].boundsMax, glm::vec3(1.0f, -4.0f, 0.0f)),
+        "invalid skin fallback uses the node transform");
+    check(vecNearly(scene.primitives[4].boundsMin, glm::vec3(-1.0f, 0.0f, -5.0f)) &&
+            vecNearly(scene.primitives[4].boundsMax, glm::vec3(1.0f, 1.0f, -5.0f)),
+        "static mesh under a skin uses the node transform");
+    check(vecNearly(scene.boundsMin, glm::vec3(-1.0f, -5.0f, -5.0f)) &&
+            vecNearly(scene.boundsMax, glm::vec3(1.0f, 1.0f, 5.0f)),
+        "scene bounds union skinned and fallback primitives");
+
+    check(scene.primitives[0].jointBoundsMin.size() == 2 &&
+            scene.primitives[0].jointBoundsMax.size() == 2,
+        "per-joint influenced bounds cover every joint");
+    if (scene.primitives[0].jointBoundsMin.size() == 2) {
+        check(vecNearly(scene.primitives[0].jointBoundsMin[0], glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+                vecNearly(scene.primitives[0].jointBoundsMax[0], glm::vec3(1.0f, 1.0f, 0.0f)),
+            "first joint bound covers all vertices it influences");
+        check(vecNearly(scene.primitives[0].jointBoundsMin[1], glm::vec3(1.0f, 0.0f, 0.0f)) &&
+                vecNearly(scene.primitives[0].jointBoundsMax[1], glm::vec3(1.0f, 0.0f, 0.0f)),
+            "second joint bound covers only the blended vertex");
+    }
+
+    std::vector<glm::mat4> nodeWorld;
+    nodeWorld.reserve(scene.nodes.size());
+    for (const mr::asset::SceneNode& node : scene.nodes) {
+        nodeWorld.push_back(node.worldTransform);
+    }
+
+    std::vector<glm::mat4> palette;
+    check(mr::asset::computeSkinPalette(scene, nodeWorld, 0, palette) && palette.size() == 2,
+        "palette builds for the two-joint skin");
+    if (palette.size() != 2) {
+        return;
+    }
+    check(matNearly(palette[0], glm::mat4(1.0f)) && matNearly(palette[1], glm::mat4(1.0f)),
+        "bind pose palette is identity");
+    check(vecNearly(mr::asset::skinPosition(blended, palette), glm::vec3(1.0f, 0.0f, 0.0f)),
+        "bind pose skinning leaves vertices in place");
+
+    const int jointNode = findNode(scene, "Joint 1");
+    check(jointNode >= 0, "joint node is imported");
+    if (jointNode < 0) {
+        return;
+    }
+    nodeWorld[static_cast<std::size_t>(jointNode)] =
+        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.0f, 0.0f)) *
+        glm::rotate(glm::mat4(1.0f), glm::radians(90.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+    check(mr::asset::computeSkinPalette(scene, nodeWorld, 0, palette),
+        "palette rebuilds from a posed joint");
+    const glm::vec3 posed = mr::asset::skinPosition(blended, palette);
+    const glm::vec3 expected =
+        (128.0f / 228.0f) * glm::vec3(1.0f, 0.0f, 0.0f) +
+        (100.0f / 228.0f) * glm::vec3(1.0f, 2.0f, 0.0f);
+    check(vecNearly(posed, expected, 1.0e-4f),
+        "linear blend skinning matches the reference position");
+
+    glm::vec3 posedMin;
+    glm::vec3 posedMax;
+    check(mr::asset::computeSkinnedBounds(scene.primitives[0], palette, posedMin, posedMax),
+        "skinned bounds rebuild from the posed palette");
+    check(vecNearly(posedMin, glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+            vecNearly(posedMax, glm::vec3(1.0f, 2.0f, 0.0f)),
+        "posed bounds union every joint's influenced AABB");
+
+    nodeWorld[static_cast<std::size_t>(jointNode)] =
+        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 1.0f, 0.0f)) *
+        glm::rotate(glm::mat4(1.0f), glm::radians(90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+    check(mr::asset::computeSkinPalette(scene, nodeWorld, 0, palette),
+        "palette rebuilds for a rotated joint");
+    const glm::vec3 expectedNormal = glm::normalize(
+        (128.0f / 228.0f) * glm::vec3(0.0f, 0.0f, 1.0f) +
+        (100.0f / 228.0f) * glm::vec3(0.0f, -1.0f, 0.0f));
+    check(vecNearly(mr::asset::skinNormal(blended, palette), expectedNormal, 1.0e-4f),
+        "blended normals follow the joint rotation and stay unit length");
+}
+
+void testMorph()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/morph_sampling.glb", scene, error),
+        "morph fixture loads");
+    check(scene.primitives.size() == 18, "morph fixture imports eighteen draws");
+    check(scene.vertices.size() == 48, "morph fixture imports sixteen geometry blocks");
+    check(scene.morphs.size() == 15, "morph fixture imports fifteen morph blocks");
+    check(scene.morphWeightDefaults.size() == 39, "morph fixture imports thirty-nine weights");
+    check(scene.nodeMorphWeights.size() == scene.nodes.size(),
+        "every node has a morph weight slice entry");
+    if (scene.primitives.size() != 18 || scene.morphs.size() != 15 ||
+        scene.morphWeightDefaults.size() != 39) {
+        return;
+    }
+
+    for (const mr::asset::Primitive& primitive : scene.primitives) {
+        if (const mr::asset::MorphGeometry* morph = morphFor(scene, &primitive)) {
+            check(morph->vertexBase == primitive.baseVertex &&
+                    morph->vertexCount == primitive.vertexCount,
+                "morph block covers exactly its primitive's vertex range");
+            check(morph->deltas.size() == static_cast<std::size_t>(primitive.vertexCount) *
+                    morph->targetCount * morph->strideInFloat4(),
+                "morph block stores one entry per vertex, target and attribute");
+            check(primitive.morphWeightCount == morph->declaredTargetCount,
+                "the weight slice counts declared targets, not the stored ones");
+        }
+    }
+
+    // 48 byte layout: POSITION + NORMAL + TANGENT for two targets.
+    const mr::asset::Primitive* full = primitiveFor(scene, "Morph full node");
+    const mr::asset::MorphGeometry* fullMorph = morphFor(scene, full);
+    check(full != nullptr && fullMorph != nullptr, "the full morph primitive imports morph geometry");
+    if (fullMorph == nullptr) {
+        return;
+    }
+    check(fullMorph->layout == mr::asset::MorphLayout::PositionNormalTangent &&
+            fullMorph->strideInFloat4() == 3u &&
+            fullMorph->targetCount == 2u &&
+            fullMorph->declaredTargetCount == 2u,
+        "POSITION+NORMAL+TANGENT targets pack three float4 slots per vertex and target");
+    check(deltasNearly(*fullMorph, 0, 0, 0, glm::vec3(1.0f, 0.0f, 0.0f)) &&
+            deltasNearly(*fullMorph, 1, 0, 0, glm::vec3(0.0f, 2.0f, 0.0f)) &&
+            deltasNearly(*fullMorph, 2, 0, 0, glm::vec3(0.0f, 0.0f, 4.0f)),
+        "first target position deltas are packed per vertex");
+    check(deltasNearly(*fullMorph, 2, 1, 0, glm::vec3(-2.0f, 0.0f, 0.0f)) &&
+            deltasNearly(*fullMorph, 1, 1, 1, glm::vec3(0.0f, 0.0f, 3.0f)) &&
+            deltasNearly(*fullMorph, 2, 1, 2, glm::vec3(0.0f, 4.0f, 0.0f)),
+        "second target keeps its own slots in the same block");
+    check(storedDelta(*fullMorph, 1, 1, 0).w == 0.0f && storedDelta(*fullMorph, 0, 0, 2).w == 0.0f,
+        "packed deltas always carry a zero fourth component");
+
+    const std::uint32_t baseVertex = full->baseVertex;
+    const mr::asset::Vertex& first = scene.vertices[baseVertex];
+    const mr::asset::Vertex& second = scene.vertices[baseVertex + 1];
+    const mr::asset::Vertex& third = scene.vertices[baseVertex + 2];
+    check(first.position == glm::vec3(-1.0f, 0.0f, 0.0f) &&
+            second.normal == glm::vec3(0.0f, 1.0f, 0.0f) &&
+            third.tangent == glm::vec4(0.0f, 0.0f, 1.0f, 1.0f),
+        "morph geometry keeps the base vertex attributes");
+
+    const float targetOnly[2] = { 1.0f, 0.0f };
+    const float secondOnly[2] = { 0.0f, 1.0f };
+    const float mixed[2] = { 0.5f, 0.25f };
+    const float none[2] = { 0.0f, 0.0f };
+    const float negative[2] = { -1.0f, 1.0f };
+    check(vecNearly(mr::asset::applyMorphPosition(first, *fullMorph, 0, targetOnly),
+            glm::vec3(0.0f, 0.0f, 0.0f)),
+        "position morph adds the weighted target delta");
+    check(vecNearly(mr::asset::applyMorphPosition(third, *fullMorph, 2, targetOnly),
+            glm::vec3(0.0f, 2.0f, 4.0f)),
+        "position morph indexes the vertex locally, not by global id");
+    check(vecNearly(mr::asset::applyMorphPosition(second, *fullMorph, 1, secondOnly),
+            glm::vec3(2.0f, 1.0f, 1.0f)),
+        "second target morphs on its own");
+    check(vecNearly(mr::asset::applyMorphPosition(second, *fullMorph, 1, mixed),
+            glm::vec3(1.25f, 1.25f, 0.25f)),
+        "weights blend both targets additively");
+    check(mr::asset::applyMorphPosition(second, *fullMorph, 1, none) == second.position &&
+            mr::asset::applyMorphNormal(second, *fullMorph, 1, none) == second.normal &&
+            mr::asset::applyMorphTangent(second, *fullMorph, 1, none) == second.tangent,
+        "all-zero weights leave the base vertex untouched");
+    check(vecNearly(mr::asset::applyMorphPosition(second, *fullMorph, 1, negative),
+            mr::asset::applyMorphPosition(second, *fullMorph, 1, secondOnly)),
+        "negative weights are ignored");
+
+    const glm::vec3 expectedNormal =
+        glm::normalize(first.normal + glm::vec3(0.0f, 1.0f, 0.0f));
+    check(vecNearly(mr::asset::applyMorphNormal(first, *fullMorph, 0, targetOnly), expectedNormal) &&
+            unitLength(mr::asset::applyMorphNormal(first, *fullMorph, 0, targetOnly)),
+        "normal morph deltas are added and renormalized");
+    const float half[2] = { 0.5f, 0.0f };
+    check(vecNearly(mr::asset::applyMorphNormal(second, *fullMorph, 1, half), second.normal),
+        "a normal cancelled by its delta falls back to the base normal");
+    const glm::vec3 expectedTangent =
+        glm::normalize(glm::vec3(third.tangent) + glm::vec3(0.0f, 4.0f, 0.0f));
+    const glm::vec4 morphedTangent = mr::asset::applyMorphTangent(third, *fullMorph, 2, secondOnly);
+    check(vecNearly(glm::vec3(morphedTangent), expectedTangent) &&
+            nearly(morphedTangent.w, third.tangent.w),
+        "tangent morph keeps the bitangent sign in w");
+    check(mr::asset::applyMorphTangent(second, *fullMorph, 1, targetOnly).w == -1.0f,
+        "a zero tangent delta preserves the negative handedness");
+
+    check(vecNearly(full->localBoundsMin, glm::vec3(-2.0f, 0.0f, 0.0f)) &&
+            vecNearly(full->localBoundsMax, glm::vec3(2.0f, 2.0f, 4.0f)),
+        "morphed bounds union the base box with every target at full weight");
+    glm::vec3 morphMin;
+    glm::vec3 morphMax;
+    check(mr::asset::computeMorphBounds(scene.vertices.data(), *fullMorph, morphMin, morphMax) &&
+            vecNearly(morphMin, glm::vec3(-2.0f, 0.0f, 0.0f)) &&
+            vecNearly(morphMax, glm::vec3(2.0f, 2.0f, 4.0f)),
+        "the CPU bound helper matches the imported bounds");
+    glm::vec3 deltaMin;
+    glm::vec3 deltaMax;
+    mr::asset::morphDeltaBounds(*fullMorph, deltaMin, deltaMax);
+    check(vecNearly(deltaMin, glm::vec3(-2.0f, 0.0f, 0.0f)) &&
+            vecNearly(deltaMax, glm::vec3(1.0f, 2.0f, 4.0f)),
+        "delta bounds span the origin and the extreme position deltas");
+    check(vecNearly(full->boundsMin, glm::vec3(-2.0f, 0.0f, 0.0f)) &&
+            vecNearly(full->boundsMax, glm::vec3(2.0f, 2.0f, 4.0f)),
+        "an untransformed morph node keeps the union box");
+
+    const mr::asset::Primitive* shared = primitiveFor(scene, "Morph shared node");
+    check(shared != nullptr && shared->morph == full->morph &&
+            shared->baseVertex == full->baseVertex &&
+            nearly(shared->boundsMin.z, 8.0f) && nearly(shared->boundsMax.z, 12.0f),
+        "a second node reuses the morph block and transforms its bounds");
+    check(weightRangeFor(scene, "Morph shared node") != weightRangeFor(scene, "Morph full node"),
+        "nodes sharing a mesh own independent weight slices");
+
+    const mr::asset::Primitive* duplicate = primitiveFor(scene, "Duplicate node");
+    const mr::asset::MorphGeometry* duplicateMorph = morphFor(scene, duplicate);
+    check(duplicateMorph != nullptr && duplicateMorph != fullMorph &&
+            duplicate->baseVertex != full->baseVertex,
+        "a duplicate mesh gets its own block at a different vertex base");
+    if (duplicateMorph != nullptr) {
+        check(duplicateMorph->deltas == fullMorph->deltas,
+            "identical content packs identical deltas");
+        const std::size_t offset = duplicate->baseVertex - full->baseVertex;
+        bool baseIndependent = true;
+        for (std::uint32_t vertex = 0; vertex < 3; ++vertex) {
+            const mr::asset::Vertex& shifted = scene.vertices[duplicate->baseVertex + vertex];
+            baseIndependent = baseIndependent &&
+                mr::asset::applyMorphPosition(shifted, *duplicateMorph, vertex, mixed) ==
+                mr::asset::applyMorphPosition(
+                    scene.vertices[full->baseVertex + vertex], *fullMorph, vertex, mixed) &&
+                mr::asset::applyMorphNormal(shifted, *duplicateMorph, vertex, mixed) ==
+                mr::asset::applyMorphNormal(
+                    scene.vertices[full->baseVertex + vertex], *fullMorph, vertex, mixed) &&
+                mr::asset::applyMorphTangent(shifted, *duplicateMorph, vertex, secondOnly) ==
+                mr::asset::applyMorphTangent(
+                    scene.vertices[full->baseVertex + vertex], *fullMorph, vertex, secondOnly);
+        }
+        check(baseIndependent, "morph results are addressed locally, so the base offset is irrelevant");
+        check(vecNearly(duplicate->localBoundsMin, full->localBoundsMin) &&
+                vecNearly(duplicate->localBoundsMax, full->localBoundsMax) &&
+                nearly(duplicate->boundsMin.y, 3.0f),
+            "duplicate mesh bounds match and follow the node transform");
+        check(offset > 0, "the duplicate block really is at another vertex base");
+    }
+
+    // 16 byte layout.
+    const mr::asset::Primitive* position = primitiveFor(scene, "Position only node");
+    const mr::asset::MorphGeometry* positionMorph = morphFor(scene, position);
+    check(positionMorph != nullptr &&
+            positionMorph->layout == mr::asset::MorphLayout::Position &&
+            positionMorph->strideInFloat4() == 1u && positionMorph->deltas.size() == 3u,
+        "position-only targets pack one float4 per vertex and target");
+    if (positionMorph != nullptr) {
+        check(deltasNearly(*positionMorph, 2, 0, 0, glm::vec3(0.0f, 0.0f, 3.0f)),
+            "position-only delta is readable");
+        check(vecNearly(position->localBoundsMin, glm::vec3(0.0f, -2.0f, 0.0f)) &&
+                vecNearly(position->localBoundsMax, glm::vec3(2.0f, 0.0f, 3.0f)),
+            "position-only bounds include the displaced vertices");
+    }
+
+    // 32 byte layout.
+    const mr::asset::Primitive* normal = primitiveFor(scene, "Position normal node");
+    const mr::asset::MorphGeometry* normalMorph = morphFor(scene, normal);
+    check(normalMorph != nullptr &&
+            normalMorph->layout == mr::asset::MorphLayout::PositionNormal &&
+            normalMorph->strideInFloat4() == 2u && normalMorph->deltas.size() == 6u,
+        "position+normal targets pack two float4 slots per vertex and target");
+    check(normal->morphWeightCount == 1u && normal->morphWeightBase == 0u &&
+            sliceNearly(scene, weightRangeFor(scene, "Position normal node"), 0, 0.0f),
+        "a zero default weight is imported");
+
+    const mr::asset::Primitive* matrixPrimitive = primitiveFor(scene, "Matrix morph node");
+    check(matrixPrimitive != nullptr && matrixPrimitive->morph == normal->morph,
+        "a matrix node sharing a mesh reuses the morph block");
+
+    const mr::asset::Primitive* capped = primitiveFor(scene, "Capped node");
+    const mr::asset::MorphGeometry* cappedMorph = morphFor(scene, capped);
+    check(cappedMorph != nullptr && cappedMorph->targetCount == 16u &&
+            cappedMorph->declaredTargetCount == 17u && cappedMorph->deltas.size() == 48u,
+        "seventeen declared targets store the first sixteen");
+    if (cappedMorph != nullptr) {
+        bool targetsAscending = true;
+        for (std::uint32_t target = 0; target < 16; ++target) {
+            targetsAscending = targetsAscending &&
+                nearly(storedDelta(*cappedMorph, 0, target, 0).x, static_cast<float>(target));
+        }
+        check(targetsAscending, "stored targets keep their glTF order");
+        check(capped->morphWeightCount == 17u, "the weight slice still covers all seventeen targets");
+        float weights[17];
+        for (int index = 0; index < 17; ++index) {
+            weights[index] = index == 16 ? 1.0f : 0.0f;
+        }
+        check(vecNearly(mr::asset::applyMorphPosition(
+                  scene.vertices[capped->baseVertex], *cappedMorph, 0, weights),
+                glm::vec3(4.0f, 0.0f, 0.0f)),
+            "the seventeenth weight addresses no stored target");
+        const mr::asset::MorphWeightRange* range = weightRangeFor(scene, "Capped node");
+        check(sliceNearly(scene, range, 0, 1.0f) && sliceNearly(scene, range, 1, 0.0f) &&
+                sliceNearly(scene, range, 2, 0.5f) && sliceNearly(scene, range, 3, 0.25f) &&
+                sliceNearly(scene, range, 16, 0.0f),
+            "default weights clamp to [0, 1] and missing entries stay zero");
+        check(vecNearly(capped->localBoundsMin, glm::vec3(4.0f, 0.0f, 0.0f)) &&
+                vecNearly(capped->localBoundsMax, glm::vec3(20.0f, 1.0f, 0.0f)),
+            "bounds use every stored target at full weight regardless of defaults");
+    }
+
+    // Fallback paths.
+    const mr::asset::Primitive* badPosition = primitiveFor(scene, "Bad position node");
+    const mr::asset::MorphGeometry* badPositionMorph = morphFor(scene, badPosition);
+    check(badPositionMorph != nullptr && badPositionMorph->targetCount == 2u &&
+            badPositionMorph->layout == mr::asset::MorphLayout::PositionNormal,
+        "a target with an invalid POSITION keeps its weight slot");
+    if (badPositionMorph != nullptr) {
+        bool firstTargetEmpty = true;
+        for (std::uint32_t vertex = 0; vertex < 3; ++vertex) {
+            firstTargetEmpty = firstTargetEmpty &&
+                storedDelta(*badPositionMorph, vertex, 0, 0) == glm::vec4(0.0f) &&
+                storedDelta(*badPositionMorph, vertex, 0, 1) == glm::vec4(0.0f);
+        }
+        check(firstTargetEmpty, "dropped target deltas stay zero");
+        check(deltasNearly(*badPositionMorph, 2, 1, 0, glm::vec3(1.0f, 1.0f, 1.0f)) &&
+                deltasNearly(*badPositionMorph, 0, 1, 1, glm::vec3(2.0f, 0.0f, 0.0f)),
+            "the surviving target is still imported");
+        check(vecNearly(mr::asset::applyMorphPosition(
+                  scene.vertices[badPosition->baseVertex], *badPositionMorph, 0, targetOnly),
+                glm::vec3(0.0f, 0.0f, 4.0f)),
+            "a zero-delta target cannot move the vertex");
+        check(vecNearly(badPosition->localBoundsMin, glm::vec3(0.0f, 0.0f, 4.0f)) &&
+                vecNearly(badPosition->localBoundsMax, glm::vec3(1.0f, 2.0f, 6.0f)),
+            "bounds ignore the dropped target");
+    }
+    check(sliceNearly(scene, weightRangeFor(scene, "Bad position node"), 0, 0.0f) &&
+            weightRangeFor(scene, "Bad position node") != nullptr &&
+            weightRangeFor(scene, "Bad position node")->count == 2u,
+        "a mesh without weights defaults every declared target to zero");
+
+    const mr::asset::Primitive* badNormal = primitiveFor(scene, "Bad normal node");
+    const mr::asset::MorphGeometry* badNormalMorph = morphFor(scene, badNormal);
+    check(badNormalMorph != nullptr && badNormalMorph->targetCount == 2u &&
+            badNormalMorph->layout == mr::asset::MorphLayout::PositionNormal &&
+            deltasNearly(*badNormalMorph, 0, 0, 0, glm::vec3(1.0f, 1.0f, 1.0f)) &&
+            storedDelta(*badNormalMorph, 0, 0, 1) == glm::vec4(0.0f) &&
+            deltasNearly(*badNormalMorph, 0, 1, 1, glm::vec3(0.0f, 0.0f, 2.0f)),
+        "a normalized integer NORMAL delta is skipped but keeps the POSITION delta");
+
+    const mr::asset::Primitive* absolute = primitiveFor(scene, "Absolute target node");
+    const mr::asset::MorphGeometry* absoluteMorph = morphFor(scene, absolute);
+    check(absoluteMorph != nullptr && absoluteMorph->targetCount == 1u &&
+            absoluteMorph->layout == mr::asset::MorphLayout::PositionNormal &&
+            storedDelta(*absoluteMorph, 0, 0, 0) == glm::vec4(0.0f) &&
+            deltasNearly(*absoluteMorph, 0, 0, 1, glm::vec3(0.0f, 0.0f, 2.0f)),
+        "absolute POSITION targets are ignored, not applied");
+    if (absoluteMorph != nullptr) {
+        check(vecNearly(mr::asset::applyMorphPosition(
+                  scene.vertices[absolute->baseVertex], *absoluteMorph, 0, targetOnly),
+                glm::vec3(2.0f, 0.0f, 4.0f)),
+            "an absolute-only target leaves positions at the base geometry");
+        check(vecNearly(absolute->localBoundsMin, glm::vec3(2.0f, 0.0f, 4.0f)) &&
+                vecNearly(absolute->localBoundsMax, glm::vec3(3.0f, 1.0f, 4.0f)),
+            "bounds of an ignored POSITION target stay the base box");
+    }
+
+    const mr::asset::Primitive* unknown = primitiveFor(scene, "Unknown attribute node");
+    const mr::asset::MorphGeometry* unknownMorph = morphFor(scene, unknown);
+    check(unknownMorph != nullptr && unknownMorph->targetCount == 1u &&
+            unknownMorph->layout == mr::asset::MorphLayout::Position &&
+            deltasNearly(*unknownMorph, 1, 0, 0, glm::vec3(0.0f, 1.0f, 0.0f)),
+        "morph attributes outside POSITION/NORMAL/TANGENT are ignored");
+
+    const mr::asset::Primitive* nonFinite = primitiveFor(scene, "Non-finite node");
+    const mr::asset::MorphGeometry* nonFiniteMorph = morphFor(scene, nonFinite);
+    check(nonFiniteMorph != nullptr &&
+            deltasNearly(*nonFiniteMorph, 0, 0, 0, glm::vec3(1.0f, 0.0f, 0.0f)) &&
+            storedDelta(*nonFiniteMorph, 1, 0, 0) == glm::vec4(0.0f) &&
+            deltasNearly(*nonFiniteMorph, 2, 0, 0, glm::vec3(0.0f, 0.0f, 2.0f)),
+        "non-finite delta components are replaced with zero");
+
+    const mr::asset::Primitive* normalOnly = primitiveFor(scene, "Normal only node");
+    const mr::asset::MorphGeometry* normalOnlyMorph = morphFor(scene, normalOnly);
+    check(normalOnlyMorph != nullptr &&
+            normalOnlyMorph->layout == mr::asset::MorphLayout::PositionNormal &&
+            storedDelta(*normalOnlyMorph, 0, 0, 0) == glm::vec4(0.0f) &&
+            deltasNearly(*normalOnlyMorph, 0, 0, 1, glm::vec3(0.0f, 2.0f, 0.0f)),
+        "a target without POSITION still stores its normal deltas");
+    if (normalOnlyMorph != nullptr) {
+        const mr::asset::Vertex& vertex = scene.vertices[normalOnly->baseVertex];
+        check(mr::asset::applyMorphPosition(vertex, *normalOnlyMorph, 0, targetOnly) ==
+                vertex.position,
+            "normal-only deltas never move positions");
+        check(vecNearly(mr::asset::applyMorphNormal(vertex, *normalOnlyMorph, 0, targetOnly),
+                glm::normalize(glm::vec3(1.0f, 2.0f, 0.0f)), 1.0e-3f),
+            "normal-only deltas rotate the shading normal");
+        check(vecNearly(normalOnly->localBoundsMin, glm::vec3(-4.0f, 0.0f, 0.0f)) &&
+                vecNearly(normalOnly->localBoundsMax, glm::vec3(-3.0f, 1.0f, 0.0f)),
+            "normal-only bounds stay on the base geometry");
+    }
+
+    const mr::asset::Primitive* tangentOnly = primitiveFor(scene, "Tangent only node");
+    const mr::asset::MorphGeometry* tangentOnlyMorph = morphFor(scene, tangentOnly);
+    check(tangentOnlyMorph != nullptr &&
+            tangentOnlyMorph->layout == mr::asset::MorphLayout::PositionNormalTangent &&
+            storedDelta(*tangentOnlyMorph, 0, 0, 0) == glm::vec4(0.0f) &&
+            storedDelta(*tangentOnlyMorph, 0, 0, 1) == glm::vec4(0.0f) &&
+            deltasNearly(*tangentOnlyMorph, 0, 0, 2, glm::vec3(0.0f, 3.0f, 0.0f)),
+        "a target with only TANGENT stores zeros in the earlier slots");
+    if (tangentOnlyMorph != nullptr) {
+        const glm::vec4 result = mr::asset::applyMorphTangent(
+            scene.vertices[tangentOnly->baseVertex], *tangentOnlyMorph, 0, targetOnly);
+        check(vecNearly(glm::vec3(result),
+                glm::normalize(glm::vec3(1.0f, 3.0f, 0.0f)), 1.0e-3f) && nearly(result.w, 1.0f),
+            "tangent-only deltas rotate the tangent and keep w");
+    }
+
+    // One mesh, two primitives sharing the mesh weight vector.
+    const mr::asset::Primitive* splitFirst = primitiveFor(scene, "Split primitive node", 0);
+    const mr::asset::Primitive* splitSecond = primitiveFor(scene, "Split primitive node", 1);
+    check(splitFirst != nullptr && splitSecond != nullptr &&
+            splitFirst->morph != splitSecond->morph,
+        "the two primitives of one mesh get their own morph blocks");
+    if (splitFirst != nullptr && splitSecond != nullptr) {
+        const mr::asset::MorphGeometry* firstMorph = morphFor(scene, splitFirst);
+        const mr::asset::MorphGeometry* secondMorph = morphFor(scene, splitSecond);
+        check(firstMorph != nullptr && firstMorph->targetCount == 1u &&
+                splitFirst->morphWeightBase == 0u && splitFirst->morphWeightCount == 1u,
+            "the first primitive owns the head of the mesh weight vector");
+        check(secondMorph != nullptr && secondMorph->targetCount == 2u &&
+                secondMorph->layout == mr::asset::MorphLayout::Position &&
+                splitSecond->morphWeightBase == 1u && splitSecond->morphWeightCount == 2u,
+            "the second primitive reads the remaining two weights");
+        const mr::asset::MorphWeightRange* range = weightRangeFor(scene, "Split primitive node");
+        check(sliceNearly(scene, range, 0, 0.5f) && sliceNearly(scene, range, 1, 0.25f) &&
+                sliceNearly(scene, range, 2, 1.0f),
+            "mesh weights concatenate in primitive order");
+        if (secondMorph != nullptr) {
+            const float weights[2] = { 0.25f, 1.0f };
+            check(vecNearly(mr::asset::applyMorphPosition(
+                      scene.vertices[splitSecond->baseVertex], *secondMorph, 0, weights),
+                    glm::vec3(2.25f, -3.0f, 0.0f)),
+                "the second primitive slices its own weights out of the mesh vector");
+        }
+    }
+
+    // Morph combined with skinning.
+    const mr::asset::Primitive* skinned = primitiveFor(scene, "Skin morph node");
+    const mr::asset::MorphGeometry* skinnedMorph = morphFor(scene, skinned);
+    check(skinned != nullptr && skinned->skin >= 0 && skinnedMorph != nullptr &&
+            skinnedMorph->targetCount == 1u,
+        "a skinned primitive keeps its morph geometry");
+    if (skinned != nullptr && skinned->jointBoundsMin.size() == 2) {
+        check(vecNearly(skinned->jointBoundsMin[0], glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+                vecNearly(skinned->jointBoundsMax[0], glm::vec3(1.0f, 3.0f, 0.0f)),
+            "the first joint box is expanded by the delta box");
+        check(vecNearly(skinned->jointBoundsMin[1], glm::vec3(0.0f, 0.0f, 0.0f)) &&
+                vecNearly(skinned->jointBoundsMax[1], glm::vec3(1.0f, 5.0f, 0.0f)),
+            "the second joint box covers the morphed reach");
+        const std::vector<glm::mat4> palette(2, glm::mat4(1.0f));
+        glm::vec3 skinnedMin;
+        glm::vec3 skinnedMax;
+        check(mr::asset::computeSkinnedBounds(*skinned, palette, skinnedMin, skinnedMax) &&
+                vecNearly(skinnedMin, glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+                vecNearly(skinnedMax, glm::vec3(1.0f, 5.0f, 0.0f)),
+            "bind pose bounds still contain the fully morphed geometry");
+    }
+
+    const mr::asset::Primitive* staticPrimitive = primitiveFor(scene, "Static node");
+    check(staticPrimitive != nullptr && staticPrimitive->morph == -1 &&
+            staticPrimitive->morphWeightCount == 0u &&
+            weightRangeFor(scene, "Static node") == nullptr,
+        "a mesh without targets stays static");
+
+    // Weight normalization policy.
+    {
+        float destination[2] = { 0.0f, 0.0f };
+        const float over[2] = { 0.5f, 0.9f };
+        mr::asset::normalizeMorphWeights(over, 2, destination);
+        check(nearly(destination[0], 0.5f / 1.4f) && nearly(destination[1], 0.9f / 1.4f),
+            "weights summing above one are scaled down together");
+        const float outOfRange[2] = { -1.0f, 2.0f };
+        mr::asset::normalizeMorphWeights(outOfRange, 2, destination);
+        check(destination[0] == 0.0f && destination[1] == 1.0f,
+            "weights clamp to [0, 1] before any renormalization");
+        const float notOne[3] = { 1.0f, 0.0f, 0.0f };
+        float three[3] = { 0.0f, 0.0f, 0.0f };
+        mr::asset::normalizeMorphWeights(notOne, 3, three);
+        check(three[0] == 1.0f && three[1] == 0.0f && three[2] == 0.0f,
+            "weights summing to exactly one are left alone");
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        mr::asset::normalizeMorphWeights(&nan, 1, destination);
+        check(destination[0] == 0.0f, "a non-finite weight becomes zero");
+    }
+
+    // Weights animation.
+    check(scene.animations.size() == 6,
+        "a weights channel on a node without morph targets drops its clip");
+    const mr::asset::MorphWeightRange* fullRange = weightRangeFor(scene, "Morph full node");
+    const mr::asset::Animation* linear = findAnimation(scene, "weights_linear");
+    if (linear != nullptr) {
+        check(linear->channels.size() == 1 && linear->duration == 1.0f &&
+                linear->channels[0].sampler.targetCount == 2u &&
+                linear->channels[0].sampler.scalars.size() == 4u,
+            "a weights sampler keeps one scalar per target per key");
+        mr::asset::AnimationPose pose;
+        mr::asset::evaluateAnimationPose(scene, *linear, 0.5f, pose);
+        check(pose.weights.size() == scene.morphWeightDefaults.size(),
+            "the pose weight vector matches the scene defaults");
+        check(poseSliceNearly(pose.weights, fullRange, 0, 0.5f) &&
+                poseSliceNearly(pose.weights, fullRange, 1, 0.25f),
+            "weights interpolate linearly between keys");
+        check(poseSliceNearly(pose.weights, weightRangeFor(scene, "Duplicate node"), 0, 0.5f),
+            "unanimated nodes keep their default weights");
+        mr::asset::evaluateAnimationPose(scene, *linear, 0.0f, pose);
+        check(poseSliceNearly(pose.weights, fullRange, 0, 0.0f) &&
+                poseSliceNearly(pose.weights, fullRange, 1, 0.0f),
+            "the first key overrides the imported default weights");
+        mr::asset::evaluateAnimationPose(scene, *linear, 3.0f, pose);
+        check(poseSliceNearly(pose.weights, fullRange, 0, 1.0f) &&
+                poseSliceNearly(pose.weights, fullRange, 1, 0.5f),
+            "times past the last key clamp to it");
+        float sampled[2] = { 0.0f, 0.0f };
+        mr::asset::sampleAnimationWeightsChannel(linear->channels[0], 0.25f, sampled);
+        check(nearly(sampled[0], 0.25f) && nearly(sampled[1], 0.125f),
+            "channel sampling matches the pose evaluation");
+    } else {
+        check(false, "weights_linear clip is imported");
+    }
+
+    const mr::asset::Animation* step = findAnimation(scene, "weights_step");
+    const mr::asset::MorphWeightRange* positionRange = weightRangeFor(scene, "Position only node");
+    if (step != nullptr) {
+        mr::asset::AnimationPose pose;
+        bool steps = true;
+        const float times[3] = { 0.5f, 1.5f, 3.0f };
+        const float expected[3] = { 0.2f, 0.8f, 0.4f };
+        for (int index = 0; index < 3; ++index) {
+            mr::asset::evaluateAnimationPose(scene, *step, times[index], pose);
+            steps = steps && poseSliceNearly(pose.weights, positionRange, 0, expected[index]);
+        }
+        check(steps, "STEP weights hold until the next key");
+    } else {
+        check(false, "weights_step clip is imported");
+    }
+
+    const mr::asset::Animation* cubic = findAnimation(scene, "weights_cubic");
+    if (cubic != nullptr) {
+        mr::asset::AnimationPose pose;
+        mr::asset::evaluateAnimationPose(scene, *cubic, 1.0f, pose);
+        check(poseSliceNearly(pose.weights, weightRangeFor(scene, "Position normal node"), 0, 1.25f),
+            "CUBICSPLINE weights follow the hermite tangents");
+        mr::asset::evaluateAnimationPose(scene, *cubic, 2.0f, pose);
+        check(poseSliceNearly(pose.weights, weightRangeFor(scene, "Position normal node"), 0, 1.0f),
+            "CUBICSPLINE weights end on the last key value");
+    } else {
+        check(false, "weights_cubic clip is imported");
+    }
+
+    const mr::asset::Animation* matrix = findAnimation(scene, "weights_matrix");
+    if (matrix != nullptr) {
+        mr::asset::AnimationPose pose;
+        mr::asset::evaluateAnimationPose(scene, *matrix, 1.0f, pose);
+        check(poseSliceNearly(pose.weights, weightRangeFor(scene, "Matrix morph node"), 0, 1.0f),
+            "weights channels are accepted on nodes with a matrix transform");
+    } else {
+        check(false, "weights_matrix clip is imported");
+    }
+
+    const mr::asset::Animation* cappedClip = findAnimation(scene, "weights_capped");
+    if (cappedClip != nullptr) {
+        mr::asset::AnimationPose pose;
+        mr::asset::evaluateAnimationPose(scene, *cappedClip, 0.5f, pose);
+        bool everyTarget = true;
+        const mr::asset::MorphWeightRange* range = weightRangeFor(scene, "Capped node");
+        for (std::size_t target = 0; target < 17; ++target) {
+            everyTarget = everyTarget &&
+                poseSliceNearly(pose.weights, range, target, static_cast<float>(target) / 20.0f);
+        }
+        check(everyTarget && range != nullptr && range->count == 17u,
+            "a seventeen-target weights channel samples every slice entry");
+    } else {
+        check(false, "weights_capped clip is imported");
+    }
+
+    const mr::asset::Animation* mixedClip = findAnimation(scene, "weights_mixed");
+    check(mixedClip != nullptr && mixedClip->channels.size() == 1 && mixedClip->duration == 1.0f,
+        "a weights channel with the wrong value count is skipped without extending the clip");
+}
+
+void testMorphShowcase()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_ASSET_DIR) + "/models/morph_showcase.glb", scene, error),
+        "morph showcase loads");
+    check(scene.morphs.size() == 6, "morph showcase has six morph blocks");
+    check(scene.primitives.size() == 9, "morph showcase draws nine primitives");
+    check(scene.lights.size() == 2, "morph showcase has two punctual lights");
+    check(scene.skins.size() == 1, "morph showcase has one skin");
+    if (scene.morphs.size() != 6 || scene.primitives.size() != 9) {
+        return;
+    }
+
+    std::size_t targetTotal = 0;
+    std::size_t deltaFloat4s = 0;
+    for (const mr::asset::MorphGeometry& morph : scene.morphs) {
+        targetTotal += morph.targetCount;
+        deltaFloat4s += morph.deltas.size();
+    }
+    check(targetTotal == 15, "the showcase stores fifteen morph targets");
+    check(deltaFloat4s == 13264, "packed deltas match the documented 212224 bytes");
+    check(scene.morphWeightDefaults.size() == 15 &&
+            std::all_of(scene.morphWeightDefaults.begin(), scene.morphWeightDefaults.end(),
+                [](float weight) { return weight == 0.0f; }),
+        "every default weight is zero, so the t=0 pose is the base geometry");
+
+    struct Expectation
+    {
+        const char* node;
+        mr::asset::MorphLayout layout;
+        std::uint32_t targets;
+    };
+    const Expectation expectations[] = {
+        { "Squash node", mr::asset::MorphLayout::Position, 2 },
+        { "Bulge node", mr::asset::MorphLayout::PositionNormal, 2 },
+        { "Lobe node", mr::asset::MorphLayout::PositionNormalTangent, 4 },
+        { "Blend node", mr::asset::MorphLayout::PositionNormal, 4 },
+        { "Dropped target node", mr::asset::MorphLayout::PositionNormal, 2 },
+        { "Morphing column mesh", mr::asset::MorphLayout::PositionNormal, 1 },
+    };
+    for (const Expectation& expectation : expectations) {
+        const mr::asset::Primitive* primitive = primitiveFor(scene, expectation.node);
+        const mr::asset::MorphGeometry* morph = morphFor(scene, primitive);
+        check(primitive != nullptr && morph != nullptr &&
+                morph->layout == expectation.layout &&
+                morph->targetCount == expectation.targets &&
+                morph->declaredTargetCount == expectation.targets,
+            "each showcase object imports its declared delta layout");
+    }
+
+    // The malformed first target keeps its slot: driving weights[0] must not
+    // move the mesh, which is what the pixel regression relies on.
+    const mr::asset::MorphGeometry* dropped =
+        morphFor(scene, primitiveFor(scene, "Dropped target node"));
+    if (dropped != nullptr) {
+        bool slotStaysZero = true;
+        bool secondTargetMoves = false;
+        for (std::uint32_t vertex = 0; vertex < dropped->vertexCount; ++vertex) {
+            for (std::uint32_t slot = 0; slot < dropped->strideInFloat4(); ++slot) {
+                slotStaysZero =
+                    slotStaysZero && storedDelta(*dropped, vertex, 0, slot) == glm::vec4(0.0f);
+            }
+            secondTargetMoves = secondTargetMoves ||
+                storedDelta(*dropped, vertex, 1, 0) != glm::vec4(0.0f);
+        }
+        check(slotStaysZero, "the dropped showcase target stores zero deltas in its slot");
+        check(secondTargetMoves, "the surviving showcase target keeps its own slot");
+    }
+
+    const mr::asset::Primitive* squash = primitiveFor(scene, "Squash node");
+    check(squash != nullptr &&
+            vecNearly(squash->localBoundsMin, glm::vec3(-0.7975f, -0.9625f, -0.7975f), 1.0e-3f) &&
+            vecNearly(squash->localBoundsMax, glm::vec3(0.7975f, 0.9625f, 0.7975f), 1.0e-3f),
+        "morph bounds are the weight-independent union of every full target");
+    check(squash != nullptr && squash->morphWeightCount == 2 &&
+            squash->morphWeightBase == 0,
+        "the squash slice addresses its own two weights");
+
+    const mr::asset::Animation* clip = findAnimation(scene, "showcase");
+    check(clip != nullptr && clip->channels.size() == 8,
+        "the showcase clip carries six weights channels and two joint tracks");
+    if (clip == nullptr) {
+        return;
+    }
+    check(nearly(clip->duration, 3.0f), "the showcase clip runs three seconds");
+
+    mr::asset::AnimationPose pose;
+    mr::asset::evaluateAnimationPose(scene, *clip, 0.0f, pose);
+    check(pose.weights.size() == 15 &&
+            std::all_of(pose.weights.begin(), pose.weights.end(),
+                [](float weight) { return weight == 0.0f; }),
+        "the clip leaves every weight at zero at t=0");
+    bool bindPose = true;
+    for (std::size_t node = 0; node < scene.nodes.size(); ++node) {
+        if (scene.nodes[node].inScene) {
+            bindPose = bindPose && matNearly(pose.world[node], scene.nodes[node].worldTransform);
+        }
+    }
+    check(bindPose, "the joint tracks start at the bind pose");
+
+    mr::asset::evaluateAnimationPose(scene, *clip, 1.5f, pose);
+    const mr::asset::MorphWeightRange* blend = weightRangeFor(scene, "Blend node");
+    bool singleTarget = blend != nullptr && pose.weights.size() == 15 &&
+        nearly(pose.weights[blend->offset], 1.0f) &&
+        std::count(pose.weights.begin(), pose.weights.end(), 0.0f) == 14;
+    check(singleTarget, "t=1.5 drives exactly one target to full weight");
+
+    mr::asset::evaluateAnimationPose(scene, *clip, 2.25f, pose);
+    const mr::asset::MorphWeightRange* droppedRange =
+        weightRangeFor(scene, "Dropped target node");
+    const mr::asset::MorphWeightRange* columnRange =
+        weightRangeFor(scene, "Morphing column mesh");
+    check(blend != nullptr && droppedRange != nullptr && columnRange != nullptr &&
+            poseSliceNearly(pose.weights, blend, 0, 0.3f) &&
+            poseSliceNearly(pose.weights, blend, 1, 0.7f) &&
+            poseSliceNearly(pose.weights, blend, 2, 0.4f) &&
+            poseSliceNearly(pose.weights, blend, 3, 0.5f) &&
+            poseSliceNearly(pose.weights, droppedRange, 0, 1.0f) &&
+            poseSliceNearly(pose.weights, droppedRange, 1, 0.0f) &&
+            poseSliceNearly(pose.weights, columnRange, 0, 0.5f),
+        "t=2.25 blends several targets per node and drives only the dropped slot");
+
+    float normalized[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    mr::asset::normalizeMorphWeights(pose.weights.data() + blend->offset, 4, normalized);
+    float sum = 0.0f;
+    for (float weight : normalized) {
+        sum += weight;
+    }
+    check(nearly(sum, 1.0f) && nearly(normalized[1], 0.7f / 1.9f),
+        "the multi-target slice normalizes to unit sum before it reaches the shader");
+}
+
 void testMaterialExtensions()
 {
     mr::asset::Scene scene;
@@ -379,6 +1525,11 @@ int main()
     testMissingNormals();
     testInterleavedNormalizedAttributes();
     testPunctualLights();
+    testAnimationShowcase();
+    testAnimationSampling();
+    testSkinning();
+    testMorph();
+    testMorphShowcase();
     testMaterialExtensions();
     testFailures();
 

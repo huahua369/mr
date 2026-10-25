@@ -1,5 +1,7 @@
 #include "asset/gltf.h"
 
+#include "asset/morph.h"
+#include "asset/skinning.h"
 #include "core/log.h"
 
 #pragma warning(push, 0)
@@ -416,6 +418,8 @@ int componentCount(int type)
         return 3;
     case TINYGLTF_TYPE_VEC4:
         return 4;
+    case TINYGLTF_TYPE_MAT4:
+        return 16;
     default:
         return 0;
     }
@@ -617,27 +621,24 @@ public:
 
     bool readRaw(size_t index, double values[4]) const
     {
-        if (index >= count_) {
+        if (components_ > 4) {
             return false;
         }
-        values[0] = 0.0;
-        values[1] = 0.0;
-        values[2] = 0.0;
-        values[3] = 0.0;
+        return readComponents(index, values, 4);
+    }
 
-        if (data_) {
-            const std::uint8_t* element = data_ + byteOffset_ + index * stride_;
-            for (int component = 0; component < components_; ++component) {
-                values[component] = readRawComponent(
-                    element + static_cast<size_t>(component) * componentSize_,
-                    accessor_->componentType);
-            }
+    bool readMatrix(size_t index, glm::mat4& matrix) const
+    {
+        if (components_ != 16 || accessor_->componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) {
+            return false;
         }
-
-        const auto override = sparseValues_.find(index);
-        if (override != sparseValues_.end()) {
-            for (int component = 0; component < components_; ++component) {
-                values[component] = override->second[static_cast<size_t>(component)];
+        std::array<double, 16> values{};
+        if (!readComponents(index, values.data(), static_cast<int>(values.size()))) {
+            return false;
+        }
+        for (int column = 0; column < 4; ++column) {
+            for (int row = 0; row < 4; ++row) {
+                matrix[column][row] = static_cast<float>(values[static_cast<size_t>(column) * 4 + row]);
             }
         }
         return true;
@@ -675,6 +676,33 @@ public:
     bool normalized() const { return normalized_; }
 
 private:
+    bool readComponents(size_t index, double* values, int capacity) const
+    {
+        if (index >= count_ || capacity < components_) {
+            return false;
+        }
+        for (int component = 0; component < capacity; ++component) {
+            values[component] = 0.0;
+        }
+
+        if (data_) {
+            const std::uint8_t* element = data_ + byteOffset_ + index * stride_;
+            for (int component = 0; component < components_; ++component) {
+                values[component] = readRawComponent(
+                    element + static_cast<size_t>(component) * componentSize_,
+                    accessor_->componentType);
+            }
+        }
+
+        const auto override = sparseValues_.find(index);
+        if (override != sparseValues_.end()) {
+            for (int component = 0; component < components_; ++component) {
+                values[component] = override->second[static_cast<size_t>(component)];
+            }
+        }
+        return true;
+    }
+
     bool readSparse(
         const tinygltf::Model& model,
         int accessorIndex,
@@ -728,7 +756,7 @@ private:
                 return false;
             }
 
-            std::array<double, 4> components{};
+            std::array<double, 16> components{};
             const std::uint8_t* value = values + sparse.values.byteOffset + static_cast<size_t>(i) * elementSize;
             for (int component = 0; component < components_; ++component) {
                 components[static_cast<size_t>(component)] = readRawComponent(
@@ -748,7 +776,7 @@ private:
     int components_ = 0;
     int componentSize_ = 0;
     bool normalized_ = false;
-    std::unordered_map<size_t, std::array<double, 4>> sparseValues_;
+    std::unordered_map<size_t, std::array<double, 16>> sparseValues_;
 };
 
 bool finiteMatrix(const glm::mat4& matrix)
@@ -763,7 +791,7 @@ bool finiteMatrix(const glm::mat4& matrix)
     return true;
 }
 
-bool localTransform(const tinygltf::Node& node, glm::mat4& result, std::string& error)
+bool readNodeTransform(const tinygltf::Node& node, SceneNode& result, std::string& error)
 {
     if (!node.matrix.empty()) {
         if (node.matrix.size() != 16) {
@@ -780,9 +808,10 @@ bool localTransform(const tinygltf::Node& node, glm::mat4& result, std::string& 
                     error = "node matrix contains a non-finite value.";
                     return false;
                 }
-                result[column][row] = static_cast<float>(value);
+                result.localMatrix[column][row] = static_cast<float>(value);
             }
         }
+        result.hasMatrix = true;
         return true;
     }
 
@@ -799,44 +828,47 @@ bool localTransform(const tinygltf::Node& node, glm::mat4& result, std::string& 
         return false;
     }
 
-    const glm::vec3 translation = node.translation.size() == 3
+    result.hasMatrix = false;
+    result.translation = node.translation.size() == 3
         ? glm::vec3(
               static_cast<float>(node.translation[0]),
               static_cast<float>(node.translation[1]),
               static_cast<float>(node.translation[2]))
         : glm::vec3(0.0f);
-    const glm::vec3 scale = node.scale.size() == 3
+    result.scale = node.scale.size() == 3
         ? glm::vec3(
               static_cast<float>(node.scale[0]),
               static_cast<float>(node.scale[1]),
               static_cast<float>(node.scale[2]))
         : glm::vec3(1.0f);
 
-    glm::quat rotation(1.0f, 0.0f, 0.0f, 0.0f);
+    result.rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
     if (node.rotation.size() == 4) {
-        rotation = glm::quat(
+        result.rotation = glm::quat(
             static_cast<float>(node.rotation[3]),
             static_cast<float>(node.rotation[0]),
             static_cast<float>(node.rotation[1]),
             static_cast<float>(node.rotation[2]));
-        if (!std::isfinite(rotation.w) || !std::isfinite(rotation.x) ||
-            !std::isfinite(rotation.y) || !std::isfinite(rotation.z) ||
-            glm::dot(rotation, rotation) < 1.0e-12f) {
+        if (!std::isfinite(result.rotation.w) || !std::isfinite(result.rotation.x) ||
+            !std::isfinite(result.rotation.y) || !std::isfinite(result.rotation.z) ||
+            glm::dot(result.rotation, result.rotation) < 1.0e-12f) {
             error = "node rotation is invalid.";
             return false;
         }
-        rotation = glm::normalize(rotation);
+        result.rotation = glm::normalize(result.rotation);
     }
 
-    if (!std::isfinite(translation.x) || !std::isfinite(translation.y) || !std::isfinite(translation.z) ||
-        !std::isfinite(scale.x) || !std::isfinite(scale.y) || !std::isfinite(scale.z)) {
+    if (!std::isfinite(result.translation.x) || !std::isfinite(result.translation.y) ||
+        !std::isfinite(result.translation.z) ||
+        !std::isfinite(result.scale.x) || !std::isfinite(result.scale.y) ||
+        !std::isfinite(result.scale.z)) {
         error = "node transform contains a non-finite value.";
         return false;
     }
 
-    result = glm::translate(glm::mat4(1.0f), translation) *
-        glm::mat4_cast(rotation) *
-        glm::scale(glm::mat4(1.0f), scale);
+    result.localMatrix = glm::translate(glm::mat4(1.0f), result.translation) *
+        glm::mat4_cast(result.rotation) *
+        glm::scale(glm::mat4(1.0f), result.scale);
     return true;
 }
 
@@ -1194,26 +1226,440 @@ bool transformBounds(
     return true;
 }
 
+void loadSkins(const tinygltf::Model& model, Scene& scene)
+{
+    scene.skins.resize(model.skins.size());
+    std::size_t totalJoints = 0;
+    std::size_t invalidSkins = 0;
+    for (std::size_t index = 0; index < model.skins.size(); ++index) {
+        const tinygltf::Skin& source = model.skins[index];
+        Skin& skin = scene.skins[index];
+        const std::string prefix = "skin[" + std::to_string(index) + "]: ";
+        if (source.joints.empty()) {
+            logWarn("%shas no joints; nodes using it render unskinned.", prefix.c_str());
+            skin.valid = false;
+            ++invalidSkins;
+            continue;
+        }
+        if (source.joints.size() > kMaxSkinJoints) {
+            logWarn("%sdefines %zu joints; the limit is %zu. Nodes using it render unskinned.",
+                prefix.c_str(),
+                source.joints.size(),
+                kMaxSkinJoints);
+            skin.valid = false;
+            ++invalidSkins;
+            continue;
+        }
+
+        skin.joints = source.joints;
+        skin.inverseBindMatrices.assign(source.joints.size(), glm::mat4(1.0f));
+        bool valid = true;
+        for (const int joint : source.joints) {
+            if (joint < 0 || static_cast<std::size_t>(joint) >= model.nodes.size()) {
+                logWarn("%sjoint node %d is out of range; nodes using it render unskinned.",
+                    prefix.c_str(),
+                    joint);
+                valid = false;
+                break;
+            }
+        }
+
+        if (valid && source.inverseBindMatrices >= 0) {
+            AccessorDecoder accessor;
+            std::string decodeError;
+            if (!accessor.initialize(model, source.inverseBindMatrices, decodeError)) {
+                logWarn("%sinverseBindMatrices: %s Nodes using it render unskinned.",
+                    prefix.c_str(),
+                    decodeError.c_str());
+                valid = false;
+            } else if (accessor.type() != TINYGLTF_TYPE_MAT4 ||
+                accessor.componentType() != TINYGLTF_COMPONENT_TYPE_FLOAT ||
+                accessor.normalized()) {
+                logWarn("%sinverseBindMatrices must be MAT4 FLOAT; nodes using it render unskinned.",
+                    prefix.c_str());
+                valid = false;
+            } else if (accessor.count() != source.joints.size()) {
+                logWarn("%sinverseBindMatrices has %zu matrices for %zu joints; nodes using it render unskinned.",
+                    prefix.c_str(),
+                    accessor.count(),
+                    source.joints.size());
+                valid = false;
+            } else {
+                for (std::size_t joint = 0; joint < source.joints.size(); ++joint) {
+                    glm::mat4 matrix(1.0f);
+                    if (!accessor.readMatrix(joint, matrix) || !finiteMatrix(matrix)) {
+                        logWarn("%sinverseBindMatrices[%zu] is not finite; nodes using it render unskinned.",
+                            prefix.c_str(),
+                            joint);
+                        valid = false;
+                        break;
+                    }
+                    skin.inverseBindMatrices[joint] = matrix;
+                }
+            }
+        }
+
+        skin.valid = valid;
+        if (valid) {
+            totalJoints += skin.joints.size();
+        } else {
+            ++invalidSkins;
+        }
+    }
+
+    if (!scene.skins.empty()) {
+        logInfo("Skins: %zu definition(s), %zu valid joint(s), %zu invalid.",
+            scene.skins.size(),
+            totalJoints,
+            invalidSkins);
+    }
+}
+
+// Morph target analysis runs over every mesh before traversal. A mesh's weight
+// vector is the concatenation of its primitives' declared target counts, so
+// each primitive's slice has to be known while the primitives are appended.
+struct PrimitiveMorphInfo
+{
+    // Declared targets drive the weight slice; stored targets are the ones that
+    // survived validation and the per-primitive cap.
+    std::uint32_t declaredTargets = 0;
+    std::uint32_t storedTargets = 0;
+    std::uint32_t weightBase = 0;
+    MorphLayout layout = MorphLayout::Position;
+    bool usable = false;
+    std::vector<int> positions;
+    std::vector<int> normals;
+    std::vector<int> tangents;
+};
+
+struct MeshMorphInfo
+{
+    std::uint32_t weightTotal = 0;
+    std::vector<PrimitiveMorphInfo> primitives;
+};
+
+using MorphAnalysis = std::vector<MeshMorphInfo>;
+
+const PrimitiveMorphInfo* morphInfoFor(
+    const MorphAnalysis& analysis,
+    int meshIndex,
+    int primitiveIndex)
+{
+    if (meshIndex < 0 || static_cast<std::size_t>(meshIndex) >= analysis.size()) {
+        return nullptr;
+    }
+    const MeshMorphInfo& mesh = analysis[static_cast<std::size_t>(meshIndex)];
+    if (primitiveIndex < 0 ||
+        static_cast<std::size_t>(primitiveIndex) >= mesh.primitives.size()) {
+        return nullptr;
+    }
+    return &mesh.primitives[static_cast<std::size_t>(primitiveIndex)];
+}
+
+// mesh.extras.targetAttributes marks an attribute kind as absolute instead of
+// the relative deltas this renderer implements. Absolute attributes are
+// dropped, which leaves the affected targets without that attribute rather than
+// applying a wrong deformation.
+bool morphAttributeIsAbsolute(const tinygltf::Value& extras, const char* attributeName)
+{
+    if (!extras.IsObject() || !extras.Has("targetAttributes")) {
+        return false;
+    }
+    const tinygltf::Value& attributes = extras.Get("targetAttributes");
+    if (!attributes.IsObject() || !attributes.Has(attributeName)) {
+        return false;
+    }
+    const tinygltf::Value& kinds = attributes.Get(attributeName);
+    if (!kinds.IsArray()) {
+        return false;
+    }
+    for (int index = 0; index < kinds.Size(); ++index) {
+        const tinygltf::Value& kind = kinds.Get(index);
+        if (kind.IsString() && kind.Get<std::string>() == "Absolute") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool morphAccessorUsable(
+    const tinygltf::Model& model,
+    int accessorIndex,
+    std::size_t expectedCount)
+{
+    if (accessorIndex < 0 ||
+        static_cast<std::size_t>(accessorIndex) >= model.accessors.size()) {
+        return false;
+    }
+    const tinygltf::Accessor& accessor = model.accessors[static_cast<std::size_t>(accessorIndex)];
+    return accessor.type == TINYGLTF_TYPE_VEC3 &&
+        accessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT &&
+        accessor.count == expectedCount &&
+        !accessor.normalized;
+}
+
+void analyzeMorphPrimitive(
+    const tinygltf::Model& model,
+    int meshIndex,
+    int primitiveIndex,
+    const tinygltf::Primitive& primitive,
+    const tinygltf::Value& meshExtras,
+    std::size_t vertexCount,
+    PrimitiveMorphInfo& info)
+{
+    const std::string label = "mesh[" + std::to_string(meshIndex) + "] primitive[" +
+        std::to_string(primitiveIndex) + "]";
+    const bool absolute[3] = {
+        morphAttributeIsAbsolute(primitive.extras, "POSITION") ||
+            morphAttributeIsAbsolute(meshExtras, "POSITION"),
+        morphAttributeIsAbsolute(primitive.extras, "NORMAL") ||
+            morphAttributeIsAbsolute(meshExtras, "NORMAL"),
+        morphAttributeIsAbsolute(primitive.extras, "TANGENT") ||
+            morphAttributeIsAbsolute(meshExtras, "TANGENT"),
+    };
+    static constexpr const char* kAttributeNames[3] = { "POSITION", "NORMAL", "TANGENT" };
+    for (int slot = 0; slot < 3; ++slot) {
+        if (absolute[slot]) {
+            logWarn("%s declares absolute %s morph targets; the attribute is ignored "
+                "(only relative deltas are supported).",
+                label.c_str(),
+                kAttributeNames[slot]);
+        }
+    }
+
+    const std::size_t stored = std::min<std::size_t>(
+        primitive.targets.size(),
+        kMaxMorphTargetsPerPrimitive);
+    if (primitive.targets.size() > stored) {
+        logWarn("%s declares %zu morph targets; only the first %zu are imported.",
+            label.c_str(),
+            primitive.targets.size(),
+            stored);
+    }
+
+    std::size_t unknownAttributes = 0;
+    std::size_t droppedAttributes = 0;
+    std::size_t droppedTargets = 0;
+    bool anyNormal = false;
+    bool anyTangent = false;
+    for (std::size_t target = 0; target < stored; ++target) {
+        const std::map<std::string, int>& attributes = primitive.targets[target];
+        int accessorIndices[3] = { -1, -1, -1 };
+        for (int slot = 0; slot < 3; ++slot) {
+            const auto it = attributes.find(kAttributeNames[slot]);
+            if (it != attributes.end() && !absolute[slot]) {
+                accessorIndices[slot] = it->second;
+            }
+        }
+        for (const auto& attribute : attributes) {
+            if (attribute.first != "POSITION" && attribute.first != "NORMAL" &&
+                attribute.first != "TANGENT") {
+                ++unknownAttributes;
+            }
+        }
+
+        // A POSITION delta that does not match the primitive's vertex count makes
+        // the whole target unusable; the weight slot is kept so the asset's
+        // weight vector still lines up.
+        bool dropTarget = false;
+        if (accessorIndices[0] >= 0 &&
+            !morphAccessorUsable(model, accessorIndices[0], vertexCount)) {
+            logWarn("%s target %zu has an invalid POSITION delta accessor; the target is ignored.",
+                label.c_str(),
+                target);
+            dropTarget = true;
+            ++droppedTargets;
+        }
+        if (dropTarget) {
+            accessorIndices[0] = accessorIndices[1] = accessorIndices[2] = -1;
+        } else {
+            for (int slot = 1; slot < 3; ++slot) {
+                if (accessorIndices[slot] >= 0 &&
+                    !morphAccessorUsable(model, accessorIndices[slot], vertexCount)) {
+                    logWarn("%s target %zu has an invalid %s delta accessor; the attribute is skipped.",
+                        label.c_str(),
+                        target,
+                        kAttributeNames[slot]);
+                    accessorIndices[slot] = -1;
+                    ++droppedAttributes;
+                }
+            }
+        }
+
+        info.positions.push_back(accessorIndices[0]);
+        info.normals.push_back(accessorIndices[1]);
+        info.tangents.push_back(accessorIndices[2]);
+        anyNormal = anyNormal || accessorIndices[1] >= 0;
+        anyTangent = anyTangent || accessorIndices[2] >= 0;
+    }
+
+    if (unknownAttributes != 0) {
+        logWarn("%s has %zu morph attribute(s) outside POSITION/NORMAL/TANGENT; ignored.",
+            label.c_str(),
+            unknownAttributes);
+    }
+    if (droppedAttributes != 0) {
+        logWarn("%s dropped %zu invalid morph attribute delta accessor(s).",
+            label.c_str(),
+            droppedAttributes);
+    }
+    if (droppedTargets != 0) {
+        logWarn("%s dropped %zu morph target(s) with invalid POSITION deltas.",
+            label.c_str(),
+            droppedTargets);
+    }
+
+    info.storedTargets = static_cast<std::uint32_t>(stored);
+    info.layout = anyTangent
+        ? MorphLayout::PositionNormalTangent
+        : (anyNormal ? MorphLayout::PositionNormal : MorphLayout::Position);
+    info.usable = stored > 0 && vertexCount > 0;
+    if (!info.usable) {
+        logWarn("%s has no importable morph targets; drawing the base geometry.",
+            label.c_str());
+    }
+}
+
+MorphAnalysis buildMorphAnalysis(const tinygltf::Model& model)
+{
+    MorphAnalysis analysis(model.meshes.size());
+    for (std::size_t meshIndex = 0; meshIndex < model.meshes.size(); ++meshIndex) {
+        const tinygltf::Mesh& mesh = model.meshes[meshIndex];
+        MeshMorphInfo& meshInfo = analysis[meshIndex];
+        std::uint32_t running = 0;
+        for (std::size_t primitiveIndex = 0;
+             primitiveIndex < mesh.primitives.size();
+             ++primitiveIndex) {
+            const tinygltf::Primitive& primitive = mesh.primitives[primitiveIndex];
+            PrimitiveMorphInfo info;
+            info.weightBase = running;
+            info.declaredTargets = static_cast<std::uint32_t>(primitive.targets.size());
+
+            const auto positionIt = primitive.attributes.find("POSITION");
+            std::size_t vertexCount = 0;
+            if (positionIt != primitive.attributes.end() && positionIt->second >= 0 &&
+                static_cast<std::size_t>(positionIt->second) < model.accessors.size()) {
+                vertexCount = model.accessors[static_cast<std::size_t>(positionIt->second)].count;
+            }
+            if (!primitive.targets.empty()) {
+                analyzeMorphPrimitive(
+                    model,
+                    static_cast<int>(meshIndex),
+                    static_cast<int>(primitiveIndex),
+                    primitive,
+                    mesh.extras,
+                    vertexCount,
+                    info);
+            }
+
+            running += info.declaredTargets;
+            meshInfo.primitives.push_back(std::move(info));
+        }
+        meshInfo.weightTotal = running;
+    }
+    return analysis;
+}
+
+// Packs one geometry range's deltas into the layout the vertex shader reads.
+// Invalid or absent attributes stay zero, so indexing never depends on what an
+// individual target happened to provide.
+bool appendMorphGeometry(
+    const tinygltf::Model& model,
+    const PrimitiveMorphInfo& info,
+    std::uint32_t vertexBase,
+    std::uint32_t vertexCount,
+    MorphGeometry& geometry,
+    std::string& error)
+{
+    geometry.vertexBase = vertexBase;
+    geometry.vertexCount = vertexCount;
+    geometry.declaredTargetCount = info.declaredTargets;
+    geometry.targetCount = info.storedTargets;
+    geometry.layout = info.layout;
+
+    const std::uint32_t stride = geometry.strideInFloat4();
+    const std::size_t entries =
+        static_cast<std::size_t>(vertexCount) * geometry.targetCount * stride;
+    if (entries == 0) {
+        error = "the morph target block is empty.";
+        return false;
+    }
+
+    geometry.deltas.assign(entries, glm::vec4(0.0f));
+    std::size_t nonFiniteValues = 0;
+    for (std::uint32_t target = 0; target < geometry.targetCount; ++target) {
+        const int accessorIndices[3] = {
+            info.positions[target],
+            stride > 1 ? info.normals[target] : -1,
+            stride > 2 ? info.tangents[target] : -1,
+        };
+        for (std::uint32_t slot = 0; slot < stride; ++slot) {
+            if (accessorIndices[slot] < 0) {
+                continue;
+            }
+            AccessorDecoder decoder;
+            if (!decoder.initialize(model, accessorIndices[slot], error)) {
+                error = "morph target " + std::to_string(target) + " attribute " +
+                    std::to_string(slot) + ": " + error;
+                return false;
+            }
+            for (std::uint32_t vertex = 0; vertex < vertexCount; ++vertex) {
+                double raw[4] = {};
+                if (!decoder.readRaw(vertex, raw)) {
+                    error = "morph delta read is out of range.";
+                    return false;
+                }
+                glm::vec4 delta(0.0f);
+                for (int component = 0; component < 3; ++component) {
+                    const float value = static_cast<float>(raw[component]);
+                    if (!std::isfinite(value)) {
+                        ++nonFiniteValues;
+                        continue;
+                    }
+                    delta[component] = value;
+                }
+                geometry.deltas[
+                    (static_cast<std::size_t>(vertex) * geometry.targetCount + target) *
+                    stride + slot] = delta;
+            }
+        }
+    }
+
+    if (nonFiniteValues != 0) {
+        logWarn("glTF morph: %zu non-finite delta component(s) replaced with zero.",
+            nonFiniteValues);
+    }
+    return true;
+}
+
 // Several nodes may reference the same mesh. Recording the geometry range once
 // gives those primitives identical (firstIndex, indexCount, material) triples,
 // which is what lets the renderer collapse them into one instanced draw.
-// Mirrored transforms need their own range because the winding fix is baked
-// into the index buffer, not computed per instance.
+// Mirrored transforms and skins need their own range because the winding fix
+// and the resolved joint weights are baked into the shared vertices.
 struct GeometryKey
 {
     int mesh = -1;
     int primitive = -1;
+    int skin = -1;
     bool mirrored = false;
 
     auto operator<=>(const GeometryKey&) const = default;
 };
-
 struct GeometryRange
 {
     std::uint32_t firstIndex = 0;
     std::uint32_t indexCount = 0;
+    std::uint32_t baseVertex = 0;
+    std::uint32_t vertexCount = 0;
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };
+    std::vector<glm::vec3> jointBoundsMin;
+    std::vector<glm::vec3> jointBoundsMax;
+    // Index into Scene::morphs for the shared block, or -1.
+    int morph = -1;
+    std::uint32_t morphWeightBase = 0;
+    std::uint32_t morphWeightCount = 0;
 };
 
 using GeometryCache = std::map<GeometryKey, GeometryRange>;
@@ -1221,9 +1667,12 @@ using GeometryCache = std::map<GeometryKey, GeometryRange>;
 bool traverseNode(
     const tinygltf::Model& model,
     int nodeIndex,
+    int parentNodeIndex,
     const glm::mat4& parentTransform,
     int depth,
     std::vector<std::uint8_t>& nodeState,
+    const MorphAnalysis& morphs,
+    std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
@@ -1233,9 +1682,11 @@ bool traverseNode(
 // differ only in where the geometry came from, never in how the node draws it.
 bool appendDrawable(
     const tinygltf::Primitive& primitive,
+    int nodeIndex,
     const glm::mat4& worldTransform,
     float determinant,
     const GeometryRange& range,
+    int skinIndex,
     const std::vector<Material>& materials,
     std::size_t& fallbackMaterialIndex,
     Scene& scene,
@@ -1243,7 +1694,11 @@ bool appendDrawable(
 {
     glm::vec3 worldMin;
     glm::vec3 worldMax;
-    if (!transformBounds(worldTransform, range.boundsMin, range.boundsMax, worldMin, worldMax)) {
+    if (skinIndex >= 0) {
+        // The finalize pass rebuilds this from the joint palette.
+        worldMin = range.boundsMin;
+        worldMax = range.boundsMax;
+    } else if (!transformBounds(worldTransform, range.boundsMin, range.boundsMax, worldMin, worldMax)) {
         error = "primitive bounds are not finite after the node transform.";
         return false;
     }
@@ -1265,25 +1720,86 @@ bool appendDrawable(
     Primitive drawable;
     drawable.firstIndex = range.firstIndex;
     drawable.indexCount = range.indexCount;
+    drawable.baseVertex = range.baseVertex;
+    drawable.vertexCount = range.vertexCount;
     drawable.material = static_cast<std::uint32_t>(materialIndex);
+    drawable.node = nodeIndex;
     drawable.worldTransform = worldTransform;
     drawable.normalTransform = normalTransform;
     drawable.boundsMin = worldMin;
     drawable.boundsMax = worldMax;
-    drawable.mirrored = determinant < 0.0f;
+    drawable.localBoundsMin = range.boundsMin;
+    drawable.localBoundsMax = range.boundsMax;
+    drawable.skin = skinIndex;
+    drawable.morph = range.morph;
+    drawable.morphWeightBase = range.morphWeightBase;
+    drawable.morphWeightCount = range.morphWeightCount;
+    if (skinIndex >= 0) {
+        drawable.jointBoundsMin = range.jointBoundsMin;
+        drawable.jointBoundsMax = range.jointBoundsMax;
+    }
+    drawable.mirrored = skinIndex < 0 && determinant < 0.0f;
     if (!materials.empty() && materialIndex < materials.size()) {
         drawable.doubleSided = materials[materialIndex].doubleSided;
         drawable.alphaMode = materials[materialIndex].alphaMode;
     }
 
-    if (scene.primitives.empty()) {
-        scene.boundsMin = worldMin;
-        scene.boundsMax = worldMax;
-    } else {
-        scene.boundsMin = glm::min(scene.boundsMin, worldMin);
-        scene.boundsMax = glm::max(scene.boundsMax, worldMax);
+    if (skinIndex < 0) {
+        if (scene.primitives.empty()) {
+            scene.boundsMin = worldMin;
+            scene.boundsMax = worldMax;
+        } else {
+            scene.boundsMin = glm::min(scene.boundsMin, worldMin);
+            scene.boundsMax = glm::max(scene.boundsMax, worldMax);
+        }
     }
     scene.primitives.push_back(drawable);
+    return true;
+}
+
+bool validateSkinAttributes(
+    const tinygltf::Model& model,
+    const tinygltf::Primitive& primitive,
+    std::size_t vertexCount,
+    std::string& error)
+{
+    const auto jointsIt = primitive.attributes.find("JOINTS_0");
+    const auto weightsIt = primitive.attributes.find("WEIGHTS_0");
+    if (jointsIt == primitive.attributes.end() || jointsIt->second < 0 ||
+        weightsIt == primitive.attributes.end() || weightsIt->second < 0) {
+        error = "the mesh primitive has no JOINTS_0/WEIGHTS_0 attributes";
+        return false;
+    }
+
+    AccessorDecoder joints;
+    if (!joints.initialize(model, jointsIt->second, error)) {
+        error = "JOINTS_0: " + error;
+        return false;
+    }
+    if (joints.components() != 4 || joints.count() != vertexCount ||
+        joints.normalized() ||
+        (joints.componentType() != TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE &&
+            joints.componentType() != TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT)) {
+        error = "JOINTS_0 must be an unnormalized UNSIGNED_BYTE/UNSIGNED_SHORT VEC4 accessor "
+            "with one element per vertex";
+        return false;
+    }
+
+    AccessorDecoder weights;
+    if (!weights.initialize(model, weightsIt->second, error)) {
+        error = "WEIGHTS_0: " + error;
+        return false;
+    }
+    const bool integerWeights =
+        weights.componentType() == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE ||
+        weights.componentType() == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT;
+    const bool floatWeights = weights.componentType() == TINYGLTF_COMPONENT_TYPE_FLOAT;
+    if (weights.components() != 4 || weights.count() != vertexCount ||
+        !(floatWeights || (integerWeights && weights.normalized()))) {
+        error = "WEIGHTS_0 must be a VEC4 accessor with one element per vertex, either FLOAT "
+            "or normalized UNSIGNED_BYTE/UNSIGNED_SHORT";
+        return false;
+    }
     return true;
 }
 
@@ -1292,7 +1808,12 @@ bool appendPrimitive(
     const tinygltf::Primitive& primitive,
     int meshIndex,
     int primitiveIndex,
+    int nodeIndex,
     const glm::mat4& worldTransform,
+    const Skin* skin,
+    int skinIndex,
+    const MorphAnalysis& morphs,
+    std::size_t& morphDeltaFloat4s,
     const std::vector<Material>& materials,
     std::size_t& fallbackMaterialIndex,
     GeometryCache& geometry,
@@ -1309,31 +1830,9 @@ bool appendPrimitive(
             " is not supported; only TRIANGLES is accepted.";
         return false;
     }
-    if (!primitive.targets.empty()) {
-        logWarn("glTF morph targets are ignored in M1.");
-    }
     if (scene.primitives.size() >= kMaxPrimitives) {
         error = "the scene exceeds the primitive limit.";
         return false;
-    }
-
-    const float determinant = glm::determinant(glm::mat3(worldTransform));
-    if (std::abs(determinant) < 1.0e-8f) {
-        error = "node transform is singular and cannot be inverted.";
-        return false;
-    }
-
-    const GeometryKey key{ meshIndex, primitiveIndex, determinant < 0.0f };
-    if (const auto cached = geometry.find(key); cached != geometry.end()) {
-        return appendDrawable(
-            primitive,
-            worldTransform,
-            determinant,
-            cached->second,
-            materials,
-            fallbackMaterialIndex,
-            scene,
-            error);
     }
 
     const auto positionIt = primitive.attributes.find("POSITION");
@@ -1357,6 +1856,49 @@ bool appendPrimitive(
     }
 
     const size_t vertexCountSize = positions.count();
+    const std::string nodeLabel =
+        "node[" + std::to_string(nodeIndex) + "] mesh[" + std::to_string(meshIndex) +
+        "] primitive[" + std::to_string(primitiveIndex) + "]";
+    int effectiveSkin = -1;
+    if (skin != nullptr && skinIndex >= 0) {
+        std::string skinError;
+        if (!validateSkinAttributes(model, primitive, vertexCountSize, skinError)) {
+            logWarn("%s: %s; rendering unskinned.", nodeLabel.c_str(), skinError.c_str());
+        } else {
+            if (primitive.attributes.find("JOINTS_1") != primitive.attributes.end() ||
+                primitive.attributes.find("WEIGHTS_1") != primitive.attributes.end()) {
+                logWarn("%s: JOINTS_1/WEIGHTS_1 are ignored; only four influences are imported.",
+                    nodeLabel.c_str());
+            }
+            effectiveSkin = skinIndex;
+        }
+    }
+
+    float determinant = 1.0f;
+    if (effectiveSkin < 0) {
+        determinant = glm::determinant(glm::mat3(worldTransform));
+        if (std::abs(determinant) < 1.0e-8f) {
+            error = "node transform is singular and cannot be inverted.";
+            return false;
+        }
+    }
+
+    const bool mirrored = effectiveSkin < 0 && determinant < 0.0f;
+    const GeometryKey key{ meshIndex, primitiveIndex, effectiveSkin, mirrored };
+    if (const auto cached = geometry.find(key); cached != geometry.end()) {
+        return appendDrawable(
+            primitive,
+            nodeIndex,
+            worldTransform,
+            determinant,
+            cached->second,
+            effectiveSkin,
+            materials,
+            fallbackMaterialIndex,
+            scene,
+            error);
+    }
+
     if (vertexCountSize > kMaxVertices ||
         scene.vertices.size() > kMaxVertices - vertexCountSize) {
         error = "the scene exceeds the vertex limit.";
@@ -1482,6 +2024,155 @@ bool appendPrimitive(
         }
     }
 
+    std::vector<glm::vec3> jointBoundsMin;
+    std::vector<glm::vec3> jointBoundsMax;
+    if (effectiveSkin >= 0 && skin != nullptr) {
+        const std::size_t jointCount = skin->joints.size();
+        jointBoundsMin.assign(
+            jointCount,
+            glm::vec3(std::numeric_limits<float>::max()));
+        jointBoundsMax.assign(
+            jointCount,
+            glm::vec3(-std::numeric_limits<float>::max()));
+
+        const auto& jointsAccessorIndex = primitive.attributes.at("JOINTS_0");
+        const auto& weightsAccessorIndex = primitive.attributes.at("WEIGHTS_0");
+        AccessorDecoder jointAccessor;
+        AccessorDecoder weightAccessor;
+        if (!jointAccessor.initialize(model, jointsAccessorIndex, error) ||
+            !weightAccessor.initialize(model, weightsAccessorIndex, error)) {
+            error = "skin attribute decode failed: " + error;
+            return false;
+        }
+
+        std::size_t zeroWeightVertices = 0;
+        std::size_t prunedInfluences = 0;
+        for (std::uint32_t i = 0; i < vertexCount; ++i) {
+            double jointValues[4] = {};
+            double weightValues[4] = {};
+            if (!jointAccessor.readRaw(i, jointValues) ||
+                !weightAccessor.readRaw(i, weightValues)) {
+                error = "skin attribute read is out of range.";
+                return false;
+            }
+
+            Vertex& vertex = scene.vertices[baseVertex + i];
+            std::uint32_t resolvedJoints[4] = { 0u, 0u, 0u, 0u };
+            float resolvedWeights[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float totalWeight = 0.0f;
+            for (int influence = 0; influence < 4; ++influence) {
+                const double rawJoint = jointValues[influence];
+                const float weight = static_cast<float>(weightAccessor.decode(weightValues[influence]));
+                if (!std::isfinite(weight) || weight <= 0.0f) {
+                    if (weight > 0.0f) {
+                        ++prunedInfluences;
+                    }
+                    continue;
+                }
+                if (rawJoint < 0.0 || rawJoint > 65535.0 ||
+                    std::floor(rawJoint) != rawJoint) {
+                    ++prunedInfluences;
+                    continue;
+                }
+                const std::uint32_t joint = static_cast<std::uint32_t>(rawJoint);
+                if (joint >= jointCount) {
+                    ++prunedInfluences;
+                    continue;
+                }
+                resolvedJoints[influence] = joint;
+                resolvedWeights[influence] = weight;
+                totalWeight += weight;
+            }
+
+            if (!(totalWeight > 0.0f)) {
+                resolvedJoints[0] = 0u;
+                resolvedWeights[0] = 1.0f;
+                totalWeight = 1.0f;
+                ++zeroWeightVertices;
+            }
+
+            vertex.joints = glm::uvec4(
+                resolvedJoints[0], resolvedJoints[1], resolvedJoints[2], resolvedJoints[3]);
+            vertex.weights = glm::vec4(
+                resolvedWeights[0] / totalWeight,
+                resolvedWeights[1] / totalWeight,
+                resolvedWeights[2] / totalWeight,
+                resolvedWeights[3] / totalWeight);
+
+            for (int influence = 0; influence < 4; ++influence) {
+                if (vertex.weights[influence] <= 0.0f) {
+                    continue;
+                }
+                const std::size_t joint = vertex.joints[influence];
+                jointBoundsMin[joint] = glm::min(jointBoundsMin[joint], vertex.position);
+                jointBoundsMax[joint] = glm::max(jointBoundsMax[joint], vertex.position);
+            }
+        }
+
+        if (zeroWeightVertices > 0) {
+            logWarn("%s: %zu vertex/vertices have no usable skin influence; using joint 0.",
+                nodeLabel.c_str(),
+                zeroWeightVertices);
+        }
+        if (prunedInfluences > 0) {
+            logWarn("%s: %zu skin influence(s) were dropped (invalid joint or weight).",
+                nodeLabel.c_str(),
+                prunedInfluences);
+        }
+    }
+
+    int morphIndex = -1;
+    std::uint32_t morphWeightBase = 0;
+    std::uint32_t morphWeightCount = 0;
+    if (const PrimitiveMorphInfo* info = morphInfoFor(morphs, meshIndex, primitiveIndex);
+        info != nullptr && info->usable) {
+        const std::size_t entries = static_cast<std::size_t>(vertexCount) *
+            info->storedTargets *
+            (static_cast<std::uint32_t>(info->layout) + 1u);
+        if (entries > kMaxMorphDeltaFloat4s - morphDeltaFloat4s) {
+            logWarn("%s needs %zu morph delta values; the scene limit is %zu, so its targets "
+                "are ignored.",
+                nodeLabel.c_str(),
+                entries,
+                kMaxMorphDeltaFloat4s);
+        } else {
+            MorphGeometry morphGeometry;
+            std::string morphError;
+            glm::vec3 morphMin;
+            glm::vec3 morphMax;
+            if (appendMorphGeometry(
+                    model, *info, baseVertex, vertexCount, morphGeometry, morphError) &&
+                computeMorphBounds(scene.vertices.data(), morphGeometry, morphMin, morphMax)) {
+                morphDeltaFloat4s += morphGeometry.deltas.size();
+                localMin = morphMin;
+                localMax = morphMax;
+
+                // Skinned primitives keep per-joint influence boxes; expand them by
+                // the delta box so a morphed pose cannot escape the culling bounds.
+                if (!jointBoundsMin.empty()) {
+                    glm::vec3 deltaMin;
+                    glm::vec3 deltaMax;
+                    morphDeltaBounds(morphGeometry, deltaMin, deltaMax);
+                    for (std::size_t joint = 0; joint < jointBoundsMin.size(); ++joint) {
+                        if (jointBoundsMin[joint].x <= jointBoundsMax[joint].x) {
+                            jointBoundsMin[joint] += deltaMin;
+                            jointBoundsMax[joint] += deltaMax;
+                        }
+                    }
+                }
+
+                morphIndex = static_cast<int>(scene.morphs.size());
+                morphWeightBase = info->weightBase;
+                morphWeightCount = info->declaredTargets;
+                scene.morphs.push_back(std::move(morphGeometry));
+            } else {
+                logWarn("%s: %s; its morph targets are ignored.",
+                    nodeLabel.c_str(),
+                    morphError.empty() ? "the morph bounds are not finite" : morphError.c_str());
+            }
+        }
+    }
+
     const std::uint32_t firstIndex = static_cast<std::uint32_t>(scene.indices.size());
     if (primitive.indices >= 0) {
         AccessorDecoder indices;
@@ -1535,8 +2226,9 @@ bool appendPrimitive(
     }
 
     // A negative determinant mirrors world-space winding. Flip the triangles so
-    // back-face culling still works with the CCW convention.
-    if (determinant < 0.0f) {
+    // back-face culling still works with the CCW convention. Skinned primitives
+    // ignore the mesh node transform, so its sign does not affect them.
+    if (mirrored) {
         for (std::uint32_t index = 0; index + 2 < indexCount; index += 3) {
             std::swap(
                 scene.indices[firstIndex + index + 1],
@@ -1544,12 +2236,26 @@ bool appendPrimitive(
         }
     }
 
-    const GeometryRange range{ firstIndex, indexCount, localMin, localMax };
+    const GeometryRange range{
+        firstIndex,
+        indexCount,
+        baseVertex,
+        vertexCount,
+        localMin,
+        localMax,
+        std::move(jointBoundsMin),
+        std::move(jointBoundsMax),
+        morphIndex,
+        morphWeightBase,
+        morphWeightCount,
+    };
     if (!appendDrawable(
             primitive,
+            nodeIndex,
             worldTransform,
             determinant,
             range,
+            effectiveSkin,
             materials,
             fallbackMaterialIndex,
             scene,
@@ -1723,6 +2429,7 @@ bool appendNodeLight(
         return false;
     }
     light.direction = -axis / axisLength;
+    light.node = nodeIndex;
     scene.lights.push_back(light);
     return true;
 }
@@ -1730,9 +2437,12 @@ bool appendNodeLight(
 bool traverseNode(
     const tinygltf::Model& model,
     int nodeIndex,
+    int parentNodeIndex,
     const glm::mat4& parentTransform,
     int depth,
     std::vector<std::uint8_t>& nodeState,
+    const MorphAnalysis& morphs,
+    std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
@@ -1758,16 +2468,21 @@ bool traverseNode(
     state = 1;
 
     const tinygltf::Node& node = model.nodes[static_cast<size_t>(nodeIndex)];
-    glm::mat4 local(1.0f);
-    if (!localTransform(node, local, error)) {
+    SceneNode& sceneNode = scene.nodes[static_cast<size_t>(nodeIndex)];
+    sceneNode.parent = parentNodeIndex;
+    sceneNode.inScene = true;
+    sceneNode.name = node.name;
+    if (!readNodeTransform(node, sceneNode, error)) {
         error = "node[" + std::to_string(nodeIndex) + "]: " + error;
         return false;
     }
-    const glm::mat4 world = parentTransform * local;
+    scene.nodeOrder.push_back(nodeIndex);
+    const glm::mat4 world = parentTransform * sceneNode.localMatrix;
     if (!finiteMatrix(world)) {
         error = "node[" + std::to_string(nodeIndex) + "] world transform is not finite.";
         return false;
     }
+    sceneNode.worldTransform = world;
 
     const glm::mat3 basis(world);
     const glm::vec3 axisX = glm::normalize(basis[0]);
@@ -1782,15 +2497,7 @@ bool traverseNode(
     }
     const float determinant = glm::determinant(glm::mat3(world));
     if (determinant < 0.0f) {
-        logWarn("node[%d] '%s' has negative scale; winding is mirrored for its primitives.",
-            nodeIndex,
-            node.name.c_str());
-    }
-
-    if (node.skin >= 0) {
-        logWarn("node[%d] '%s' is skinned; M1 renders the bind-pose meshes without skinning.",
-            nodeIndex,
-            node.name.c_str());
+        logWarn("node[%d] '%s' has negative scale.", nodeIndex, node.name.c_str());
     }
     if (node.camera >= 0) {
         logWarn("node[%d] '%s' has a camera; glTF cameras are not used by the viewer.",
@@ -1808,14 +2515,43 @@ bool traverseNode(
                 std::to_string(node.mesh) + " which does not exist.";
             return false;
         }
+        const Skin* skin = nullptr;
+        int nodeSkin = -1;
+        if (node.skin >= 0) {
+            if (static_cast<std::size_t>(node.skin) >= model.skins.size()) {
+                logWarn("node[%d] '%s' references skin %d which does not exist; rendering unskinned.",
+                    nodeIndex,
+                    node.name.c_str(),
+                    node.skin);
+            } else {
+                const Skin& candidate = scene.skins[static_cast<std::size_t>(node.skin)];
+                if (!candidate.valid) {
+                    logWarn("node[%d] '%s' uses a skin that failed validation; rendering unskinned.",
+                        nodeIndex,
+                        node.name.c_str());
+                } else {
+                    skin = &candidate;
+                    nodeSkin = node.skin;
+                }
+            }
+        }
         const tinygltf::Mesh& mesh = model.meshes[static_cast<size_t>(node.mesh)];
+        const MeshMorphInfo* meshMorphs =
+            static_cast<std::size_t>(node.mesh) < morphs.size()
+                ? &morphs[static_cast<std::size_t>(node.mesh)]
+                : nullptr;
         for (size_t primitiveIndex = 0; primitiveIndex < mesh.primitives.size(); ++primitiveIndex) {
             if (!appendPrimitive(
                     model,
                     mesh.primitives[primitiveIndex],
                     node.mesh,
                     static_cast<int>(primitiveIndex),
+                    nodeIndex,
                     world,
+                    skin,
+                    nodeSkin,
+                    morphs,
+                    morphDeltaFloat4s,
                     scene.materials,
                     fallbackMaterialIndex,
                     geometry,
@@ -1826,15 +2562,41 @@ bool traverseNode(
                 return false;
             }
         }
+
+        // Each node that draws a morphed mesh owns a weight slice; nodes sharing
+        // the mesh get identical defaults but animate independently.
+        if (meshMorphs != nullptr && meshMorphs->weightTotal > 0) {
+            const std::uint32_t total = meshMorphs->weightTotal;
+            if (mesh.weights.size() != total) {
+                logWarn("mesh[%d] '%s' declares %u morph target(s) but %zu default weight(s).",
+                    node.mesh,
+                    mesh.name.c_str(),
+                    total,
+                    mesh.weights.size());
+            }
+            MorphWeightRange& range = scene.nodeMorphWeights[static_cast<size_t>(nodeIndex)];
+            range.offset = static_cast<std::uint32_t>(scene.morphWeightDefaults.size());
+            range.count = total;
+            for (std::uint32_t index = 0; index < total; ++index) {
+                const double declared = index < mesh.weights.size() ? mesh.weights[index] : 0.0;
+                const float value = std::isfinite(declared)
+                    ? static_cast<float>(std::clamp(declared, 0.0, 1.0))
+                    : 0.0f;
+                scene.morphWeightDefaults.push_back(value);
+            }
+        }
     }
 
     for (const int child : node.children) {
         if (!traverseNode(
                 model,
                 child,
+                nodeIndex,
                 world,
                 depth + 1,
                 nodeState,
+                morphs,
+                morphDeltaFloat4s,
                 geometry,
                 scene,
                 fallbackMaterialIndex,
@@ -1845,6 +2607,450 @@ bool traverseNode(
 
     state = 2;
     return true;
+}
+
+void finalizeSkinning(Scene& scene)
+{
+    if (scene.skins.empty()) {
+        return;
+    }
+
+    std::vector<glm::mat4> nodeWorld(scene.nodes.size(), glm::mat4(1.0f));
+    for (std::size_t index = 0; index < scene.nodes.size(); ++index) {
+        nodeWorld[index] = scene.nodes[index].worldTransform;
+    }
+
+    std::vector<std::vector<glm::mat4>> palettes(scene.skins.size());
+    std::vector<std::uint8_t> paletteReady(scene.skins.size(), 0);
+    const auto paletteFor = [&](int skinIndex) -> const std::vector<glm::mat4>* {
+        if (skinIndex < 0) {
+            return nullptr;
+        }
+        std::vector<glm::mat4>& palette = palettes[static_cast<std::size_t>(skinIndex)];
+        std::uint8_t& ready = paletteReady[static_cast<std::size_t>(skinIndex)];
+        if (!ready) {
+            ready = 1;
+            if (!computeSkinPalette(scene, nodeWorld, skinIndex, palette)) {
+                palette.clear();
+            }
+        }
+        return palette.empty() ? nullptr : &palette;
+    };
+
+    std::size_t skinnedPrimitives = 0;
+    std::size_t paletteMatrices = 0;
+    std::size_t fallbackPrimitives = 0;
+    for (Primitive& primitive : scene.primitives) {
+        if (primitive.skin < 0) {
+            continue;
+        }
+        const Skin& skin = scene.skins[static_cast<std::size_t>(primitive.skin)];
+        bool jointsInScene = true;
+        for (const int joint : skin.joints) {
+            if (joint < 0 || static_cast<std::size_t>(joint) >= scene.nodes.size() ||
+                !scene.nodes[static_cast<std::size_t>(joint)].inScene) {
+                jointsInScene = false;
+                break;
+            }
+        }
+
+        const std::vector<glm::mat4>* palette = jointsInScene
+            ? paletteFor(primitive.skin)
+            : nullptr;
+        glm::vec3 skinnedMin;
+        glm::vec3 skinnedMax;
+        const bool boundsOk =
+            palette != nullptr &&
+            computeSkinnedBounds(primitive, *palette, skinnedMin, skinnedMax);
+        if (!boundsOk) {
+            logWarn("primitive on node[%d] cannot be skinned (%s); rendering unskinned.",
+                primitive.node,
+                !jointsInScene
+                    ? "a joint node is outside the selected scene"
+                    : (palette == nullptr
+                        ? "its joint palette could not be built"
+                        : "its skinned bounds are not finite"));
+            primitive.skin = -1;
+            primitive.jointBoundsMin.clear();
+            primitive.jointBoundsMax.clear();
+            if (!transformBounds(
+                    primitive.worldTransform,
+                    primitive.localBoundsMin,
+                    primitive.localBoundsMax,
+                    primitive.boundsMin,
+                    primitive.boundsMax)) {
+                primitive.boundsMin = primitive.localBoundsMin;
+                primitive.boundsMax = primitive.localBoundsMax;
+            }
+            ++fallbackPrimitives;
+            continue;
+        }
+
+        primitive.boundsMin = skinnedMin;
+        primitive.boundsMax = skinnedMax;
+        ++skinnedPrimitives;
+    }
+    for (std::size_t index = 0; index < palettes.size(); ++index) {
+        if (paletteReady[index]) {
+            paletteMatrices += palettes[index].size();
+        }
+    }
+
+    if (!scene.primitives.empty()) {
+        scene.boundsMin = scene.primitives.front().boundsMin;
+        scene.boundsMax = scene.primitives.front().boundsMax;
+        for (std::size_t index = 1; index < scene.primitives.size(); ++index) {
+            scene.boundsMin = glm::min(scene.boundsMin, scene.primitives[index].boundsMin);
+            scene.boundsMax = glm::max(scene.boundsMax, scene.primitives[index].boundsMax);
+        }
+    }
+
+    if (skinnedPrimitives > 0 || fallbackPrimitives > 0) {
+        logInfo("Skinning: %zu skinned primitive(s), %zu palette matrix/matrices, %zu fallback(s).",
+            skinnedPrimitives,
+            paletteMatrices,
+            fallbackPrimitives);
+    }
+}
+
+void logMorphStats(const Scene& scene, std::size_t deltaFloat4s)
+{
+    if (scene.morphs.empty()) {
+        return;
+    }
+
+    std::size_t targets = 0;
+    std::size_t declared = 0;
+    std::size_t morphedPrimitives = 0;
+    for (const MorphGeometry& geometry : scene.morphs) {
+        targets += geometry.targetCount;
+        declared += geometry.declaredTargetCount;
+    }
+    for (const Primitive& primitive : scene.primitives) {
+        if (primitive.morph >= 0) {
+            ++morphedPrimitives;
+        }
+    }
+
+    logInfo("Morph targets: %zu geometry block(s) | %zu target(s) imported (%zu declared) | "
+        "%zu morphed primitive(s) | %zu B of deltas",
+        scene.morphs.size(),
+        targets,
+        declared,
+        morphedPrimitives,
+        deltaFloat4s * sizeof(glm::vec4));
+}
+
+const char* animationPathName(AnimationPath path)
+{
+    switch (path) {
+    case AnimationPath::Translation: return "translation";
+    case AnimationPath::Rotation: return "rotation";
+    case AnimationPath::Scale: return "scale";
+    case AnimationPath::Weights: return "weights";
+    }
+    return "unknown";
+}
+
+bool loadAnimationSampler(
+    const tinygltf::Model& model,
+    const tinygltf::AnimationSampler& source,
+    AnimationPath path,
+    std::size_t weightsPerKey,
+    AnimationSampler& sampler,
+    std::string& error)
+{
+    if (source.input < 0 || source.output < 0) {
+        error = "sampler is missing an input or output accessor.";
+        return false;
+    }
+
+    if (source.interpolation.empty() || source.interpolation == "LINEAR") {
+        sampler.interpolation = AnimationInterpolation::Linear;
+    } else if (source.interpolation == "STEP") {
+        sampler.interpolation = AnimationInterpolation::Step;
+    } else if (source.interpolation == "CUBICSPLINE") {
+        sampler.interpolation = AnimationInterpolation::CubicSpline;
+    } else {
+        error = "unsupported interpolation '" + source.interpolation + "'.";
+        return false;
+    }
+
+    AccessorDecoder input;
+    if (!input.initialize(model, source.input, error)) {
+        error = "input " + error;
+        return false;
+    }
+    if (input.components() != 1 ||
+        input.componentType() != TINYGLTF_COMPONENT_TYPE_FLOAT ||
+        input.normalized()) {
+        error = "input must be an unnormalized FLOAT SCALAR accessor.";
+        return false;
+    }
+
+    sampler.times.resize(input.count());
+    float previous = 0.0f;
+    for (std::size_t index = 0; index < input.count(); ++index) {
+        double raw[4] = {};
+        input.readRaw(index, raw);
+        const float time = static_cast<float>(raw[0]);
+        if (!std::isfinite(time)) {
+            error = "input times contain a non-finite value.";
+            return false;
+        }
+        if (index > 0 && !(time > previous)) {
+            error = "input times must be strictly increasing.";
+            return false;
+        }
+        sampler.times[index] = time;
+        previous = time;
+    }
+
+    const bool isWeights = path == AnimationPath::Weights;
+    if (isWeights && weightsPerKey == 0) {
+        error = "the weights channel targets a node without morph targets.";
+        return false;
+    }
+
+    const int expectedComponents = isWeights ? 1 : (path == AnimationPath::Rotation ? 4 : 3);
+    const std::size_t keyStride =
+        sampler.interpolation == AnimationInterpolation::CubicSpline ? 3 : 1;
+    // Weights store one scalar per target per key; TRS stores one element per key.
+    const std::size_t expectedValues =
+        input.count() * keyStride * (isWeights ? weightsPerKey : 1);
+
+    AccessorDecoder output;
+    if (!output.initialize(model, source.output, error)) {
+        error = "output " + error;
+        return false;
+    }
+    if (output.components() != expectedComponents) {
+        error = isWeights
+            ? "output must be a SCALAR accessor with " + std::to_string(weightsPerKey) +
+                " weight(s) per key."
+            : std::string("output must be a ") +
+                (expectedComponents == 4 ? "VEC4" : "VEC3") + " accessor for " +
+                animationPathName(path) + ".";
+        return false;
+    }
+    if (output.componentType() != TINYGLTF_COMPONENT_TYPE_FLOAT || output.normalized()) {
+        error = "output must be an unnormalized FLOAT accessor.";
+        return false;
+    }
+    if (output.count() != expectedValues) {
+        error = "output has " + std::to_string(output.count()) + " values; expected " +
+            std::to_string(expectedValues) + " (" +
+            std::to_string(input.count()) + " keys" +
+            (keyStride == 3 ? " x 3 for CUBICSPLINE" : "") +
+            (isWeights ? " x " + std::to_string(weightsPerKey) + " weights" : "") + ").";
+        return false;
+    }
+
+    if (isWeights) {
+        sampler.targetCount = weightsPerKey;
+        sampler.scalars.resize(expectedValues);
+        std::size_t nonFiniteValues = 0;
+        for (std::size_t index = 0; index < expectedValues; ++index) {
+            double raw[4] = {};
+            output.readRaw(index, raw);
+            const float value = static_cast<float>(raw[0]);
+            if (std::isfinite(value)) {
+                sampler.scalars[index] = value;
+            } else {
+                ++nonFiniteValues;
+            }
+        }
+        if (nonFiniteValues != 0) {
+            logWarn("glTF animation: %zu non-finite weight value(s) replaced with 0.",
+                nonFiniteValues);
+        }
+        return true;
+    }
+
+    sampler.values.resize(expectedValues);
+    for (std::size_t index = 0; index < expectedValues; ++index) {
+        double raw[4] = {};
+        output.readRaw(index, raw);
+        glm::vec4 value(
+            static_cast<float>(raw[0]),
+            static_cast<float>(raw[1]),
+            static_cast<float>(raw[2]),
+            expectedComponents == 4 ? static_cast<float>(raw[3]) : 0.0f);
+        for (int component = 0; component < expectedComponents; ++component) {
+            if (!std::isfinite(value[component])) {
+                error = "output contains a non-finite value.";
+                return false;
+            }
+        }
+        if (path == AnimationPath::Rotation &&
+            (keyStride == 1 || index % 3 == 1)) {
+            const float lengthSquared = glm::dot(value, value);
+            if (!(lengthSquared > 1.0e-12f) || !std::isfinite(lengthSquared)) {
+                error = "rotation key is not a valid quaternion.";
+                return false;
+            }
+            value /= std::sqrt(lengthSquared);
+        }
+        sampler.values[index] = value;
+    }
+    return true;
+}
+
+void loadAnimations(const tinygltf::Model& model, Scene& scene)
+{
+    if (model.animations.empty()) {
+        return;
+    }
+
+    std::size_t skippedChannels = 0;
+    std::size_t skippedWeights = 0;
+    std::size_t skippedPointer = 0;
+
+    for (std::size_t animationIndex = 0; animationIndex < model.animations.size(); ++animationIndex) {
+        const tinygltf::Animation& source = model.animations[animationIndex];
+        Animation animation;
+        animation.name = source.name.empty()
+            ? "animation[" + std::to_string(animationIndex) + "]"
+            : source.name;
+
+        std::set<std::pair<int, int>> seenTargets;
+        for (std::size_t channelIndex = 0; channelIndex < source.channels.size(); ++channelIndex) {
+            const tinygltf::AnimationChannel& sourceChannel = source.channels[channelIndex];
+            const std::string prefix = "glTF animation[" + std::to_string(animationIndex) +
+                "] '" + animation.name + "' channel[" + std::to_string(channelIndex) + "]";
+
+            AnimationPath path = AnimationPath::Translation;
+            if (sourceChannel.target_path == "weights") {
+                path = AnimationPath::Weights;
+            } else if (sourceChannel.target_path == "translation") {
+                path = AnimationPath::Translation;
+            } else if (sourceChannel.target_path == "rotation") {
+                path = AnimationPath::Rotation;
+            } else if (sourceChannel.target_path == "scale") {
+                path = AnimationPath::Scale;
+            } else if (sourceChannel.target_path.empty() ||
+                sourceChannel.target_extensions.count("KHR_animation_pointer") != 0) {
+                ++skippedPointer;
+                continue;
+            } else {
+                logWarn("%s has unsupported target path '%s'; skipped.",
+                    prefix.c_str(),
+                    sourceChannel.target_path.c_str());
+                ++skippedChannels;
+                continue;
+            }
+
+            const int nodeIndex = sourceChannel.target_node;
+            if (nodeIndex < 0 ||
+                static_cast<std::size_t>(nodeIndex) >= scene.nodes.size() ||
+                !scene.nodes[static_cast<std::size_t>(nodeIndex)].inScene) {
+                logWarn("%s targets node %d which is not in the selected scene; skipped.",
+                    prefix.c_str(),
+                    nodeIndex);
+                ++skippedChannels;
+                continue;
+            }
+
+            // Weights channels address the node's morph slice; matrix nodes are
+            // allowed because weights do not touch the node transform.
+            std::size_t weightsPerKey = 0;
+            if (path == AnimationPath::Weights) {
+                const MorphWeightRange& range =
+                    scene.nodeMorphWeights[static_cast<std::size_t>(nodeIndex)];
+                if (!range.valid()) {
+                    logWarn("%s animates morph weights on node %d which has no morph targets; skipped.",
+                        prefix.c_str(),
+                        nodeIndex);
+                    ++skippedWeights;
+                    continue;
+                }
+                weightsPerKey = range.count;
+            } else if (scene.nodes[static_cast<std::size_t>(nodeIndex)].hasMatrix) {
+                logWarn("%s targets a matrix node; TRS animation is not supported; skipped.",
+                    prefix.c_str());
+                ++skippedChannels;
+                continue;
+            }
+            if (sourceChannel.sampler < 0 ||
+                static_cast<std::size_t>(sourceChannel.sampler) >= source.samplers.size()) {
+                logWarn("%s references sampler %d which does not exist; skipped.",
+                    prefix.c_str(),
+                    sourceChannel.sampler);
+                ++skippedChannels;
+                continue;
+            }
+
+            const std::pair<int, int> target{ nodeIndex, static_cast<int>(path) };
+            if (seenTargets.count(target) != 0) {
+                logWarn("%s duplicates node %d %s; skipped.",
+                    prefix.c_str(),
+                    nodeIndex,
+                    animationPathName(path));
+                ++skippedChannels;
+                continue;
+            }
+
+            AnimationChannel channel;
+            channel.node = nodeIndex;
+            channel.path = path;
+            std::string error;
+            if (!loadAnimationSampler(
+                    model,
+                    source.samplers[static_cast<std::size_t>(sourceChannel.sampler)],
+                    path,
+                    weightsPerKey,
+                    channel.sampler,
+                    error)) {
+                logWarn("%s (node %d %s): %s",
+                    prefix.c_str(),
+                    nodeIndex,
+                    animationPathName(path),
+                    error.c_str());
+                ++skippedChannels;
+                continue;
+            }
+            seenTargets.insert(target);
+            animation.duration = std::max(animation.duration, channel.sampler.times.back());
+            animation.channels.push_back(std::move(channel));
+        }
+
+        if (animation.channels.empty()) {
+            logWarn("glTF animation[%zu] '%s' has no supported channels; dropped.",
+                animationIndex,
+                animation.name.c_str());
+            continue;
+        }
+        scene.animations.push_back(std::move(animation));
+    }
+
+    if (skippedChannels != 0) {
+        logWarn("glTF animations: %zu channel(s) skipped as invalid.", skippedChannels);
+    }
+    if (skippedWeights != 0) {
+        logWarn("glTF animations: %zu weights channel(s) skipped; "
+            "the target node has no usable morph weights.",
+            skippedWeights);
+    }
+    if (skippedPointer != 0) {
+        logWarn("glTF animations: %zu pointer or typeless channel(s) skipped.", skippedPointer);
+    }
+    if (!scene.animations.empty()) {
+        std::size_t channelCount = 0;
+        for (const Animation& animation : scene.animations) {
+            channelCount += animation.channels.size();
+        }
+        logInfo("glTF animations: %zu clip(s), %zu supported channel(s).",
+            scene.animations.size(),
+            channelCount);
+        for (std::size_t index = 0; index < scene.animations.size(); ++index) {
+            const Animation& animation = scene.animations[index];
+            logInfo("  clip[%zu] '%s': %.3f s, %zu channel(s)",
+                index,
+                animation.name.c_str(),
+                animation.duration,
+                animation.channels.size());
+        }
+    }
 }
 
 bool loadImages(const tinygltf::Model& model, Scene& scene, std::string& error)
@@ -2072,22 +3278,26 @@ bool loadGltf(
         return false;
     }
 
-    if (model.animations.size() > 0) {
-        logWarn("The model has %zu animation(s); M1 renders the static default pose.",
-            model.animations.size());
-    }
+    loadSkins(model, scene);
 
+    const MorphAnalysis morphs = buildMorphAnalysis(model);
+    std::size_t morphDeltaFloat4s = 0;
     std::size_t fallbackMaterialIndex = kMissingMaterial;
     std::vector<std::uint8_t> nodeState(model.nodes.size(), 0);
+    scene.nodes.resize(model.nodes.size());
+    scene.nodeMorphWeights.assign(model.nodes.size(), MorphWeightRange{});
     GeometryCache geometry;
     const tinygltf::Scene& selectedScene = model.scenes[static_cast<size_t>(sceneIndex)];
     for (const int root : selectedScene.nodes) {
         if (!traverseNode(
                 model,
                 root,
+                -1,
                 glm::mat4(1.0f),
                 0,
                 nodeState,
+                morphs,
+                morphDeltaFloat4s,
                 geometry,
                 scene,
                 fallbackMaterialIndex,
@@ -2095,6 +3305,9 @@ bool loadGltf(
             return false;
         }
     }
+    finalizeSkinning(scene);
+    logMorphStats(scene, morphDeltaFloat4s);
+    loadAnimations(model, scene);
     logInfo("Shared geometry: %zu mesh ranges back %zu draws.",
         geometry.size(),
         scene.primitives.size());

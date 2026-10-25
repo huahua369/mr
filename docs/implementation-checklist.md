@@ -1,6 +1,6 @@
 # 实施清单
 
-本清单是编码阶段的唯一进度入口。**截至 2026-10-25 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器，以及 M2 全部十项：阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、逐像素半透明合成（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）**，M2 已完成。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
+本清单是编码阶段的唯一进度入口。**截至 2026-10-25 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影 M2-01、阴影调试 M2-02、IBL M2-03、天空盒 M2-04、实例化 M2-05、逐像素半透明合成 M2-06、点光/聚光 M2-07、材质扩展 M2-08、MSAA 离屏解析 M2-09、性能回归 M2-10），以及 M3 的 M3-01 节点动画、M3-02 GPU 蒙皮与 M3-03 变形目标**。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
 
 - 优先级：`P0` 阻断 M0；`P1` 达到 M1（MVP）；`P2` 游戏核心；`P3` 规模化与跨平台。
 - 每个阶段末尾有独立验收标准；阶段验收通过才进入下一阶段的主线开发。
@@ -139,7 +139,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 - [x] `P2` **M2-02 阴影调试**：可视化 shadow map、光源视锥、bias 调整；针对薄/厚几何验证 acne 与 peter-panning。（已完成：`--shadow-debug` 灰度因子、`--shadow-map-debug` 深度色带、`--shadow-frustum-debug` 光锥/场景 AABB 线框；bias/offset/PCF/分辨率 CLI 与 acne 对比已验证）
 - [x] `P2` **M2-03 IBL**：环境立方图、漫反射辐照度、镜面预过滤、BRDF LUT；金属球/粗糙度梯度验收；失败时回退环境光。（已完成：GPU 预计算 irradiance 32² / prefilter 128²×8 mip / BRDF LUT 256²，split-sum 采样；`--no-ibl` 与任一环节失败均回退半球环境光；M2-04 起 env 不再是独立中间资源，卷积直接读常驻天空立方图）
 - [x] `P2` **M2-04 天空盒**：立方体贴图天空；与 IBL 一致；深度/朝向正确。（已完成：`sky_cube.slang` 逐面逐 mip 生成常驻天空立方图 512²×6 面×8 mip，`sky.slang` 改为采样同一张立方图，IBL 辐照度/预过滤也以其为源；M2-07 起天空改为主 HDR 通道第一笔（整屏背景），仍以远平面 + 深度测试 `LESS_OR_EQUAL` 绘制，`--no-ibl` 下天空仍然生效）
-- [x] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。（已完成：`InstanceKey{firstIndex,indexCount,material,doubleSided}` 分组，per-instance 世界/法线矩阵改为 slot 1 实例速率顶点流（128 B/实例、8 个 `float4` 列属性），每帧按「不透明 | 透明 | 阴影投射」三段重打包进单一实例缓冲；加载器按 (mesh, primitive, 是否镜像) 复用几何，重复引用的节点共享同一段索引区间，否则每个节点都会产生新的 `firstIndex`、合批无从发生；BLEND 批次永不合并以保持远到近顺序；`--no-instancing` 保留逐绘制路径用于对比）
+- [x] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。（已完成：`InstanceKey{firstIndex,indexCount,material,doubleSided}` 分组，per-instance 世界/法线矩阵改为 slot 1 实例速率顶点流（M2-05 时 128 B/实例、8 个 `float4` 列属性；M3-02 追加 `skinOffset` 后为 144 B），每帧按「不透明 | 透明 | 阴影投射」三段重打包进单一实例缓冲；加载器按 (mesh, primitive, 是否镜像) 复用几何，重复引用的节点共享同一段索引区间，否则每个节点都会产生新的 `firstIndex`、合批无从发生；BLEND 批次永不合并以保持远到近顺序；`--no-instancing` 保留逐绘制路径用于对比）
 - [x] `P2` **M2-06 半透明增强**：物体级远到近排序、单独通道与关闭深度写已在 M1 完成；M2 评估逐三角形排序或 OIT，处理自相交/穿插，并补充与阴影通道的兼容。（已完成：逐三角形排序被否决——它需要每帧重写索引缓冲、对实例流不成立，且仍无法处理两个物体互相穿插；改用加权混合 OIT。透明几何从主通道拆出，在独立通道以 `RGBA16F` + `R16G16_FLOAT` 两张目标做 `ONE/ONE/ADD` 累加（关闭深度写、深度 `LOADOP_LOAD` 复用主通道），合成折进既有 tonemap 通道；覆盖度累加 `ln(1-α)` 而非权重平均，使单层严格等于 `SRC_ALPHA`、等色多层严格等于排序混合；权重深度尺度由取景相机每帧下发。`--no-oit` 保留 M1 路径用于逐像素对照。阴影侧：BLEND 仍不投射，但透明片元照常采样阴影图与 IBL，地面阴影透过玻璃可读）
 - [x] `P2` **M2-07 点光/聚光**：`KHR_lights_punctual` 映射；数量上限与截断策略；能量/曝光参数核对。（已完成：导入灯定义与节点实例，第一个 directional 接管关键光/阴影/天空太阳，其余灯按重要性保留最多 8 个，range 不可达直接丢弃；scene/oit 共用 PS `b2, space3` 的 `SceneLightsPS`，新增 `--no-gltf-lights` 与 `--light-scale`；`lights_showcase.glb` / `light_probe.glb` 验收，详见本节末「M2-07 实施快照」）
 - [x] `P2` **M2-08 材质扩展**：`KHR_texture_transform`、`KHR_materials_emissive_strength`；缺省行为兼容。（已完成：五个贴图槽独立 UV 变换、`emissiveStrength` 导入时乘进 `emissiveFactor`、MASK 阴影复用变换后的 baseColor UV、顶点切线帧逆变换；无扩展资产基线逐字节一致，详见本节末「M2-08 材质扩展实施快照」）
@@ -213,7 +213,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 验收点 | 状态 |
 | --- | --- |
 | 合批正确性 | 通过；`render/instance_batch.h` 以 `InstanceKey{firstIndex,indexCount,material,doubleSided}` 分组，key 按首现顺序成为批次，批次实例区间在单一实例缓冲内连续升序。新增夹具 `assets/models/instance_showcase.glb`（51 draw / 6 材质 / 7 段共享几何：25 立方体网格 + 8 球 + 3 镜像立方体 + 4 MASK + 4 双面 + 6 BLEND + 地面）实测 batches 12、draws 14（含 2 次全屏），`--no-instancing` 为 batches 51、draws 53。单元测试 `mr_render` 覆盖重复合并、payload 打包顺序、单实例模式、空输入、分组确定性与区域偏移 |
-| per-instance 数据缓冲 | 通过；世界/法线矩阵从 per-draw 常量缓冲（space1 b1）移到 slot 1 实例速率顶点流，`pitch = sizeof(shader::SceneDrawVS) = 128 B`，8 个 `FLOAT4` 属性（location 5..12）；场景管线 13 属性、阴影管线 7 属性（深度不需要法线基）。每帧按「不透明 | 透明 | 阴影投射」三段重打包，容量 `2 × primitive 数`（不透明+透明 ≤ N，阴影 ≤ N），每帧槽各一份 vertex + transfer 缓冲，且只在该槽 fence 已等待后写入。SDL3 3.4.14 强制 `instance_step_rate == 0`（该字段任何后端都不读取，实例步进恒为 1），置 1 会让 `SDL_CreateGPUGraphicsPipeline` 直接断言失败 |
+| per-instance 数据缓冲 | 通过；世界/法线矩阵从 per-draw 常量缓冲（space1 b1）移到 slot 1 实例速率顶点流，`pitch = sizeof(shader::SceneDrawVS) = 128 B`（M3-02 后 144 B），8 个 `FLOAT4` 属性（location 5..12）；场景管线 13 属性、阴影管线 7 属性（深度不需要法线基）。每帧按「不透明 | 透明 | 阴影投射」三段重打包，容量 `2 × primitive 数`（不透明+透明 ≤ N，阴影 ≤ N），每帧槽各一份 vertex + transfer 缓冲，且只在该槽 fence 已等待后写入。SDL3 3.4.14 强制 `instance_step_rate == 0`（该字段任何后端都不读取，实例步进恒为 1），置 1 会让 `SDL_CreateGPUGraphicsPipeline` 直接断言失败 |
 | 矩阵重建 | 通过；`-matrix-layout-column-major` 下每个 `float4` 属性是矩阵的一列，而 `float4x4(...)` 构造按行取参，故 `columnsToMatrix` 返回 `transpose(float4x4(c0,c1,c2,c3))`，`mul(model, float4(pos,1))` 与合批前的常量缓冲语义逐位一致 |
 | 与剔除兼容 | 通过；剔除发生在分组之前，每帧重打包因此视锥剔除不会在实例缓冲里留空洞。阴影段实测 51 可见 / 45 投射（6 个被光锥剔除）仍合成 6 个批次。主相机视锥在取景后 0 剔除，脚本 `PostMessage` 无法驱动 `SDL_GetKeyboardState` 轮询的飞行前进，故未取到主视锥部分剔除样本（登记在遗留） |
 | 与阴影兼容 | 通过；阴影段 key 丢弃 `doubleSided`（该管线 cull-none）以合并更多批次，实测 shadow draws 45→6；`--shadow-map-debug` 视图确认 25 立方体/8 球/卡片在光空间位置与轮廓正确 |
@@ -413,9 +413,9 @@ mr.exe --model assets/models/benchmark_showcase.glb --benchmark --hidden --novsy
 
 ## M3 动画、资产规模与后处理
 
-- [ ] `P3` **M3-01 节点动画**：翻译/旋转/缩放轨道，step/linear/cubic 采样；播放控制、循环、时间轴；动画更新与静态场景一致性。
-- [ ] `P3` **M3-02 蒙皮**：skin/joints/inverseBindMatrices；GPU 骨骼调色板；合并/拆分节点变换；蒙皮包围盒扩展；最多影响权重策略。
-- [ ] `P3` **M3-03 变形目标**：morph target 权重与动画；法线/切线增量；内存与带宽评估。
+- [x] `P3` **M3-01 节点动画**：翻译/旋转/缩放轨道，step/linear/cubic 采样；播放控制、循环、时间轴；动画更新与静态场景一致性。（已完成：节点 TRS 轨道导入与三种插值、层级世界矩阵、逐帧图元 AABB 与附着灯更新、循环/暂停/seek/倒带控制与 CLI；`animation_showcase.glb` t=0 与 `--no-animation` 逐字节一致，六份既有基线不变，详见本节末「M3-01 节点动画实施快照」）
+- [x] `P3` **M3-02 蒙皮**：skin/joints/inverseBindMatrices；GPU 骨骼调色板；合并/拆分节点变换；蒙皮包围盒扩展；最多影响权重策略。（已完成：glTF skins 与 JOINTS_0/WEIGHTS_0 导入、世界空间 LBS 调色板、6+1 条蒙皮管线与逐节点调色板区间、逐关节影响包围盒、4 影响上限与 `--no-skinning`；`skinning_showcase.glb` 弯曲形变与阴影正确，六份既有基线不变，详见本节末「M3-02 蒙皮实施快照」）
+- [x] `P3` **M3-03 变形目标**：morph target 权重与动画；法线/切线增量；内存与带宽评估。（已完成：相对增量导入与回退、`weights` 动画通道与 CPU 参考、四个顶点变体惰性建管线、`morphDeltas` 常驻 + `morphState` 每帧上传、先 morph 后 skin、保守包围盒与 `--no-morph`；`morph_showcase.glb` 的 t=0 与 `--no-morph`/`--no-animation` 逐字节一致，六份既有基线与 23 个既有 DXIL 不变，内存/带宽与三档性能见架构 §10.4；详见本节末「M3-03 morph 导入与 CPU 参考实施快照」与「M3-03 GPU morph 与像素/性能验收快照」）
 - [ ] `P3` **M3-04 异步加载**：后台解码/解析、主线程 GPU 上传；加载队列、取消、错误传播；帧时间不因大模型突增。
 - [ ] `P3` **M3-05 GPU mip**：计算着色器生成 mip 链；替代 CPU mip；验证质量/性能。
 - [ ] `P3` **M3-06 KTX2/BasisU 与压缩纹理**：装载/转码路径；与 sRGB 规则一致；资产规范更新。
@@ -431,6 +431,162 @@ mr.exe --model assets/models/benchmark_showcase.glb --benchmark --hidden --novsy
 - 异步加载期间主循环保持响应；错误资产不会拖垮进程。
 - 后处理开启/关闭有明确性能与画质对比；HDR 与 sRGB 输出仍正确。
 - 规模场景达到约定的参考硬件预算（具体数值在 M3 开始时冻结）。
+
+### M3-01 节点动画设计（2026-10-25，实施前冻结）
+
+目标：播放 glTF 节点的 translation/rotation/scale 轨道，支持 step/linear/cubic 采样、循环与播放控制；动画逐帧更新节点世界矩阵、图元包围盒与附着灯，静态资产输出保持不变。骨骼蒙皮与 morph 留给 M3-02/M3-03，本项不引入新的着色器路径。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 范围 | 只处理 `translation`、`rotation`、`scale` 三种 path；`weights`（morph）与 `KHR_animation_pointer` 跳过并计数 warning。动画可以附着在网格节点或 punctual 灯节点上；相机、材质、灯光颜色/强度不参与动画。蒙皮节点仍按刚体节点播放（关节不变形），并在 M3-02 接管 |
+| 场景节点数据 | `Scene` 新增节点表：父索引、是否属于选中场景、原始局部矩阵、基 TRS、当前世界矩阵，以及「父在子前」的遍历序。带 `matrix` 的节点保留矩阵、不参与 TRS 动画（glTF 不允许对 matrix 节点做 TRS 动画）；其子节点照常继承。图元新增所属节点与局部几何包围盒；punctual 灯新增所属节点 |
+| 导入校验 | 动画 accessor 必须是未归一化 FLOAT，输入为严格递增的 SCALAR 时间，输出类型/数量匹配（cubic 为 3×关键帧）；四元数关键帧导入时归一化。非法采样器、未知 path/插值、重复 node+path、越界节点、未选中场景节点均跳过并 warning，不使整个资产失败；无效通道全部被跳过的 clip 丢弃。clip 时长为各通道输入时间的最大值 |
+| 采样语义 | STEP 取区间左键并钳制首尾；LINEAR 对平移/缩放做 lerp、旋转做最短路径 slerp（dot<0 时翻转符号）；CUBICSPLINE 用 Hermite 基与 `t1-t0` 缩放切线，旋转按分量插值后归一化；时间早于首键/晚于末键钳制。`duration<=0` 的 clip 视为静态，不做时间推进 |
+| 播放状态 | 有动画的资产默认自动播放第一个 clip；`--no-animation` 保持静态默认姿态。`--animation NAME\|INDEX` 选择 clip（先精确匹配名称，再按数字索引；未找到退出码 1 并列出可用 clip）；`--animation-time S` 初始时间、`--animation-speed K`（0–10，0 等价暂停）、`--animation-paused`、`--no-animation-loop`。运行期按键：Space 暂停/继续、Left/Right 前后 0.5 s、R 回到 0、L 切换循环；FPS 日志与状态变化打印 clip、时间、暂停/循环状态 |
+| 截图确定性 | `--screenshot` 默认在初始时间暂停（`--animation-time` 指定姿态），保证重复运行像素一致；F12 运行期截图仍取当前动画时间。`--benchmark` 不强制暂停，性能对照显式使用 `--animation-paused` 或 `--no-animation` |
+| 逐帧更新 | 仅当存在选中 clip 且未暂停/速度为 0 时执行：采样通道 → 按遍历序合成局部 TRS 与世界矩阵（matrix 节点沿用原矩阵）→ 更新图元世界/法线矩阵与局部包围盒的世界 AABB → 更新附着灯位置/方向。主相机剔除使用逐图元当前 AABB；实例化、合批、OIT、阴影仍复用既有实例流，不新增 GPU 资源或着色器变体 |
+| 包围盒与阴影 | 初始化时用 clip 的全部关键帧时间 + 相邻中点（上限 256 个采样）求动画包围盒，供自动取景、阴影正交视锥、灯选择与 OIT 深度尺度使用，避免动画越界被裁掉或因逐帧拟合产生阴影抖动；逐图元 AABB 仍逐帧更新用于相机/阴影 caster 剔除。动画帧若关键光方向变化，重算阴影矩阵；灯的选择集合固定，不逐帧重排。`--shadow-frustum-debug` 线框仍停留在初始化状态（已知限制） |
+| 绕序与退化 | 几何索引的镜像绕序在加载时按默认姿态烘焙；动画若改变节点行列式符号，绕序不会自动切换，首次检测到时 warning 并登记为限制。动画缩放到奇异附近时法线矩阵回退单位矩阵并 warning，避免 NaN/Inf 污染包围盒 |
+| 静态一致性 | 无动画资产不进入 pose 更新路径，既有截图基线必须逐字节一致。动画夹具的所有 clip 在 t=0 等于节点默认 TRS，`--screenshot --animation-time 0`（暂停）与 `--no-animation` 的截图必须逐字节一致；动画包围盒须被静态地面边界支配，保证相机取景与阴影拟合在两路径一致 |
+| 夹具 | `assets/models/animation_showcase.glb`：地面、绕 Y 旋转的父节点+子立方体、cubic 抛跳球、STEP 缩放物体、旋转倾斜物体、动画暖点光、静态关键方向光；两个 clip：`showcase` 6 s、`idle` 3 s，t=0 全部等于默认姿态。`tests/fixtures/animation_sampling.glb`：受控的 linear/step/cubic 平移、旋转最短路径、缩放、父子层级与一个应被跳过的 weights 通道 |
+| 单测与回归 | `mr_gltf` 覆盖导入数量/时长/path/插值/异常通道跳过与采样参考值（STEP、LINEAR、CUBICSPLINE、首尾钳制、四元数最短路径、层级世界矩阵）；`mr_render` 覆盖循环/非循环时间推进。像素回归：六份 720p 基线（pbr/transparency OIT 与 `--no-oit`、lights、probe）逐字节一致；动画夹具 t=0 vs `--no-animation` 逐字节一致，t=0.75/1.5 截图有可见差异；Debug `--gpu-debug` 动画 120 帧 0 验证错误，resize/最小化/全屏脚本退出码 0 |
+| 性能 | 1080p 4×、隐藏、`--novsync` 下对 `animation_showcase` 做 `--no-animation` / `--animation-paused` / 运行三组对照（各 3×600 帧），记录 CPU/record/GPU 提交跨度/墙钟；动画 CPU 成本只影响主线程世界矩阵与 AABB 更新，GPU 路径与静态一致。M2-10 的 benchmark 场景预算继续有效，本项不新增预算 |
+| 范围外 | 动画混合/交叉淡入淡出、事件/通知、时间轴 UI、倒放与变速曲线、固定步长采样、动画中的材质/相机/灯光参数、逐帧灯选择重排、动画镜像绕序自动切换；大场景动画预算与 LOD/GPU 剔除留给 M3-09/M3-10 |
+
+### M3-01 节点动画实施快照（2026-10-25）
+
+复现命令（Release，在 `out/build/x64-release/bin` 下）：
+
+```bat
+mr.exe --model assets/models/animation_showcase.glb --screenshot out\anim-t0.bmp --animation-time 0
+mr.exe --model assets/models/animation_showcase.glb --screenshot out\anim-t15.bmp --animation-time 1.5
+mr.exe --model assets/models/animation_showcase.glb --benchmark --hidden --novsync --width 1920 --height 1080 --animation-paused
+```
+
+`--screenshot` 自动暂停在初始时间；不带 `--animation-time` 时截取默认姿态，便于逐字节回归。动画资产默认播放 clip 0，FPS 日志追加 `anim '<name>' <time>/<duration> s <playing|paused> loop <on|off> speed <x>x`。
+
+| 验收点 | 状态 |
+| --- | --- |
+| 导入与夹具 | 通过；新增 `assets/models/animation_showcase.glb`（1090 顶点 / 5682 索引 / 7 primitive / 6 材质 / 2 盏 punctual 灯）：地面、绕 Y 旋转的父节点+子立方体、CUBICSPLINE 抛跳球、STEP 缩放盒、倾斜旋转板、动画暖点光与静态关键方向光。两个 clip：`showcase` 6.000 s / 5 通道、`idle` 3.000 s / 3 通道，t=0 均等于节点默认 TRS。`tests/fixtures/animation_sampling.glb` 含 3 条 LINEAR、1 条 STEP、1 条 CUBICSPLINE 与应被跳过的 weights/未知 path/重复 node+path/matrix 节点/场景外节点通道；越界时间（100 s）不参与 clip 时长（实际 2 s），四元数关键帧导入时归一化 |
+| 采样语义 | 通过；受控夹具在 t=0.5 得到 Root 平移 `(3,3,3)`、STEP 取左键 0、CUBIC 的 Hermite x=2.5、子节点缩放 1.75、子节点最短路径旋转 `w=0.766044, y=-0.642788`、子世界位置 `(3,4,3)`，matrix 节点保持原矩阵；t=1.5 STEP 跳到 3；t=-1 与 t=10 钳制到首尾。展示资产在 t=1.5 时抛跳球到最高 2.3 m，父节点四分之一转后子立方体保持 y 与轨道半径 |
+| 播放与 CLI | 通过；`--no-animation`、`--animation NAME\|INDEX`、`--animation-time`、`--animation-speed 0–10`、`--animation-paused`、`--no-animation-loop` 均生效；名称优先、数字回退索引，缺失 clip 退出码 1 并列出可用 clip，`--no-animation` 与 `--animation` 同用退出码 1，速度越界退出码 1。速度 0 与暂停等价；空格暂停/继续、Left/Right ±0.5 s、R 回 0、L 切换循环均经注入按键验证 |
+| 包围盒与更新 | 通过；初始化采样全部关键帧时间与相邻中点（上限 256 点）求并集，两个 clip 的调试包围盒均为 `[-6,0,-6]..[6,3.04,6]`，由静态地面与立柱支配，因此自动取景/阴影拟合与静态路径一致；逐帧更新图元世界/法线矩阵、局部 AABB 的世界包围盒，以及附着点光的位置/方向。灯的选择集合固定，不随动画重排；点光的移动在地面光斑上可见 |
+| 静态一致性与像素回归 | 通过；六份 720p Release 基线（pbr OIT / `--no-oit`、transparency OIT / `--no-oit`、lights、probe）逐字节一致（0 差异）。`showcase` 与 `idle` 的 t=0 截图均与 `--no-animation` 逐字节一致；`showcase` t=0.75 与 t=0 差 84,834 px（9.21%，单通道最大 173）、t=1.5 差 96,695 px（10.49%，最大 174），差异来自轨道/抛跳/STEP 缩放与移动灯，画面内无 NaN/破面 |
+| 循环与截图确定性 | 通过；`--animation-time 7`（loop）与 t=1 截图逐字节一致；`--no-animation-loop` 下 t=7 与 t=6 一致（钳制）；t=6 的完整周期姿态与 `--no-animation` 逐字节一致。重复截图稳定，可用于像素回归；F12 运行期截图仍取当前时间 |
+| 稳定性与验证层 | 通过；Debug `--gpu-debug` 动画场景 120 帧 0 验证错误；resize/最小化/全屏脚本 9 次像素尺寸变化、0 验证错误、退出码 0，动画时间推进到 4.29 s；Release 连续 5 次 glTF 测试运行退出码 0 |
+| 性能（1080p 4×、隐藏、`--novsync`、3×600 帧） | 通过；`--no-animation` / `--animation-paused` / 播放三组的 CPU 中位数 0.74–1.69 / 0.95–1.01 / 0.81–0.96 ms，record 中位数 0.73–1.67 / 0.93–0.98 / 0.79–0.94 ms，GPU 提交跨度中位数 0.25–1.16 / 0.88–0.97 / 0.98–1.17 ms，墙钟 2.02–2.23 / 2.14–2.46 / 2.11–2.28 ms（449–496 / 406–468 / 439–474 FPS）；draws 8 / shadow 6 / batches 6 / instances 7 三组一致。差异在会话噪声内，动画只增加主线程矩阵/AABB 更新，GPU 路径与静态一致。M2-10 的 benchmark 场景 3×600 帧 GPU 提交跨度中位数 0.92–1.04 ms、墙钟 2.08–2.12 ms，仍低于 4.0 ms 预算 |
+| 截图 | `docs/images/m3-01-animation.png`：t=0 默认姿态、t=0.75 与 t=1.5 的三联对比（轨道旋转、抛跳、STEP 缩放与移动灯） |
+| 遗留 | 动画包围盒只采样关键帧+相邻中点，CUBICSPLINE 在采样点之间的过冲可能未被覆盖；关键方向光的动画路径已实现（方向变化时重算阴影矩阵），但当前夹具没有动画 directional，未做像素级验证；`--shadow-frustum-debug` 线框停留在初始化姿态；动画改变节点行列式符号时不会自动切换烘焙绕序（首次 warning 后保持默认姿态朝向）；奇异缩放的法线矩阵回退单位矩阵；matrix 节点不参与 TRS 动画；无混合/事件/时间轴 UI/倒放/固定步长采样，也无动画材质、相机或灯光参数 |
+
+### M3-02 蒙皮设计（2026-10-25，实施前冻结）
+
+目标：加载 glTF `skins`（joints、inverseBindMatrices、JOINTS_0/WEIGHTS_0），用 GPU 调色板执行线性混合蒙皮（LBS），让动画下的关节层级驱动网格变形；蒙皮图元的世界包围盒、阴影剔除和动画取景随姿态更新，静态资产与 M3-01 的既有像素基线保持不变。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 数据模型 | `Scene` 新增 `skins`：关节节点索引数组 + 每个关节的 inverse bind 矩阵（缺省为单位矩阵）。`Primitive` 新增 `skin`（无效为 -1）与逐关节影响包围盒（物体空间）。`Vertex` 追加 `joints`（uvec4）与 `weights`（vec4），未蒙皮顶点为零权重。节点仍保留 `skin` 语义：网格图元引用所属 skin，关节本身是普通场景节点，可被 M3-01 动画驱动 |
+| 顶点属性 | 只支持 `JOINTS_0`/`WEIGHTS_0`，每顶点最多 4 个影响；`JOINTS_1..n`/`WEIGHTS_1..n` 忽略并计数 warning。JOINTS 接受未归一化 UNSIGNED_BYTE/UNSIGNED_SHORT；WEIGHTS 接受 FLOAT 或归一化 UNSIGNED_BYTE/UNSIGNED_SHORT。权重为负/非有限时该影响记 0；有效权重重新归一化；全零时回退 joint 0（权重 1）并 warning，避免顶点塌缩到原点。joint 索引越界的影响丢弃，全部无效时同样回退 joint 0 |
+| 导入校验与回退 | `inverseBindMatrices` 必须是 MAT4 FLOAT 且计数等于 joint 数；缺失时全部按单位矩阵处理。任一关节节点不在选中场景、skin 索引越界、JOINTS/WEIGHTS 数量不匹配或 accessor 无法解码时，该节点/图元回退为不蒙皮（节点变换下的绑定姿态）并 warning，不使整个资产失败。带 skin 的节点若网格没有蒙皮属性也回退为静态网格 |
+| 蒙皮数学 | 采用世界空间调色板 `M_j = world(joint_j) * inverseBind_j`。glTF 规定蒙皮网格节点自身的变换被忽略，因此蒙皮图元不读取实例模型/法线矩阵，顶点世界位置为 `sum(w_i * M_{j_i} * p)`；法线与切线用混合矩阵的 3×3 部分变换后归一化，切线符号保持不变。权重和按 CPU 归一化后的 4 通道直接混合；未蒙皮图元完全沿用 M3-01 的实例变换路径 |
+| 调色板与更新 | 每个蒙皮节点拥有一段连续调色板（同一节点的所有图元共享），实例载荷新增 `skinOffset`。调色板按 2 帧在飞槽位各自分配 storage buffer 与 transfer buffer，在阴影与主通道前完成本帧上传；仅播放/seek/初始姿态变化时重算 CPU 矩阵，静止时仍每帧上传当前快照。单个 skin 最多 1024 个关节、全局最多 65536 个矩阵，超限的节点回退绑定姿态并 warning |
+| GPU 管线 | 新增 `scene_skin.vert` 与 `shadow_skin.vert` 变体（Slang 预处理器复用现有源文件），场景侧覆盖 opaque/blend × cull 两态 + OIT 两态共 6 条管线，阴影 1 条；顶点槽 0 读取位置/法线/UV/切线/颜色/JOINTS/WEIGHTS，槽 1 的实例属性只读 `skinOffset`（location 7）。调色板以 `StructuredBuffer<SkinMatrix>` 绑定在 vertex t0/space0（`GRAPHICS_STORAGE_READ`）。OIT 复用蒙皮顶点着色器 + 现有 `oit.frag`，不新增片元路径 |
+| 包围盒 | 导入期为每个蒙皮图元的每个关节累计“受该关节影响的顶点”的局部 AABB；逐帧用该关节的蒙皮矩阵变换 8 个角点并取并集，得到保守世界 AABB，供相机剔除、阴影 caster 剔除与绘制排序使用。动画取景仍按关键帧+相邻中点采样（上限 256），蒙皮图元用同样的关节包围盒求并集；静态地面通常支配整体 bounds，避免阴影拟合抖动。`--shadow-frustum-debug` 线框仍停留在初始化姿态 |
+| 动画与静态一致性 | 蒙皮图元在动画/静止路径都忽略节点变换，只随关节世界矩阵变化；关节节点沿用 M3-01 的父先于子 TRS 合成。无 skin 的资产不进入调色板或蒙皮管线选择，六份 720p 基线必须逐字节一致。蒙皮展示资产的 clip 在 t=0 等于绑定姿态，`--animation-time 0` 与 `--no-animation` 截图一致；`--no-skinning` 关闭蒙皮（节点变换绑姿态）用于 A/B 与回归，不影响默认输出 |
+| 诊断与统计 | 新增 `--no-skinning`。日志输出 skin 数、关节数、蒙皮图元数、调色板矩阵数、被忽略的额外影响集与回退原因；初始化统计追加 `skinning on/off` 与调色板字节。`--benchmark` 的 draws/batches/instances 语义不变，蒙皮与静态图元可同批共存但按 `skinned` 标志分管线 |
+| 已知限制 | 仅线性混合蒙皮，不做对偶四元数；每顶点超过 4 个影响被忽略；法线用混合矩阵线性部分（非逐关节逆转置）后归一化，强非均匀关节缩放下可能偏差；蒙皮行列式符号变化不会自动翻转烘焙绕序；不做 CPU 蒙皮回退、morph、GPU 逐帧调色板压缩或蒙皮实例合批优化；矩阵节点仍不参与 TRS 动画；蒙皮网格节点自身的 TRS 按 glTF 规范忽略（其子节点仍正常继承） |
+| 夹具与验收 | `assets/models/skinning_showcase.glb`：静态地面/立柱 + 两条不同 skin 的可弯柱（各 3–4 关节，平滑权重），一个挂在末端关节下的非蒙皮标记，方向光 + 点光；clip 在 t=0 为直柱绑定姿态，t≈1.5 明显弯曲。`tests/fixtures/skinning_sampling.glb`：受控双关节层级、已知 IBM、UINT8 JOINTS、归一化 UINT8 WEIGHTS、额外 JOINTS_1、全零权重顶点与一个无 IBM 的 skin。`mr_gltf` 逐值核对导入、调色板矩阵、蒙皮顶点位置、包围盒包含性与回退；像素验证 t=0 vs `--no-animation`、t=0 vs 弯曲姿态、`--no-skinning` 对照；六份既有 720p 基线逐字节一致；Debug `--gpu-debug` 120 帧、resize/最小化/全屏 0 验证错误；1080p 4× 下与 `--no-skinning` 对照记录 CPU/record/GPU/墙钟，M2-10 的 4.0 ms 预算继续有效 |
+
+### M3-02 蒙皮实施快照（2026-10-25）
+
+复现命令（Release，在 `out/build/x64-release/bin` 下）：
+
+```bat
+mr.exe --model assets/models/skinning_showcase.glb --screenshot out\skin-t0.bmp --animation-time 0
+mr.exe --model assets/models/skinning_showcase.glb --screenshot out\skin-t15.bmp --animation-time 1.5
+mr.exe --model assets/models/skinning_showcase.glb --screenshot out\skin-off-t15.bmp --animation-time 1.5 --no-skinning
+mr.exe --model assets/models/skinning_showcase.glb --benchmark --hidden --novsync --width 1920 --height 1080 --animation-paused --animation-time 1.5
+```
+
+`--screenshot` 沿用 M3-01 的初始时间暂停语义；`--no-skinning` 关闭 GPU LBS，蒙皮图元按节点变换绘制绑定姿态，标记节点仍随关节动画。日志输出 `Skinning: 2 skin(s) | 2 skinned node(s) | 8 palette matrices (...) | 2 skinned primitive(s)`，关闭时改为 `Skinning: off (--no-skinning) | ... | 0 skinned node(s) ...`。
+
+| 验收点 | 状态 |
+| --- | --- |
+| 导入与夹具 | 通过；`assets/models/skinning_showcase.glb`（53,756 B，899 顶点 / 4458 索引 / 5 primitive / 5 材质 / 2 skin / 8 调色板矩阵 / 6 动画通道 / 1 clip，3.000 s）：7.2×7.2 m 静态地面、石柱、x=±1.6 的青/铜两根可弯柱（各 4 关节，高度 0/0.9/1.8/2.7，双影响平滑权重，各自 IBM），一个挂在青柱末端关节下的非蒙皮金色标记，关键方向光强度 1.60 与暖点光（强度 24、范围 8）。clip 在 0/0.75/1.5/2.25/3.0 s 有 6 条 Z 旋转轨道，0 与 3 s 为绑定姿态。`tests/fixtures/skinning_sampling.glb`（3,844 B）：3 skin / 5 primitive / 15 顶点，覆盖双关节层级、平移 IBM、UINT8 JOINTS、归一化 UINT8 WEIGHTS、额外 `JOINTS_1`、非法 joint 影响、全零权重、无 IBM skin、场景外关节、越界 skin 与缺属性回退 |
+| 蒙皮数学 | 通过；`mr_gltf` 逐值核对：绑定姿态调色板为单位矩阵，绑定姿态顶点保持在 `(1,0,0)`；把 Joint 1 摆到 `translate(0,1,0) * rotateZ(90°)` 后，混合顶点位置等于 `(128/228)*(1,0,0) + (100/228)*(1,2,0)`（约 `(1,0.877,0)`），法线经混合 3×3 旋转后保持单位长度；调色板 `M_j = world(joint_j) * inverseBind_j`，蒙皮图元忽略网格节点自身变换。非法 joint 影响被丢弃并把有效权重重新归一化，全零权重回退 joint 0（权重 1），无 IBM 的 skin 用单位矩阵 |
+| 包围盒与动画 | 通过；导入期为每个蒙皮图元生成逐关节影响 AABB（含被混合顶点覆盖的范围），逐帧用调色板变换 8 个角点求并集；动画取景仍按关键帧+相邻中点采样。展示资产取景 bounds 为 `[-3.60 0.00 -3.60]..[3.60 3.04 3.60]`，由静态地面支配，阴影正交视锥 10.61×10.61 world units；蒙皮图元不参与节点变换的逐帧包围盒更新，静止与播放路径一致。`--shadow-frustum-debug` 线框仍停留在初始化姿态（已登记） |
+| GPU 管线与调色板 | 通过；`scene_skin.vert` / `shadow_skin.vert` 由 Slang 预处理复用基础源，创建 6 条蒙皮场景管线（opaque/blend × cull 两态 + OIT 两态）与 1 条蒙皮阴影管线，OIT 复用现有 `oit.frag`。调色板以 `StructuredBuffer` 绑定在 vertex `t0, space0`（`GRAPHICS_STORAGE_READ`，`num_storage_buffers=1`），2 帧在飞各一套 storage/transfer buffer；实例属性只读 `skinOffset`（location 7），同一节点的图元共享连续调色板区间。单 skin 上限 1024 关节、全局 65536 矩阵，超限回退绑定姿态并 warning |
+| CLI 与回退 | 通过；`--no-skinning` 生效，关闭后两根柱保持直柱绑定姿态，标记仍跟随末端关节；默认路径统计 2 个蒙皮节点 / 8 个调色板矩阵 / 2 个蒙皮 primitive，关闭后为 0 / 0 / 2。非法 skin、缺 IBM、场景外关节、缺属性、额外 `JOINTS_1` 均按设计 warning 并回退，不使资产失败 |
+| 静态一致性与像素回归 | 通过；六份 720p Release 基线（pbr OIT / `--no-oit`、transparency OIT / `--no-oit`、lights、probe）与 M2-10 基线逐字节一致（`cmp` 返回 0）。`skinning_showcase` 的 t=0 与 `--no-animation`、t=0 与 `--no-skinning` t=0 均逐字节一致（0 差异）；t=1.5 相对 t=0 有 14,839 px 差异（1.61%，单通道最大 197），`--no-skinning` t=1.5 与蒙皮 t=1.5 有 14,398 px 差异（1.56%，最大 197），差异集中在两根柱子的弯曲、法线/阴影与末端标记位置，画面无 NaN/破面 |
+| 截图确定性与组合开关 | 通过；重复截取 t=1.5 逐字节一致；`--no-instancing --no-oit --no-shadows --msaa 1` 组合下 GPU LBS 仍生效、退出码 0。F12 运行期截图取当前动画时间 |
+| 稳定性与验证层 | 通过；Debug 构建 `--gpu-debug` 运行 120 帧，0 验证/错误/警告行；resize/最大化/最小化/全屏/WM_CLOSE 脚本 9 次像素尺寸变化、0 验证错误、退出码 0，动画推进到约 2.14 s；Debug/Release CTest 3/3 |
+| 性能（1080p 4×、隐藏、`--novsync`、t=1.5 暂停、3 轮 × 600 帧，含 120 帧预热） | 通过；下表为三轮中位数：GPU 提交跨度 1.15 ms（蒙皮）/ 1.11 ms（`--no-skinning`），CPU 1.41 / 1.28 ms，record 1.37 / 1.25 ms，墙钟 2.65 / 2.47 ms（约 377 / 405 FPS）；两组均为 draws 7 / shadow draws 5 / batches 5 / instances 5。逐轮范围（蒙皮墙钟 2.61–2.79、关闭 2.46–2.55 ms，GPU 0.88–1.18 / 0.70–1.30 ms）见架构 §10.3，差异在会话噪声内；蒙皮只增加调色板矩阵计算与每帧上传，GPU 提交跨度仍远低于 M2-10 的 4.0 ms 预算 |
+| 截图 | `docs/images/m3-02-skinning.png`：t=0 绑定姿态、t=1.5 GPU LBS 两根柱向外弯曲、`--no-skinning` t=1.5（直柱、标记跟随关节）三联对比 |
+| 遗留 | 仅线性混合蒙皮，不做对偶四元数；每顶点超过 4 个影响被忽略；法线/切线用混合矩阵线性部分变换（非逐关节逆转置）后归一化，强非均匀关节缩放下有偏差；蒙皮行列式符号变化不自动翻转烘焙绕序；不做 CPU 蒙皮回退、morph、调色板压缩或蒙皮实例合批优化；调色板静止时也每帧上传快照；单 skin 1024 关节 / 全局 65536 矩阵上限；蒙皮网格节点自身 TRS 按 glTF 规范忽略；matrix 节点仍不参与 TRS 动画；`--shadow-frustum-debug` 线框停留在初始化姿态 |
+
+
+### M3-03 变形目标设计（2026-10-25，实施前冻结）
+
+目标：加载 glTF `mesh.primitives[].targets`（POSITION/NORMAL/TANGENT 增量）与 `mesh.weights`，用 GPU 存储缓冲执行相对（additive）morph 变形，把动画 `weights` 通道接入既有播放路径，让 morph 与 M3-02 蒙皮可叠加（先 morph 后 skin）；morph 图元的包围盒、阴影剔除与绘制合批随权重正确工作，静态资产与 M3-01/M3-02 的六份像素基线保持不变。着色器继续使用 Slang 预处理变体，不引入 HLSL 源、不做 OpenGL 兼容路径。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 范围与语义 | 只支持 glTF 标准的**相对** morph（增量叠加）；`mesh.extras.targetAttributes` 声明的绝对目标一律 warning 并忽略该目标。可变形属性只有 `POSITION`、`NORMAL`、`TANGENT`；`TEXCOORD_*`、`COLOR_*`、`JOINTS_*`、`WEIGHTS_*` 不参与 morph。UV/颜色在 CPU 侧保持原值，位置/法线/切线在顶点着色器内合成。glTF 规定 morph 先于蒙皮，因此组合变体的次序是「基顶点 → 叠加增量 → 应用调色板」 |
+| 数据模型 | `Scene` 新增 `morphs`：每个**几何区间**一条（与 `GeometryKey{mesh, primitive, skin, mirrored}` 的缓存一致，共享几何只存一份），含 `targetCount`、布局码、`vertexBase`、`vertexCount`、`deltaBase`（以 float4 为单位）、CPU 侧打包增量数组。`Primitive` 新增 `morph`（无效为 -1）、`morphTargetBase`/`morphTargetCount`（该图元在所属 mesh 权重向量中的切片）、`baseVertex`/`vertexCount`（供 `SV_VertexID` 映射）。`Vertex` 保持 96 B 不变，morph 数据完全走独立缓冲 |
+| 增量布局 | 每个 (顶点, 目标) 固定按 `float4 dPosition, float4 dNormal, float4 dTangent` 顺序排列，但**逐图元统一 stride**，取该图元所有目标实际提供的最大属性集：16 B（只有 POSITION）、32 B（POSITION+NORMAL）、48 B（三者齐全）；缺失属性写零，因此着色器无需按目标分支。目标之间紧密排列（`deltaBase + (localVertex * targetCount + target) * strideInFloat4`），未提供 POSITION 的目标仍占位。属性名不在 {POSITION, NORMAL, TANGENT} 内（如 `TEXCOORD_0` 增量）warning 并跳过 |
+| 导入校验与回退 | 目标 accessor 必须是未归一化 FLOAT，分量数匹配（VEC3 或按属性名要求），`count` 必须等于该图元顶点数；不匹配、无法解码或含非有限值时**丢弃该目标**（其余目标索引顺序保持）并 warning，不使资产失败。每图元目标数上限 16：超出的尾部目标丢弃并 warning；全局增量上限 2 Mi 个 float4（32 MiB），超限的图元整体回退为不 morph 并 warning。法线增量为零向量时着色器保留基法线；`NORMAL` 缺失但 `TANGENT` 存在时照常读取。带 morph 的图元若因任何原因回退，仍走原静态管线，输出绑定姿态 |
+| 权重来源与归一化 | 初始权重取 `mesh.weights`（按 mesh 内 primitive 顺序拼接），长度不足或缺省补 0；越界分量丢弃并 warning。逐帧权重顺序：动画 `weights` 通道采样值 > 资产默认值。每个权重钳制到 `[0, 1]`；若同一图元切片之和 > 1，按 glTF 允许的实现对**整个切片统一归一化**（除以和），保证 CPU 参考与 GPU 一致且不出现意外放大。全零权重等价于绑定/基姿态 |
+| 动画接入 | `AnimationPath` 新增 `Weights`，替换现在被跳过的分支（`gltf.cpp` 现有 warning 计数与 `MorphTargets: ... ignored` 一并移除）。`weights` 通道的 sampler 输出必须是 SCALAR 且 `count == 关键帧数 × 该节点 mesh 的目标总数`；STEP/LINEAR/CUBICSPLINE 均按分量逐 target 采样（复用既有插值代码路径），结果写入 `AnimationPose` 新增的逐节点权重向量，越界/非有限值钳制到 `[0,1]` 并 warning。目标节点必须是选中场景内带 mesh 的节点，否则整通道跳过（与 TRS 通道同规则）。`KHR_animation_pointer` 仍跳过；clip 时长、播放控制、截图暂停语义完全沿用 M3-01，不新增 CLI |
+| GPU 绑定 | 两个 vertex storage buffer：`morphDeltas`（静态，加载时一次上传，`GRAPHICS_STORAGE_READ`）与 `morphState`（逐帧上传，每个 morph 图元一个块 = 1 个头部 float4 + `ceil(targetCount/4)` 个权重 float4）。头部以 `asuint` 位读整存 `(deltaBase, vertexBase, targetCount | layout<<16, reserved)`，权重按 `state[morphOffset + 1 + i/4][i%4]` 读取，避免任何浮点转整误差。绑定序：vertex storage slot 0 = 骨骼调色板（M3-02 契约不变）、slot 1 = `morphDeltas`、slot 2 = `morphState`，对应 D3D12 `t0/t1/t2, space0`，`num_storage_buffers` 按变体实际使用数声明 |
+| 实例载荷 | `shader::SceneDrawVS` 仍为 **144 B**：`morphOffset`（以 float4 为单位，无效为 `0xffffffff`）落在现有 padding 的 offset 132，`padding` 缩为 2 个 uint32。属性映射：静态/蒙皮管线沿用既有布局；morph 变体的槽 1 增加 instance 属性 `TEXCOORD13`（覆盖 offset 128..143 的 `skinOffset`+`morphOffset`，静态 morph 变体只用 `.y`，蒙皮 morph 变体用 `.x`/`.y`），静态蒙皮管线仍只读 instance `TEXCOORD7`。`static_assert` 更新为 `offsetof(SceneDrawVS, morphOffset) == 132`，payload 尺寸与槽 1 pitch 不变 |
+| 管线与变体 | 顶点着色器 4 个变体（Slang 预处理包装，只编译 vertex）：`scene`/`scene_morph`/`scene_skin`/`scene_skin_morph` 与对应的 `shadow*`；`MR_MORPH`/`MR_SKINNING` 两个宏正交组合，静态入口的编译产物逐字节不变以保住基线。场景管线由 12 条增至最多 24 条（6 状态组合 × 4 变体），阴影 1 → 4 条；用 `std::array` 表按 `(variant, blend, doubleSided, oit)` 索引替换 12 个具名成员，`pipelineFor`/`pipelineForOit` 第三参改为 `VertexVariant`。**只创建资产实际需要的变体**（加载期扫描图元集合决定），纯静态资产仍是 6 + 1 条、零 morph 资源；构建产物入口 21 → 25，DXIL/SPIR-V 42 → 50 |
+| 着色器数学 | `p = p0 + Σ w_t · Δp_t`、`n = normalize(n0 + Σ w_t · Δn_t)`（和为零向量时回退 `n0`）、`t = normalize(t0 + Σ w_t · Δt_t)`，切线 `w` 分量（副法线符号）不参与增量。权重来自实例速率头部，同一 draw 内所有顶点取值一致，因此 `if (w != 0)` 跳过增量读取是**均匀分支**：零权重目标不产生带宽。蒙皮变体把 morph 后的位置/法线/切线送进既有 LBS 混合，`skinOffset` 与 `morphOffset` 互不影响 |
+| 包围盒与剔除 | 导入期对每个 morph 图元求保守并集：`base AABB` ∪ 每个目标在 `w = 1` 时的 `AABB(base + Δ_t)`，作为该图元的局部包围盒（世界盒再乘节点变换）。这是与权重无关的静态上界，供相机剔除、阴影 caster 剔除、自动取景与阴影正交视锥使用，避免逐帧收缩造成阴影抖动或闪烁。逐关节影响盒（M3-02）与之独立叠加；`--shadow-frustum-debug` 线框仍停留在初始化姿态 |
+| 逐帧更新 | 仅当存在 morph 图元时分配并上传 `morphState`（2 帧在飞各一套 storage/transfer buffer，在阴影与主通道之前完成）：权重向量来自当前动画姿态或资产默认值，逐图元切片写入其块并做归一化；静止时也每帧写当前快照（与 M3-02 调色板同语义，代价是几百字节）。`morphDeltas` 静态、加载时一次上传。`InstanceKey` 增加 `morphed` 标志，使蒙皮/morph/静态图元不会跨管线合批；draws、batches、instances 统计语义不变 |
+| CLI 与回退 | 新增 `--no-morph`：不创建 morph 变体管线、不分配 morph 缓冲，morph 图元按基几何绘制（等价于全部权重 0），用于 A/B 与回归；与 `--no-skinning`、`--no-animation` 可任意组合。统计输出新增 morph 几何区间数、目标总数、增量字节数、被丢弃的目标/属性数与回退原因；`--benchmark` 的 GPU 提交跨度包含 `morphState` 上传 |
+| 静态一致性 | 无 morph 的资产不进入 morph 选择路径，六份 720p 基线（pbr OIT/`--no-oit`、transparency OIT/`--no-oit`、lights、probe）必须逐字节一致；M3-01/M3-02 夹具截图同样不变。展示资产的 weights clip 在 t=0 为全零权重，`--animation-time 0`、`--no-morph`、`--no-animation` 三者截图必须两两逐字节一致；`--screenshot` 仍默认暂停在初始时间，保证像素回归可重复 |
+| 内存与带宽评估 | 增量内存 = `vertexCount × targetCount × stride`（stride 16/32/48 B），例如 10k 顶点 × 8 目标 × 48 B ≈ 3.7 MiB/图元；`Scene` 保留 CPU 副本（用于单测参考与一次上传），即同一份数据在 CPU+GPU 各存一份，登记为已知成本。每帧 `morphState` 上传 = `(1 + ceil(targetCount/4)) × 16 B × morph 图元数 × 2` 帧，量级 < 数 KiB。GPU 读取带宽 = `48 B × vertexCount × 激活目标数`（零权重不读），用「1 个激活目标」与「全部 8 个激活目标」两组对照量化。评估写入架构 §10.4 与本节末快照，不做压缩编码（法线增量可用 8/16 bit 量化留给后续，不在本项） |
+| 夹具与验收 | `assets/models/morph_showcase.glb`：静态地面/立柱 + 同一基础网格的多个 morph 物体（挤压拉伸、面部式多目标、仅 POSITION、POSITION+NORMAL、三者齐全），一个**蒙皮 + morph 叠加**物体，一个应回退的坏目标；weights 动画 clip 在 t=0 全零、t≈1.5 单目标满值、t≈2.25 多目标混合，方向光 + 点光。`tests/fixtures/morph_sampling.glb`：受控小网格覆盖 stride 三档、权重归一化、目标数>16、顶点数不匹配、非 FLOAT/归一化 accessor、绝对目标 extras、越界权重、mesh.weights 缺省、仅法线切线增量，以及两条**顶点基址不同但内容相同**的网格用于验证 `SV_VertexID - vertexBase` 映射。`mr_gltf` 逐值核对导入数量、打包布局、CPU 参考 `applyMorph{Position,Normal,Tangent}`（与着色器同序：先 morph 后 skin）、权重钳制/归一化、包围盒包含性、回退计数与基址无关性（两份相同网格的局部结果逐分量一致）；像素验证 t=0 三份对照逐字节一致、t=1.5/t=2.25 相对 t=0 有可见差异且无 NaN/破面、`--no-morph` 与满权重差异集中在变形体；六份既有基线逐字节一致；Debug `--gpu-debug` morph 场景 120 帧 0 验证错误，resize/最小化/全屏脚本退出码 0；1080p 4× 下 `--no-morph` / morph 单目标 / morph 全目标三组对照记录 CPU、record、GPU 提交跨度与墙钟，M2-10 的 4.0 ms 预算继续有效；截图 `docs/images/m3-03-morph.png`（t=0 / 单目标 / 多目标三联） |
+| 范围外 | CPU morph 回退路径、绝对 morph（`targetAttributes`）、UV/颜色/属性动画、`KHR_animation_pointer`、morph 目标名（当前 tinygltf 版本无 `targetNames`，只按索引选择）、按可见性逐帧收缩包围盒、增量量化/压缩、GPU 端 morph 与蒙皮的运行时统一单管线（会用静态资产的着色器代码生成变化换掉基线，本项不做）、逐帧权重差分上传、morph 驱动的实例合批优化；异步加载与 CPU 副本释放留给 M3-04，规模场景预算留给 M3-10 |
+
+### M3-03 morph 导入与 CPU 参考实施快照（2026-10-25，第一步：导入/权重/参考实现）
+
+覆盖设计表的「数据模型 / 增量布局 / 导入校验与回退 / 权重来源与归一化 / 动画接入 / 包围盒与剔除」六行；GPU 绑定、管线变体、`--no-morph` 与像素/性能验证在后续步骤完成。
+
+新增 `src/asset/morph.{h,cpp}`（`normalizeMorphWeights`、`applyMorph{Position,Normal,Tangent}`、`computeMorphBounds`、`morphDeltaBounds`、`kMaxMorphTargetsPerPrimitive=16`、`kMaxMorphDeltaFloat4s=2 Mi`、`kNoMorphOffset=0xffffffff`）与夹具 `tests/fixtures/morph_sampling.glb`（28,872 B，由 `tools/generate_test_assets.py` 的 `build_morph_sampling()` 生成：16 mesh / 18 绘制节点 / 7 个 weights clip），`mr_gltf` 的 `testMorph()` 逐值核对。
+
+| 验收点 | 状态 |
+| --- | --- |
+| 与设计表的命名偏差 | 已按实现落定并回填设计：`Primitive::morphTargetBase/morphTargetCount` 实现为 `morphWeightBase/morphWeightCount`（该图元在**所属节点权重切片**内的偏移与长度，切片由 `Scene::nodeMorphWeights` 按节点给出、扁平默认值在 `Scene::morphWeightDefaults`）；`MorphGeometry` **不存** `deltaBase`，GPU 侧 float4 基址由渲染器在上传时分配并写进实例载荷，CPU 侧 `deltas` 始终从 0 开始，避免同一含义两处存储 |
+| 数据模型 | 通过；`Scene::morphs` 每个**几何区间**一条（`vertexBase`/`vertexCount`/`declaredTargetCount`/`targetCount`/`layout`/`deltas`），共享几何只存一份；`GeometryRange` 携带 `baseVertex`/`vertexCount`/`morph`/`morphWeightBase`/`morphWeightCount` 并原样复制进每个 drawable，实例合批不受影响；`Vertex` 仍 96 B，无任何 morph 字段 |
+| 增量布局与打包 | 通过；每 (顶点, 目标) 按 `float4 Δposition, Δnormal, Δtangent` 顺序、逐图元统一 stride（`MorphLayout` 16/32/48 B），缺失属性写零、未提供 POSITION 的目标仍占位；夹具三档布局逐分量核对（48 B 档验证 `Δposition.w == 0`、副法线符号只来自基切线 `w`），入口索引 `(vertexIndex * targetCount + target) * strideInFloat4() + slot` |
+| 导入校验与回退 | 通过；夹具每条回退路径都触发且只触发对应 warning：17 目标截断为 16（`declares 17 morph targets; only the first 16 are imported`）、坏 POSITION 目标整体丢弃但保留槽位索引顺序（`dropped 1 morph target(s) with invalid POSITION deltas`）、坏 NORMAL accessor 丢弃该属性（`dropped 1 invalid morph attribute delta accessor(s)`）、`extras.targetAttributes` 绝对目标忽略（mesh 级与 primitive 级 extras 都识别）、`TEXCOORD_0` 增量忽略（`1 morph attribute(s) outside POSITION/NORMAL/TANGENT`）、NaN/Inf 分量归零并计数（`3 non-finite delta component(s) replaced with zero`）；汇总 `Morph targets: 15 geometry block(s) | 35 target(s) imported (36 declared) | 17 morphed primitive(s) | 2496 B of deltas`，资产不失败 |
+| 权重来源与归一化 | 通过；`mesh.weights` 按 mesh 内 primitive 顺序拼接为节点切片，缺省/不足补 0 并 warning（`Morph bad position declares 2 morph target(s) but 0 default weight(s)`）、多 primitive 拼接（`[0.5,0.25,1.0]` 切成 2+1）；`normalizeMorphWeights` 先逐分量钳到 `[0,1]`（非有限→0），和 > 1 时**整片除以和**，和 ≤ 1 保持原样，全零等价基姿态 |
+| 动画接入 | 通过；`AnimationPath::Weights` 与 `sampleAnimationWeightsChannel` 复用 STEP/LINEAR/CUBICSPLINE 逐 target 采样，`AnimationPose::weights` 为与 `morphWeightDefaults` 同形的扁平向量；sampler 输出长度必须 `== 关键帧数 × 节点目标数`，通道形状错误（`weights_mixed`：`output has 2 values; expected 4 (2 keys x 2 weights)`）、目标节点无 morph（`weights_without_morph`）与整 clip 无可用通道均按序 warning/丢弃；夹具 6 个 clip / 6 个通道全部落地，线性 0.5→`(0.5,0.25)`、步进 0.2/0.8/0.4、CUBICSPLINE 在 t=1 得 1.25 并在末帧钳到 1.0、matrix 节点的 weights 通道接受（TR 通道仍拒绝）、17 目标截断后通道按 16 目标采样 |
+| 包围盒与剔除 | 通过；`computeMorphBounds` = 基 AABB ∪ 每个目标 `w=1` 时的位移盒（夹具 `(-2,0,0)..(2,2,4)`，截断档 `(4,0,0)..(20,1,0)`），权重无关的静态上界；蒙皮+morph 叠加图元用 `morphDeltaBounds`（`(-2,0,0)..(1,2,4)`，含原点）扩展逐关节影响盒，再走 M3-02 的调色板 8 角点并集，`computeSkinnedBounds` 在单位调色板下给出 `(-1,0,0)..(1,5,0)` |
+| CPU 参考与基址无关性 | 通过；`applyMorph{Position,Normal,Tangent}` 与着色器同序（先 morph 后 skin）：`(1,0)`→`(0,0,0)`、`(0,1)` v1→`(2,1,1)`、`(0.5,0.25)` v1→`(1.25,1.25,0.25)`、全零权重逐分量等于基顶点、负权重被忽略；法线增量为零向量时回退基法线，切线 `w` 不参与增量；两条**顶点基址不同、内容相同**的网格得到逐分量一致的局部结果，验证 `SV_VertexID - vertexBase` 映射可用 |
+| 回归 | 通过；Debug 与 Release CTest 3/3；`morph_sampling.glb` 的导入 warning/统计集合在两个配置逐行一致；`skinning_sampling.glb`、`animation_sampling` 等既有夹具输出不变 |
+| 本步遗留 | 第一步只做 CPU 侧：GPU 缓冲、变体管线、逐帧权重上传、`--no-morph`、像素与性能验证未开始；期间发现 Debug 树 `.ninja_deps` 截断导致 `skinning.cpp.obj` 未随 `gltf.h` 重编（跨 TU 结构体布局不一致，表现为 `computeSkinnedBounds` 在 Debug 误判失败），已删除该 deps 日志并全量重建复原，处理与判据登记在构建文档 §8；`finalizeSkinning` 的回退 reason 拆成「关节节点不在选中场景 / 调色板无法构建 / 蒙皮包围盒非有限」三种表述 |
+
+
+### M3-03 GPU morph 与像素/性能验收快照（2026-10-25，第二步：GPU 变体、`--no-morph`、夹具与验证）
+
+覆盖设计表的「GPU 绑定 / 实例载荷 / 管线与变体 / 着色器数学 / 逐帧更新 / CLI 与回退 / 静态一致性 / 内存与带宽评估 / 夹具与验收」九行；导入、权重与 CPU 参考的逐值结果见上一节快照。
+
+| 验收点 | 状态 |
+| --- | --- |
+| 与设计表的绑定偏差 | **已按实现落定并覆盖冻结设计**：设计写的是全局「slot 0 = 调色板、slot 1 = `morphDeltas`、slot 2 = `morphState`」，实现改为**逐变体紧凑编号**（SDL 的绑定序号就是该管线自己的声明序号）：`kVariantStorageBuffers = {0, 2, 1, 3}` 对应 Static/Morph/Skin/SkinMorph，即 morph 变体 = 增量 0/状态 1，蒙皮变体 = 调色板 0，蒙皮 + 变形 = 调色板 0/增量 1/状态 2。原因是把「全局 slot 1/2」传给只声明两个缓冲的 morph 管线会读到空描述符。`bindVariantStorage()` 在切管线族时按变体重绑，`kNoVariantBound = 0xff` 哨兵避免同批重复绑定；`scene.slang` 的声明序号因此与 C++ 侧一一对应，见架构 §5.17 末坑点 |
+| 与设计表的导入偏差 | 设计写「含非有限值时丢弃该目标」，实现只按 accessor 类型/数量判定丢弃，**非有限增量分量按零处理并计数**（`glTF morph: N non-finite delta component(s) replaced with zero.`），保留该目标的其余分量与权重槽——比整目标作废更接近资产意图，且 `morph_sampling.glb` 的 NaN/Inf 分量已按此断言 |
+| 着色器变体与产物 | 通过；`scene_morph.slang`/`scene_skin_morph.slang`/`shadow_morph.slang`/`shadow_skin_morph.slang` 只定义 `MR_MORPH`（与/或 `MR_SKINNING`）后包含基础源，仅编译 vertex，片元完全共用。运行时入口 21 → 25，构建产物 42 → 50（DXIL + SPIR-V 各 25）；`out/build/x64-release/bin/shaders/` 另有 2 对从不加载的 `ibl_env.*` 残留。M3-03 前的 23 个既有 DXIL 与 `out/shader-baseline-m3-03` 逐字节一致，4 个既有 SPIR-V（`scene`/`scene_skin`/`shadow`/`shadow_skin` 的 vert）只差调试名/装饰顺序与一处提前的 `OpLoad` |
+| 管线与惰性创建 | 通过；`scenePipelines_` 为 `std::array`，槽位 `kScenePipelineSlots = 4 变体 × 3 批类型 × 2 剔除态 = 24`，`shadowPipelines_` 4 槽，具名成员全部退表；`selectVertexVariants()` 依 `neededVariants_` 位集只创建资产需要的变体（Static 恒含）。实测：`pbr_showcase` 6 scene + 1 shadow、`skinning_showcase` 12 + 2、`morph_showcase` 18 + 3（Static + Morph + SkinMorph，无纯蒙皮图元故不建 Skin 变体）、`morph_showcase --no-morph` 退回 12 + 2 |
+| 实例载荷与顶点输入 | 通过；`SceneDrawVS` 仍 144 B，`static_assert(offsetof(SceneDrawVS, morphOffset) == 132)`（`shader_types.h`，与 `skinOffset == 128` 相邻）。morph 变体在实例槽 1 追加**一个** `TEXCOORD13`（`UINT2`，offset 128）一次读到两个偏移，并要求 `SV_VertexID`（系统值，不占输入槽）以 `vertexId - vertexBase` 折回块内索引。属性数：scene Static 13 / Morph 14 / Skin 8 / SkinMorph 8，shadow 7 / 8 / 6 / 6 |
+| 逐帧更新 | 通过；`morphDeltas` 与几何同批一次上传、常驻；`morphState` 每帧重建（每块 1 个头部 float4 + `ceil(targetCount/4)` 个权重 float4，头部整值以 `float4FromBits` 存位、着色器 `asuint` 还原），2 帧在飞各一套 storage/transfer buffer，在阴影与主通道之前提交；权重来自 `AnimationPose::weights` 或 `morphWeightDefaults`，逐图元切片调用 `normalizeMorphWeights`。展示资产 12 个状态 float4 = 192 B/帧 |
+| CLI 与统计 | 通过；`--no-morph` 不创建 morph 变体管线、不分配 morph 缓冲（GPU 上传 0.48 MiB → 0.27 MiB），日志 `Morph: off (--no-morph) | 6 morphed primitive(s) drawn as base geometry` 与 FPS 行 `0 delta float4 (0.00 MiB) | 0 state float4 per frame`；开启时 `Morph: GPU additive | 6 geometry block(s) | 15 target(s) | 6 morph draw(s) | 13264 delta float4 (0.20 MiB) | 12 state float4 per frame`。`--no-morph` 已补进 `--help` 参数表 |
+| 像素一致性与回归 | 通过；`morph_showcase.glb`（2410 顶点 / 12810 索引 / 9 primitive / 8 材质 / 2 灯 / 1 skin / 6 个几何块 / 15 目标 / 212,224 B 增量 / `showcase` clip 3 s 8 通道 = 6 weights + 2 rotation）的 t=0 与 `--no-morph`、`--no-animation` 逐字节一致，`--no-morph --no-skinning --no-animation` 与 `--no-morph` 逐字节一致；t=1.5 相对 t=0 变 6,602 px（0.72%，单通道最大 178，x∈[621,818]、y∈[362,473]），t=2.25 变 21,523 px（2.34%，最大 182），同一时刻 `--no-morph` 对照仅 1,439 px（关节旋转，x∈[625,668]、y∈[362,424]），morph 净贡献 21,329 px 且完全落在变形网格区域（x∈[522,804]、y∈[368,533]）、区域内无纯黑/纯白像素；`--no-skinning` 与蒙皮 morph 对照 1,874 px（关闭蒙皮会连带去掉该柱的关节旋转，故只反映差异上限）；重复截图逐字节一致；六份 720p Release MSAA4 基线逐字节不变 |
+| 稳定性与验证层 | 通过；Debug `--gpu-debug` 下 morph 场景 120 帧 0 验证错误；resize/最大化/最小化/F11/Space/Right 脚本 9 次尺寸变化、退出码 0、0 验证错误；Debug/Release CTest 3/3（`mr_gltf` 的 `testMorph`/`testMorphShowcase`） |
+| 性能与带宽 | 通过；1080p 4×、隐藏、`--novsync`、同会话连续 3 档 × 3 轮 × 600 帧：`--no-morph`/单目标满权/多目标混合的 CPU 中位数逐轮 0.79–0.98 ms、record 0.77–0.96 ms、GPU 提交跨度中位数 1.11–1.48 ms、墙钟 2.03–2.48 ms（403–493 FPS），三档 draws/shadow/batches/instances 恒为 10/8/8/9，差值在会话漂移内、GPU 远低于 4.0 ms 预算。内存与带宽量化（212,224 B 增量双份常驻、最坏 0.2 MiB/帧 ≈ 12 MiB/s @60 FPS、单目标 13.6 KB/帧）写入架构 §10.4 |
+| 本项遗留 | 增量的 CPU 副本在上传后不释放、无量化压缩（→ M3-04/M3-10）；不解析 `extras.targetNames`、无 shape-key 选择；绝对目标只 warning 并丢弃；保守包围盒在最小姿态下剔除偏大；`--no-morph` 不省导入开销；morph 图元按 `morphed` 标志单独成批，未做 morph 驱动的合批优化 |
+
+
 
 ## M4 跨平台、发布与硬化
 
@@ -454,18 +610,18 @@ mr.exe --model assets/models/benchmark_showcase.glb --benchmark --hidden --novsy
 ### 单元测试
 
 - [x] `P2` 数学：RH/ZO 投影深度、视图方向、TRS/世界矩阵、视锥/AABB、负缩放 determinant。（投影/视图/列主序/绕序在 `mr_math`；相机取景、视锥剔除在 `mr_render`；世界矩阵与负缩放由 `mr_gltf` 的镜像节点与 AABB 校验覆盖）
-- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展）
+- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展；M3-03 的 `testMorph` 覆盖 morph 增量三档 stride 打包、16 目标截断、坏 accessor/非 FLOAT/绝对目标/未知属性/非有限值六类回退、`mesh.weights` 拼接与缺省，`testMorphShowcase` 逐值核对展示资产的 6 个几何块 / 15 目标 / 13,264 delta float4 与逐图元权重切片）
 - [ ] `P2` 资产路径：相对 URI、空格/中文、大小写、资产根逃逸。（部分完成：空格/中文路径与外部 URI 已测；资产根逃逸在加载器中拒绝但无专门夹具；大小写敏感需 Linux 环境）
-- [ ] `P3` 动画采样：step/linear/cubic、循环边界、骨骼矩阵合成。
+- [x] `P3` 动画采样：step/linear/cubic、循环边界、骨骼矩阵合成。（M3-01 覆盖 STEP/LINEAR/CUBICSPLINE、首尾钳制、四元数最短路径、循环/非循环时间推进与父子节点矩阵合成，见 `tests/test_gltf.cpp` 的 `testAnimationSampling`/`testAnimationShowcase` 与 `tests/test_render.cpp` 的 `testAnimationTime`；M3-02 的 `testSkinning` 覆盖 joint 世界矩阵 + inverse bind 调色板、LBS 顶点/法线参考值、逐关节包围盒与回退；M3-03 的 `testMorph` 覆盖 weights 通道三种插值逐 target 采样、通道形状/无 morph 节点拒绝、权重钳制与整片归一化、`applyMorph{Position,Normal,Tangent}` 参考值与基址无关性）
 - [ ] `P3` 管线键/材质变体：相同输入命中缓存，不同输入不误命中。
 
 ### 集成与视觉验证
 
 - [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
 - [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
-- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
+- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`animation_showcase.glb`（TRS/STEP/CUBICSPLINE 与动画灯）、`skinning_showcase.glb`（双 skin 关节柱 + 非蒙皮标记）、`morph_showcase.glb`（6 段 morph 几何 + 蒙皮变形叠加柱 + 一个应回退的坏目标 + weights clip）、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
 - [x] `P2` 阴影/IBL/透明/实例化/材质扩展场景截图与已知限制记录。（BLEND 透明在 M2-06 后有两套像素级验证：`--no-oit` 回退与 M2-04/M2-05 基线逐字节一致，OIT 与基线仅 315 px ≤1 LSB；无阴影对比为全帧 2625 个像素差异（2622 个通道和 >8）；IBL 与 `--no-ibl` 截图对比；实例化以 `instance_showcase.glb` 的合批/逐绘制两张截图逐字节一致验证；材质扩展以 `material_extensions_showcase.glb` 截图、MASK 阴影图与「扩展 vs 烘焙 UV」等价资产验证；限制分别记录在 M2-05、M2-06 与 M2-08 快照）
-- [ ] `P3` 动画模型与规模场景截图/性能数据。
+- [ ] `P3` 动画模型与规模场景截图/性能数据。（部分完成：M3-01 动画、M3-02 蒙皮与 M3-03 变形目标均有截图画廊与 1080p 4× 性能对照，见 `docs/images/m3-01-animation.png`、`docs/images/m3-02-skinning.png`、`docs/images/m3-03-morph.png` 与架构 §10.2–§10.4；规模场景基准留待 M3-10）
 
 ### 每次合并前门禁
 

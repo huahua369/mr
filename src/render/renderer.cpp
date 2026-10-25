@@ -2,6 +2,8 @@
 
 #include "core/log.h"
 #include "platform/window.h"
+#include "asset/morph.h"
+#include "asset/skinning.h"
 #include "asset/texture_transform.h"
 #include "render/frustum.h"
 #include "render/oit.h"
@@ -15,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +25,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -57,7 +61,23 @@ const glm::vec3 kSkyZenith(0.055f, 0.11f, 0.22f);
 const glm::vec3 kSkyHorizon(0.44f, 0.53f, 0.66f);
 const glm::vec3 kGroundColor(0.055f, 0.062f, 0.075f);
 
-static_assert(sizeof(asset::Vertex) == 64);
+static_assert(sizeof(asset::Vertex) == 96);
+
+// The morph header words carry integers, but the state buffer is a float4
+// stream and the shader recovers them with asuint(); reinterpreting the bits
+// keeps both sides honest without a float round trip.
+glm::vec4 float4FromBits(
+    std::uint32_t x,
+    std::uint32_t y,
+    std::uint32_t z,
+    std::uint32_t w)
+{
+    return glm::vec4(
+        std::bit_cast<float>(x),
+        std::bit_cast<float>(y),
+        std::bit_cast<float>(z),
+        std::bit_cast<float>(w));
+}
 
 bool isSrgbFormat(SDL_GPUTextureFormat format)
 {
@@ -68,6 +88,31 @@ bool isSrgbFormat(SDL_GPUTextureFormat format)
     default:
         return false;
     }
+}
+
+bool transformedBounds(
+    const glm::mat4& matrix,
+    const glm::vec3& localMin,
+    const glm::vec3& localMax,
+    glm::vec3& worldMin,
+    glm::vec3& worldMax)
+{
+    worldMin = glm::vec3(std::numeric_limits<float>::max());
+    worldMax = glm::vec3(-std::numeric_limits<float>::max());
+    for (int corner = 0; corner < 8; ++corner) {
+        const glm::vec3 point(
+            (corner & 1) ? localMax.x : localMin.x,
+            (corner & 2) ? localMax.y : localMin.y,
+            (corner & 4) ? localMax.z : localMin.z);
+        const glm::vec3 transformed(matrix * glm::vec4(point, 1.0f));
+        if (!std::isfinite(transformed.x) || !std::isfinite(transformed.y) ||
+            !std::isfinite(transformed.z)) {
+            return false;
+        }
+        worldMin = glm::min(worldMin, transformed);
+        worldMax = glm::max(worldMax, transformed);
+    }
+    return true;
 }
 
 SDL_GPUSampleCount sdlSampleCount(int samples)
@@ -526,6 +571,16 @@ bool Renderer::initialize(
     const double loadMs =
         std::chrono::duration<double, std::milli>(loadEnd - loadStart).count();
 
+    if (!initializeSkinning(error)) {
+        shutdown();
+        return false;
+    }
+    initializeMorph();
+    if (!initializeAnimation(error)) {
+        shutdown();
+        return false;
+    }
+    refreshMorphWeights();
     prepareLights();
 
     int initialWidth = 0;
@@ -537,10 +592,13 @@ bool Renderer::initialize(
         : 16.0f / 9.0f;
     camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, initialAspect);
 
+    selectVertexVariants();
     if (!loadShaders(error) ||
         !createPipelines(error) ||
         !uploadGeometry(error) ||
         !createInstanceBuffers(error) ||
+        !createSkinPaletteBuffers(error) ||
+        !createMorphBuffers(error) ||
         !createDefaultTextures(error) ||
         !createSamplers(error) ||
         !createImageTextures(error) ||
@@ -552,7 +610,7 @@ bool Renderer::initialize(
         shutdown();
         return false;
     }
-    updateShadowMatrix();
+    updateShadowMatrix(true);
     if (!uploadShadowDebugLines(error)) {
         shutdown();
         return false;
@@ -582,9 +640,13 @@ bool Renderer::initialize(
         loadMs,
         static_cast<double>(uploadedBytes_) / (1024.0 * 1024.0));
     std::size_t shadowCasters = 0;
+    std::size_t skinnedPrimitiveCount = 0;
     for (const asset::Primitive& primitive : scene_.primitives) {
         if (primitive.alphaMode != asset::AlphaMode::Blend) {
             ++shadowCasters;
+        }
+        if (primitive.skin >= 0) {
+            ++skinnedPrimitiveCount;
         }
     }
     logInfo("Directional shadows: %s | %dx%d D32 | bias %.5f | normal offset %.1f texels (%.4f world) | PCF %.1f texels | %zu casters",
@@ -601,11 +663,31 @@ bool Renderer::initialize(
         instanceCapacity_,
         static_cast<Uint32>(sizeof(shader::SceneDrawVS)),
         scene_.primitives.size());
+    logInfo("Skinning: %s | %zu skin(s) | %zu skinned node(s) | %u palette matrices (%.2f MiB/frame) | %zu skinned primitive(s)",
+        !skinningEnabled_
+            ? "off (--no-skinning)"
+            : (skinPaletteMatrixCount_ > 0 ? "GPU LBS" : "none"),
+        scene_.skins.size(),
+        skinPaletteRanges_.size(),
+        skinPaletteMatrixCount_,
+        static_cast<double>(skinPaletteMatrixCount_ * sizeof(glm::mat4)) /
+            (1024.0 * 1024.0),
+        skinnedPrimitiveCount);
+    logInfo("Morph: %s | %zu geometry block(s) | %u target(s) | %zu morph draw(s) | %u delta float4 (%.2f MiB) | %u state float4 per frame",
+        !morphEnabled_
+            ? "off (--no-morph)"
+            : (morphDrawCount_ > 0 ? "GPU additive" : "none"),
+        scene_.morphs.size(),
+        morphTargetTotal_,
+        morphDrawCount_,
+        static_cast<Uint32>(morphDeltaScratch_.size()),
+        static_cast<double>(morphDeltaScratch_.size() * sizeof(glm::vec4)) /
+            (1024.0 * 1024.0),
+        morphStateFloat4Count_);
     logInfo("Transparency: %s",
         oitEnabled_
             ? "OIT | weighted-blended per-fragment accumulation, depth scale follows the framed camera"
-            : "object-level far-to-near sort (--no-oit)");
-    logInfo("MSAA: %s | %d samples | HDR RGBA16F + D32 depth%s",
+            : "object-level far-to-near sort (--no-oit)");    logInfo("MSAA: %s | %d samples | HDR RGBA16F + D32 depth%s",
         msaaEnabled() ? "offscreen resolve" : "off (--msaa 1)",
         msaaSamples_,
         oitEnabled_ ? " + OIT accumulation" : "");
@@ -642,6 +724,10 @@ void Renderer::shutdown()
         frame.fence.reset();
         frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
+        frame.skinPaletteBuffer.reset();
+        frame.skinPaletteTransfer.reset();
+        frame.morphStateBuffer.reset();
+        frame.morphStateTransfer.reset();
     }
     frameSlot_ = 0;
 
@@ -667,14 +753,13 @@ void Renderer::shutdown()
     shadowMapDebugScreenshotPipeline_.reset();
     shadowMapDebugSwapchainPipeline_.reset();
     overlayLinePipeline_.reset();
-    shadowPipeline_.reset();
     skyPipeline_.reset();
-    blendCullNonePipeline_.reset();
-    blendCullBackPipeline_.reset();
-    oitCullNonePipeline_.reset();
-    oitCullBackPipeline_.reset();
-    opaqueCullNonePipeline_.reset();
-    opaqueCullBackPipeline_.reset();
+    for (gpu::GraphicsPipeline& pipeline : scenePipelines_) {
+        pipeline.reset();
+    }
+    for (gpu::GraphicsPipeline& pipeline : shadowPipelines_) {
+        pipeline.reset();
+    }
 
     brdfLutFragmentShader_.reset();
     brdfLutVertexShader_.reset();
@@ -691,13 +776,18 @@ void Renderer::shutdown()
     skyFragmentShader_.reset();
     skyVertexShader_.reset();
     shadowFragmentShader_.reset();
-    shadowVertexShader_.reset();
     sceneFragmentShader_.reset();
-    sceneVertexShader_.reset();
     oitFragmentShader_.reset();
+    for (gpu::Shader& shader : sceneVertexShaders_) {
+        shader.reset();
+    }
+    for (gpu::Shader& shader : shadowVertexShaders_) {
+        shader.reset();
+    }
 
     indexBuffer_.reset();
     vertexBuffer_.reset();
+    morphDeltasBuffer_.reset();
     overlayLineBuffer_.reset();
     overlayLineVertexCount_ = 0;
     opaqueDraws_.clear();
@@ -708,6 +798,20 @@ void Renderer::shutdown()
     shadowBatches_.clear();
     instanceScratch_.clear();
     instanceCapacity_ = 0;
+    skinningEnabled_ = true;
+    skinPaletteRanges_.clear();
+    primitivePaletteOffsets_.clear();
+    skinPaletteScratch_.clear();
+    skinPaletteMatrixCount_ = 0;
+    morphEnabled_ = true;
+    neededVariants_ = variantBit(VertexVariant::Static);
+    morphBlockRanges_.clear();
+    morphDeltaScratch_.clear();
+    morphStateScratch_.clear();
+    morphDeltaBases_.clear();
+    morphStateFloat4Count_ = 0;
+    morphDrawCount_ = 0;
+    morphTargetTotal_ = 0;
     scene_ = {};
     modelName_.clear();
     config_ = {};
@@ -757,6 +861,770 @@ bool Renderer::loadScene(std::string& error)
     return true;
 }
 
+void Renderer::resetPoseToBind()
+{
+    animationPose_.world.assign(scene_.nodes.size(), glm::mat4(1.0f));
+    for (std::size_t index = 0; index < scene_.nodes.size(); ++index) {
+        animationPose_.world[index] = scene_.nodes[index].worldTransform;
+    }
+}
+
+void Renderer::recomputeSceneBounds()
+{
+    if (scene_.primitives.empty()) {
+        return;
+    }
+    scene_.boundsMin = scene_.primitives.front().boundsMin;
+    scene_.boundsMax = scene_.primitives.front().boundsMax;
+    for (std::size_t index = 1; index < scene_.primitives.size(); ++index) {
+        scene_.boundsMin = glm::min(scene_.boundsMin, scene_.primitives[index].boundsMin);
+        scene_.boundsMax = glm::max(scene_.boundsMax, scene_.primitives[index].boundsMax);
+    }
+}
+
+bool Renderer::initializeSkinning(std::string& error)
+{
+    (void)error;
+    skinningEnabled_ = config_.skinning;
+    skinPaletteRanges_.clear();
+    primitivePaletteOffsets_.assign(scene_.primitives.size(), kNoSkinPalette);
+    skinPaletteScratch_.clear();
+    skinPaletteMatrixCount_ = 0;
+    resetPoseToBind();
+
+    if (!skinningEnabled_) {
+        std::size_t affected = 0;
+        for (asset::Primitive& primitive : scene_.primitives) {
+            if (primitive.skin < 0) {
+                continue;
+            }
+            ++affected;
+            glm::vec3 boundsMin;
+            glm::vec3 boundsMax;
+            if (transformedBounds(
+                    primitive.worldTransform,
+                    primitive.localBoundsMin,
+                    primitive.localBoundsMax,
+                    boundsMin,
+                    boundsMax)) {
+                primitive.boundsMin = boundsMin;
+                primitive.boundsMax = boundsMax;
+            }
+        }
+        if (affected > 0) {
+            recomputeSceneBounds();
+            logInfo("Skinning: off (--no-skinning) | %zu skinned primitive(s) rendered through node transforms",
+                affected);
+        }
+        return true;
+    }
+
+    if (scene_.skins.empty()) {
+        return true;
+    }
+
+    const auto fallbackToStatic = [](asset::Primitive& primitive, const char* reason) {
+        logWarn("primitive on node[%d] cannot be skinned (%s); rendering the node-transformed bind pose.",
+            primitive.node,
+            reason);
+        primitive.skin = -1;
+        primitive.jointBoundsMin.clear();
+        primitive.jointBoundsMax.clear();
+        glm::vec3 boundsMin;
+        glm::vec3 boundsMax;
+        if (transformedBounds(
+                primitive.worldTransform,
+                primitive.localBoundsMin,
+                primitive.localBoundsMax,
+                boundsMin,
+                boundsMax)) {
+            primitive.boundsMin = boundsMin;
+            primitive.boundsMax = boundsMax;
+        } else {
+            primitive.boundsMin = primitive.localBoundsMin;
+            primitive.boundsMax = primitive.localBoundsMax;
+        }
+    };
+
+    std::unordered_map<int, std::uint32_t> rangeIndexByNode;
+    std::size_t fallbackCount = 0;
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        asset::Primitive& primitive = scene_.primitives[index];
+        if (primitive.skin < 0) {
+            continue;
+        }
+        if (primitive.node < 0 ||
+            static_cast<std::size_t>(primitive.skin) >= scene_.skins.size()) {
+            fallbackToStatic(primitive, "the primitive has no valid skin or mesh node");
+            ++fallbackCount;
+            continue;
+        }
+
+        auto found = rangeIndexByNode.find(primitive.node);
+        if (found == rangeIndexByNode.end()) {
+            const asset::Skin& skin =
+                scene_.skins[static_cast<std::size_t>(primitive.skin)];
+            const std::size_t matrixCount = skin.joints.size();
+            if (!skin.valid || matrixCount == 0 ||
+                skinPaletteMatrixCount_ + matrixCount > asset::kMaxPaletteMatrices) {
+                fallbackToStatic(
+                    primitive,
+                    !skin.valid
+                        ? "the skin definition is invalid"
+                        : (matrixCount == 0
+                            ? "the skin has no joints"
+                            : "the global palette matrix limit would be exceeded"));
+                ++fallbackCount;
+                continue;
+            }
+
+            SkinPaletteRange range;
+            range.node = primitive.node;
+            range.skin = primitive.skin;
+            range.offset = skinPaletteMatrixCount_;
+            range.matrixCount = static_cast<std::uint32_t>(matrixCount);
+            skinPaletteMatrixCount_ += static_cast<std::uint32_t>(matrixCount);
+            rangeIndexByNode.emplace(primitive.node, static_cast<std::uint32_t>(skinPaletteRanges_.size()));
+            skinPaletteRanges_.push_back(range);
+            found = rangeIndexByNode.find(primitive.node);
+        }
+        primitivePaletteOffsets_[index] = skinPaletteRanges_[found->second].offset;
+    }
+
+    if (skinPaletteMatrixCount_ > 0) {
+        skinPaletteScratch_.assign(skinPaletteMatrixCount_, glm::mat4(1.0f));
+        refreshSkinPalettes();
+    }
+    recomputeSceneBounds();
+
+    if (!skinPaletteRanges_.empty() || fallbackCount > 0) {
+        logInfo("Skinning: %zu skinned node(s), %u palette matrix/matrices, %zu renderer fallback(s).",
+            skinPaletteRanges_.size(),
+            skinPaletteMatrixCount_,
+            fallbackCount);
+    }
+    return true;
+}
+
+void Renderer::refreshSkinPalettes()
+{
+    if (!skinningEnabled_ || skinPaletteScratch_.empty()) {
+        return;
+    }
+
+    std::vector<glm::mat4> palette;
+    for (const SkinPaletteRange& range : skinPaletteRanges_) {
+        if (!asset::computeSkinPalette(scene_, animationPose_.world, range.skin, palette) ||
+            palette.size() != range.matrixCount) {
+            continue;
+        }
+        std::copy(
+            palette.begin(),
+            palette.end(),
+            skinPaletteScratch_.begin() + range.offset);
+    }
+
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        asset::Primitive& primitive = scene_.primitives[index];
+        if (primitive.skin < 0 || index >= primitivePaletteOffsets_.size()) {
+            continue;
+        }
+        const std::uint32_t offset = primitivePaletteOffsets_[index];
+        if (offset == kNoSkinPalette) {
+            continue;
+        }
+        const std::size_t matrixCount =
+            scene_.skins[static_cast<std::size_t>(primitive.skin)].joints.size();
+        glm::vec3 boundsMin;
+        glm::vec3 boundsMax;
+        if (asset::computeSkinnedBounds(
+                primitive,
+                skinPaletteScratch_.data() + offset,
+                matrixCount,
+                boundsMin,
+                boundsMax)) {
+            primitive.boundsMin = boundsMin;
+            primitive.boundsMax = boundsMax;
+        }
+    }
+}
+
+void Renderer::initializeMorph()
+{
+    morphEnabled_ = config_.morph;
+    morphBlockRanges_.assign(scene_.primitives.size(), MorphBlockRange{});
+    morphDeltaScratch_.clear();
+    morphStateScratch_.clear();
+    morphDeltaBases_.clear();
+    morphStateFloat4Count_ = 0;
+    morphDrawCount_ = 0;
+    morphTargetTotal_ = 0;
+
+    if (!morphEnabled_) {
+        std::size_t affected = 0;
+        for (const asset::Primitive& primitive : scene_.primitives) {
+            if (primitive.morph >= 0) {
+                ++affected;
+            }
+        }
+        if (affected > 0) {
+            logInfo("Morph: off (--no-morph) | %zu morphed primitive(s) drawn as base geometry",
+                affected);
+        }
+        return;
+    }
+
+    if (scene_.morphs.empty()) {
+        return;
+    }
+
+    // The delta buffer is the geometries concatenated in asset order, so each
+    // block can address it with a float4 base plus its own (vertex, target)
+    // index. The import already caps the total at kMaxMorphDeltaFloat4s.
+    morphDeltaBases_.assign(scene_.morphs.size(), 0);
+    for (std::size_t index = 0; index < scene_.morphs.size(); ++index) {
+        const asset::MorphGeometry& geometry = scene_.morphs[index];
+        morphDeltaBases_[index] = static_cast<std::uint32_t>(morphDeltaScratch_.size());
+        morphDeltaScratch_.insert(
+            morphDeltaScratch_.end(),
+            geometry.deltas.begin(),
+            geometry.deltas.end());
+    }
+
+    // One state block per morph primitive: a header word then the weights.
+    // Sharing a geometry across nodes is fine because weights live per node.
+    std::size_t skipped = 0;
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        const asset::Primitive& primitive = scene_.primitives[index];
+        if (primitive.morph < 0) {
+            continue;
+        }
+        if (static_cast<std::size_t>(primitive.morph) >= scene_.morphs.size()) {
+            ++skipped;
+            continue;
+        }
+        const asset::MorphGeometry& geometry =
+            scene_.morphs[static_cast<std::size_t>(primitive.morph)];
+        if (geometry.targetCount == 0 || geometry.deltas.empty() ||
+            primitive.node < 0 ||
+            static_cast<std::size_t>(primitive.node) >= scene_.nodeMorphWeights.size()) {
+            ++skipped;
+            continue;
+        }
+        const asset::MorphWeightRange& range =
+            scene_.nodeMorphWeights[static_cast<std::size_t>(primitive.node)];
+        // A node slice covers every primitive of its mesh, so this primitive's
+        // own window has to sit inside both the slice and the flat defaults.
+        const std::uint64_t windowEnd =
+            static_cast<std::uint64_t>(primitive.morphWeightBase) +
+            primitive.morphWeightCount;
+        if (!range.valid() || windowEnd > range.count ||
+            range.offset + windowEnd > scene_.morphWeightDefaults.size() ||
+            geometry.targetCount > primitive.morphWeightCount) {
+            ++skipped;
+            continue;
+        }
+
+        MorphBlockRange block;
+        block.stateOffset = morphStateFloat4Count_;
+        block.targetCount = geometry.targetCount;
+        block.weightCount = primitive.morphWeightCount;
+        block.weightBase = range.offset + primitive.morphWeightBase;
+
+        // The shader reads the header with asuint(), so the words are stored as
+        // the float bit patterns of the integers, not as converted values.
+        morphStateScratch_.push_back(float4FromBits(
+            morphDeltaBases_[static_cast<std::size_t>(primitive.morph)],
+            geometry.vertexBase,
+            geometry.targetCount |
+                (static_cast<std::uint32_t>(geometry.layout) << 16u),
+            0u));
+        const std::uint32_t weightWords = (block.targetCount + 3u) / 4u;
+        for (std::uint32_t word = 0; word < weightWords; ++word) {
+            morphStateScratch_.push_back(glm::vec4(0.0f));
+        }
+
+        morphStateFloat4Count_ += 1u + weightWords;
+        morphBlockRanges_[index] = block;
+        ++morphDrawCount_;
+        morphTargetTotal_ += block.targetCount;
+    }
+
+    if (skipped > 0) {
+        logWarn("%zu morph primitive(s) reference unusable delta blocks; drawn as base geometry.",
+            skipped);
+    }
+    refreshMorphWeights();
+}
+
+void Renderer::refreshMorphWeights()
+{
+    if (!morphEnabled_ || morphStateScratch_.empty()) {
+        return;
+    }
+
+    // Animation samples land in animationPose_.weights; without a clip the
+    // asset defaults describe the same vector.
+    const std::vector<float>& source = animationPose_.weights.empty()
+        ? scene_.morphWeightDefaults
+        : animationPose_.weights;
+
+    std::vector<float> normalized;
+    for (std::size_t index = 0; index < morphBlockRanges_.size(); ++index) {
+        const MorphBlockRange& block = morphBlockRanges_[index];
+        if (block.stateOffset == kNoMorphBlock) {
+            continue;
+        }
+
+        // Weights are normalized over the primitive's declared slice, which is
+        // at least as long as the stored target count the shader indexes.
+        normalized.assign(block.weightCount, 0.0f);
+        const std::size_t available = block.weightBase < source.size()
+            ? std::min<std::size_t>(
+                block.weightCount,
+                source.size() - block.weightBase)
+            : 0;
+        if (available > 0) {
+            asset::normalizeMorphWeights(
+                source.data() + block.weightBase,
+                available,
+                normalized.data());
+        }
+
+        glm::vec4 words(0.0f);
+        for (std::uint32_t target = 0; target < block.targetCount; ++target) {
+            words[target & 3u] = normalized[target];
+            if ((target & 3u) == 3u || target + 1u == block.targetCount) {
+                morphStateScratch_[block.stateOffset + 1u + (target >> 2u)] = words;
+                words = glm::vec4(0.0f);
+            }
+        }
+    }
+}
+
+bool Renderer::primitiveMorphed(std::size_t primitiveIndex) const
+{
+    return morphEnabled_ &&
+        primitiveIndex < morphBlockRanges_.size() &&
+        morphBlockRanges_[primitiveIndex].stateOffset != kNoMorphBlock;
+}
+
+Renderer::VertexVariant Renderer::primitiveVariant(std::size_t primitiveIndex) const
+{
+    return variantFor(
+        skinningEnabled_ && scene_.primitives[primitiveIndex].skin >= 0,
+        primitiveMorphed(primitiveIndex));
+}
+
+void Renderer::selectVertexVariants()
+{
+    neededVariants_ = variantBit(VertexVariant::Static);
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        neededVariants_ |= variantBit(primitiveVariant(index));
+    }
+}
+
+bool Renderer::initializeAnimation(std::string& error)
+{
+    animationIndex_ = -1;
+    animationName_.clear();
+    animationTime_ = 0.0f;
+    animationDuration_ = 0.0f;
+    animationSpeed_ = std::clamp(config_.animationSpeed, 0.0f, 10.0f);
+    animationPaused_ = config_.animationPaused;
+    animationLoop_ = config_.animationLoop;
+    animationPose_ = asset::AnimationPose{};
+    resetPoseToBind();
+    primitiveWindingSigns_.clear();
+    windingChangeWarned_ = false;
+    singularNormalWarned_ = false;
+    collapsedLightWarned_ = false;
+    nonFiniteBoundsWarned_ = false;
+
+    if (scene_.animations.empty()) {
+        if (!config_.animationSelection.empty()) {
+            error = "The model has no animations; cannot select '" +
+                config_.animationSelection + "'.";
+            return false;
+        }
+        return true;
+    }
+    if (!config_.animation) {
+        if (!config_.animationSelection.empty()) {
+            error = "--animation cannot be combined with --no-animation.";
+            return false;
+        }
+        logInfo("Animation: %zu clip(s) imported; disabled by --no-animation.",
+            scene_.animations.size());
+        return true;
+    }
+
+    int selected = -1;
+    if (!config_.animationSelection.empty()) {
+        for (std::size_t index = 0; index < scene_.animations.size(); ++index) {
+            if (scene_.animations[index].name == config_.animationSelection) {
+                selected = static_cast<int>(index);
+                break;
+            }
+        }
+        if (selected < 0) {
+            bool numeric = !config_.animationSelection.empty();
+            std::size_t value = 0;
+            for (const char character : config_.animationSelection) {
+                if (character < '0' || character > '9') {
+                    numeric = false;
+                    break;
+                }
+                value = std::min<std::size_t>(
+                    value * 10 + static_cast<std::size_t>(character - '0'),
+                    1'000'000);
+            }
+            if (numeric && value < scene_.animations.size()) {
+                selected = static_cast<int>(value);
+            }
+        }
+        if (selected < 0) {
+            std::string available;
+            for (std::size_t index = 0; index < scene_.animations.size(); ++index) {
+                if (!available.empty()) {
+                    available += ", ";
+                }
+                available += "'" + scene_.animations[index].name + "' (" +
+                    std::to_string(index) + ")";
+            }
+            error = "Animation clip '" + config_.animationSelection +
+                "' was not found. Available clips: " + available + ".";
+            return false;
+        }
+    } else {
+        selected = 0;
+    }
+
+    animationIndex_ = selected;
+    const asset::Animation& clip = scene_.animations[static_cast<std::size_t>(selected)];
+    animationName_ = clip.name;
+    animationDuration_ = clip.duration;
+    animationTime_ = asset::wrapAnimationTime(
+        config_.animationTime,
+        animationDuration_,
+        animationLoop_);
+
+    std::vector<float> sampleTimes;
+    sampleTimes.push_back(0.0f);
+    sampleTimes.push_back(animationTime_);
+    for (const asset::AnimationChannel& channel : clip.channels) {
+        const std::vector<float>& times = channel.sampler.times;
+        for (std::size_t index = 0; index < times.size(); ++index) {
+            sampleTimes.push_back(times[index]);
+            if (index + 1 < times.size()) {
+                sampleTimes.push_back((times[index] + times[index + 1]) * 0.5f);
+            }
+        }
+    }
+    std::sort(sampleTimes.begin(), sampleTimes.end());
+    sampleTimes.erase(
+        std::unique(sampleTimes.begin(), sampleTimes.end()),
+        sampleTimes.end());
+    constexpr std::size_t kMaxAnimationSamples = 256;
+    if (sampleTimes.size() > kMaxAnimationSamples) {
+        std::vector<float> reduced;
+        reduced.reserve(kMaxAnimationSamples);
+        for (std::size_t index = 0; index < kMaxAnimationSamples; ++index) {
+            const double position = static_cast<double>(index) *
+                static_cast<double>(sampleTimes.size() - 1) /
+                static_cast<double>(kMaxAnimationSamples - 1);
+            reduced.push_back(
+                sampleTimes[static_cast<std::size_t>(std::llround(position))]);
+        }
+        sampleTimes = std::move(reduced);
+    }
+
+    glm::vec3 unionMin = scene_.boundsMin;
+    glm::vec3 unionMax = scene_.boundsMax;
+    std::vector<std::vector<glm::mat4>> posePalettes(scene_.skins.size());
+    std::vector<std::uint8_t> posePaletteReady(scene_.skins.size(), 0);
+    for (const float time : sampleTimes) {
+        asset::evaluateAnimationPose(scene_, clip, time, animationPose_);
+        std::fill(posePaletteReady.begin(), posePaletteReady.end(), 0);
+        for (const asset::Primitive& primitive : scene_.primitives) {
+            glm::vec3 primitiveMin;
+            glm::vec3 primitiveMax;
+            bool haveBounds = false;
+            if (skinningEnabled_ && primitive.skin >= 0) {
+                const std::size_t skinIndex = static_cast<std::size_t>(primitive.skin);
+                if (skinIndex < posePalettes.size()) {
+                    if (!posePaletteReady[skinIndex]) {
+                        posePaletteReady[skinIndex] = 1;
+                        if (!asset::computeSkinPalette(
+                                scene_,
+                                animationPose_.world,
+                                primitive.skin,
+                                posePalettes[skinIndex])) {
+                            posePalettes[skinIndex].clear();
+                        }
+                    }
+                    haveBounds = !posePalettes[skinIndex].empty() &&
+                        asset::computeSkinnedBounds(
+                            primitive,
+                            posePalettes[skinIndex],
+                            primitiveMin,
+                            primitiveMax);
+                }
+            }
+            if (!haveBounds) {
+                if (primitive.node < 0 ||
+                    static_cast<std::size_t>(primitive.node) >= animationPose_.world.size()) {
+                    continue;
+                }
+                if (!transformedBounds(
+                        animationPose_.world[static_cast<std::size_t>(primitive.node)],
+                        primitive.localBoundsMin,
+                        primitive.localBoundsMax,
+                        primitiveMin,
+                        primitiveMax)) {
+                    continue;
+                }
+            }
+            unionMin = glm::min(unionMin, primitiveMin);
+            unionMax = glm::max(unionMax, primitiveMax);
+        }
+    }
+    scene_.boundsMin = unionMin;
+    scene_.boundsMax = unionMax;
+
+    primitiveWindingSigns_.resize(scene_.primitives.size());
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        if (skinningEnabled_ && scene_.primitives[index].skin >= 0) {
+            primitiveWindingSigns_[index] = 1;
+            continue;
+        }
+        const float determinant = glm::determinant(
+            glm::mat3(scene_.primitives[index].worldTransform));
+        primitiveWindingSigns_[index] = determinant < 0.0f
+            ? static_cast<std::int8_t>(-1)
+            : static_cast<std::int8_t>(determinant > 0.0f ? 1 : 0);
+    }
+
+    applyAnimationTime(animationTime_);
+
+    logInfo("Animation: '%s' (clip %d) | %.3f s | %zu channel(s) | speed %.2fx | loop %s",
+        animationName_.c_str(),
+        animationIndex_,
+        animationDuration_,
+        clip.channels.size(),
+        animationSpeed_,
+        animationLoop_ ? "on" : "off");
+    logInfo("Animation playback: %s at %.3f s | framed bounds [%.2f %.2f %.2f]..[%.2f %.2f %.2f]",
+        animationPaused_ || animationSpeed_ <= 0.0f ? "paused" : "playing",
+        animationTime_,
+        scene_.boundsMin.x,
+        scene_.boundsMin.y,
+        scene_.boundsMin.z,
+        scene_.boundsMax.x,
+        scene_.boundsMax.y,
+        scene_.boundsMax.z);
+    return true;
+}
+
+void Renderer::applyAnimationTime(float time)
+{
+    if (animationIndex_ < 0) {
+        return;
+    }
+    const asset::Animation& animation =
+        scene_.animations[static_cast<std::size_t>(animationIndex_)];
+    asset::evaluateAnimationPose(scene_, animation, time, animationPose_);
+
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        asset::Primitive& primitive = scene_.primitives[index];
+        if (skinningEnabled_ && primitive.skin >= 0) {
+            // The skinned path ignores the mesh node transform and rebuilds
+            // its bounds from the palette below.
+            continue;
+        }
+        if (primitive.node < 0 ||
+            static_cast<std::size_t>(primitive.node) >= animationPose_.world.size()) {
+            continue;
+        }
+        const glm::mat4& world =
+            animationPose_.world[static_cast<std::size_t>(primitive.node)];
+        const glm::mat3 linear(world);
+        const float determinant = glm::determinant(linear);
+        const int sign = determinant < 0.0f ? -1 : (determinant > 0.0f ? 1 : 0);
+        if (index < primitiveWindingSigns_.size() &&
+            primitiveWindingSigns_[index] != 0 &&
+            sign != 0 &&
+            sign != primitiveWindingSigns_[index] &&
+            !windingChangeWarned_) {
+            logWarn("Node animation flips a primitive's determinant sign; baked winding stays in the default pose orientation (known limitation).");
+            windingChangeWarned_ = true;
+        }
+
+        primitive.worldTransform = world;
+        if (!std::isfinite(determinant) || std::abs(determinant) < 1.0e-8f) {
+            primitive.normalTransform = glm::mat4(1.0f);
+            if (!singularNormalWarned_) {
+                logWarn("Node animation collapses a primitive transform; its normal matrix falls back to identity.");
+                singularNormalWarned_ = true;
+            }
+        } else {
+            primitive.normalTransform = glm::mat4(
+                glm::mat3(glm::transpose(glm::inverse(linear))));
+        }
+
+        glm::vec3 worldMin;
+        glm::vec3 worldMax;
+        if (transformedBounds(
+                world,
+                primitive.localBoundsMin,
+                primitive.localBoundsMax,
+                worldMin,
+                worldMax)) {
+            primitive.boundsMin = worldMin;
+            primitive.boundsMax = worldMax;
+        } else if (!nonFiniteBoundsWarned_) {
+            logWarn("Node animation produced non-finite primitive bounds; keeping the previous bounds.");
+            nonFiniteBoundsWarned_ = true;
+        }
+    }
+
+    refreshSkinPalettes();
+    refreshMorphWeights();
+
+    for (asset::PunctualLight& light : scene_.lights) {
+        if (light.node < 0 ||
+            static_cast<std::size_t>(light.node) >= animationPose_.world.size()) {
+            continue;
+        }
+        const glm::mat4& world =
+            animationPose_.world[static_cast<std::size_t>(light.node)];
+        const glm::vec3 position(world[3]);
+        glm::vec3 axis(world[2]);
+        const float axisLength = glm::length(axis);
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
+            !std::isfinite(position.z) || !std::isfinite(axisLength) ||
+            axisLength < 1.0e-8f) {
+            if (!collapsedLightWarned_) {
+                logWarn("Node animation collapses a light transform; keeping its previous position and direction.");
+                collapsedLightWarned_ = true;
+            }
+            continue;
+        }
+        light.position = position;
+        light.direction = -axis / axisLength;
+    }
+
+    refreshSelectedLights();
+}
+
+void Renderer::refreshSelectedLights()
+{
+    if (!config_.gltfLights) {
+        return;
+    }
+
+    if (keyLightSourceIndex_ < scene_.lights.size()) {
+        const glm::vec3 direction = scene_.lights[keyLightSourceIndex_].direction;
+        const float lengthSquared = glm::dot(direction, direction);
+        if (std::isfinite(lengthSquared) && lengthSquared > 1.0e-12f) {
+            const glm::vec3 normalized = direction / std::sqrt(lengthSquared);
+            if (glm::dot(normalized, keyLightDirection_) < 1.0f - 1.0e-6f) {
+                keyLightDirection_ = normalized;
+                if (shadowsEnabled_) {
+                    updateShadowMatrix(false);
+                }
+            }
+        }
+    }
+
+    for (std::size_t index = 0; index < selectedLightIndices_.size(); ++index) {
+        const std::size_t sourceIndex = selectedLightIndices_[index];
+        if (sourceIndex >= scene_.lights.size()) {
+            continue;
+        }
+        const asset::PunctualLight& source = scene_.lights[sourceIndex];
+        shader::SceneLightPS& target = lightsPS_.lights[index];
+        target.positionRange = glm::vec4(source.position, source.range);
+        const float type = source.type == asset::LightType::Directional
+            ? 0.0f
+            : (source.type == asset::LightType::Point ? 1.0f : 2.0f);
+        target.directionType = glm::vec4(source.direction, type);
+        target.colorIntensity = glm::vec4(source.color, source.intensity * lightScale_);
+        target.cone = glm::vec4(source.innerConeCos, source.outerConeCos, 0.0f, 0.0f);
+    }
+}
+
+void Renderer::setAnimationPaused(bool paused)
+{
+    if (animationIndex_ < 0 || animationPaused_ == paused) {
+        return;
+    }
+    animationPaused_ = paused;
+    logInfo("Animation: %s at %.3f s (clip '%s')",
+        paused ? "paused" : "resumed",
+        animationTime_,
+        animationName_.c_str());
+}
+
+void Renderer::toggleAnimationPaused()
+{
+    setAnimationPaused(!animationPaused_);
+}
+
+void Renderer::setAnimationLoop(bool loop)
+{
+    if (animationIndex_ < 0 || animationLoop_ == loop) {
+        return;
+    }
+    animationLoop_ = loop;
+    logInfo("Animation: loop %s (clip '%s' at %.3f s)",
+        loop ? "on" : "off",
+        animationName_.c_str(),
+        animationTime_);
+}
+
+void Renderer::toggleAnimationLoop()
+{
+    setAnimationLoop(!animationLoop_);
+}
+
+void Renderer::seekAnimation(float time)
+{
+    if (animationIndex_ < 0) {
+        return;
+    }
+    animationTime_ = asset::wrapAnimationTime(time, animationDuration_, animationLoop_);
+    applyAnimationTime(animationTime_);
+    logInfo("Animation: seek %.3f s (clip '%s', %s)",
+        animationTime_,
+        animationName_.c_str(),
+        animationPaused_ ? "paused" : "playing");
+}
+
+void Renderer::resetAnimation()
+{
+    seekAnimation(0.0f);
+}
+
+void Renderer::advanceAnimation(float deltaSeconds)
+{
+    if (animationIndex_ < 0 || animationPaused_ || animationSpeed_ <= 0.0f ||
+        animationDuration_ <= 0.0f) {
+        return;
+    }
+    const float next = asset::advanceAnimationTime(
+        animationTime_,
+        animationDuration_,
+        deltaSeconds,
+        animationSpeed_,
+        animationLoop_);
+    if (next == animationTime_) {
+        return;
+    }
+    animationTime_ = next;
+    applyAnimationTime(animationTime_);
+}
+
 bool Renderer::loadShaders(std::string& error)
 {
     const std::string extension = device_->shaderExtension();
@@ -765,10 +1633,52 @@ bool Renderer::loadShaders(std::string& error)
         return false;
     }
 
-    const std::string sceneVertexPath = joinPath(config_.shaderDir, "scene.vert." + extension);
+    // One vertex shader per variant the scene actually draws with; the fragment
+    // shaders are shared by every variant.
+    static constexpr std::array<const char*, kVertexVariants> kSceneVertexFiles = {
+        "scene", "scene_morph", "scene_skin", "scene_skin_morph" };
+    static constexpr std::array<const char*, kVertexVariants> kShadowVertexFiles = {
+        "shadow", "shadow_morph", "shadow_skin", "shadow_skin_morph" };
+    // Vertex storage binds densely from slot 0, so the count is whatever the
+    // variant declares: the palette, then the deltas and the per-draw state.
+    static constexpr std::array<Uint32, kVertexVariants> kVariantStorageBuffers = {
+        0, 2, 1, 3 };
+
+    for (std::size_t index = 0; index < kVertexVariants; ++index) {
+        if ((neededVariants_ & variantBit(static_cast<VertexVariant>(index))) == 0) {
+            continue;
+        }
+        const Uint32 storageBuffers = kVariantStorageBuffers[index];
+        const std::string sceneVertexPath = joinPath(
+            config_.shaderDir,
+            std::string(kSceneVertexFiles[index]) + ".vert." + extension);
+        const std::string shadowVertexPath = joinPath(
+            config_.shaderDir,
+            std::string(kShadowVertexFiles[index]) + ".vert." + extension);
+        if (!device_->createShader(
+                sceneVertexPath,
+                SDL_GPU_SHADERSTAGE_VERTEX,
+                "VSMain",
+                0,
+                1,
+                sceneVertexShaders_[index],
+                error,
+                storageBuffers)
+            || !device_->createShader(
+                shadowVertexPath,
+                SDL_GPU_SHADERSTAGE_VERTEX,
+                "VSMain",
+                0,
+                1,
+                shadowVertexShaders_[index],
+                error,
+                storageBuffers)) {
+            return false;
+        }
+    }
+
     const std::string sceneFragmentPath = joinPath(config_.shaderDir, "scene.frag." + extension);
     const std::string oitFragmentPath = joinPath(config_.shaderDir, "oit.frag." + extension);
-    const std::string shadowVertexPath = joinPath(config_.shaderDir, "shadow.vert." + extension);
     const std::string shadowFragmentPath = joinPath(config_.shaderDir, "shadow.frag." + extension);
     const std::string skyVertexPath = joinPath(config_.shaderDir, "sky.vert." + extension);
     const std::string skyFragmentPath = joinPath(config_.shaderDir, "sky.frag." + extension);
@@ -795,21 +1705,13 @@ bool Renderer::loadShaders(std::string& error)
         joinPath(config_.shaderDir, "brdf_lut.frag." + extension);
 
     return device_->createShader(
-               sceneVertexPath,
-               SDL_GPU_SHADERSTAGE_VERTEX,
-               "VSMain",
-               0,
-               1,
-               sceneVertexShader_,
+               sceneFragmentPath,
+               SDL_GPU_SHADERSTAGE_FRAGMENT,
+               "PSMain",
+               9,
+               3,
+               sceneFragmentShader_,
                error)
-        && device_->createShader(
-            sceneFragmentPath,
-            SDL_GPU_SHADERSTAGE_FRAGMENT,
-            "PSMain",
-            9,
-            3,
-            sceneFragmentShader_,
-            error)
         && device_->createShader(
             oitFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
@@ -817,14 +1719,6 @@ bool Renderer::loadShaders(std::string& error)
             9,
             3,
             oitFragmentShader_,
-            error)
-        && device_->createShader(
-            shadowVertexPath,
-            SDL_GPU_SHADERSTAGE_VERTEX,
-            "VSMain",
-            0,
-            1,
-            shadowVertexShader_,
             error)
         && device_->createShader(
             shadowFragmentPath,
@@ -950,50 +1844,48 @@ bool Renderer::loadShaders(std::string& error)
 
 bool Renderer::createPipelines(std::string& error)
 {
-    if (!createScenePipeline(
-            "scene-opaque-cull-back",
-            false,
-            false,
-            false,
-            opaqueCullBackPipeline_,
-            error)
-        || !createScenePipeline(
-            "scene-opaque-cull-none",
-            false,
-            true,
-            false,
-            opaqueCullNonePipeline_,
-            error)
-        || !createScenePipeline(
-            "scene-blend-cull-back",
-            true,
-            false,
-            false,
-            blendCullBackPipeline_,
-            error)
-        || !createScenePipeline(
-            "scene-blend-cull-none",
-            true,
-            true,
-            false,
-            blendCullNonePipeline_,
-            error)
-        || !createScenePipeline(
-            "scene-oit-cull-back",
-            true,
-            false,
-            true,
-            oitCullBackPipeline_,
-            error)
-        || !createScenePipeline(
-            "scene-oit-cull-none",
-            true,
-            true,
-            true,
-            oitCullNonePipeline_,
-            error)
-        || !createShadowPipeline(error)
-        || !createSkyPipeline(error)
+    static constexpr std::array<const char*, kBatchPipelines> kBatchNames = {
+        "opaque", "blend", "oit" };
+
+    Uint32 scenePipelineCount = 0;
+    Uint32 shadowPipelineCount = 0;
+    for (std::size_t index = 0; index < kVertexVariants; ++index) {
+        const VertexVariant variant = static_cast<VertexVariant>(index);
+        if ((neededVariants_ & variantBit(variant)) == 0) {
+            continue;
+        }
+        const std::string suffix = variantSuffix(variant);
+        if (!createShadowPipeline(
+                ("shadow" + suffix).c_str(),
+                variant,
+                shadowPipelines_[index],
+                error)) {
+            return false;
+        }
+        ++shadowPipelineCount;
+
+        for (std::size_t kind = 0; kind < kBatchPipelines; ++kind) {
+            const BatchPipeline batch = static_cast<BatchPipeline>(kind);
+            for (Uint32 side = 0; side < 2; ++side) {
+                const std::string debugName =
+                    std::string("scene-") + kBatchNames[kind] +
+                    (side ? "-cull-none" : "-cull-back") + suffix;
+                if (!createScenePipeline(
+                        debugName.c_str(),
+                        batch != BatchPipeline::Opaque,
+                        side != 0,
+                        batch == BatchPipeline::Oit,
+                        variant,
+                        scenePipelines_[scenePipelineSlot(variant, batch) + side],
+                        error)) {
+                    return false;
+                }
+                ++scenePipelineCount;
+            }
+        }
+    }
+
+    if (!createSkyPipeline(error)
         || !createFullscreenPipeline(
             tonemapVertexShader_.get(),
             tonemapFragmentShader_.get(),
@@ -1026,8 +1918,10 @@ bool Renderer::createPipelines(std::string& error)
         return false;
     }
 
-    logInfo("Pipelines created: 4 scene variants, 2 OIT variants, shadow, sky, 2 tonemap, 2 "
-            "shadow-map debug, overlay line");
+    logInfo("Pipelines created: %u scene, %u shadow, sky, 2 tonemap, 2 shadow-map debug, "
+            "overlay line",
+        scenePipelineCount,
+        shadowPipelineCount);
     return true;
 }
 
@@ -1036,9 +1930,15 @@ bool Renderer::createScenePipeline(
     bool blend,
     bool doubleSided,
     bool oitTargets,
+    VertexVariant variant,
     gpu::GraphicsPipeline& pipeline,
     std::string& error)
 {
+    const bool skinned =
+        variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph;
+    const bool morphed =
+        variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph;
+
     SDL_GPUVertexBufferDescription vertexBuffers[2]{};
     vertexBuffers[0].slot = 0;
     vertexBuffers[0].pitch = sizeof(asset::Vertex);
@@ -1050,7 +1950,7 @@ bool Renderer::createScenePipeline(
     // unconditionally, so the field is left at its zero-initialised value.
     vertexBuffers[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
 
-    SDL_GPUVertexAttribute attributes[13]{};
+    SDL_GPUVertexAttribute attributes[14]{};
     attributes[0].location = 0;
     attributes[0].buffer_slot = 0;
     attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
@@ -1076,29 +1976,66 @@ bool Renderer::createScenePipeline(
     attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
     attributes[4].offset = static_cast<Uint32>(offsetof(asset::Vertex, color));
 
-    // Locations 5..12 are the instance-rate matrix columns read by scene.slang.
-    for (int column = 0; column < 4; ++column) {
-        SDL_GPUVertexAttribute& attribute = attributes[5 + column];
-        attribute.location = static_cast<Uint32>(5 + column);
-        attribute.buffer_slot = 1;
-        attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-        attribute.offset = static_cast<Uint32>(
-            offsetof(shader::SceneDrawVS, model) + column * sizeof(glm::vec4));
+    Uint32 attributeCount = 5;
+    if (skinned) {
+        attributes[5].location = 5;
+        attributes[5].buffer_slot = 0;
+        attributes[5].format = SDL_GPU_VERTEXELEMENTFORMAT_UINT4;
+        attributes[5].offset = static_cast<Uint32>(offsetof(asset::Vertex, joints));
+
+        attributes[6].location = 6;
+        attributes[6].buffer_slot = 0;
+        attributes[6].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+        attributes[6].offset = static_cast<Uint32>(offsetof(asset::Vertex, weights));
+
+        attributeCount = 7;
+        if (!morphed) {
+            // The skinned vertex shader reads only the palette offset from the
+            // shared instance payload; the model and normal matrices are ignored.
+            attributes[7].location = 7;
+            attributes[7].buffer_slot = 1;
+            attributes[7].format = SDL_GPU_VERTEXELEMENTFORMAT_UINT;
+            attributes[7].offset = static_cast<Uint32>(
+                offsetof(shader::SceneDrawVS, skinOffset));
+            attributeCount = 8;
+        }
+    } else {
+        // Locations 5..12 are the instance-rate matrix columns read by scene.slang.
+        for (int column = 0; column < 4; ++column) {
+            SDL_GPUVertexAttribute& attribute = attributes[5 + column];
+            attribute.location = static_cast<Uint32>(5 + column);
+            attribute.buffer_slot = 1;
+            attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+            attribute.offset = static_cast<Uint32>(
+                offsetof(shader::SceneDrawVS, model) + column * sizeof(glm::vec4));
+        }
+        for (int column = 0; column < 4; ++column) {
+            SDL_GPUVertexAttribute& attribute = attributes[9 + column];
+            attribute.location = static_cast<Uint32>(9 + column);
+            attribute.buffer_slot = 1;
+            attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+            attribute.offset = static_cast<Uint32>(
+                offsetof(shader::SceneDrawVS, normalMatrix) + column * sizeof(glm::vec4));
+        }
+        attributeCount = 13;
     }
-    for (int column = 0; column < 4; ++column) {
-        SDL_GPUVertexAttribute& attribute = attributes[9 + column];
-        attribute.location = static_cast<Uint32>(9 + column);
+    if (morphed) {
+        // skinOffset and morphOffset are adjacent uint fields of the instance
+        // payload, so one uint2 feeds the morph shader its whole block index.
+        SDL_GPUVertexAttribute& attribute = attributes[attributeCount];
+        attribute.location = 13;
         attribute.buffer_slot = 1;
-        attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+        attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_UINT2;
         attribute.offset = static_cast<Uint32>(
-            offsetof(shader::SceneDrawVS, normalMatrix) + column * sizeof(glm::vec4));
+            offsetof(shader::SceneDrawVS, skinOffset));
+        ++attributeCount;
     }
 
     SDL_GPUVertexInputState vertexInputState{};
     vertexInputState.vertex_buffer_descriptions = vertexBuffers;
     vertexInputState.num_vertex_buffers = 2;
     vertexInputState.vertex_attributes = attributes;
-    vertexInputState.num_vertex_attributes = 13;
+    vertexInputState.num_vertex_attributes = attributeCount;
 
     SDL_GPUColorTargetDescription colorTargets[2]{};
     colorTargets[0].format = kHdrFormat;
@@ -1137,7 +2074,7 @@ bool Renderer::createScenePipeline(
     targetInfo.has_depth_stencil_target = true;
 
     SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.vertex_shader = sceneVertexShader_.get();
+    pipelineInfo.vertex_shader = sceneVertexShaders_[static_cast<std::size_t>(variant)].get();
     pipelineInfo.fragment_shader =
         oitTargets ? oitFragmentShader_.get() : sceneFragmentShader_.get();
     pipelineInfo.vertex_input_state = vertexInputState;
@@ -1213,8 +2150,17 @@ bool Renderer::createSkyPipeline(std::string& error)
     return true;
 }
 
-bool Renderer::createShadowPipeline(std::string& error)
+bool Renderer::createShadowPipeline(
+    const char* debugName,
+    VertexVariant variant,
+    gpu::GraphicsPipeline& pipeline,
+    std::string& error)
 {
+    const bool skinned =
+        variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph;
+    const bool morphed =
+        variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph;
+
     SDL_GPUVertexBufferDescription vertexBuffers[2]{};
     vertexBuffers[0].slot = 0;
     vertexBuffers[0].pitch = sizeof(asset::Vertex);
@@ -1226,7 +2172,7 @@ bool Renderer::createShadowPipeline(std::string& error)
     // unconditionally, so the field is left at its zero-initialised value.
     vertexBuffers[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
 
-    SDL_GPUVertexAttribute attributes[7]{};
+    SDL_GPUVertexAttribute attributes[8]{};
     attributes[0].location = 0;
     attributes[0].buffer_slot = 0;
     attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
@@ -1242,22 +2188,55 @@ bool Renderer::createShadowPipeline(std::string& error)
     attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
     attributes[2].offset = static_cast<Uint32>(offsetof(asset::Vertex, color));
 
-    // Depth-only shading needs the model columns only, but it reads the same
-    // instance buffer as the scene pipelines, so the pitch stays 128 bytes.
-    for (int column = 0; column < 4; ++column) {
-        SDL_GPUVertexAttribute& attribute = attributes[3 + column];
-        attribute.location = static_cast<Uint32>(5 + column);
+    Uint32 attributeCount = 3;
+    if (skinned) {
+        attributes[3].location = 5;
+        attributes[3].buffer_slot = 0;
+        attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_UINT4;
+        attributes[3].offset = static_cast<Uint32>(offsetof(asset::Vertex, joints));
+
+        attributes[4].location = 6;
+        attributes[4].buffer_slot = 0;
+        attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+        attributes[4].offset = static_cast<Uint32>(offsetof(asset::Vertex, weights));
+
+        attributeCount = 5;
+        if (!morphed) {
+            attributes[5].location = 7;
+            attributes[5].buffer_slot = 1;
+            attributes[5].format = SDL_GPU_VERTEXELEMENTFORMAT_UINT;
+            attributes[5].offset = static_cast<Uint32>(
+                offsetof(shader::SceneDrawVS, skinOffset));
+            attributeCount = 6;
+        }
+    } else {
+        // Depth-only shading needs the model columns only, but it reads the same
+        // instance buffer as the scene pipelines, so the pitch stays shared.
+        for (int column = 0; column < 4; ++column) {
+            SDL_GPUVertexAttribute& attribute = attributes[3 + column];
+            attribute.location = static_cast<Uint32>(5 + column);
+            attribute.buffer_slot = 1;
+            attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+            attribute.offset = static_cast<Uint32>(
+                offsetof(shader::SceneDrawVS, model) + column * sizeof(glm::vec4));
+        }
+        attributeCount = 7;
+    }
+    if (morphed) {
+        SDL_GPUVertexAttribute& attribute = attributes[attributeCount];
+        attribute.location = 13;
         attribute.buffer_slot = 1;
-        attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+        attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_UINT2;
         attribute.offset = static_cast<Uint32>(
-            offsetof(shader::SceneDrawVS, model) + column * sizeof(glm::vec4));
+            offsetof(shader::SceneDrawVS, skinOffset));
+        ++attributeCount;
     }
 
     SDL_GPUVertexInputState vertexInputState{};
     vertexInputState.vertex_buffer_descriptions = vertexBuffers;
     vertexInputState.num_vertex_buffers = 2;
     vertexInputState.vertex_attributes = attributes;
-    vertexInputState.num_vertex_attributes = 7;
+    vertexInputState.num_vertex_attributes = attributeCount;
 
     SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
     targetInfo.color_target_descriptions = nullptr;
@@ -1266,7 +2245,7 @@ bool Renderer::createShadowPipeline(std::string& error)
     targetInfo.has_depth_stencil_target = true;
 
     SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.vertex_shader = shadowVertexShader_.get();
+    pipelineInfo.vertex_shader = shadowVertexShaders_[static_cast<std::size_t>(variant)].get();
     pipelineInfo.fragment_shader = shadowFragmentShader_.get();
     pipelineInfo.vertex_input_state = vertexInputState;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
@@ -1280,7 +2259,7 @@ bool Renderer::createShadowPipeline(std::string& error)
     pipelineInfo.depth_stencil_state.enable_depth_write = true;
     pipelineInfo.target_info = targetInfo;
 
-    SDL_PropertiesID properties = createPipelineProperties("shadow");
+    SDL_PropertiesID properties = createPipelineProperties(debugName);
     pipelineInfo.props = properties;
     SDL_GPUGraphicsPipeline* handle =
         SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
@@ -1288,12 +2267,12 @@ bool Renderer::createShadowPipeline(std::string& error)
         SDL_DestroyProperties(properties);
     }
     if (!handle) {
-        error = std::string("SDL_CreateGPUGraphicsPipeline failed for shadow: ") +
-            SDL_GetError();
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + debugName +
+            ": " + SDL_GetError();
         return false;
     }
 
-    shadowPipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
+    pipeline = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
 }
 
@@ -1524,6 +2503,168 @@ bool Renderer::uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources&
     source.offset = 0;
     SDL_GPUBufferRegion destination{};
     destination.buffer = frame.instanceBuffer.get();
+    destination.offset = 0;
+    destination.size = byteSize;
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    return true;
+}
+
+bool Renderer::createSkinPaletteBuffers(std::string& error)
+{
+    if (!skinningEnabled_ || skinPaletteMatrixCount_ == 0) {
+        return true;
+    }
+
+    const Uint32 byteSize =
+        skinPaletteMatrixCount_ * static_cast<Uint32>(sizeof(glm::mat4));
+    for (FrameResources& frame : frames_) {
+        SDL_GPUBufferCreateInfo bufferInfo{};
+        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+        bufferInfo.size = byteSize;
+        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+        if (!buffer) {
+            error = std::string("SDL_CreateGPUBuffer failed for the skin palette: ") +
+                SDL_GetError();
+            return false;
+        }
+        frame.skinPaletteBuffer = gpu::Buffer(device_->handle(), buffer);
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = byteSize;
+        SDL_GPUTransferBuffer* transfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!transfer) {
+            error = std::string(
+                "SDL_CreateGPUTransferBuffer failed for the skin palette: ") + SDL_GetError();
+            return false;
+        }
+        frame.skinPaletteTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+    }
+
+    uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
+    return true;
+}
+
+bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResources& frame)
+{
+    if (!frame.skinPaletteBuffer || skinPaletteScratch_.empty()) {
+        return true;
+    }
+
+    const Uint32 byteSize =
+        static_cast<Uint32>(skinPaletteScratch_.size() * sizeof(glm::mat4));
+    void* mapped = SDL_MapGPUTransferBuffer(
+        device_->handle(),
+        frame.skinPaletteTransfer.get(),
+        false);
+    if (!mapped) {
+        logError("SDL_MapGPUTransferBuffer failed for the skin palette: %s", SDL_GetError());
+        return false;
+    }
+    std::memcpy(mapped, skinPaletteScratch_.data(), byteSize);
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.skinPaletteTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        logError("SDL_BeginGPUCopyPass failed for the skin palette: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTransferBufferLocation source{};
+    source.transfer_buffer = frame.skinPaletteTransfer.get();
+    source.offset = 0;
+    SDL_GPUBufferRegion destination{};
+    destination.buffer = frame.skinPaletteBuffer.get();
+    destination.offset = 0;
+    destination.size = byteSize;
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    return true;
+}
+
+bool Renderer::createMorphBuffers(std::string& error)
+{
+    if (!morphEnabled_ || morphDrawCount_ == 0) {
+        return true;
+    }
+
+    if (!morphDeltaScratch_.empty()) {
+        const Uint32 deltaBytes =
+            static_cast<Uint32>(morphDeltaScratch_.size() * sizeof(glm::vec4));
+        if (!device_->createBufferWithData(
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                morphDeltaScratch_.data(),
+                deltaBytes,
+                morphDeltasBuffer_,
+                error)) {
+            return false;
+        }
+        uploadedBytes_ += deltaBytes;
+    }
+
+    const Uint32 stateBytes =
+        morphStateFloat4Count_ * static_cast<Uint32>(sizeof(glm::vec4));
+    for (FrameResources& frame : frames_) {
+        SDL_GPUBufferCreateInfo bufferInfo{};
+        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+        bufferInfo.size = stateBytes;
+        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+        if (!buffer) {
+            error = std::string("SDL_CreateGPUBuffer failed for the morph state: ") +
+                SDL_GetError();
+            return false;
+        }
+        frame.morphStateBuffer = gpu::Buffer(device_->handle(), buffer);
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = stateBytes;
+        SDL_GPUTransferBuffer* transfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!transfer) {
+            error = std::string(
+                "SDL_CreateGPUTransferBuffer failed for the morph state: ") + SDL_GetError();
+            return false;
+        }
+        frame.morphStateTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+    }
+
+    uploadedBytes_ += stateBytes * static_cast<Uint32>(frames_.size());
+    return true;
+}
+
+bool Renderer::uploadMorphData(SDL_GPUCommandBuffer* command, FrameResources& frame)
+{
+    if (!frame.morphStateBuffer || morphStateScratch_.empty()) {
+        return true;
+    }
+
+    const Uint32 byteSize =
+        static_cast<Uint32>(morphStateScratch_.size() * sizeof(glm::vec4));
+    void* mapped = SDL_MapGPUTransferBuffer(
+        device_->handle(),
+        frame.morphStateTransfer.get(),
+        false);
+    if (!mapped) {
+        logError("SDL_MapGPUTransferBuffer failed for the morph state: %s", SDL_GetError());
+        return false;
+    }
+    std::memcpy(mapped, morphStateScratch_.data(), byteSize);
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.morphStateTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        logError("SDL_BeginGPUCopyPass failed for the morph state: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTransferBufferLocation source{};
+    source.transfer_buffer = frame.morphStateTransfer.get();
+    source.offset = 0;
+    SDL_GPUBufferRegion destination{};
+    destination.buffer = frame.morphStateBuffer.get();
     destination.offset = 0;
     destination.size = byteSize;
     SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
@@ -2371,6 +3512,9 @@ void Renderer::prepareLights()
     selectedLightCount_ = 0;
     droppedLightsByRange_ = 0;
     droppedLightsByLimit_ = 0;
+    keyLightSourceIndex_ = static_cast<std::size_t>(-1);
+    selectedLightIndices_.clear();
+    lightScale_ = std::max(config_.lightScale, 0.0f);
 
     if (scene_.lights.empty()) {
         return;
@@ -2381,7 +3525,7 @@ void Renderer::prepareLights()
         return;
     }
 
-    const float scale = std::max(config_.lightScale, 0.0f);
+    const float scale = lightScale_;
 
     // The first directional in traversal order becomes the key light: it takes
     // over the built-in sun's intensity slot and owns the only shadow map.
@@ -2394,6 +3538,7 @@ void Renderer::prepareLights()
     }
 
     if (keyIndex < scene_.lights.size()) {
+        keyLightSourceIndex_ = keyIndex;
         const asset::PunctualLight& key = scene_.lights[keyIndex];
         keyLightDirection_ = glm::normalize(key.direction);
         keyLightIntensity_ = key.intensity * scale;
@@ -2409,7 +3554,9 @@ void Renderer::prepareLights()
     }
 
     std::vector<asset::PunctualLight> candidates;
+    std::vector<std::size_t> candidateSourceIndices;
     candidates.reserve(scene_.lights.size());
+    candidateSourceIndices.reserve(scene_.lights.size());
     for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
         if (index == keyIndex) {
             continue;
@@ -2417,6 +3564,7 @@ void Renderer::prepareLights()
         asset::PunctualLight light = scene_.lights[index];
         light.intensity *= scale;
         candidates.push_back(light);
+        candidateSourceIndices.push_back(index);
     }
 
     const light::Selection selection = light::selectPunctualLights(
@@ -2427,6 +3575,10 @@ void Renderer::prepareLights()
     selectedLightCount_ = selection.lights.size();
     droppedLightsByRange_ = selection.droppedByRange;
     droppedLightsByLimit_ = selection.droppedByLimit;
+    selectedLightIndices_.reserve(selection.indices.size());
+    for (const std::size_t candidate : selection.indices) {
+        selectedLightIndices_.push_back(candidateSourceIndices[candidate]);
+    }
 
     lightsPS_.counts.x = static_cast<float>(selection.lights.size());
     for (std::size_t index = 0; index < selection.lights.size(); ++index) {
@@ -2451,7 +3603,7 @@ void Renderer::prepareLights()
         light::kMaxPunctualLights);
 }
 
-void Renderer::updateShadowMatrix()
+void Renderer::updateShadowMatrix(bool logDetails)
 {
     const glm::vec3 boundsMin = scene_.boundsMin;
     const glm::vec3 boundsMax = scene_.boundsMax;
@@ -2509,14 +3661,15 @@ void Renderer::updateShadowMatrix()
     shadowViewProjection_ = lightProjection * lightView;
     shadowWorldTexelSize_ = texelSize;
 
-    logInfo("Shadow ortho: %.2f x %.2f world units, depth %.2f..%.2f, %.4f world/texel",
-        halfExtent * 2.0f,
-        halfExtent * 2.0f,
-        nearPlane,
-        farPlane,
-        texelSize);
+    if (logDetails) {
+        logInfo("Shadow ortho: %.2f x %.2f world units, depth %.2f..%.2f, %.4f world/texel",
+            halfExtent * 2.0f,
+            halfExtent * 2.0f,
+            nearPlane,
+            farPlane,
+            texelSize);
+    }
 }
-
 bool Renderer::uploadShadowDebugLines(std::string& error)
 {
     overlayLineBuffer_.reset();
@@ -3203,12 +4356,15 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
         candidates.reserve(draws.size());
         for (const DrawItem& item : draws) {
             const asset::Primitive& primitive = scene_.primitives[item.primitive];
+            const VertexVariant variant = primitiveVariant(item.primitive);
             candidates.push_back(InstanceCandidate<std::uint32_t>{
                 InstanceKey{
                     primitive.firstIndex,
                     primitive.indexCount,
                     primitive.material,
-                    keyOnDoubleSided ? primitive.doubleSided : false },
+                    keyOnDoubleSided ? primitive.doubleSided : false,
+                    variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph,
+                    variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph },
                 item.primitive });
         }
 
@@ -3217,9 +4373,15 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
         offsetBatchInstances(batches, static_cast<std::uint32_t>(instanceScratch_.size()));
         for (const std::uint32_t primitive : batched.payloads) {
             const asset::Primitive& source = scene_.primitives[primitive];
-            instanceScratch_.push_back(shader::SceneDrawVS{
-                source.worldTransform,
-                source.normalTransform });
+            shader::SceneDrawVS payload{ source.worldTransform, source.normalTransform };
+            if (skinningEnabled_ && source.skin >= 0 &&
+                primitive < primitivePaletteOffsets_.size()) {
+                payload.skinOffset = primitivePaletteOffsets_[primitive];
+            }
+            if (primitiveMorphed(primitive)) {
+                payload.morphOffset = morphBlockRanges_[primitive].stateOffset;
+            }
+            instanceScratch_.push_back(payload);
         }
     };
 
@@ -3232,17 +4394,53 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
     appendRegion(shadowDraws_, instancingEnabled_, false, shadowBatches_);
 }
 
-SDL_GPUGraphicsPipeline* Renderer::pipelineFor(bool blend, bool doubleSided) const
+SDL_GPUGraphicsPipeline* Renderer::pipelineFor(
+    bool blend,
+    bool doubleSided,
+    VertexVariant variant) const
 {
-    if (blend) {
-        return doubleSided ? blendCullNonePipeline_.get() : blendCullBackPipeline_.get();
-    }
-    return doubleSided ? opaqueCullNonePipeline_.get() : opaqueCullBackPipeline_.get();
+    const BatchPipeline kind = blend ? BatchPipeline::Blend : BatchPipeline::Opaque;
+    return scenePipelines_[scenePipelineSlot(variant, kind) + (doubleSided ? 1u : 0u)].get();
 }
 
-SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(bool doubleSided) const
+SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
+    bool doubleSided,
+    VertexVariant variant) const
 {
-    return doubleSided ? oitCullNonePipeline_.get() : oitCullBackPipeline_.get();
+    return scenePipelines_[
+        scenePipelineSlot(variant, BatchPipeline::Oit) + (doubleSided ? 1u : 0u)].get();
+}
+
+void Renderer::bindVariantStorage(
+    SDL_GPURenderPass* renderPass,
+    const FrameResources& frame,
+    VertexVariant variant,
+    std::uint8_t& boundVariant) const
+{
+    if (boundVariant == static_cast<std::uint8_t>(variant)) {
+        return;
+    }
+    boundVariant = static_cast<std::uint8_t>(variant);
+
+    // Each variant declares its own dense storage range, so switching pipeline
+    // family means re-binding whatever slots that shader reads.
+    SDL_GPUBuffer* slots[3] = {
+        frame.skinPaletteBuffer.get(),
+        morphDeltasBuffer_.get(),
+        frame.morphStateBuffer.get() };
+    switch (variant) {
+    case VertexVariant::Static:
+        return;
+    case VertexVariant::Morph:
+        SDL_BindGPUVertexStorageBuffers(renderPass, 0, slots + 1, 2);
+        return;
+    case VertexVariant::Skin:
+        SDL_BindGPUVertexStorageBuffers(renderPass, 0, slots, 1);
+        return;
+    case VertexVariant::SkinMorph:
+        SDL_BindGPUVertexStorageBuffers(renderPass, 0, slots, 3);
+        return;
+    }
 }
 
 void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& frame)
@@ -3263,10 +4461,12 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     const glm::mat4 viewProjection = projection * view;
 
     buildDrawList(viewProjection);
-    if (!uploadInstanceData(command, frame)) {
+    if (!uploadInstanceData(command, frame) ||
+        !uploadSkinPaletteData(command, frame) ||
+        !uploadMorphData(command, frame)) {
         return;
     }
-    renderShadowPass(command, frame.instanceBuffer);
+    renderShadowPass(command, frame);
 
     shader::SceneFrameVS frameVS{};
     frameVS.viewProjection = viewProjection;
@@ -3347,10 +4547,10 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     lastBatches_ =
         static_cast<std::uint32_t>(opaqueBatches_.size() + transparentBatches_.size());
 
-    drawBatches(command, renderPass, opaqueBatches_, BatchPipeline::Opaque);
+    drawBatches(command, renderPass, frame, opaqueBatches_, BatchPipeline::Opaque);
 
     if (!oitEnabled_) {
-        drawBatches(command, renderPass, transparentBatches_, BatchPipeline::Blend);
+        drawBatches(command, renderPass, frame, transparentBatches_, BatchPipeline::Blend);
     }
 
     if (config_.shadowFrustumDebug && !config_.shadowMapDebug &&
@@ -3403,6 +4603,9 @@ void Renderer::bindSceneResources(
     vertexBindings[1].buffer = frame.instanceBuffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
+    // Vertex storage depends on the vertex variant, so drawBatches binds it per
+    // batch instead of here.
+
     SDL_GPUBufferBinding indexBinding{};
     indexBinding.buffer = indexBuffer_.get();
     indexBinding.offset = 0;
@@ -3412,18 +4615,22 @@ void Renderer::bindSceneResources(
 void Renderer::drawBatches(
     SDL_GPUCommandBuffer* command,
     SDL_GPURenderPass* renderPass,
+    const FrameResources& frame,
     const std::vector<InstanceBatch>& batches,
     BatchPipeline kind)
 {
     SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
+    std::uint8_t boundVariant = kNoVariantBound;
     for (const InstanceBatch& batch : batches) {
+        const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
         SDL_GPUGraphicsPipeline* pipeline = kind == BatchPipeline::Oit
-            ? pipelineForOit(batch.key.doubleSided)
-            : pipelineFor(kind == BatchPipeline::Blend, batch.key.doubleSided);
+            ? pipelineForOit(batch.key.doubleSided, variant)
+            : pipelineFor(kind == BatchPipeline::Blend, batch.key.doubleSided, variant);
         if (pipeline != currentPipeline) {
             SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
             currentPipeline = pipeline;
         }
+        bindVariantStorage(renderPass, frame, variant, boundVariant);
 
         const MaterialBinding& binding = materialBindings_[batch.key.material];
         SDL_GPUTextureSamplerBinding textureBindings[5]{};
@@ -3495,15 +4702,16 @@ void Renderer::renderOitPass(
     }
 
     bindSceneResources(command, renderPass, frame, frameVS, framePS);
-    drawBatches(command, renderPass, transparentBatches_, BatchPipeline::Oit);
+    drawBatches(command, renderPass, frame, transparentBatches_, BatchPipeline::Oit);
     SDL_EndGPURenderPass(renderPass);
 }
 
-void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, const gpu::Buffer& instanceBuffer)
+void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& frame)
 {
     lastShadowDrawCalls_ = 0;
     lastShadowInstances_ = 0;
-    if (!shadowsEnabled_ || !shadowMap_ || !shadowPipeline_ || shadowBatches_.empty()) {
+    if (!shadowsEnabled_ || !shadowMap_ || shadowBatches_.empty() ||
+        !shadowPipelines_[static_cast<std::size_t>(VertexVariant::Static)]) {
         return;
     }
 
@@ -3521,11 +4729,9 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, const gpu::Buffer
         return;
     }
 
-    SDL_BindGPUGraphicsPipeline(renderPass, shadowPipeline_.get());
-
     SDL_GPUBufferBinding vertexBindings[2]{};
     vertexBindings[0].buffer = vertexBuffer_.get();
-    vertexBindings[1].buffer = instanceBuffer.get();
+    vertexBindings[1].buffer = frame.instanceBuffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
     SDL_GPUBufferBinding indexBinding{};
@@ -3537,7 +4743,18 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, const gpu::Buffer
     frameVS.viewProjection = shadowViewProjection_;
     SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
 
+    SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
+    std::uint8_t boundVariant = kNoVariantBound;
     for (const InstanceBatch& batch : shadowBatches_) {
+        const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
+        SDL_GPUGraphicsPipeline* pipeline =
+            shadowPipelines_[static_cast<std::size_t>(variant)].get();
+        if (pipeline != currentPipeline) {
+            SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+            currentPipeline = pipeline;
+        }
+        bindVariantStorage(renderPass, frame, variant, boundVariant);
+
         const shader::SceneMaterialPS materialPS =
             makeMaterialUniform(scene_.materials[batch.key.material]);
         SDL_PushGPUFragmentUniformData(command, 0, &materialPS, sizeof(materialPS));

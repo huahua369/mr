@@ -1,3 +1,4 @@
+#include "asset/animation.h"
 #include "asset/texture_transform.h"
 #include "render/camera.h"
 #include "render/frustum.h"
@@ -407,6 +408,38 @@ void testPunctualLightMath()
         "a bright directional light outranks a dim point light");
 }
 
+void testAnimationTime()
+{
+    using mr::asset::advanceAnimationTime;
+    using mr::asset::wrapAnimationTime;
+
+    check(std::abs(wrapAnimationTime(7.0f, 6.0f, true) - 1.0f) < 1.0e-6f,
+        "looping time wraps past the duration");
+    check(std::abs(wrapAnimationTime(-0.5f, 6.0f, true) - 5.5f) < 1.0e-6f,
+        "looping time wraps negative inputs forward");
+    check(std::abs(wrapAnimationTime(3.0f, 6.0f, true) - 3.0f) < 1.0e-6f,
+        "looping time inside the clip is unchanged");
+    check(wrapAnimationTime(7.0f, 6.0f, false) == 6.0f,
+        "non-looping time clamps at the duration");
+    check(wrapAnimationTime(-2.0f, 6.0f, false) == 0.0f,
+        "non-looping time clamps below zero");
+    check(wrapAnimationTime(3.0f, 0.0f, true) == 0.0f,
+        "a zero-duration clip stays at time zero");
+    check(wrapAnimationTime(std::nanf(""), 6.0f, true) == 0.0f,
+        "non-finite time resets to zero");
+
+    check(std::abs(advanceAnimationTime(5.9f, 6.0f, 0.2f, 1.0f, true) - 0.1f) < 1.0e-5f,
+        "advancing a looping clip wraps at the duration");
+    check(std::abs(advanceAnimationTime(1.0f, 6.0f, 1.0f, 2.0f, true) - 3.0f) < 1.0e-6f,
+        "advance applies the playback speed");
+    check(advanceAnimationTime(1.0f, 6.0f, 1.0f, 0.0f, true) == 1.0f,
+        "zero speed freezes playback");
+    check(advanceAnimationTime(5.5f, 6.0f, 1.0f, 1.0f, false) == 6.0f,
+        "non-looping playback clamps at the duration");
+    check(advanceAnimationTime(0.5f, 0.0f, 1.0f, 1.0f, true) == 0.0f,
+        "static clips never advance");
+}
+
 int main()
 {
     testCameraFraming();
@@ -416,6 +449,7 @@ int main()
     testOitResolve();
     testTextureTransformMath();
     testPunctualLightMath();
+    testAnimationTime();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

@@ -39,9 +39,17 @@ struct Options
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    bool skinning = true;
+    bool morph = true;
     int msaa = 4;
     bool gltfLights = true;
     float lightScale = 1.0f;
+    bool animation = true;
+    std::string animationSelection;
+    float animationTime = 0.0f;
+    float animationSpeed = 1.0f;
+    bool animationPaused = false;
+    bool animationLoop = true;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -79,9 +87,17 @@ void printUsage()
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
+        "  --no-skinning        render skinned meshes in bind pose through node transforms\n"
+        "  --no-morph           ignore morph targets and draw the base geometry\n"
         "  --msaa N             offscreen MSAA samples: 1, 2, 4 or 8 (default 4)\n"
         "  --no-gltf-lights     ignore KHR_lights_punctual and keep the built-in sun\n"
         "  --light-scale V      scale imported light intensities (default 1.0)\n"
+        "  --no-animation       ignore glTF animations and keep the static default pose\n"
+        "  --animation NAME|N   select an animation clip by name or index (default: 0)\n"
+        "  --animation-time S   initial animation time in seconds (default 0)\n"
+        "  --animation-speed K  playback speed, 0-10 (default 1; 0 behaves like pause)\n"
+        "  --animation-paused   start paused at the initial time\n"
+        "  --no-animation-loop  stop at the end instead of wrapping\n"
         "  --width N            window width in pixels (default 1280)\n"
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
@@ -99,6 +115,7 @@ void printUsage()
         "  --help               show this help\n"
         "\n"
         "Keys: Esc quit (or release the mouse), F11 fullscreen, F12 screenshot, C camera mode.\n"
+        "Animation: Space pause/resume, Left/Right seek 0.5 s, R restart, L toggle loop.\n"
         "Orbit: left-drag rotate, right/middle-drag pan, wheel zoom.\n"
         "Fly: right-drag capture the mouse, WASD move, Q/E down/up, Shift/Ctrl speed, wheel speed.\n");
 }
@@ -210,6 +227,10 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.instancing = false;
         } else if (argument == "--no-oit") {
             options.oit = false;
+        } else if (argument == "--no-skinning") {
+            options.skinning = false;
+        } else if (argument == "--no-morph") {
+            options.morph = false;
         } else if (argument == "--msaa") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for --msaa");
@@ -233,6 +254,36 @@ bool parseOptions(int argc, char** argv, Options& options)
                 mr::logError("Light scale must be between 0 and 1000.");
                 return false;
             }
+        } else if (argument == "--no-animation") {
+            options.animation = false;
+        } else if (argument == "--animation") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing name or index for --animation");
+                return false;
+            }
+            options.animationSelection = argv[++index];
+        } else if (argument == "--animation-time") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --animation-time");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.animationTime, 0.0f, 100000.0f)) {
+                mr::logError("Animation time must be between 0 and 100000 seconds.");
+                return false;
+            }
+        } else if (argument == "--animation-speed") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --animation-speed");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.animationSpeed, 0.0f, 10.0f)) {
+                mr::logError("Animation speed must be between 0 and 10.");
+                return false;
+            }
+        } else if (argument == "--animation-paused") {
+            options.animationPaused = true;
+        } else if (argument == "--no-animation-loop") {
+            options.animationLoop = false;
         } else if (argument == "--no-shadows") {
             options.shadows = false;
         } else if (argument == "--shadow-debug") {
@@ -327,6 +378,15 @@ bool parseOptions(int argc, char** argv, Options& options)
             printUsage();
             return false;
         }
+    }
+
+    if (!options.animation && !options.animationSelection.empty()) {
+        mr::logError("--animation cannot be combined with --no-animation.");
+        return false;
+    }
+    if (options.screenshotPath) {
+        // Offscreen captures default to the initial pose so repeated runs match.
+        options.animationPaused = true;
     }
 
     if (options.benchmark) {
@@ -455,9 +515,17 @@ int main(int argc, char** argv)
         rendererConfig.ibl = options.ibl;
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;
+        rendererConfig.skinning = options.skinning;
+        rendererConfig.morph = options.morph;
         rendererConfig.msaa = options.msaa;
         rendererConfig.gltfLights = options.gltfLights;
         rendererConfig.lightScale = options.lightScale;
+        rendererConfig.animation = options.animation;
+        rendererConfig.animationSelection = options.animationSelection;
+        rendererConfig.animationTime = options.animationTime;
+        rendererConfig.animationSpeed = options.animationSpeed;
+        rendererConfig.animationPaused = options.animationPaused;
+        rendererConfig.animationLoop = options.animationLoop;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
@@ -545,6 +613,16 @@ int main(int argc, char** argv)
                         screenshotRequested = true;
                     } else if (event.key.key == SDLK_C) {
                         renderer.camera().toggleMode(window.handle());
+                    } else if (event.key.key == SDLK_SPACE) {
+                        renderer.toggleAnimationPaused();
+                    } else if (event.key.key == SDLK_LEFT) {
+                        renderer.seekAnimation(renderer.animationTime() - 0.5f);
+                    } else if (event.key.key == SDLK_RIGHT) {
+                        renderer.seekAnimation(renderer.animationTime() + 0.5f);
+                    } else if (event.key.key == SDLK_R) {
+                        renderer.resetAnimation();
+                    } else if (event.key.key == SDLK_L) {
+                        renderer.toggleAnimationLoop();
                     }
                     break;
                 case SDL_EVENT_MOUSE_MOTION:
@@ -579,6 +657,7 @@ int main(int argc, char** argv)
             previousTicks = nowTicks;
             deltaSeconds = std::min(deltaSeconds, 0.1f);
             renderer.camera().update(deltaSeconds);
+            renderer.advanceAnimation(deltaSeconds);
 
             bool frameFailed = false;
             const std::uint64_t frameStartTicks = SDL_GetTicksNS();
@@ -632,6 +711,23 @@ int main(int argc, char** argv)
             if (nowTicks - fpsStartTicks >= 1'000'000'000) {
                 const double seconds = static_cast<double>(nowTicks - fpsStartTicks) / 1'000'000'000.0;
                 const double fps = static_cast<double>(fpsFrames) / seconds;
+                std::string frameNotes = renderer.lastFrameSkipped() ? " | minimized" : "";
+                if (renderer.hasAnimation()) {
+                    char animationNote[256];
+                    std::snprintf(
+                        animationNote,
+                        sizeof(animationNote),
+                        " | anim '%s' %.2f/%.2f s %s loop %s speed %.2fx",
+                        renderer.animationName().c_str(),
+                        renderer.animationTime(),
+                        renderer.animationDuration(),
+                        renderer.animationPaused() || renderer.animationSpeed() <= 0.0f
+                            ? "paused"
+                            : "playing",
+                        renderer.animationLoop() ? "on" : "off",
+                        renderer.animationSpeed());
+                    frameNotes += animationNote;
+                }
                 mr::logInfo(
                     "FPS %.1f | draws %u | instances %u | batches %u | shadow draws %u | shadow instances %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
                     fps,
@@ -644,7 +740,7 @@ int main(int argc, char** argv)
                     renderer.lastCulledPrimitives(),
                     renderer.camera().modeName(),
                     seconds * 1000.0 / static_cast<double>(std::max(fpsFrames, 1)),
-                    renderer.lastFrameSkipped() ? " | minimized" : "");
+                    frameNotes.c_str());
 
                 if (!options.hidden) {
                     char title[160];

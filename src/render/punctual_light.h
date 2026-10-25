@@ -22,6 +22,8 @@ inline constexpr float kMinLightDistanceSquared = 1.0e-6f;
 struct Selection
 {
     std::vector<asset::PunctualLight> lights;
+    // Candidate index of each entry in lights, for mapping back to the scene.
+    std::vector<std::size_t> indices;
     std::size_t total = 0;
     std::size_t droppedByRange = 0;
     std::size_t droppedByLimit = 0;
@@ -104,8 +106,10 @@ inline Selection selectPunctualLights(
 
     const std::size_t keep = std::min(maxLights, scored.size());
     selection.lights.reserve(keep);
+    selection.indices.reserve(keep);
     for (std::size_t index = 0; index < keep; ++index) {
         selection.lights.push_back(candidates[scored[index].index]);
+        selection.indices.push_back(scored[index].index);
     }
     selection.droppedByLimit = scored.size() - keep;
     return selection;

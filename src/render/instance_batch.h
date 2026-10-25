@@ -12,12 +12,16 @@ namespace mr {
 // merged index buffer with the same material bindings and the same pipeline.
 // `doubleSided` selects the cull mode, so it is part of the key; callers whose
 // pipeline ignores it (the depth-only shadow pass) keep it false to merge more.
+// `skinned` picks the palette-driven vertex shader and `morphed` the delta
+// shader, so the four combinations never share a batch.
 struct InstanceKey
 {
     std::uint32_t firstIndex = 0;
     std::uint32_t indexCount = 0;
     std::uint32_t material = 0;
     bool doubleSided = false;
+    bool skinned = false;
+    bool morphed = false;
 
     bool operator==(const InstanceKey&) const = default;
     auto operator<=>(const InstanceKey&) const = default;
