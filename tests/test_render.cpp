@@ -1,3 +1,4 @@
+#include "asset/texture_transform.h"
 #include "render/camera.h"
 #include "render/frustum.h"
 #include "render/instance_batch.h"
@@ -248,6 +249,64 @@ void testOitResolve()
 
 }
 
+void testTextureTransformMath()
+{
+    using mr::asset::TextureTransform;
+
+    const TextureTransform identity;
+    check(mr::asset::isIdentity(identity), "default texture transform is identity");
+    const glm::vec2 sample(0.3f, 0.7f);
+    check(mr::asset::applyTextureTransform(identity, sample) == sample,
+        "identity transform leaves UVs untouched");
+    glm::mat2 inverse;
+    check(mr::asset::inverseTextureTransformMatrix(identity, inverse),
+        "identity transform has an inverse");
+
+    TextureTransform transform;
+    transform.offset = glm::vec2(0.25f, -0.5f);
+    transform.rotation = 0.5f;
+    transform.scale = glm::vec2(2.0f, 3.0f);
+    check(!mr::asset::isIdentity(transform), "a non-default transform is not identity");
+
+    const glm::vec2 uv(0.5f, 0.25f);
+    const glm::vec2 transformed = mr::asset::applyTextureTransform(transform, uv);
+    const float cosine = std::cos(0.5f);
+    const float sine = std::sin(0.5f);
+    const glm::vec2 expected(
+        transform.offset.x + cosine * (2.0f * uv.x) - sine * (3.0f * uv.y),
+        transform.offset.y + sine * (2.0f * uv.x) + cosine * (3.0f * uv.y));
+    check(glm::length(transformed - expected) < 1.0e-6f,
+        "texture transform applies scale, rotation then offset");
+
+    check(mr::asset::inverseTextureTransformMatrix(transform, inverse),
+        "a scaled and rotated transform has an inverse");
+    check(glm::length(inverse * (transformed - transform.offset) - uv) < 1.0e-5f,
+        "the inverse UV matrix round-trips the sample point");
+
+    // A quarter turn maps the old V axis onto the new U axis. The reference
+    // mirrors the shader's inverse-linear-part tangent correction.
+    const glm::vec3 tangent(1.0f, 0.0f, 0.0f);
+    const glm::vec3 bitangent(0.0f, 0.0f, -1.0f);
+    const float m00 = 0.0f;
+    const float m01 = -1.0f;
+    const float m10 = 1.0f;
+    const float m11 = 0.0f;
+    const float determinant = 1.0f;
+    const glm::vec3 rotatedTangent =
+        (m11 * tangent - m10 * bitangent) / determinant;
+    const glm::vec3 rotatedBitangent =
+        (-m01 * tangent + m00 * bitangent) / determinant;
+    check(glm::length(rotatedTangent - glm::vec3(0.0f, 0.0f, 1.0f)) < 1.0e-5f,
+        "a quarter-turn swaps the tangent onto the old -bitangent");
+    check(glm::length(rotatedBitangent - tangent) < 1.0e-5f,
+        "a quarter-turn swaps the bitangent onto the old tangent");
+
+    TextureTransform degenerate;
+    degenerate.scale = glm::vec2(0.0f, 1.0f);
+    check(!mr::asset::inverseTextureTransformMatrix(degenerate, inverse),
+        "a zero-area transform reports a degenerate inverse");
+}
+
 void testPunctualLightMath()
 {
     using mr::asset::LightType;
@@ -355,6 +414,7 @@ int main()
     testCameraModes();
     testInstanceBatching();
     testOitResolve();
+    testTextureTransformMath();
     testPunctualLightMath();
 
     if (failures != 0) {

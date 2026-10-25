@@ -53,7 +53,10 @@ void PSMain(VSOutput input)
     float alphaMode = materialPS.factors.w;
     if (alphaMode > 0.5 && alphaMode < 1.5)
     {
-        float alpha = baseColorTexture.Sample(baseColorSampler, input.uv).a *
+        // Match the main pass alpha cutout, including KHR_texture_transform.
+        float2 baseColorUv = applyMaterialUvTransform(
+            input.uv, materialPS.uvTransformA[0], materialPS.uvTransformB[0]);
+        float alpha = baseColorTexture.Sample(baseColorSampler, baseColorUv).a *
             materialPS.baseColorFactor.a * input.color.a;
         if (alpha < materialPS.factors.z)
         {

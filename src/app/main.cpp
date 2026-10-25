@@ -38,6 +38,7 @@ struct Options
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    int msaa = 4;
     bool gltfLights = true;
     float lightScale = 1.0f;
     std::optional<std::string> screenshotPath;
@@ -72,6 +73,7 @@ void printUsage()
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
+        "  --msaa N             offscreen MSAA samples: 1, 2, 4 or 8 (default 4)\n"
         "  --no-gltf-lights     ignore KHR_lights_punctual and keep the built-in sun\n"
         "  --light-scale V      scale imported light intensities (default 1.0)\n"
         "  --width N            window width in pixels (default 1280)\n"
@@ -198,6 +200,18 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.instancing = false;
         } else if (argument == "--no-oit") {
             options.oit = false;
+        } else if (argument == "--msaa") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --msaa");
+                return false;
+            }
+            int value = 0;
+            if (!parseInteger(argv[++index], value) ||
+                (value != 1 && value != 2 && value != 4 && value != 8)) {
+                mr::logError("MSAA sample count must be 1, 2, 4 or 8.");
+                return false;
+            }
+            options.msaa = value;
         } else if (argument == "--no-gltf-lights") {
             options.gltfLights = false;
         } else if (argument == "--light-scale") {
@@ -356,6 +370,7 @@ int main(int argc, char** argv)
         rendererConfig.ibl = options.ibl;
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;
+        rendererConfig.msaa = options.msaa;
         rendererConfig.gltfLights = options.gltfLights;
         rendererConfig.lightScale = options.lightScale;
 

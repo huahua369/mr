@@ -114,6 +114,7 @@ class GltfBuilder:
         uvs: list[tuple[float, float]] | None,
         indices: list[int],
         material: int,
+        tangents: list[tuple[float, float, float, float]] | None = None,
     ) -> int:
         position_bytes = b"".join(struct.pack("<3f", *p) for p in positions)
         position_view = self.add_view(position_bytes, TARGET_ARRAY_BUFFER)
@@ -141,6 +142,12 @@ class GltfBuilder:
             uv_view = self.add_view(uv_bytes, TARGET_ARRAY_BUFFER)
             attributes["TEXCOORD_0"] = self.add_accessor(
                 uv_view, COMPONENT_FLOAT, len(uvs), "VEC2"
+            )
+        if tangents is not None:
+            tangent_bytes = b"".join(struct.pack("<4f", *t) for t in tangents)
+            tangent_view = self.add_view(tangent_bytes, TARGET_ARRAY_BUFFER)
+            attributes["TANGENT"] = self.add_accessor(
+                tangent_view, COMPONENT_FLOAT, len(tangents), "VEC4"
             )
 
         if max(indices) < 65536:
@@ -246,6 +253,85 @@ def uv_sphere(radius: float, segments: int = 48, rings: int = 24):
             c = b + 1
             indices.extend((a, d, b, b, d, c))
     return positions, normals, uvs, indices
+
+
+def uv_sphere_tangents(
+    segments: int = 48,
+    rings: int = 24,
+    transform: dict | None = None,
+):
+    """Per-vertex tangents matching uv_sphere(), optionally with the same
+    KHR_texture_transform normal-frame correction scene_shade.slang applies."""
+
+    def dot(a, b):
+        return sum(x * y for x, y in zip(a, b))
+
+    def cross(a, b):
+        return (
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        )
+
+    def normalize(v):
+        length = math.sqrt(dot(v, v))
+        return tuple(c / length for c in v)
+
+    matrix = None
+    if transform is not None:
+        scale_x, scale_y = transform.get("scale", [1.0, 1.0])
+        rotation = transform.get("rotation", 0.0)
+        m00 = math.cos(rotation) * scale_x
+        m01 = -math.sin(rotation) * scale_y
+        m10 = math.sin(rotation) * scale_x
+        m11 = math.cos(rotation) * scale_y
+        matrix = (m00, m01, m10, m11, m00 * m11 - m01 * m10)
+
+    tangents = []
+    for ring in range(rings + 1):
+        theta = math.pi * ring / rings
+        sin_theta = math.sin(theta)
+        cos_theta = math.cos(theta)
+        for segment in range(segments + 1):
+            phi = 2.0 * math.pi * segment / segments
+            normal = (
+                sin_theta * math.cos(phi),
+                cos_theta,
+                sin_theta * math.sin(phi),
+            )
+            tangent = (-math.sin(phi), 0.0, math.cos(phi))
+            bitangent = cross(normal, tangent)
+            if matrix is not None:
+                m00, m01, m10, m11, determinant = matrix
+                corrected_tangent = tuple(
+                    (m11 * t - m10 * b) / determinant
+                    for t, b in zip(tangent, bitangent)
+                )
+                corrected_bitangent = tuple(
+                    (-m01 * t + m00 * b) / determinant
+                    for t, b in zip(tangent, bitangent)
+                )
+                tangent = normalize(
+                    tuple(
+                        c - n * dot(normal, corrected_tangent)
+                        for c, n in zip(corrected_tangent, normal)
+                    )
+                )
+                bitangent = normalize(
+                    tuple(
+                        c - n * dot(normal, corrected_bitangent)
+                        for c, n in zip(corrected_bitangent, normal)
+                    )
+                )
+                bitangent = normalize(
+                    tuple(
+                        c - t * dot(tangent, bitangent)
+                        for c, t in zip(bitangent, tangent)
+                    )
+                )
+            sign = 1.0 if dot(cross(normal, tangent), bitangent) >= 0.0 else -1.0
+            tangents.append((tangent[0], tangent[1], tangent[2], sign))
+    return tangents
 
 
 def box(half_size: float):
@@ -535,6 +621,55 @@ def make_emissive() -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format="PNG", optimize=True)
     return buffer.getvalue()
+
+
+def make_material_checker() -> bytes:
+    """Small RGBA checker for material-extension fixtures."""
+    image = Image.new("RGBA", (32, 32), (28, 32, 40, 255))
+    draw = ImageDraw.Draw(image)
+    palette = [(212, 136, 78, 255), (86, 142, 158, 255), (206, 194, 150, 255), (150, 92, 104, 255)]
+    for ty in range(4):
+        for tx in range(4):
+            x0 = tx * 8
+            y0 = ty * 8
+            draw.rectangle((x0, y0, x0 + 7, y0 + 7), fill=palette[(tx + ty * 3) % 4])
+    draw.rectangle((0, 0, 31, 31), outline=(20, 24, 30, 255), width=2)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def transform_uvs(uvs, transform: dict):
+    """Bake KHR_texture_transform into UVs for the equivalence assets."""
+    offset = transform.get("offset", [0.0, 0.0])
+    scale = transform.get("scale", [1.0, 1.0])
+    rotation = transform.get("rotation", 0.0)
+    cosine = math.cos(rotation)
+    sine = math.sin(rotation)
+    baked = []
+    for u, v in uvs:
+        x = scale[0] * u
+        y = scale[1] * v
+        baked.append(
+            (offset[0] + cosine * x - sine * y, offset[1] + sine * x + cosine * y)
+        )
+    return baked
+
+
+def material_texture_info(
+    texture: int,
+    transform: dict | None = None,
+    tex_coord: int | None = None,
+) -> dict:
+    info: dict = {"index": texture}
+    if transform is not None or tex_coord is not None:
+        extension: dict = dict(transform or {})
+        if tex_coord is not None:
+            extension["texCoord"] = tex_coord
+        info["extensions"] = {"KHR_texture_transform": extension}
+    return info
 
 
 def build_pbr_showcase() -> None:
@@ -1306,6 +1441,335 @@ def build_light_probe() -> None:
     write_glb(document, bytes(builder.binary), MODEL_DIR / "light_probe.glb")
 
 
+def build_material_extensions_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+    albedo = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    normal = builder.add_texture(builder.add_image(make_normal(), "normal"), repeat)
+    alpha = builder.add_texture(builder.add_image(make_alpha(), "alpha"), clamp)
+    emissive = builder.add_texture(builder.add_image(make_emissive(), "emissive"), clamp)
+
+    base_transform = {"offset": [0.15, -0.1], "rotation": 0.45, "scale": [1.6, 1.2]}
+    normal_transform = {"offset": [-0.2, 0.3], "rotation": -0.3, "scale": [1.4, 1.4]}
+    mask_transform = {"offset": [0.12, 0.05], "rotation": -0.5, "scale": [1.25, 0.8]}
+    emissive_transform = {"offset": [0.1, 0.2], "rotation": 0.2, "scale": [1.5, 1.5]}
+
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.32, 0.34, 0.37, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    patterned = builder.add_material(
+        {
+            "name": "Transformed pattern",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(albedo, base_transform),
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.42,
+            },
+            "normalTexture": material_texture_info(normal, normal_transform),
+        }
+    )
+    cutout = builder.add_material(
+        {
+            "name": "Transformed mask",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(alpha, mask_transform),
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+            "doubleSided": True,
+        }
+    )
+    glow = builder.add_material(
+        {
+            "name": "Emissive strength",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.02, 0.02, 0.025, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.85,
+            },
+            "emissiveTexture": material_texture_info(emissive, emissive_transform),
+            "emissiveFactor": [0.25, 0.25, 0.25],
+            "extensions": {
+                "KHR_materials_emissive_strength": {"emissiveStrength": 4.0}
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(5.0, 1.5)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(0.8, segments=40, rings=20)
+    sphere_mesh = builder.add_mesh(
+        "Patterned sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, patterned
+    )
+    glow_mesh = builder.add_mesh(
+        "Glow sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, glow
+    )
+    mask_positions, mask_normals, mask_uvs, mask_indices = vertical_quad(1.15, 2.3)
+    mask_mesh = builder.add_mesh(
+        "Mask quad", mask_positions, mask_normals, mask_uvs, mask_indices, cutout
+    )
+
+    roots = [
+        builder.add_node("Ground node", mesh=ground_mesh),
+        builder.add_node("Patterned sphere node", mesh=sphere_mesh, translation=(-2.0, 1.0, 0.2)),
+        builder.add_node(
+            "Mask node",
+            mesh=mask_mesh,
+            translation=(0.2, 1.7, -0.4),
+            rotation=(-0.7071067811865476, 0.0, 0.0, 0.7071067811865476),
+        ),
+        builder.add_node("Glow node", mesh=glow_mesh, translation=(2.3, 1.0, 0.1)),
+    ]
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    add_punctual_lights(
+        builder,
+        [{"name": "Key sun", "type": "directional", "color": [1.0, 0.96, 0.9], "intensity": 1.6}],
+        [(0, sun_node, None, (0.45, -1.0, 0.35))],
+    )
+
+    document = builder.document(roots, "mr test asset generator")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+        "KHR_lights_punctual",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "material_extensions_showcase.glb")
+
+
+def build_uv_transform_equivalence() -> None:
+    """Same appearance twice: KHR_texture_transform + emissiveStrength vs baked UVs."""
+    transform = {"offset": [0.25, -0.125], "rotation": 0.35, "scale": [1.75, 1.25]}
+    albedo_png = make_albedo()
+    normal_png = make_normal()
+    emissive_png = make_emissive()
+    positions, normals, uvs, indices = uv_sphere(1.0, segments=48, rings=24)
+    tangents = uv_sphere_tangents(segments=48, rings=24)
+    corrected_tangents = uv_sphere_tangents(segments=48, rings=24, transform=transform)
+
+    variants = (
+        (False, None, "uv_transform_extended.glb"),
+        (True, None, "uv_transform_baked.glb"),
+        (False, tangents, "uv_transform_tangents_extended.glb"),
+        (True, corrected_tangents, "uv_transform_tangents_baked.glb"),
+    )
+    for baked, mesh_tangents, name in variants:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        albedo = builder.add_texture(builder.add_image(albedo_png, "albedo"), repeat)
+        normal = builder.add_texture(builder.add_image(normal_png, "normal"), repeat)
+        emissive = builder.add_texture(builder.add_image(emissive_png, "emissive"), repeat)
+        texture_uvs = transform_uvs(uvs, transform) if baked else uvs
+        material = builder.add_material(
+            {
+                "name": "Baked" if baked else "Transformed",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": material_texture_info(
+                        albedo, None if baked else transform
+                    ),
+                    "metallicFactor": 0.15,
+                    "roughnessFactor": 0.5,
+                },
+                "normalTexture": material_texture_info(
+                    normal, None if baked else transform
+                ),
+                "emissiveTexture": material_texture_info(
+                    emissive, None if baked else transform
+                ),
+                "emissiveFactor": [1.0, 1.0, 1.0] if baked else [0.25, 0.25, 0.25],
+                "extensions": {}
+                if baked
+                else {"KHR_materials_emissive_strength": {"emissiveStrength": 4.0}},
+            }
+        )
+        mesh = builder.add_mesh(
+            "Sphere",
+            positions,
+            normals,
+            texture_uvs,
+            indices,
+            material,
+            tangents=mesh_tangents,
+        )
+        root = builder.add_node("Sphere node", mesh=mesh)
+        document = builder.document([root], "mr material extension fixtures")
+        if not baked:
+            document["extensionsUsed"] = [
+                "KHR_texture_transform",
+                "KHR_materials_emissive_strength",
+            ]
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+
+def build_material_extension_fixtures() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    texture = builder.add_texture(
+        builder.add_image(make_material_checker(), "checker"), repeat
+    )
+
+    transforms = {
+        "baseColor": {"offset": [0.25, -0.5], "rotation": 0.5, "scale": [2.0, 3.0]},
+        "metallicRoughness": {"offset": [-0.125, 0.75], "scale": [0.5, 1.5]},
+        "normal": {"rotation": -0.25, "scale": [1.0, 2.0]},
+        "occlusion": {"offset": [0.5, 0.5], "scale": [2.0, 2.0]},
+        "emissive": {"offset": [-0.25, 0.25], "rotation": 1.0, "scale": [1.5, 0.75]},
+    }
+
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(texture),
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.8,
+            },
+        }
+    )
+    extended = builder.add_material(
+        {
+            "name": "Extended",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(texture, transforms["baseColor"]),
+                "metallicRoughnessTexture": material_texture_info(
+                    texture, transforms["metallicRoughness"]
+                ),
+                "metallicFactor": 0.4,
+                "roughnessFactor": 0.6,
+            },
+            "normalTexture": material_texture_info(texture, transforms["normal"]),
+            "occlusionTexture": material_texture_info(texture, transforms["occlusion"]),
+            "emissiveTexture": material_texture_info(texture, transforms["emissive"]),
+            "emissiveFactor": [0.25, 0.5, 0.75],
+            "alphaMode": "MASK",
+            "extensions": {
+                "KHR_materials_emissive_strength": {"emissiveStrength": 4.0}
+            },
+        }
+    )
+    default_strength = builder.add_material(
+        {
+            "name": "Emissive default",
+            "emissiveFactor": [0.5, 0.25, 0.125],
+            "extensions": {"KHR_materials_emissive_strength": {}},
+        }
+    )
+
+    positions, normals, uvs, indices = box(0.5)
+    roots = []
+    for index, material in enumerate((plain, extended, default_strength)):
+        mesh = builder.add_mesh(f"Box {index}", positions, normals, uvs, indices, material)
+        roots.append(builder.add_node(f"Box {index}", mesh=mesh, translation=(index * 1.5, 0.0, 0.0)))
+
+    document = builder.document(roots, "mr material extension fixtures")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+    ]
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "material_extensions.glb")
+
+    override = GltfBuilder()
+    override_repeat = override.add_sampler(repeat=True)
+    override_texture = override.add_texture(
+        override.add_image(make_material_checker(), "checker"), override_repeat
+    )
+    override_material = override.add_material(
+        {
+            "name": "TexCoord override",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(
+                    override_texture, {"offset": [0.1, 0.2]}, tex_coord=1
+                )
+            },
+        }
+    )
+    positions, normals, uvs, indices = box(0.5)
+    mesh = override.add_mesh("Box", positions, normals, uvs, indices, override_material)
+    root = override.add_node("Box", mesh=mesh)
+    document = override.document([root], "mr material extension fixtures")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+    ]
+    write_glb(document, bytes(override.binary), FIXTURE_DIR / "material_texcoord_override.glb")
+
+    def write_failure(name: str, make_material) -> None:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        texture = builder.add_texture(
+            builder.add_image(make_material_checker(), "checker"), repeat
+        )
+        material_index = builder.add_material(make_material(texture))
+        positions, normals, uvs, indices = box(0.5)
+        mesh = builder.add_mesh("Box", positions, normals, uvs, indices, material_index)
+        root = builder.add_node("Box", mesh=mesh)
+        document = builder.document([root], "mr material extension fixtures")
+        document["extensionsUsed"] = [
+            "KHR_texture_transform",
+            "KHR_materials_emissive_strength",
+        ]
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    def broken_texture(texture: int, transform: dict) -> dict:
+        return {
+            "name": "Broken",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(texture, transform)
+            },
+        }
+
+    write_failure(
+        "material_bad_transform_offset.glb",
+        lambda texture: broken_texture(texture, {"offset": [0.25]}),
+    )
+    write_failure(
+        "material_bad_transform_scale.glb",
+        lambda texture: broken_texture(texture, {"scale": [1.0, "wide"]}),
+    )
+    write_failure(
+        "material_bad_transform_rotation.glb",
+        lambda texture: broken_texture(texture, {"rotation": "quarter"}),
+    )
+    write_failure(
+        "material_bad_transform_texcoord.glb",
+        lambda texture: broken_texture(texture, {"texCoord": 1.5}),
+    )
+    write_failure(
+        "material_bad_emissive_strength.glb",
+        lambda texture: {
+            "name": "Broken",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(texture)
+            },
+            "emissiveFactor": [1.0, 1.0, 1.0],
+            "extensions": {
+                "KHR_materials_emissive_strength": {"emissiveStrength": -1.0}
+            },
+        },
+    )
+
+
 def build_minimal_cube() -> None:
     builder = GltfBuilder()
     material = builder.add_material(
@@ -1835,6 +2299,9 @@ def main() -> None:
     build_transparency_showcase()
     build_lights_showcase()
     build_light_probe()
+    build_material_extensions_showcase()
+    build_uv_transform_equivalence()
+    build_material_extension_fixtures()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-25）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）与点光/聚光已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-25）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）、点光/聚光、材质扩展与 MSAA 离屏解析已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，以及基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、默认 4× 的 MSAA 离屏解析（`--msaa 1/2/4/8`，关闭时输出与旧版逐字节一致）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -68,6 +68,24 @@
 
 ![Punctual light energy probe](docs/images/m2-07-probe.png)
 
+### M2-08 材质扩展
+
+`assets/models/material_extensions_showcase.glb` 在同一个场景里组合了带 UV 变换的贴图球（baseColor + normal）、水平放置的 MASK 板，以及 `emissiveFactor 0.25 × emissiveStrength 4` 的自发光球。五个材质贴图槽各自支持 `offset`/`rotation`/`scale`，阴影通道复用变换后的 baseColor UV，使 MASK 轮廓的投影与主通道一致：
+
+![Material extensions showcase](docs/images/m2-08-material-extensions.png)
+
+MASK 板的阴影图：镂空条纹随 UV 变换，而不是完整矩形：
+
+![Transformed MASK shadow](docs/images/m2-08-shadow-mask.png)
+
+### M2-09 MSAA 离屏解析
+
+默认 4× MSAA：主 HDR 通道与 OIT 累加通道在 `RGBA16F`/`D32_FLOAT`/`R16G16_FLOAT` 多采样目标上光栅化，通道结束 resolve 到 1× 目标，tonemap 与截图链路不变。`--msaa 1` 关闭所有多采样资源，输出与 M2-08 基线逐字节一致：
+
+![MSAA 1x vs 4x](docs/images/m2-09-msaa-compare.png)
+
+2×2 对比：上排不透明球体/地面网格，下排 OIT 玻璃球边缘；左 1×、右 4×。差异只出现在高对比几何/透明边缘，画面内部不变；4K 填充受限场景从 1× 107.7 FPS 降到 4× 87.3 FPS（约 −19%）。
+
 ## 快速开始
 
 前置：Windows x64、已安装 Visual Studio（含 CMake/Ninja），并设置 `VCPKG_ROOT`。在 VS Developer 终端中执行：
@@ -120,6 +138,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--no-ibl` | 关闭图像化环境光，回退到半球环境光近似 |
 | `--no-instancing` | 关闭实例化合批，逐 primitive 发一次 draw（用于对比与回归） |
 | `--no-oit` | 关闭逐像素半透明合成，退回 M1 的物体级远到近排序（用于对比与回归） |
+| `--msaa N` | 离屏 MSAA 采样数：1/2/4/8，默认 4；`--msaa 1` 关闭并保持旧版输出 |
 | `--no-gltf-lights` | 忽略 `KHR_lights_punctual`，完全退回内置太阳与无 punctual 灯（用于对比与回归） |
 | `--light-scale K` | 缩放导入灯强度，0–1000，默认 1；不影响内置太阳 |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
@@ -134,7 +153,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 
 - **glTF 2.0**：GLB/GLTF、默认/指定 scene、父子节点、TRS 与 matrix、多 mesh/primitive；GLB 内嵌与外部 bin/图片；含空格与中文的路径。
 - **顶点**：POSITION/NORMAL/TEXCOORD_0/TANGENT/COLOR_0；缺法线按面积加权生成；缺切线使用导数 TBN；支持 interleaved stride、normalized 属性、sparse accessor、uint8/16/32 索引。
-- **材质**：baseColor、metallic/roughness、normal、occlusion、emissive 贴图与因子；alphaMode OPAQUE/MASK/BLEND；doubleSided；缺图使用默认纹理。
+- **材质**：baseColor、metallic/roughness、normal、occlusion、emissive 贴图与因子；alphaMode OPAQUE/MASK/BLEND；doubleSided；缺图使用默认纹理；`KHR_texture_transform` 五槽位独立 UV 变换与 `KHR_materials_emissive_strength`（M2-08）。
 - **纹理**：PNG/JPEG；颜色贴图 sRGB、数据贴图线性；CPU mip 链（sRGB 感知平均、法线重归一化）；sampler 过滤/wrap 映射与缓存。
 - **渲染**：GGX/Smith/Schlick 直接光 + 环境光（IBL 或半球近似）、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；天空立方图背景；不透明/半透明分通道。
 - **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组并合批实例化、透明按视深从远到近、材质 uniform 逐批次推送。
@@ -150,6 +169,15 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **与实例化/阴影的关系**：累加与顺序无关，所以透明段第一次可以合批（`--no-oit` 下仍保持「一批一实例 + 远到近」）；`oit.frag` 复用同一份帧/材质常量与九类纹理绑定并走同一 `shadeScene`，透明表面自身照样采样阴影与 IBL，而 `buildDrawList` 依旧把 BLEND 排除在投射列表外。
 - **回退与占位**：`--no-oit` 完全走 M1 路径（`pbr_showcase.glb` 的 720p 截图与 M2-04/M2-05 基线逐字节一致即为判据）；OIT 打开但该帧累加目标缺失时，tonemap 绑定 1×1 占位贴图并置 `oitEnabled = 0`，该帧无透明但画面不坏。
 - **统计**：启动日志 `Transparency:` 一行标明当前是 OIT 还是 `--no-oit` 排序路径。
+
+## M2 MSAA 离屏解析（已完成）
+
+- **目标结构**：默认 4×，每帧新增多采样 `RGBA16F` 颜色与 `D32_FLOAT` 深度；OIT 开启时再加多采样 `RGBA16F` 累加与 `R16G16_FLOAT` 权重目标。主 HDR 通道与 OIT 通道在 `SDL_EndGPURenderPass` 时以 `STOREOP_RESOLVE` 写入既有的 1× `hdrColor`/`oitAccum`/`oitWeights`，tonemap 仍只采样 1× 结果，因此曝光、ACES、截图路径与 `--msaa 1` 完全相同。
+- **深度不 resolve**：SDL_GPU/D3D12 不支持解析深度，OIT 通道直接绑定多采样深度做逐样本深度测试；多采样纹理也不能带 `SAMPLER`，任何后处理只能读 resolve 后的 1× 目标。
+- **配置与回退**：`--msaa 1/2/4/8`（默认 4），非法值（如 3）在参数解析阶段失败；启动时用 `SDL_GPUTextureSupportsSampleCount` 查询 HDR/深度（及 OIT 权重）格式，按 8→4→2→1 逐级回退并 warning。采样数启动时固定，resize 不改变。`--msaa 1` 不分配任何多采样目标，仍走 `STOREOP_STORE` 旧路径。
+- **管线一致性**：scene 4 变体、OIT 2 变体、sky 与 overlay line 的 `multisample_state.sample_count` 跟随配置；shadow、tonemap、shadow-map debug 固定 1×。
+- **质量与边界**：只有几何覆盖抗锯齿（球体轮廓、地面网格、透明玻璃边界），没有 alpha-to-coverage、sample shading 或深度 resolve；MASK 的 `discard` 轮廓不额外平滑，阴影贴图仍为 1×（边缘由 PCF 处理）；OIT 在多采样深度上逐样本测试，累加/权重 resolve 取平均，但合成仍是近似。
+- **成本**：4× 每帧约 116 B/px；两帧在飞 1080p 约 458.8 MiB（较 1× +363.9）、1440p 约 815.6、4K 约 1835.2；8× 4K 约 3353.9 MiB。Release 720p/1080p/1440p 各档差异在会话噪声内，填充受限的 4K 从 1× 107.7 FPS 降到 4× 87.3 FPS（约 −19%），8× 88.3 FPS（带宽受限）。
 
 ## M2 点光/聚光（已完成）
 
@@ -213,18 +241,22 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - M2-06 性能（Release、隐藏窗口、`--novsync`）：默认 `pbr_showcase.glb` 两条路径差异在噪声内（720p 1.36–1.57 vs 1.37–1.57 ms/帧；1080p 2.61/3.30 vs 2.60/3.29 ms/帧）；一次性 300 层重叠压力资产 draws 303→4，720p 1.97–1.98 vs 1.98–2.04 ms/帧，1080p 3.66–3.72 vs 3.57–3.61 ms/帧（+3%，仅同会话内可比）。额外显存为两张全屏目标（12 B/px）× 2 帧在飞：720p 约 21.1 MiB、1080p 约 47.5 MiB。
 - 点光/聚光（M2-07）：`lights_showcase.glb` 加载 4 个实例（1 directional + 2 point + 1 spot），关键光强度 1.40；`light_probe.glb` 加载 3 个无 directional 灯，打印关键光缺失 warning、阴影通道跳过。`mr_gltf` 覆盖导入，`mr_render` 覆盖重要性截断、range 不可达与三种衰减。`light_probe.glb` 三个 pad 中心在曝光 1.1 下同通道跨 pad 差 ≤2.1/255、曝光 0.5 下 ≤5.4/255；`--light-scale 0` 时只剩环境光且三处一致。无灯资产 `pbr_showcase.glb` 的 OIT/`--no-oit` 720p 截图分别与 M2-06/M2-04 基线逐字节一致，`transparency_showcase.glb` 两条路径与 M2-06 基线逐字节一致。Debug/Release CTest 3/3；Debug `--gpu-debug` 下 lights 与纯透明 `--no-oit` 各 120 帧 0 验证错误。Release 720p 3000 帧 `--novsync` 每秒 FPS 采样均值（4–5 个样本）：pbr 590.3 FPS（540.6–632.5）、lights 653.3（577.7–680.3）、纯透明 `--no-oit` 669.9（658.7–684.0），与 M2-06 的 607–637/625–679 同量级（仅同会话内可比）。验证中顺带修复纯透明场景在 `--no-oit` 下只剩天空的问题——天空改为主 HDR 通道第一笔，所有既有基线仍逐字节一致。
 
+- 材质扩展（M2-08）：`KHR_texture_transform` 的五槽位 UV 变换与 `KHR_materials_emissive_strength` 已接入 scene/OIT 与 shadow alphaMask。`material_extensions_showcase.glb` 的贴图球、MASK 板与 strength 4 自发光球显示正确，`--shadow-map-debug` 确认 MASK 镂空轮廓随变换投射。等价性：`uv_transform_extended` vs `uv_transform_baked` 720p Release 最大差 1 LSB、232 个像素不同（Debug 239 个均 ≤1 LSB）；带顶点切线的对照资产 1523 个像素差 1 LSB、仅 2 个超过 1（单像素最大 11）。六份无扩展 720p Release 基线逐字节一致。Debug/Release CTest 3/3；Debug `--gpu-debug` 下 showcase/uv extended 各 120 帧、切线资产 30 帧均 0 验证错误。Release 720p 3000 帧采样均值 pbr 630.6 FPS、showcase 631.8 FPS，与 M2-07 同量级。
+- MSAA 离屏解析（M2-09）：`--msaa 1/2/4/8`（默认 4，`--msaa 3` 退出码 1），启动用 `SDL_GPUTextureSupportsSampleCount` 查询并按 8→4→2→1 回退（本机全档支持）。主 HDR 与 OIT 通道 resolve 到 1×，深度复用多采样目标且不 resolve。`--msaa 1` 与 M2-08 六份 720p Release 基线逐字节一致（pbr OIT/`--no-oit`、transparency OIT/`--no-oit`、lights、probe），`material_extensions_showcase` 也与 M2-08 展示基线一致。4× 相对 1× 的差异只在几何/透明边缘：pbr OIT 3585 px（单通道最大 180）、transp OIT 3745（131）、material ext 4005（116）、pbr/transp `--no-oit` 3585/3790；2× 2415（204）、8× 4169（180），画面内部无变化。对比图 `docs/images/m2-09-msaa-compare.png` 可见球体轮廓、地面网格与 OIT 玻璃边界变平滑。Debug `--gpu-debug` 下 pbr/transparency 各 120 帧 4× 0 验证错误；resize/最小化/全屏 4000 帧脚本 9 次目标重建、8 次尺寸变化、0 验证错误、退出码 0。Release 4K 1×/4×/8× = 107.7/87.3/88.3 FPS（4× 约 −19%），720p/1080p/1440p 各档差异在会话噪声内；4× 两帧在飞显存 1080p 约 458.8 MiB、4K 约 1835.2 MiB，8× 4K 约 3353.9 MiB。
+
 ## 已知限制
 
 - 阴影为单张关键方向光 shadow map（默认内置太阳，导入 directional 时由第一个接管），无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
 - 阴影调试视图只覆盖当前关键光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
 - 天空为启动时生成的程序化立方图（512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产，也不支持运行期改变光照。
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
-- 无 MSAA、Bloom/FXAA。
+- MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve，也没有后处理 AA（Bloom/FXAA/TAA 均未实现）；MASK `discard` 轮廓与阴影贴图不额外平滑（后者仍靠 PCF）；OIT 的 MSAA 合成是近似；采样数启动时固定，运行期不能切换；显存随采样数线性增长（8× 4K 约 3.3 GiB）。
 - 点光/聚光：只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8 个、按加载时重要性截断，无 Forward+/分簇或光源视锥剔除；directional 按 lux、point/spot 按 candela，单位不一致，需 `--light-scale` 校准；range 窗为 UE4 平滑近似，spot 半影为固定 `smoothstep`、无纹理调制。
 - 无动画/蒙皮/morph、KTX2/BasisU、Draco。
-- 半透明：默认加权混合 OIT（不做逐三角形排序）。它是近似——异色多层按「权重平均 + 精确覆盖度」合成，不等于真前到后；fp16 累加极亮自发光的多层可能丢精度；累加目标固定全分辨率，无低分辨率透明链路，也未与 MSAA 交互验证；BLEND 仍不参与阴影投射。`--no-oit` 退回 M1 的物体级远到近排序。
-- 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw，不影响画面结果）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖需 M2-08。
-- 缺切线时使用屏幕空间导数 TBN，尚未接入 MikkTSpace。
+- 半透明：默认加权混合 OIT（不做逐三角形排序）。它是近似——异色多层按「权重平均 + 精确覆盖度」合成，不等于真前到后；fp16 累加极亮自发光的多层可能丢精度；累加目标固定全分辨率，无低分辨率透明链路；已与 4× MSAA 联合验证（累加/权重逐样本 resolve），但合成仍不等于解析排序；BLEND 仍不参与阴影投射。`--no-oit` 退回 M1 的物体级远到近排序。
+- 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw，不影响画面结果）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖仍留待后续。
+- 材质扩展：仍只支持 UV0，`KHR_texture_transform.texCoord` 或核心 `texCoord` 非 0 时警告并回退；非均匀缩放下切线基为近似，零面积变换回退原帧并警告；只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等扩展未实现。
+- 缺切线时使用屏幕空间导数 TBN（带切线网格在 UV 变换下会逆变换切线基），尚未接入 MikkTSpace。
 - 10 分钟长稳、通用管线缓存与 Debug 断言仍为 M0 硬化缺口；运行期目标已使用 fence 延迟释放。
 - DXIL 未签名，依赖 Windows 开发者模式加载；SPIR-V 仅做编译校验，Vulkan 运行路径未适配。
 - 截图格式为 BMP；10/16 位 HDR 显示与色彩管理未做。

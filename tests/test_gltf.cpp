@@ -244,6 +244,104 @@ void testPunctualLights()
     check(unlit.lights.empty(), "assets without KHR_lights_punctual have no lights");
 }
 
+void testMaterialExtensions()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/material_extensions.glb", scene, error),
+        "material extension fixture loads");
+    check(scene.materials.size() == 3, "material extension fixture has three materials");
+    if (scene.materials.size() != 3) {
+        return;
+    }
+
+    const mr::asset::Material& plain = scene.materials[0];
+    check(!plain.baseColorTexture.hasTransform, "material without the extension has no transform");
+    check(mr::asset::isIdentity(plain.baseColorTexture.transform), "absent transform is identity");
+    check(plain.emissiveStrength == 1.0f, "emissiveStrength defaults to one");
+    check(plain.emissiveFactor == glm::vec3(0.0f), "emissive factor defaults to zero");
+
+    const mr::asset::Material& extended = scene.materials[1];
+    const mr::asset::TextureRef& baseColor = extended.baseColorTexture;
+    check(baseColor.hasTransform, "baseColorTexture records KHR_texture_transform");
+    check(std::abs(baseColor.transform.offset.x - 0.25f) < 1.0e-6f &&
+            std::abs(baseColor.transform.offset.y + 0.5f) < 1.0e-6f,
+        "baseColor offset is imported");
+    check(std::abs(baseColor.transform.rotation - 0.5f) < 1.0e-6f,
+        "baseColor rotation is imported");
+    check(std::abs(baseColor.transform.scale.x - 2.0f) < 1.0e-6f &&
+            std::abs(baseColor.transform.scale.y - 3.0f) < 1.0e-6f,
+        "baseColor scale is imported");
+
+    const mr::asset::TextureRef& metallicRoughness = extended.metallicRoughnessTexture;
+    check(metallicRoughness.hasTransform &&
+            std::abs(metallicRoughness.transform.offset.x + 0.125f) < 1.0e-6f &&
+            std::abs(metallicRoughness.transform.offset.y - 0.75f) < 1.0e-6f &&
+            metallicRoughness.transform.rotation == 0.0f &&
+            std::abs(metallicRoughness.transform.scale.x - 0.5f) < 1.0e-6f &&
+            std::abs(metallicRoughness.transform.scale.y - 1.5f) < 1.0e-6f,
+        "metallicRoughness transform imports offset and scale only");
+
+    check(extended.normalTexture.hasTransform &&
+            extended.normalTexture.transform.offset == glm::vec2(0.0f) &&
+            std::abs(extended.normalTexture.transform.rotation + 0.25f) < 1.0e-6f &&
+            std::abs(extended.normalTexture.transform.scale.y - 2.0f) < 1.0e-6f,
+        "normalTexture transform imports rotation and scale");
+
+    check(extended.occlusionTexture.hasTransform &&
+            std::abs(extended.occlusionTexture.transform.offset.x - 0.5f) < 1.0e-6f &&
+            std::abs(extended.occlusionTexture.transform.offset.y - 0.5f) < 1.0e-6f &&
+            std::abs(extended.occlusionTexture.transform.scale.x - 2.0f) < 1.0e-6f,
+        "occlusionTexture transform imports");
+
+    check(extended.emissiveTexture.hasTransform &&
+            std::abs(extended.emissiveTexture.transform.rotation - 1.0f) < 1.0e-6f &&
+            std::abs(extended.emissiveTexture.transform.offset.x + 0.25f) < 1.0e-6f &&
+            std::abs(extended.emissiveTexture.transform.scale.y - 0.75f) < 1.0e-6f,
+        "emissiveTexture transform imports");
+
+    check(std::abs(extended.emissiveStrength - 4.0f) < 1.0e-6f,
+        "emissiveStrength is imported");
+    check(std::abs(extended.emissiveFactor.r - 1.0f) < 1.0e-6f &&
+            std::abs(extended.emissiveFactor.g - 2.0f) < 1.0e-6f &&
+            std::abs(extended.emissiveFactor.b - 3.0f) < 1.0e-6f,
+        "emissiveStrength multiplies the emissive factor on import");
+
+    // uv = 0 must map to the offset: KHR_texture_transform applies it last.
+    const glm::vec2 origin = mr::asset::applyTextureTransform(baseColor.transform, glm::vec2(0.0f));
+    check(std::abs(origin.x - 0.25f) < 1.0e-5f && std::abs(origin.y + 0.5f) < 1.0e-5f,
+        "transform maps the UV origin to the offset");
+    const glm::vec2 unitU = mr::asset::applyTextureTransform(baseColor.transform, glm::vec2(1.0f, 0.0f)) - origin;
+    const float cosine = std::cos(0.5f);
+    const float sine = std::sin(0.5f);
+    check(std::abs(unitU.x - cosine * 2.0f) < 1.0e-5f &&
+            std::abs(unitU.y - sine * 2.0f) < 1.0e-5f,
+        "transform applies scale then rotation on the U axis");
+    const glm::vec2 unitV = mr::asset::applyTextureTransform(baseColor.transform, glm::vec2(0.0f, 1.0f)) - origin;
+    check(std::abs(unitV.x + sine * 3.0f) < 1.0e-5f &&
+            std::abs(unitV.y - cosine * 3.0f) < 1.0e-5f,
+        "transform applies scale then rotation on the V axis");
+
+    const mr::asset::Material& defaultStrength = scene.materials[2];
+    check(defaultStrength.emissiveStrength == 1.0f,
+        "an empty KHR_materials_emissive_strength keeps the default strength");
+    check(defaultStrength.emissiveFactor == glm::vec3(0.5f, 0.25f, 0.125f),
+        "an empty emissive strength extension leaves the factor unchanged");
+
+    mr::asset::Scene overrideScene;
+    check(load(std::string(MR_FIXTURE_DIR) + "/material_texcoord_override.glb", overrideScene, error),
+        "texture transform with a texCoord override loads");
+    check(overrideScene.materials.size() == 1, "texCoord override fixture has one material");
+    if (overrideScene.materials.size() == 1) {
+        const mr::asset::TextureRef& ref = overrideScene.materials[0].baseColorTexture;
+        check(ref.hasTransform, "texCoord override keeps the transform");
+        check(ref.texCoord == 0, "a non-zero texCoord override falls back to UV0");
+        check(std::abs(ref.transform.offset.x - 0.1f) < 1.0e-6f &&
+                std::abs(ref.transform.offset.y - 0.2f) < 1.0e-6f,
+            "texCoord override leaves the UV transform intact");
+    }
+}
+
 void expectFailure(const char* file, const char* message)
 {
     mr::asset::Scene scene;
@@ -262,6 +360,11 @@ void testFailures()
     expectFailure("light_bad_index.gltf", "out-of-range light reference is rejected");
     expectFailure("light_bad_cone.gltf", "spot cone angles are validated");
     expectFailure("light_bad_type.gltf", "unknown light types are rejected");
+    expectFailure("material_bad_transform_offset.glb", "malformed texture transform offset is rejected");
+    expectFailure("material_bad_transform_scale.glb", "malformed texture transform scale is rejected");
+    expectFailure("material_bad_transform_rotation.glb", "malformed texture transform rotation is rejected");
+    expectFailure("material_bad_transform_texcoord.glb", "malformed texture transform texCoord is rejected");
+    expectFailure("material_bad_emissive_strength.glb", "negative emissive strength is rejected");
     expectFailure("does_not_exist.glb", "missing file is rejected");
 }
 
@@ -276,6 +379,7 @@ int main()
     testMissingNormals();
     testInterleavedNormalizedAttributes();
     testPunctualLights();
+    testMaterialExtensions();
     testFailures();
 
     if (failures != 0) {
