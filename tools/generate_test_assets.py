@@ -1389,6 +1389,326 @@ def build_lights_showcase() -> None:
     write_glb(document, bytes(builder.binary), MODEL_DIR / "lights_showcase.glb")
 
 
+def build_benchmark_showcase() -> None:
+    """Heavy deterministic fixture for M2-10: multi-material, multi-light,
+    shadows, instancing, OIT, alpha mask and texture transforms in one scene."""
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+
+    albedo = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    normal = builder.add_texture(builder.add_image(make_normal(), "normal"), repeat)
+    orm = builder.add_texture(builder.add_image(make_orm(), "orm"), repeat)
+    alpha = builder.add_texture(builder.add_image(make_alpha(), "alpha"), clamp)
+    emissive = builder.add_texture(builder.add_image(make_emissive(), "emissive"), clamp)
+    ground_texture = builder.add_texture(
+        builder.add_image(make_ground_albedo(), "ground albedo"), repeat
+    )
+
+    base_transform = {"offset": [0.1, -0.05], "rotation": 0.25, "scale": [1.5, 1.2]}
+    normal_transform = {"offset": [-0.15, 0.2], "rotation": -0.35, "scale": [1.3, 1.3]}
+
+    ground = builder.add_material(
+        {
+            "name": "Benchmark ground",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": ground_texture},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.85,
+            },
+        }
+    )
+    cube = builder.add_material(
+        {
+            "name": "Benchmark cube",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": albedo},
+                "baseColorFactor": [0.9, 0.85, 0.75, 1.0],
+                "metallicFactor": 0.15,
+                "roughnessFactor": 0.55,
+            },
+        }
+    )
+    gold = builder.add_material(
+        {
+            "name": "Benchmark gold",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.71, 0.29, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.16,
+            },
+        }
+    )
+    rough_metal = builder.add_material(
+        {
+            "name": "Benchmark rough metal",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.62, 0.63, 0.66, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.62,
+            },
+        }
+    )
+    matte = builder.add_material(
+        {
+            "name": "Benchmark matte",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.66, 0.08, 0.06, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.85,
+            },
+        }
+    )
+    patterned = builder.add_material(
+        {
+            "name": "Benchmark patterned",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(albedo, base_transform),
+                "metallicRoughnessTexture": {"index": orm},
+                "metallicFactor": 1.0,
+                "roughnessFactor": 1.0,
+            },
+            "normalTexture": material_texture_info(normal, normal_transform, None),
+            "occlusionTexture": {"index": orm, "strength": 1.0},
+        }
+    )
+    glow = builder.add_material(
+        {
+            "name": "Benchmark emissive",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.08, 0.05, 0.03, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.5,
+            },
+            "emissiveFactor": [0.5, 0.25, 0.1],
+            "emissiveTexture": {"index": emissive},
+            "extensions": {
+                "KHR_materials_emissive_strength": {"emissiveStrength": 2.0}
+            },
+        }
+    )
+    glass = builder.add_material(
+        {
+            "name": "Benchmark glass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.34, 0.62, 0.88, 0.3],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.12,
+            },
+            "alphaMode": "BLEND",
+            "doubleSided": True,
+        }
+    )
+    masked = builder.add_material(
+        {
+            "name": "Benchmark mask",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": alpha},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.5,
+        }
+    )
+    block = builder.add_material(
+        {
+            "name": "Benchmark block",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.32, 0.34, 0.38, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+
+    ground_positions, ground_normals, ground_uvs, ground_indices = ground_plane(5.5, 3.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, ground_uvs, ground_indices, ground
+    )
+
+    cube_positions, cube_normals, cube_uvs, cube_indices = box(0.32)
+    cube_mesh = builder.add_mesh(
+        "Shared cube", cube_positions, cube_normals, cube_uvs, cube_indices, cube
+    )
+
+    sphere_geometry = uv_sphere(0.5, segments=32, rings=16)
+    sphere_meshes = [
+        builder.add_mesh("Gold sphere", *sphere_geometry, gold),
+        builder.add_mesh("Rough metal sphere", *sphere_geometry, rough_metal),
+        builder.add_mesh("Matte sphere", *sphere_geometry, matte),
+        builder.add_mesh("Patterned sphere", *sphere_geometry, patterned),
+        builder.add_mesh("Emissive sphere", *sphere_geometry, glow),
+    ]
+
+    block_positions, block_normals, block_uvs, block_indices = box(0.45)
+    block_mesh = builder.add_mesh(
+        "Shadow block", block_positions, block_normals, block_uvs, block_indices, block
+    )
+
+    pane_positions, pane_normals, pane_uvs, pane_indices = vertical_quad(0.7, 1.6)
+    pane_mesh = builder.add_mesh(
+        "Glass pane", pane_positions, pane_normals, pane_uvs, pane_indices, glass
+    )
+    mask_positions, mask_normals, mask_uvs, mask_indices = vertical_quad(0.55, 1.1)
+    mask_mesh = builder.add_mesh(
+        "Mask card", mask_positions, mask_normals, mask_uvs, mask_indices, masked
+    )
+
+    roots: list[int] = [builder.add_node("Ground node", mesh=ground_mesh)]
+
+    # 8x6 instanced cube field: one mesh and one material, 48 transforms.
+    for row in range(6):
+        for column in range(8):
+            index = row * 8 + column
+            angle = math.radians(11.0 * index)
+            size = 0.8 + 0.08 * ((row + column) % 4)
+            roots.append(
+                builder.add_node(
+                    f"Cube {row}-{column}",
+                    mesh=cube_mesh,
+                    translation=(-4.9 + column * 1.4, 0.32 * size, -3.9 + row * 1.152),
+                    rotation=(0.0, math.sin(angle / 2.0), 0.0, math.cos(angle / 2.0)),
+                    scale=(size, size, size),
+                )
+            )
+
+    for index, mesh in enumerate(sphere_meshes):
+        roots.append(
+            builder.add_node(
+                f"Sphere {index}",
+                mesh=mesh,
+                translation=(-3.6 + index * 1.8, 0.5, 3.4),
+            )
+        )
+
+    for index, translation in enumerate(
+        ((4.7, 0.45, -1.2), (-4.8, 0.45, -0.4), (2.8, 0.45, -4.6))
+    ):
+        roots.append(
+            builder.add_node(f"Shadow block {index}", mesh=block_mesh, translation=translation)
+        )
+
+    yaw = math.radians(35.0)
+    camera_facing = (0.0, math.sin(yaw / 2.0), 0.0, math.cos(yaw / 2.0))
+    for index in range(4):
+        roots.append(
+            builder.add_node(
+                f"Glass pane {index}",
+                mesh=pane_mesh,
+                translation=(-1.05 + index * 0.7, 0.05, 4.4 + index * 0.12),
+                rotation=camera_facing,
+            )
+        )
+    roots.append(
+        builder.add_node(
+            "Mask card node",
+            mesh=mask_mesh,
+            translation=(-4.6, 0.05, 2.8),
+            rotation=camera_facing,
+        )
+    )
+
+    key_node = builder.add_node("Key sun node")
+    warm_node = builder.add_node("Warm point node")
+    cool_node = builder.add_node("Cool point node")
+    fill_node = builder.add_node("Front fill node")
+    overhead_node = builder.add_node("Overhead spot node")
+    side_node = builder.add_node("Side spot node")
+    roots.extend((key_node, warm_node, cool_node, fill_node, overhead_node, side_node))
+
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.96, 0.9], "intensity": 1.6},
+        {
+            "name": "Warm point",
+            "type": "point",
+            "color": [1.0, 0.55, 0.22],
+            "intensity": 35.0,
+            "range": 10.0,
+        },
+        {
+            "name": "Cool point",
+            "type": "point",
+            "color": [0.32, 0.55, 1.0],
+            "intensity": 35.0,
+            "range": 10.0,
+        },
+        {
+            "name": "Front fill",
+            "type": "point",
+            "color": [1.0, 0.9, 0.8],
+            "intensity": 20.0,
+            "range": 9.0,
+        },
+        {
+            "name": "Overhead spot",
+            "type": "spot",
+            "color": [1.0, 0.93, 0.78],
+            "intensity": 120.0,
+            "range": 14.0,
+            "spot": {"innerConeAngle": 0.32, "outerConeAngle": 0.52},
+        },
+        {
+            "name": "Side spot",
+            "type": "spot",
+            "color": [0.75, 0.85, 1.0],
+            "intensity": 70.0,
+            "range": 12.0,
+            "spot": {"innerConeAngle": 0.26, "outerConeAngle": 0.46},
+        },
+    ]
+    add_punctual_lights(
+        builder,
+        definitions,
+        [
+            (0, key_node, None, (0.4, -1.0, 0.35)),
+            (1, warm_node, (-3.8, 2.6, 2.2), None),
+            (2, cool_node, (3.8, 2.6, 1.8), None),
+            (3, fill_node, (0.0, 2.4, 5.0), None),
+            (4, overhead_node, (0.0, 4.8, 0.8), (0.0, -1.0, -0.16)),
+            (5, side_node, (-4.8, 3.6, -3.0), (0.8, -1.0, 0.3)),
+        ],
+    )
+
+    document = builder.document(roots, "mr benchmark asset generator")
+    document["extensionsUsed"] = [
+        "KHR_lights_punctual",
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "benchmark_showcase.glb")
+
+
+def build_oit_layers_stress() -> None:
+    """300 overlapping alpha panes: fp16 accumulation and coverage stress."""
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {
+            "name": "Stack layer",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.25, 0.12, 0.04],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+            "alphaMode": "BLEND",
+            "doubleSided": True,
+        }
+    )
+    positions, normals, uvs, indices = vertical_quad(1.4, 2.8)
+    mesh = builder.add_mesh("Stack pane", positions, normals, uvs, indices, material)
+    roots = [
+        builder.add_node(
+            f"Layer {index}",
+            mesh=mesh,
+            translation=(0.0, 0.0, -1.2 + index * 0.008),
+        )
+        for index in range(300)
+    ]
+    document = builder.document(roots, "mr OIT stress asset generator")
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "oit_layers_300.glb")
+
+
 def build_light_probe() -> None:
     builder = GltfBuilder()
     pad = builder.add_material(
@@ -2299,6 +2619,8 @@ def main() -> None:
     build_transparency_showcase()
     build_lights_showcase()
     build_light_probe()
+    build_benchmark_showcase()
+    build_oit_layers_stress()
     build_material_extensions_showcase()
     build_uv_transform_equivalence()
     build_material_extension_fixtures()

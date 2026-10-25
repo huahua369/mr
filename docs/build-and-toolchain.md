@@ -1,6 +1,6 @@
 # 构建与工具链
 
-本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-25）。M0 垂直切片、M1 静态 glTF PBR 查看器与 M2 前九项（阴影、阴影调试、IBL、天空、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析）均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
+本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-25）。M0 垂直切片、M1 静态 glTF PBR 查看器与 M2 全部十项（阴影、阴影调试、IBL、天空、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
 
 ## 1. 本机环境与实际状态
 
@@ -13,7 +13,8 @@
 | 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe` |
 | 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + 三个测试可执行文件（`mr_tests`/`mr_asset_tests`/`mr_render_tests`） |
 | 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/`、`assets/`（含 `models/`）复制到 exe 旁 |
-| 实测 GPU | NVIDIA GeForce GTX 1650，驱动 32.0.16.2101；D3D12 后端 |
+| 实测 GPU | NVIDIA GeForce GTX 1650 4 GiB，驱动 32.0.16.2101；D3D12 后端 |
+| 参考 CPU / RAM | Intel Core i7-9750H（6C/12T）、23.9 GiB；M2-10 性能预算以此组合冻结 |
 
 ## 2. vcpkg manifest 方案
 
@@ -205,18 +206,20 @@ ctest --preset x64-release
 out\build\x64-debug\bin\mr.exe
 out\build\x64-debug\bin\mr.exe --model assets\models\minimal_cube.glb --hidden --screenshot out\cube.bmp
 out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
+out\build\x64-release\bin\mr.exe --model assets\models\benchmark_showcase.glb --benchmark --hidden --novsync --width 1920 --height 1080 --msaa 4
+out\build\x64-release\bin\mr.exe --model assets\models\benchmark_showcase.glb --benchmark --hidden --novsync --width 1920 --height 1080 --msaa 4 --camera-zoom 0.3
 ```
 
 `out/configure-*.bat`、`out/build-*.bat`、`out/test-*.bat` 是同一套命令的封装（内部先 `VsDevCmd.bat` 再执行 preset）。`test-*.bat` **先构建再 ctest，构建失败即以非零码退出且不跑测试**：单独调用 `ctest` 会在上一次构建中断时继续执行残留的旧测试二进制，从而报告「全部通过」。同理，把构建输出直接管道给 `grep`/`tail` 会让 shell 只看到过滤命令的退出码，验证时必须 `> log 2>&1` 后读 `$?`。
 
-实测结果（2026-10-24）：
+实测结果（2026-10-25）：
 
 | 项目 | 结果 |
 | --- | --- |
 | manifest 解析/安装 | 通过；版本与 baseline 一致 |
 | Debug 配置/构建 | 通过，无 MSVC 警告 |
 | Release 配置/构建 | 通过，无 MSVC 警告 |
-| CTest | Debug 3/3、Release 3/3（`mr_math`、`mr_gltf`、`mr_render`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界；M2-07 后 `mr_gltf` 覆盖 punctual 灯导入（类型/默认值/父节点旋转/多节点复用/坏引用），`mr_render` 覆盖重要性截断、0.5 m 重要性下限、range 不可达丢弃与方向/点/spot 衰减参考实现；M2-08 后 `mr_gltf` 覆盖 UV 变换五槽位、`texCoord` 回退、emissiveStrength 默认/乘算与五类畸形扩展，`mr_render` 覆盖 UV 矩阵/逆矩阵与切线基参考值；M2-09 只改 GPU 资源与管线状态，未新增 CPU 单测，以 `--msaa 1` 基线逐字节回归、4× 边缘像素对比与 Debug 验证层为准 |
+| CTest | Debug 3/3、Release 3/3（`mr_math`、`mr_gltf`、`mr_render`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界；M2-07 后 `mr_gltf` 覆盖 punctual 灯导入（类型/默认值/父节点旋转/多节点复用/坏引用），`mr_render` 覆盖重要性截断、0.5 m 重要性下限、range 不可达丢弃与方向/点/spot 衰减参考实现；M2-08 后 `mr_gltf` 覆盖 UV 变换五槽位、`texCoord` 回退、emissiveStrength 默认/乘算与五类畸形扩展，`mr_render` 覆盖 UV 矩阵/逆矩阵与切线基参考值；M2-09 只改 GPU 资源与管线状态，未新增 CPU 单测，以 `--msaa 1` 基线逐字节回归、4× 边缘像素对比与 Debug 验证层为准；M2-10 新增计时与 `--camera-*` 覆盖，同样不改变 CPU 数学，以基准矩阵、像素回归与稳定性脚本为准 |
 | D3D12 + DXIL | 通过（Windows 开发者模式加载未签名 DXIL）；GPU GTX 1650，驱动 32.0.16.2101 |
 | 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
 | glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
@@ -230,6 +233,7 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | 点光/聚光 | 通过；`lights_showcase.glb` 加载 4 个实例（1 directional + 2 point + 1 spot）、关键光强度 1.40；`light_probe.glb` 加载 3 个无 directional 灯并打印关键光缺失 warning。`light_probe` 三个 pad 中心在曝光 1.1 下同通道跨 pad 差 ≤2.1/255、曝光 0.5 下 ≤5.4/255，`--light-scale 0` 只剩环境光且三处一致；`--no-gltf-lights` 与带灯渲染差 109,795 个像素。无灯资产 `pbr_showcase.glb` 与 `transparency_showcase.glb` 的 OIT/`--no-oit` 基线全部逐字节一致 |
 | 材质扩展（M2-08） | 通过；`material_extensions_showcase.glb` 的贴图球/MASK 板/strength 4 自发光球方向正确，`--shadow-map-debug` 确认 MASK 镂空轮廓随 UV 变换投射。`uv_transform_extended` vs `uv_transform_baked` 720p Release 最大差 1 LSB、232 个像素（Debug 239 个均 ≤1 LSB）；顶点切线对照资产 1523 个像素差 1 LSB、仅 2 个超过 1（单像素最大 11）。六份无扩展 720p Release 基线逐字节一致 |
 | MSAA 离屏解析（M2-09） | 通过；`--msaa 1/2/4/8`（默认 4，`--msaa 3` 退出码 1），启动用 `SDL_GPUTextureSupportsSampleCount` 查询并按 8→4→2→1 回退；本机 GTX 1650 对 `RGBA16F`/`D32_FLOAT`/`R16G16_FLOAT` 全档支持。主 HDR 与 OIT 累加通道在 N× 目标光栅化后 `STOREOP_RESOLVE` 到 1×，深度复用多采样目标且不 resolve。`--msaa 1` 与 M2-08 六份 720p Release 基线逐字节一致；4× 相对 1× 的差异只在边缘：pbr OIT 3585 px（单通道最大 180）、transp OIT 3745（131）、material ext 4005（116）、pbr/transp `--no-oit` 3585/3790；2× 2415（204）、8× 4169（180）。对比图 `docs/images/m2-09-msaa-compare.png` |
+| 性能基准与回归（M2-10） | 通过；`benchmark_showcase.glb`（62 primitive/10 材质/6 灯，draws 12 / shadow 9 / batches 10）与 `oit_layers_300.glb` 压力资产；`--benchmark` 输出 CPU/record/GPU 提交跨度/墙钟的 mean/median/p95/max 与 draw 统计（GPU 为串行化 submit→fence 跨度，非逐 pass）。参考硬件 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 4× GPU 提交跨度中位数 0.45 ms（预算 4.0 ms），墙钟 2.72 ms / 368 FPS。720p/1080p/1440p/4K 的 1/2/4/8× 矩阵、1080p 开关对照（2.84–2.92 ms，均 <10%）与 300 层 OIT（1080p 4× OIT/`--no-oit` GPU 中位数 49.67/38.99 ms）见清单 M2-10 快照。`--camera-zoom 0.3` 得到 visible 46 / culled 16、draws 12→7。全部 720p Release 像素基线与 M2-09 逐字节一致；Debug `--gpu-debug` 基准场景 120 帧与 300 层 60 帧 0 验证错误；resize 4000 帧退出码 0、9 次目标重建、0 验证错误；MSAA 显存估算 4K 4× 1835.2 MiB、4K 8× 3353.9 MiB 并触发 warning |
 | resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中天空立方图与 IBL 各只生成一次，离屏目标重建 10 次；M2-05 后对默认模型与 `instance_showcase.glb` 各复测一次，M2-06 后对 `transparency_showcase.glb` 复测一次（6 次尺寸切换、目标重建 9 次），Debug 开验证层退出码 0、0 验证错误；M2-09 的 4000 帧脚本（含 4× 多采样目标）9 次重建、8 次尺寸变化，同样 0 验证错误 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
@@ -243,7 +247,7 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 
 已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项（M2-08 及之前每 2 帧会话为 2 条 color + 4 条 depth-stencil：HDR 颜色目标与主/阴影深度目标各一次；M2-09 默认 4× 后清屏目标集合改变，条数未单独统计，警告类别不变）。新增全屏 pass 若覆盖全部纹素，使用 `LOADOP_DONT_CARE` 即可避开该警告并保留快速 clear 路径。
 
-M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评估计算着色器生成 mip。渲染循环为 2 帧在飞：每帧提交时获取 fence，复用槽位前等待该 fence；resize 旧目标按存活 fence 计数延迟释放，避免 `SDL_WaitForGPUIdle` 卡顿。性能数字受 GPU 时钟与呈现节流影响明显，测量时统一使用隐藏窗口 + `--novsync` + 固定帧数。
+M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评估计算着色器生成 mip。渲染循环为 2 帧在飞：每帧提交时获取 fence，复用槽位前等待该 fence；resize 旧目标按存活 fence 计数延迟释放，避免 `SDL_WaitForGPUIdle` 卡顿。性能数字受 GPU 时钟与呈现节流影响明显，测量时统一使用隐藏窗口 + `--novsync` + 固定帧数。M2-10 的 `--benchmark` 会在预热后输出单行摘要；GPU 数是提交→fence 的串行化跨度（SDL 3.4.14 无 timestamp API），跨运行取中位数、只做同会话比较。参考硬件与 1080p 4× 的 4.0 ms 预算已冻结在清单 M2-10 快照。
 
 ## 8. 常见问题与预防
 
@@ -291,6 +295,11 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评�
 | `mr_math` 断言漂移（报 `sizeof(SceneFramePS) == 80`，头文件实际 176/192） | 同一组期望值在 `src/render/shader_types.h` 与 `tests/test_math.cpp` 各写一份，M2-01 加阴影字段时只同步了头文件 | 布局断言只保留在结构定义处的头文件里（编译期，任何包含它的 TU 都会校验），测试不再用运行期数值复述；实测把断言改回旧值会让 `mr_core` 与 `mr_tests` 同时 `FAILED`（构建退出码 2），不依赖测试是否被执行 |
 | 测试「全部通过」但跑的是旧二进制 | 上一次 `cmake --build` 失败或中途中断（如 `ninja: build stopped`），测试目标没有重新编译/链接，而 `ctest` 单独执行仍用残留产物 | `out/test-*.bat` 改为先构建再 ctest，构建失败直接以非零码退出、不跑测试 |
 | 构建失败却拿到退出码 0 | `cmake --build ... \| grep/tail` 之后 shell 只看到过滤命令的退出码 | 构建输出重定向到日志（`> out/xxx.log 2>&1`）后读 `$?`/`errorlevel`，再用 grep 查日志内容 |
+| `--benchmark` 的 GPU 数字与 FPS 对不上 | GPU 是每帧提交后等待该帧 fence 的串行化跨度，含驱动/队列开销，不是流水线稳态执行时间；墙钟还包含等待 2 帧在飞槽位 | 用墙钟/中位数判断预算，GPU 跨度只看相对趋势；需要逐 pass 数据用 PIX/NSight |
+| 同一配置两次 benchmark 差 10% 以上 | 隐藏窗口呈现节流、GPU 时钟漂移（本机跨会话约 20%）、后台负载 | 固定隐藏 + `--novsync` + 固定帧数；每配置重复 3 次取中位数；只做同会话/同硬件比较 |
+| `--benchmark` 没有输出摘要，或日志提示被忽略 | 同时传了 `--screenshot`（基准被禁用），或帧数不足、全部帧被最小化跳过 | 基准与截图分开运行；用 `--frames ≥ 120`（默认 600）并保持窗口非最小化 |
+| 4K 8× 启动出现 MSAA 目标显存 warning | 目标估算 ≥1 GiB（4K 4× 约 1.8 GiB、8× 约 3.35 GiB，两帧在飞） | 4 GiB 卡上改用 `--msaa 2`/`1`；warning 只提示，不会自动降级采样数 |
+| 开启 `--camera-zoom` 后看不到预期剔除 | 该参数在自动取景之后应用；0.45 仅剔除 0–2 个，取决于宽高比 | 用 0.3（本机基准场景 visible 46 / culled 16）；参数只对 orbit 生效，fly 模式会 warning |
 | 构建极慢/依赖重装 | manifest 变更或 triplet 不一致 | 固定 triplet；使用默认二进制缓存；manifest 变更单独提交 |
 
 ## 9. 版本与升级策略
