@@ -2,6 +2,7 @@
 #include "render/frustum.h"
 #include "render/instance_batch.h"
 #include "render/oit.h"
+#include "render/punctual_light.h"
 
 #include <glm/glm.hpp>
 
@@ -247,6 +248,106 @@ void testOitResolve()
 
 }
 
+void testPunctualLightMath()
+{
+    using mr::asset::LightType;
+    using mr::asset::PunctualLight;
+
+    // 1 / d^2 is the photometric core of point and spot lights: doubling the
+    // distance quarters the irradiance, and the range window reaches zero
+    // exactly at the authored range.
+    check(std::abs(mr::light::distanceAttenuation(1.0f, 0.0f) - 1.0f) < 1.0e-6f,
+        "a point light delivers one unit at one metre");
+    check(std::abs(mr::light::distanceAttenuation(2.0f, 0.0f) - 0.25f) < 1.0e-6f,
+        "point light irradiance falls off with the square of distance");
+    check(mr::light::distanceAttenuation(1.0f, 2.0f) < 1.0f,
+        "a finite range dims the light before the cutoff");
+    check(mr::light::distanceAttenuation(2.0f, 2.0f) == 0.0f,
+        "the range window is exactly zero at the range");
+    check(mr::light::distanceAttenuation(3.0f, 2.0f) == 0.0f,
+        "distances beyond the range contribute nothing");
+
+    const float inner = std::cos(0.2f);
+    const float outer = std::cos(0.4f);
+    check(mr::light::spotAttenuation(std::cos(0.1f), inner, outer) == 1.0f,
+        "inside the inner cone the spot is at full intensity");
+    check(mr::light::spotAttenuation(inner, inner, outer) == 1.0f,
+        "the inner edge is fully lit");
+    check(mr::light::spotAttenuation(outer, inner, outer) == 0.0f,
+        "the outer edge is fully dark");
+    check(mr::light::spotAttenuation(std::cos(0.5f), inner, outer) == 0.0f,
+        "outside the outer cone the spot contributes nothing");
+    const float coneEdge = mr::light::spotAttenuation(std::cos(0.3f), inner, outer);
+    check(coneEdge > 0.0f && coneEdge < 1.0f, "the cone edge fades smoothly");
+
+    const glm::vec3 boundsMin(-1.0f);
+    const glm::vec3 boundsMax(1.0f);
+
+    PunctualLight light;
+    light.intensity = 10.0f;
+    check(std::abs(mr::light::importance(light, boundsMin, boundsMax) - 40.0f) < 1.0e-4f,
+        "importance uses the 0.5 m distance floor for lights inside the bounds");
+
+    light.position = glm::vec3(20.0f, 0.0f, 0.0f);
+    light.range = 5.0f;
+    check(mr::light::importance(light, boundsMin, boundsMax) == 0.0f,
+        "a range that cannot reach the scene scores zero");
+    light.range = 25.0f;
+    check(mr::light::importance(light, boundsMin, boundsMax) > 0.0f,
+        "a reachable range keeps the light");
+
+    std::vector<PunctualLight> candidates;
+    for (int index = 0; index < 10; ++index) {
+        PunctualLight candidate;
+        candidate.intensity = static_cast<float>(index + 1);
+        candidate.position = glm::vec3(static_cast<float>(index) * 0.1f, 0.0f, 0.0f);
+        candidates.push_back(candidate);
+    }
+    const mr::light::Selection capped =
+        mr::light::selectPunctualLights(candidates, boundsMin, boundsMax, mr::light::kMaxPunctualLights);
+    check(capped.lights.size() == mr::light::kMaxPunctualLights, "the selection honours the light cap");
+    check(capped.droppedByLimit == 2, "the selection reports limit drops");
+    check(std::abs(capped.lights.front().intensity - 10.0f) < 1.0e-4f,
+        "the brightest candidate is kept first");
+    check(std::abs(capped.lights.back().intensity - 3.0f) < 1.0e-4f,
+        "the cap drops the dimmest candidates");
+
+    std::vector<PunctualLight> ranged;
+    PunctualLight unreachable;
+    unreachable.intensity = 100.0f;
+    unreachable.position = glm::vec3(20.0f, 0.0f, 0.0f);
+    unreachable.range = 5.0f;
+    ranged.push_back(unreachable);
+    PunctualLight reachable;
+    reachable.intensity = 5.0f;
+    reachable.position = glm::vec3(20.0f, 0.0f, 0.0f);
+    reachable.range = 25.0f;
+    ranged.push_back(reachable);
+    const mr::light::Selection filtered =
+        mr::light::selectPunctualLights(ranged, boundsMin, boundsMax, mr::light::kMaxPunctualLights);
+    check(filtered.lights.size() == 1 && std::abs(filtered.lights[0].intensity - 5.0f) < 1.0e-4f,
+        "unreachable range lights are dropped before ranking");
+    check(filtered.droppedByRange == 1, "range drops are reported separately");
+
+    std::vector<PunctualLight> tied(2);
+    tied[0].intensity = 2.0f;
+    tied[0].color = glm::vec3(1.0f, 0.0f, 0.0f);
+    tied[1].intensity = 2.0f;
+    tied[1].color = glm::vec3(0.0f, 0.0f, 1.0f);
+    const mr::light::Selection stable = mr::light::selectPunctualLights(tied, boundsMin, boundsMax, 1);
+    check(stable.lights.size() == 1 && stable.lights[0].color.r == 1.0f,
+        "equal importance keeps the import order");
+
+    PunctualLight sun;
+    sun.type = LightType::Directional;
+    sun.intensity = 7.0f;
+    std::vector<PunctualLight> mixed{ candidates[0], sun };
+    const mr::light::Selection ranked =
+        mr::light::selectPunctualLights(mixed, boundsMin, boundsMax, mr::light::kMaxPunctualLights);
+    check(!ranked.lights.empty() && ranked.lights.front().type == LightType::Directional,
+        "a bright directional light outranks a dim point light");
+}
+
 int main()
 {
     testCameraFraming();
@@ -254,6 +355,7 @@ int main()
     testCameraModes();
     testInstanceBatching();
     testOitResolve();
+    testPunctualLightMath();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

@@ -38,6 +38,8 @@ struct Options
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    bool gltfLights = true;
+    float lightScale = 1.0f;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -70,6 +72,8 @@ void printUsage()
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
+        "  --no-gltf-lights     ignore KHR_lights_punctual and keep the built-in sun\n"
+        "  --light-scale V      scale imported light intensities (default 1.0)\n"
         "  --width N            window width in pixels (default 1280)\n"
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
@@ -194,6 +198,17 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.instancing = false;
         } else if (argument == "--no-oit") {
             options.oit = false;
+        } else if (argument == "--no-gltf-lights") {
+            options.gltfLights = false;
+        } else if (argument == "--light-scale") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --light-scale");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.lightScale, 0.0f, 1000.0f)) {
+                mr::logError("Light scale must be between 0 and 1000.");
+                return false;
+            }
         } else if (argument == "--no-shadows") {
             options.shadows = false;
         } else if (argument == "--shadow-debug") {
@@ -341,6 +356,8 @@ int main(int argc, char** argv)
         rendererConfig.ibl = options.ibl;
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;
+        rendererConfig.gltfLights = options.gltfLights;
+        rendererConfig.lightScale = options.lightScale;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {

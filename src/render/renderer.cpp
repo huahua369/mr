@@ -466,6 +466,8 @@ bool Renderer::initialize(
     const double loadMs =
         std::chrono::duration<double, std::milli>(loadEnd - loadStart).count();
 
+    prepareLights();
+
     int initialWidth = 0;
     int initialHeight = 0;
     SDL_GetWindowSizeInPixels(window_, &initialWidth, &initialHeight);
@@ -738,7 +740,7 @@ bool Renderer::loadShaders(std::string& error)
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
             9,
-            2,
+            3,
             sceneFragmentShader_,
             error)
         && device_->createShader(
@@ -746,7 +748,7 @@ bool Renderer::loadShaders(std::string& error)
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
             9,
-            2,
+            3,
             oitFragmentShader_,
             error)
         && device_->createShader(
@@ -1120,8 +1122,9 @@ bool Renderer::createSkyPipeline(std::string& error)
     pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    // The fullscreen triangle is emitted on the far plane and drawn after the
-    // opaque batch, so it only fills pixels no geometry has written yet.
+    // The fullscreen triangle is emitted on the far plane and drawn as the first
+    // geometry of the HDR pass. Depth writes stay off, so it acts as a background
+    // that every later opaque or blended draw composites over.
     pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
     pipelineInfo.depth_stencil_state.enable_depth_test = true;
     pipelineInfo.depth_stencil_state.enable_depth_write = false;
@@ -1798,8 +1801,8 @@ bool Renderer::generateSkyCube(std::string& error)
     }
 
     shader::SkyCubePSUniforms uniforms{};
-    uniforms.lightDirectionIntensity = glm::vec4(kLightDirection, kLightIntensity);
-    uniforms.lightColor = glm::vec4(kLightColor, 0.0f);
+    uniforms.lightDirectionIntensity = glm::vec4(keyLightDirection_, keyLightIntensity_);
+    uniforms.lightColor = glm::vec4(keyLightColor_, 0.0f);
     uniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
     uniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
     uniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
@@ -2291,6 +2294,96 @@ bool Renderer::precomputeIbl(std::string& error)
     return true;
 }
 
+void Renderer::prepareLights()
+{
+    keyLightDirection_ = kLightDirection;
+    keyLightIntensity_ = kLightIntensity;
+    keyLightColor_ = kLightColor;
+    lightsPS_ = shader::SceneLightsPS{};
+    importedLightCount_ = scene_.lights.size();
+    selectedLightCount_ = 0;
+    droppedLightsByRange_ = 0;
+    droppedLightsByLimit_ = 0;
+
+    if (scene_.lights.empty()) {
+        return;
+    }
+    if (!config_.gltfLights) {
+        logInfo("glTF punctual lights: %zu imported, disabled by --no-gltf-lights | using the built-in sun",
+            scene_.lights.size());
+        return;
+    }
+
+    const float scale = std::max(config_.lightScale, 0.0f);
+
+    // The first directional in traversal order becomes the key light: it takes
+    // over the built-in sun's intensity slot and owns the only shadow map.
+    std::size_t keyIndex = scene_.lights.size();
+    for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
+        if (scene_.lights[index].type == asset::LightType::Directional) {
+            keyIndex = index;
+            break;
+        }
+    }
+
+    if (keyIndex < scene_.lights.size()) {
+        const asset::PunctualLight& key = scene_.lights[keyIndex];
+        keyLightDirection_ = glm::normalize(key.direction);
+        keyLightIntensity_ = key.intensity * scale;
+        keyLightColor_ = key.color;
+        if (keyLightIntensity_ <= 0.0f) {
+            shadowsEnabled_ = false;
+            logWarn("glTF punctual lights: the key directional has zero intensity; shadows are disabled");
+        }
+    } else {
+        keyLightIntensity_ = 0.0f;
+        shadowsEnabled_ = false;
+        logWarn("glTF punctual lights: no directional light; the built-in sun is replaced by the imported set and shadows are disabled");
+    }
+
+    std::vector<asset::PunctualLight> candidates;
+    candidates.reserve(scene_.lights.size());
+    for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
+        if (index == keyIndex) {
+            continue;
+        }
+        asset::PunctualLight light = scene_.lights[index];
+        light.intensity *= scale;
+        candidates.push_back(light);
+    }
+
+    const light::Selection selection = light::selectPunctualLights(
+        candidates,
+        scene_.boundsMin,
+        scene_.boundsMax,
+        light::kMaxPunctualLights);
+    selectedLightCount_ = selection.lights.size();
+    droppedLightsByRange_ = selection.droppedByRange;
+    droppedLightsByLimit_ = selection.droppedByLimit;
+
+    lightsPS_.counts.x = static_cast<float>(selection.lights.size());
+    for (std::size_t index = 0; index < selection.lights.size(); ++index) {
+        const asset::PunctualLight& source = selection.lights[index];
+        shader::SceneLightPS& target = lightsPS_.lights[index];
+        target.positionRange = glm::vec4(source.position, source.range);
+        const float type = source.type == asset::LightType::Directional
+            ? 0.0f
+            : (source.type == asset::LightType::Point ? 1.0f : 2.0f);
+        target.directionType = glm::vec4(source.direction, type);
+        target.colorIntensity = glm::vec4(source.color, source.intensity);
+        target.cone = glm::vec4(source.innerConeCos, source.outerConeCos, 0.0f, 0.0f);
+    }
+
+    logInfo("glTF punctual lights: %zu imported | key directional %.2f (scale %.2f) | %zu punctual selected | %zu dropped (range/zero), %zu over the %zu-light cap",
+        importedLightCount_,
+        keyLightIntensity_,
+        scale,
+        selectedLightCount_,
+        droppedLightsByRange_,
+        droppedLightsByLimit_,
+        light::kMaxPunctualLights);
+}
+
 void Renderer::updateShadowMatrix()
 {
     const glm::vec3 boundsMin = scene_.boundsMin;
@@ -2299,7 +2392,7 @@ void Renderer::updateShadowMatrix()
     const glm::vec3 extents = glm::max(boundsMax - boundsMin, glm::vec3(0.0f));
     const float sceneRadius = std::max(glm::length(extents) * 0.5f, 0.1f);
 
-    const glm::vec3 lightDirection = glm::normalize(kLightDirection);
+    const glm::vec3 lightDirection = keyLightDirection_;
     const glm::vec3 up = std::abs(lightDirection.y) > 0.99f
         ? glm::vec3(0.0f, 0.0f, 1.0f)
         : glm::vec3(0.0f, 1.0f, 0.0f);
@@ -2869,7 +2962,8 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
             glm::dot(offset, offset),
         };
 
-        if (primitive.alphaMode != asset::AlphaMode::Blend &&
+        if (shadowsEnabled_ &&
+            primitive.alphaMode != asset::AlphaMode::Blend &&
             lightFrustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
             shadowDraws_.push_back(item);
         }
@@ -3012,8 +3106,8 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     shader::SceneFramePS framePS{};
     framePS.cameraPosition = glm::vec4(camera_.position(), 0.0f);
     framePS.lightDirectionIntensity =
-        glm::vec4(kLightDirection, kLightIntensity);
-    framePS.lightColor = glm::vec4(kLightColor, 0.0f);
+        glm::vec4(keyLightDirection_, keyLightIntensity_);
+    framePS.lightColor = glm::vec4(keyLightColor_, 0.0f);
     framePS.skyAmbient = glm::vec4(kSkyAmbient, 0.0f);
     framePS.groundAmbient = glm::vec4(kGroundAmbient, 0.0f);
     framePS.lightViewProjection = shadowViewProjection_;
@@ -3067,6 +3161,11 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         return;
     }
 
+    // The sky is a full-screen background drawn before any geometry: both the
+    // opaque and the blended batches then composite on top of it. The pipeline
+    // keeps depth writes disabled, so it cannot occlude anything either way.
+    renderSky(command, renderPass, viewProjection);
+
     bindSceneResources(command, renderPass, frame, frameVS, framePS);
 
     lastBatches_ =
@@ -3074,21 +3173,7 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
 
     drawBatches(command, renderPass, opaqueBatches_, BatchPipeline::Opaque);
 
-    // The sky sits on the far plane and only fills pixels the opaque batch left
-    // untouched. It pushes its own fragment buffer at slot 0, so the frame
-    // uniform has to be restored before the transparent batch reads it.
-    renderSky(command, renderPass, viewProjection);
-
     if (!oitEnabled_) {
-        SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
-
-        // The sky pipeline declares no vertex buffers at all, so rebind both
-        // slots rather than rely on the backend carrying the instance stream
-        // across it.
-        SDL_GPUBufferBinding vertexBindings[2]{};
-        vertexBindings[0].buffer = vertexBuffer_.get();
-        vertexBindings[1].buffer = frame.instanceBuffer.get();
-        SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
         drawBatches(command, renderPass, transparentBatches_, BatchPipeline::Blend);
     }
 
@@ -3121,6 +3206,7 @@ void Renderer::bindSceneResources(
 {
     SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
     SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
+    SDL_PushGPUFragmentUniformData(command, 2, &lightsPS_, sizeof(lightsPS_));
 
     SDL_GPUTextureSamplerBinding shadowBinding{};
     shadowBinding.texture = shadowMap_.get();

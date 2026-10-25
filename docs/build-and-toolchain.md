@@ -136,8 +136,8 @@ SPIR-V 状态：
 
 已固化并验证（详细设计见[架构分析](architecture.md) §5.6）：
 
-- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验可平凡拷贝与大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 208 B、`SceneMaterialPS` 64 B、`SkyPSUniforms` 64 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`SkyCubePSUniforms` 96 B、`IblFilterPSUniforms` 32 B。这些断言只写在头文件里（结构的唯一定义处），测试不再用运行期数值复述——重复的一份期望值会在字段变化后失效并漂移（见 §8）。
-- D3D12 binding space：顶点 `b0, space1`（帧）；像素 UBO `b0/b1, space3`（帧/材质）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）；IBL 三张贴图 `t6..t8/s6..s8, space2`。OIT 片元与 scene 片元用**完全相同**的常量与九类纹理绑定（`oit.frag` 只把 `shadeScene` 的结果写进两张累加目标），因此复用同一份 `bindSceneResources`。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2` 与两张 OIT 累加纹理 `t1/s1`（`RGBA16F`）、`t2/s2`（`R16G16_FLOAT`），`--no-oit` 或该帧累加目标缺失时后两槽指向 1×1 占位贴图并把 `oitEnabled` 置 0。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。M2-05 起 per-draw 变换不再是 `b1, space1` 的 UBO，而是 vertex slot 1 的实例流，两个顶点阶段的 `num_uniform_buffers` 都是 1。
+- 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验可平凡拷贝与大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 128 B、`SceneFramePS` 208 B、`SceneMaterialPS` 64 B、`SceneLightPS` 64 B、`SceneLightsPS` 528 B、`SkyPSUniforms` 64 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`SkyCubePSUniforms` 96 B、`IblFilterPSUniforms` 32 B。这些断言只写在头文件里（结构的唯一定义处），测试不再用运行期数值复述——重复的一份期望值会在字段变化后失效并漂移（见 §8）。
+- D3D12 binding space：顶点 `b0, space1`（帧）；像素 UBO `b0/b1/b2, space3`（帧/材质/灯光）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）；IBL 三张贴图 `t6..t8/s6..s8, space2`。灯光缓冲 `SceneLightsPS`（`counts` + 8 × 64 B）由 scene 与 OIT 片元共享，sky/tonemap/shadow/debug 不声明。OIT 片元与 scene 片元用**完全相同**的常量与九类纹理绑定（`oit.frag` 只把 `shadeScene` 的结果写进两张累加目标），因此复用同一份 `bindSceneResources`。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2` 与两张 OIT 累加纹理 `t1/s1`（`RGBA16F`）、`t2/s2`（`R16G16_FLOAT`），`--no-oit` 或该帧累加目标缺失时后两槽指向 1×1 占位贴图并把 `oitEnabled` 置 0。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。M2-05 起 per-draw 变换不再是 `b1, space1` 的 UBO，而是 vertex slot 1 的实例流，两个顶点阶段的 `num_uniform_buffers` 都是 1；scene/OIT 片元的 uniform 数由 2 增至 3（帧/材质/灯光）。
 - SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
 - 顶点属性使用 `TEXCOORDn` 语义并映射到 SDL `location n`：slot 0 的 `TEXCOORD0..4` 是 position、normal、uv、tangent、color；slot 1（实例速率，pitch 128 B）的 `TEXCOORD5..12` 是 `SceneDrawVS` 的 model/normalMatrix 列，深度-only 的 shadow 顶点输入只声明 `TEXCOORD5..8`。布局不靠手写偏移：属性 offset 由 `offsetof` 生成。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
 - **`instance_step_rate` 必须为 0**：SDL 3.4.14 的 `SDL_CreateGPUGraphicsPipeline` 对每个 vertex buffer description 做 release 断言 `instance_step_rate == 0`，且没有任何后端读取该字段——实例步进恒为 1，只能靠 `SDL_GPU_VERTEXINPUTRATE_INSTANCE` 表达分频需求。置 1 会让管线创建直接失败（实测报 `SDL_CreateGPUGraphicsPipeline failed for scene-opaque-cull-back`）。
@@ -157,6 +157,8 @@ assets/
 │  ├─ pbr_showcase.glb
 │  ├─ instance_showcase.glb     # 51 draw / 7 段共享几何，验证合批与镜像绕序
 │  ├─ transparency_showcase.glb # 自相交/穿插/多层堆叠，验证 OIT
+│  ├─ lights_showcase.glb      # directional + point + spot，验证导入与衰减
+│  ├─ light_probe.glb          # 等照度点位，核对能量/曝光
 │  └─ 外部 资产/外部场景.gltf
 └─ textures/checker.bmp        # 256x256，四角带方向标记
 shaders/
@@ -171,7 +173,7 @@ shaders/
 ├─ ibl_filter.slang
 ├─ brdf_lut.slang
 └─ include/{mr_shared,sky_common,ibl_common,scene_shade}.slang
-tests/fixtures/                # sparse、interleaved、坏资产等
+tests/fixtures/                # sparse、interleaved、坏资产、lights_punctual 等
 tools/generate_test_assets.py  # 生成 showcase / 夹具
 ```
 
@@ -213,7 +215,7 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | manifest 解析/安装 | 通过；版本与 baseline 一致 |
 | Debug 配置/构建 | 通过，无 MSVC 警告 |
 | Release 配置/构建 | 通过，无 MSVC 警告 |
-| CTest | Debug 3/3、Release 3/3（`mr_math`、`mr_gltf`、`mr_render`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界 |
+| CTest | Debug 3/3、Release 3/3（`mr_math`、`mr_gltf`、`mr_render`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界；M2-07 后 `mr_gltf` 覆盖 punctual 灯导入（类型/默认值/父节点旋转/多节点复用/坏引用），`mr_render` 覆盖重要性截断、0.5 m 重要性下限、range 不可达丢弃与方向/点/spot 衰减参考实现 |
 | D3D12 + DXIL | 通过（Windows 开发者模式加载未签名 DXIL）；GPU GTX 1650，驱动 32.0.16.2101 |
 | 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
 | glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
@@ -221,15 +223,17 @@ out\build\x64-release\bin\mr.exe --hidden --screenshot out\showcase-release.bmp
 | 方向光阴影 | 通过；2048² D32、9 个 caster、光空间 15.63×15.63 m；1024/2048/4096 与 PCF 1/2、bias/normal offset 可调；默认参数无可见 acne，bias=0 出现预期条纹；`--shadow-debug` 灰度因子正常 |
 | 阴影调试视图 | 通过；`--shadow-map-debug` 720p/1080p 等比显示 2048² 深度色带（2px 边框、空纹素背景），`--shadow-frustum-debug` 黄色光锥/青色 AABB 线框对齐，两次独立渲染逐像素一致；默认 1080p 输出与 M2-01 基线逐像素一致；Debug `--gpu-debug` 无验证错误；frustum 额外 1 次 draw，帧耗时差异在噪声内 |
 | IBL | 通过；启动时 55 个离屏 pass 从天空立方图生成辐照度 32² / 预过滤 128²×8 mip / BRDF LUT 256²，Release 约 8.4–9.1 ms、常驻 1.30 MiB；金属球与粗糙度梯度反射正确，`--no-ibl` 回退半球环境光；两条路径 D3D12 调试层均无 error |
-| 天空立方图 | 通过；`sky_cube` 启动时 48 个 pass（8 mip × 6 面）生成常驻 512²×6 面×8 mip `RGBA16F`（16.00 MiB），Release 约 2.2–3.0 ms；背景与 IBL 共用同一张贴图，`--no-ibl` 与开启 IBL 的天空条带逐字节一致（PSNR = inf）；地平线环绕无接缝、天顶在上；`--shadow-debug` 轮廓无天空穿透，线框叠加仍在天空之上；Debug 与 Release 的 720p 截图有 1 个像素相差 1 LSB（天空采样方向的浮点舍入） |
+| 天空立方图 | 通过；`sky_cube` 启动时 48 个 pass（8 mip × 6 面）生成常驻 512²×6 面×8 mip `RGBA16F`（16.00 MiB），Release 约 2.2–3.0 ms；背景与 IBL 共用同一张贴图，`--no-ibl` 与开启 IBL 的天空条带逐字节一致（PSNR = inf）；地平线环绕无接缝、天顶在上；`--shadow-debug` 轮廓无天空穿透，线框叠加仍在天空之上；Debug 与 Release 的 720p 截图有 1 个像素相差 1 LSB（天空采样方向的浮点舍入）。M2-07 起天空是主 HDR 通道第一笔，所有既有基线仍逐字节一致 |
 | 实例化合批 | 通过；`instance_showcase.glb`（51 draw / 7 段共享几何）合批为 batches 12、draws 14，`--no-instancing` 为 51/53；阴影段 45 投射 → 6 draw。`pbr_showcase.glb` 720p 截图与合批前的 M2-04 基线逐字节一致，新夹具的合批/逐绘制两张截图亦逐字节一致；937 实例压力资产 draws 939→4、shadow 937→2 |
 | 逐像素半透明 OIT | 通过；`transparency_showcase.glb`（15 primitive / 12 材质 / 12 段共享几何）在 720p 下 OIT 与 `--no-oit` 有 14456 个像素不同（单通道最大 35、通道和最大 85，PSNR 48.08 dB），差异集中在穿插与多层堆叠带；回归判据是 `pbr_showcase.glb` 的 `--no-oit` Release 720p 截图与 M2-04/M2-05 基线**逐字节一致**，OIT 与同一基线仅 315 个像素、单通道 ≤1 LSB（PSNR 87.54 dB）。透明合批实测 batches 12、draws 14、shadow draws 3（6 caster，BLEND 不投射）。累加目标 2 张全屏（`RGBA16F` + `R16G16_FLOAT`），720p 约 21.1 MiB、1080p 约 47.5 MiB 额外显存（含 2 帧在飞） |
+| 点光/聚光 | 通过；`lights_showcase.glb` 加载 4 个实例（1 directional + 2 point + 1 spot）、关键光强度 1.40；`light_probe.glb` 加载 3 个无 directional 灯并打印关键光缺失 warning。`light_probe` 三个 pad 中心在曝光 1.1 下同通道跨 pad 差 ≤2.1/255、曝光 0.5 下 ≤5.4/255，`--light-scale 0` 只剩环境光且三处一致；`--no-gltf-lights` 与带灯渲染差 109,795 个像素。无灯资产 `pbr_showcase.glb` 与 `transparency_showcase.glb` 的 OIT/`--no-oit` 基线全部逐字节一致 |
 | resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中天空立方图与 IBL 各只生成一次，离屏目标重建 10 次；M2-05 后对默认模型与 `instance_showcase.glb` 各复测一次，M2-06 后对 `transparency_showcase.glb` 复测一次（6 次尺寸切换、目标重建 9 次），Debug 开验证层退出码 0、0 验证错误 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
 | 测试入口自洽性 | 通过；`out/test-*.bat` 现为「构建 + ctest」串联。反向验证：把 `SceneFramePS` 的布局断言临时改回旧值 176，Debug 构建退出码 2 且 `mr_core`、`mr_tests` 两个目标同时 `FAILED`，`test-debug.bat` 在进入 ctest 前退出码 1（日志中无 `Test project` 行）；改回 192（当时的实际值，加入 `oitParams` 后现为 208 B，见 §5.5）后 Debug/Release 构建退出码 0、各自 `3/3 tests passed`（两套配置的 `test_math.cpp.obj` 与 `mr_tests.exe` 均确认重新编译/链接） |
-| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（天空立方图与 IBL 的全屏 pass 一律用 `LOADOP_DONT_CARE`，早期 91 条提示已消除）。M2-06 的 OIT 通道在 cdb 下复测 6 帧：0 条 validation error，clear-value 警告仍为每帧 1 条 color + 2 条 depth-stencil（与 OIT 之前同速），两张累加目标清成全零、与资源创建默认值一致，因此不新增警告 |
+| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（天空立方图与 IBL 的全屏 pass 一律用 `LOADOP_DONT_CARE`，早期 91 条提示已消除）。M2-06 的 OIT 通道在 cdb 下复测 6 帧：0 条 validation error，clear-value 警告仍为每帧 1 条 color + 2 条 depth-stencil（与 OIT 之前同速），两张累加目标清成全零、与资源创建默认值一致，因此不新增警告。M2-07 的 `lights_showcase` 与纯透明 `--no-oit` 各 120 帧 0 验证错误 |
 | 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；阴影 9 次额外 draw，关闭阴影差异在噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release） |
+| M2-07 性能（1280×720、隐藏、3000 帧、`--novsync`、Release） | 每秒 FPS 采样均值（4–5 个样本）：`pbr_showcase` 590.3 FPS（540.6–632.5）、`lights_showcase` 653.3 FPS（577.7–680.3）、纯透明 `--no-oit` 669.9 FPS（658.7–684.0），与 M2-06 的 607–637/625–679 同量级；跨会话绝对值漂移明显，仅同会话内可比 |
 | 性能基线（1920×1080、隐藏、1800 帧、`--novsync`、Release） | M2-03 会话：开启 IBL 约 2.10–2.19 ms/帧，`--no-ibl` 约 2.10–2.15 ms/帧；M2-04 会话：绘制天空 2.51–2.64 ms/帧，临时跳过天空 2.71–2.73 ms/帧。两次会话内差异均在噪声内，跨会话绝对值漂移约 20%（GPU 时钟），只可同会话比较；vsync 下稳定 60 FPS |
 
 已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项（每 2 帧会话为 2 条 color + 4 条 depth-stencil：HDR 颜色目标与主/阴影深度目标各一次）。新增全屏 pass 若覆盖全部纹素，使用 `LOADOP_DONT_CARE` 即可避开该警告并保留快速 clear 路径。
@@ -264,6 +268,8 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评�
 | 打开 OIT 后透明物体该出现却不出现，但画面没坏 | 该帧累加目标缺失（resize 竞态）时 tonemap 走 `oitEnabled=0` + 1×1 占位贴图的回退分支 | 查 `Render targets recreated` 日志与占位贴图是否无条件创建；回退是设计行为，不要改成崩溃 |
 | 透明物体互相穿插或遮挡顺序错误 | 旧版本只有物体级排序；默认路径已改为逐像素加权混合 OIT（架构 §5.11） | 确认没有误带 `--no-oit`（看启动日志 `Transparency:` 一行）；仍存在的偏差属于异色多层的已知近似，登记在 M2-06 快照遗留 |
 | 自相交网格在物体级排序下花屏 | 同一 mesh 自己穿过自己根本没有物体序可用 | 走 OIT 路径；`transparency_showcase.glb` 把两个球壳融进一个 primitive 专测这一情形 |
+| 纯透明场景在 `--no-oit` 下只剩天空 | 旧顺序「不透明 → 天空 → 透明」在天空之后需要手动恢复帧常量与顶点/索引绑定，漏项时透明批次整片消失 | M2-07 起天空是主 HDR 通道第一笔，随后 `bindSceneResources` 统一绑定；透明路径不再依赖中间状态恢复 |
+| 场景有 `KHR_lights_punctual` 但整体很暗、没有阴影 | 资产没有 directional，按设计关键光强度为 0、阴影通道跳过，只剩环境光/IBL 与 punctual 灯 | 加一盏 directional，或 `--no-gltf-lights` 退回内置太阳；用 `--light-scale` 核对导出器单位 |
 | Slang 编译内部错误 `Unhandled local inst in spirv-emit: castToVoid` / `unexpected IR opcode` | 用 `(void)uniforms;` 这类空转换来「消除未使用警告」 | 不需要的 uniform 缓冲直接不要声明，并把 C++ 侧 `num_uniform_buffers` 设为 0（如 `brdf_lut`） |
 | IBL/全屏离屏 pass 大量 `CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE` | 清屏值与 SDL 为该贴图记录的资源创建默认值不一致，退到慢速 clear | 覆盖全部纹素的全屏 pass 用 `LOADOP_DONT_CARE`；需要 clear 时让 `clear_color` 与资源默认值一致 |
 | 模型贴图发紫/全黑/缺失 | 外部图片未找到或通道解码失败 | 检查 glTF URI 相对模型目录且未逃逸；看警告日志中的 image 索引与路径 |

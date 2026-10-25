@@ -4,7 +4,7 @@
 
 // Shared between scene.slang (opaque/alpha-blended batch) and oit.slang
 // (per-triangle accumulation pass). Both declare the same resource bindings so
-// the renderer can bind nine sampler pairs and two fragment buffers once per
+// the renderer can bind nine sampler pairs and three fragment buffers once per
 // batch regardless of which pass draws.
 
 [[vk::binding(0, 3)]]
@@ -12,6 +12,9 @@ ConstantBuffer<SceneFramePS> framePS : register(b0, space3);
 
 [[vk::binding(1, 3)]]
 ConstantBuffer<SceneMaterialPS> materialPS : register(b1, space3);
+
+[[vk::binding(2, 3)]]
+ConstantBuffer<SceneLightsPS> lightsPS : register(b2, space3);
 
 [[vk::binding(0, 2)]]
 Texture2D<float4> baseColorTexture : register(t0, space2);
@@ -101,6 +104,57 @@ float3 fresnelSchlick(float cosTheta, float3 f0)
 float3 fresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
 {
     return f0 + (max(float3(1.0 - roughness), f0) - f0) * pow(1.0 - cosTheta, 5.0);
+}
+
+// Reference copy of punctualDistanceAttenuation() in
+// src/render/punctual_light.h. Point/spot intensity is candela, so irradiance
+// falls off as 1/d^2; a positive range fades the light to exactly zero there.
+float punctualDistanceAttenuation(float distance, float range)
+{
+    float distanceSquared = max(distance * distance, 1.0e-6);
+    float attenuation = 1.0 / distanceSquared;
+    if (range > 0.0)
+    {
+        float window = saturate(1.0 - pow(distance / range, 4.0));
+        attenuation *= window * window;
+    }
+    return attenuation;
+}
+
+// Reference copy of punctualSpotAttenuation() in src/render/punctual_light.h.
+// The explicit smoothstep keeps a degenerate cone (inner == outer) defined.
+float punctualSpotAttenuation(float cosAngle, float innerConeCos, float outerConeCos)
+{
+    float span = max(innerConeCos - outerConeCos, 1.0e-4);
+    float t = saturate((cosAngle - outerConeCos) / span);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Cook-Torrance direct lighting shared by every punctual light in the loop
+// below. The key directional keeps its original inline sequence so the
+// no-light baseline stays byte-identical.
+float3 shadeDirectLight(
+    float3 shadingNormal,
+    float3 toView,
+    float3 toLight,
+    float3 radiance,
+    float shadow,
+    float3 baseColor,
+    float metallic,
+    float roughness,
+    float3 f0)
+{
+    float3 halfVector = normalize(toView + toLight);
+    float nDotL = saturate(dot(shadingNormal, toLight));
+    float nDotV = max(dot(shadingNormal, toView), 1.0e-5);
+
+    float3 fresnel = fresnelSchlick(saturate(dot(halfVector, toView)), f0);
+    float ndf = distributionGGX(shadingNormal, halfVector, roughness);
+    float geometry = geometrySmith(shadingNormal, toView, toLight, roughness);
+
+    float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
+    float3 diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
+    return (diffuseWeight * baseColor / PI + specular) * radiance * nDotL * shadow;
 }
 
 struct TangentFrame
@@ -246,6 +300,40 @@ float4 shadeScene(PSInput input)
     float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
     float3 diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
     float3 direct = (diffuseWeight * baseColor.rgb / PI + specular) * radiance * nDotL * shadow;
+
+    // Imported point/spot lights are unshadowed for now; the key directional
+    // above owns the single shadow map. The count is 0 for assets without
+    // KHR_lights_punctual, which leaves the previous lighting untouched.
+    uint lightCount = uint(lightsPS.counts.x + 0.5);
+    for (uint index = 0; index < lightCount; ++index)
+    {
+        SceneLightPS light = lightsPS.lights[index];
+        float3 punctualRadiance;
+        float3 punctualToLight;
+        if (light.directionType.w < 0.5)
+        {
+            punctualToLight = normalize(-light.directionType.xyz);
+            punctualRadiance = light.colorIntensity.rgb * light.colorIntensity.w;
+        }
+        else
+        {
+            float3 offset = light.positionRange.xyz - input.worldPosition;
+            float distanceToLight = length(offset);
+            punctualToLight = offset / max(distanceToLight, 1.0e-4);
+            punctualRadiance = light.colorIntensity.rgb * (light.colorIntensity.w *
+                punctualDistanceAttenuation(distanceToLight, light.positionRange.w));
+            if (light.directionType.w > 1.5)
+            {
+                punctualRadiance *= punctualSpotAttenuation(
+                    dot(light.directionType.xyz, -punctualToLight),
+                    light.cone.x,
+                    light.cone.y);
+            }
+        }
+        direct += shadeDirectLight(
+            shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+            baseColor.rgb, metallic, roughness, f0);
+    }
 
     float3 ambientDiffuse;
     float3 ambientSpecular;

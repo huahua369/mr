@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-24）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批与逐像素半透明合成（OIT）已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-25）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）与点光/聚光已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光与基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -58,6 +58,16 @@
 
 ![Shadow visible through glass](docs/images/m2-06-shadow-through-glass.png)
 
+### M2-07 点光/聚光
+
+`assets/models/lights_showcase.glb` 在方向光之外加入 spot 与冷暖两盏点光，地面上的球列展示 `1/d²` 衰减。第一个 directional 取代内置太阳并拥有唯一阴影；`--no-gltf-lights` 完全退回内置太阳，`--light-scale` 用于校准导入强度：
+
+![Punctual lights showcase](docs/images/m2-07-lights.png)
+
+`light_probe.glb` 把「16 cd @2 m / 4 cd @1 m / 4 cd spot @1 m」摆在等照度位置，三个同材质平面的中心亮度应当一致（曝光 1.1 下同通道跨 pad 差 ≤2.1/255；下图为曝光 0.5）：
+
+![Punctual light energy probe](docs/images/m2-07-probe.png)
+
 ## 快速开始
 
 前置：Windows x64、已安装 Visual Studio（含 CMake/Ninja），并设置 `VCPKG_ROOT`。在 VS Developer 终端中执行：
@@ -110,6 +120,8 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--no-ibl` | 关闭图像化环境光，回退到半球环境光近似 |
 | `--no-instancing` | 关闭实例化合批，逐 primitive 发一次 draw（用于对比与回归） |
 | `--no-oit` | 关闭逐像素半透明合成，退回 M1 的物体级远到近排序（用于对比与回归） |
+| `--no-gltf-lights` | 忽略 `KHR_lights_punctual`，完全退回内置太阳与无 punctual 灯（用于对比与回归） |
+| `--light-scale K` | 缩放导入灯强度，0–1000，默认 1；不影响内置太阳 |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
 | `--hidden` / `--frames N` | 隐藏窗口 / 渲染 N 帧后退出，用于冒烟 |
 | `--screenshot FILE` | 离屏渲染一帧到 BMP 后退出 |
@@ -132,12 +144,22 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 ## M2 逐像素半透明 OIT（已完成）
 
 - **为什么不是逐三角形排序**：物体级排序的失败模式是「同一 mesh 自己穿过自己」（没有物体序可用）与「两个物体互相穿插」（不存在全序）；逐三角形排序要每帧按重心深度排全部三角形并重写索引缓冲，对实例流不成立。故选加权混合 OIT：片元级、顺序无关、与实例化天然兼容。
-- **通道结构**：主 HDR 通道只画不透明与天空，透明几何移到其后的独立通道，颜色目标为两张全屏累加贴图（`RGBA16F` 存 `color·α·w, α·w`；`R16G16_FLOAT` 存 `w, ln(1-α)`），混合固定 `ONE/ONE/ADD`、关闭深度写、深度以 `LOADOP_LOAD` 复用主通道结果（主通道深度 `store_op` 因此改为 `STORE`）。合成不新增全屏 pass，折进既有 tonemap 通道。
+- **通道结构**：主 HDR 通道先画天空背景、再画不透明，透明几何移到其后的独立通道，颜色目标为两张全屏累加贴图（`RGBA16F` 存 `color·α·w, α·w`；`R16G16_FLOAT` 存 `w, ln(1-α)`），混合固定 `ONE/ONE/ADD`、关闭深度写、深度以 `LOADOP_LOAD` 复用主通道结果（主通道深度 `store_op` 因此改为 `STORE`）。合成不新增全屏 pass，折进既有 tonemap 通道。
 - **覆盖度用 `ln(1-α)` 而不是权重平均**：`Σαw/Σw` 是「层数的加权平均 α」，多层玻璃会整体偏淡；真实覆盖 `prod(1-αᵢ)` 取对数变成可加和，于是 `coverage = 1 - exp(max(Σln(1-α), -30))`，颜色按 `coverage/alphaEst` 重缩放。换来两条可单测的代数性质：单层严格等于 `SRC_ALPHA` 混合、等色多层严格等于排序混合。
 - **权重**：`w = clamp(pow(α·0.9+0.1,3)/(0.1+zb²)·0.1, 2e-4, 1)`，`zb = 世界空间视距 / depthRange`，`depthRange = |camera - boundsCenter| + boundsRadius` 每帧经 `SceneFramePS::oitParams.x` 下发（不把常数写进着色器，避免 C++/Slang 各持一份真相）；上界 1 让 300 层 fp16 累加不溢出且与分辨率无关。
 - **与实例化/阴影的关系**：累加与顺序无关，所以透明段第一次可以合批（`--no-oit` 下仍保持「一批一实例 + 远到近」）；`oit.frag` 复用同一份帧/材质常量与九类纹理绑定并走同一 `shadeScene`，透明表面自身照样采样阴影与 IBL，而 `buildDrawList` 依旧把 BLEND 排除在投射列表外。
 - **回退与占位**：`--no-oit` 完全走 M1 路径（`pbr_showcase.glb` 的 720p 截图与 M2-04/M2-05 基线逐字节一致即为判据）；OIT 打开但该帧累加目标缺失时，tonemap 绑定 1×1 占位贴图并置 `oitEnabled = 0`，该帧无透明但画面不坏。
 - **统计**：启动日志 `Transparency:` 一行标明当前是 OIT 还是 `--no-oit` 排序路径。
+
+## M2 点光/聚光（已完成）
+
+- **导入**：读取顶层 `KHR_lights_punctual.lights[]` 与节点引用，每个引用节点按世界矩阵生成一个实例（位置 = 平移列，方向 = 世界 `-Z`）；同一盏灯被多个节点引用会产生多个实例。缺省白/强度 1/range 0，spot 内 0、外 π/4；角度导入即转余弦并把 `innerCos` 夹到 `outerCos + 1e-4`，越界引用、缺字段与未知 type 明确报错。
+- **关键光**：场景中第一个 directional 取代内置太阳，方向/颜色/强度、阴影矩阵与天空太阳盘都来自它；没有 directional 时有灯但关键光强度为 0、跳过阴影通道并打印 warning；其余 directional 作为无阴影方向灯进入 punctual 数组。
+- **上限与选择**：`light::kMaxPunctualLights = 8`，C++ 与 `SceneLightsPS` 共用同一数字；按 `intensity / max(dNear, 0.5)²` 稳定降序保留前 8（directional 的 dNear 记 0），`range > 0` 且 `dNear > range` 的灯直接丢弃；range 丢弃与上限丢弃分别计数，选择不随相机变化。
+- **绑定与着色**：PS `b2, space3` 的 `SceneLightsPS`（528 B = counts + 8 × 64 B），scene 与 oit 片元共用同一绑定；直接光 BRDF 抽为 `shadeDirectLight()`，关键方向光保留原运算顺序，punctual 循环最多 8 次——point/spot 乘 `1/max(d²,1e-6)`，`range > 0` 时乘 UE4 距离窗让边界平滑归零，spot 再乘 `smoothstep(cosOuter, cosInner, dot(-L, axis))`。
+- **阴影与单位**：仍只有关键方向光投影，点光/聚光不投影但照常参与直接光，BLEND 不投射；directional 按 lux 沿用内置太阳标度，point/spot 按 candela，`--light-scale` 只缩放导入灯（默认 1，0–1000）。
+- **能量核对**：`light_probe.glb` 的三个等照度 pad（16 cd @2 m / 4 cd @1 m / 4 cd spot @1 m）中心在曝光 1.1 下同通道跨 pad 差 ≤2.1/255，曝光 0.5 下 ≤5.4/255（视角相关高光）；`--light-scale 0` 时只剩环境光且三处一致。
+- **回退**：`--no-gltf-lights` 完全退回内置太阳与无 punctual 灯；无灯资产的所有既有基线保持逐字节一致。
 
 ## M2 实例化合批（已完成）
 
@@ -153,7 +175,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **生成**：启动时用图形管线逐面逐 mip 离屏渲染解析天空（`sky_cube.slang`，与 IBL 共用 `sky_common.slang`），得到常驻的 512²×6 面×8 mip `RGBA16F` 立方图，48 个 pass、Release 约 2.2–3.0 ms、常驻 16.00 MiB。选 512² 是因为 `pow(cosθ,512)` 的太阳盘半强度半径约 3.0°，256² 每面只有约 8 纹素半径会显出块状。
 - **采样**：`sky.slang` 不再逐像素求值，只保留逆 VP 求视线方向 + `SampleLevel(mip 0)`，`SkyPSUniforms` 由 160 B 缩到 64 B（只剩 `inverseViewProjection`）。
 - **与 IBL 同源**：辐照度与镜面预过滤直接以这张天空立方图为源（`cube-linear` 采样器，linear/linear + CLAMP_TO_EDGE、`min_lod = 0`、`max_lod = 1000`），背景与反射不可能不一致；IBL 侧 55 个 pass。
-- **深度与顺序**：天空在不透明批次之后、透明批次之前绘制，全屏三角形输出 NDC `z = 1.0`，管线 `enable_depth_test = true` + `compare_op = LESS_OR_EQUAL` + 关闭深度写，因此只命中仍为清屏深度 1.0 的像素；绘制后重新向 PS 槽 0 推送 `SceneFramePS`，避免天空自己的常量缓冲污染透明批次。
+- **深度与顺序**：天空是主 HDR 通道的第一笔，全屏三角形输出 NDC `z = 1.0`，管线 `enable_depth_test = true` + `compare_op = LESS_OR_EQUAL` + 关闭深度写，因此只命中仍为清屏深度 1.0 的像素；天空之后由 `bindSceneResources` 一次性绑定帧/材质/灯光、纹理与顶点/索引缓冲，不透明与 `--no-oit` 半透明随后绘制。M2-07 前天空画在不透明之后，需要手动恢复整套场景状态；改为通道第一笔后该状态恢复步骤已删除（纯透明场景在 `--no-oit` 下曾因此整片消失）。
 - **回退**：立方图/采样器/管线/生成任一环节失败时打印 warning 并跳过天空绘制，背景退回 HDR 清景色，IBL 也随之回退半球环境光；`--no-ibl` 不影响天空。
 
 ## M2 图像化环境光 IBL（已完成）
@@ -171,7 +193,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **统计**：日志输出光空间尺寸、深度范围、world/texel、caster 数；FPS 行含 shadow draw 数；bias/offset/PCF/分辨率均可通过 CLI 调整。
 - **调试视图**：`--shadow-debug` 输出灰度阴影因子；`--shadow-map-debug` 用全屏 debug 管线直接采样 D32 阴影图，按线性深度做暖→蓝色带（近暖远蓝），空纹素用背景色并以 2px 边框标出方形有效区域，自动等比避免拉伸；`--shadow-frustum-debug` 在主 HDR 通道末尾以 `LINELIST` 叠加 48 个顶点（光源正交视锥 12 边 + 场景 AABB 12 边），alpha 混合、关闭深度测试，额外 1 次 draw。三个调试开关都会强制启用阴影通道；同时指定 map 与 frustum 时以 map 视图为准。
 
-## 验证现状（2026-10-24）
+## 验证现状（2026-10-25）
 
 - Debug/Release 干净构建通过；CTest 3/3（`mr_math`、`mr_gltf`、`mr_render`）。测试入口 `out/test-*.bat` 现在先构建再 ctest，构建失败即退出，避免残留的旧测试二进制被当成「通过」；uniform 布局期望值只保留在 `src/render/shader_types.h` 的 `static_assert` 中。
 - D3D12 + DXIL、GTX 1650（驱动 32.0.16.2101）；`--gpu-debug` 运行无验证错误。
@@ -189,15 +211,17 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - M2-05 合批效果（Release、隐藏窗口、`--novsync`）：51 draw 的 `instance_showcase` 在 720p 下约 1.53 ms/帧 vs `--no-instancing` 约 1.66 ms/帧；937 实例压力资产（2 网格 2 材质）draws 939→4、shadow draws 937→2，720p 约 1.40–1.42 vs 1.50–1.60 ms/帧，320×180 低填充约 0.95 vs 1.09 ms/帧（1052 vs 914 FPS，约 −13%）——收益主要在 draw 数与 CPU 提交上，填充率主导时帧时间差异被稀释。
 - 逐像素半透明 OIT：新夹具 `assets/models/transparency_showcase.glb`（15 primitive / 12 材质 / 12 段共享几何：单 primitive 内自相交的双球壳、互相穿插的蓝/琥珀球、5 层面板堆、遮住阴影的帘、MASK 卡片、不透明投射体）实测 batches 12、draws 14、shadow draws 3（6 个 caster，BLEND 不投射）。720p 下 OIT 与 `--no-oit` 有 14456 个像素不同（单通道最大 35、通道和最大 85，PSNR 48.08 dB），差异集中在穿插与多层堆叠带；开关阴影全帧 2625 个像素不同（2622 个通道和 >8），落在玻璃覆盖的地面阴影带上。回归判据：`pbr_showcase.glb` 的 `--no-oit` Release 720p 截图与 M2-04/M2-05 基线**逐字节一致**，OIT 与同一基线仅 315 个像素、单通道 ≤1 LSB（PSNR 87.54 dB）。`mr_render` 新增参考实现检查：单层 == `SRC_ALPHA`、等色 5 层 == 排序混合、权重随距离/α 单调且界内、累加顺序无关、退化包围盒的深度尺度下界。Debug 开验证层 3000 帧与窗口状态脚本（8 次尺寸切换、目标重建 9 次）退出码 0、0 验证错误；cdb 挂 D3D12 调试层复测 6 帧：0 validation error，clear-value 警告仍为每帧 1 条 color + 2 条 depth-stencil（两张累加目标清成全零，不新增）；`--no-oit`/`--no-instancing`/`--no-shadows`/`--no-ibl`/`--shadow-map-debug` 组合全部正常退出。
 - M2-06 性能（Release、隐藏窗口、`--novsync`）：默认 `pbr_showcase.glb` 两条路径差异在噪声内（720p 1.36–1.57 vs 1.37–1.57 ms/帧；1080p 2.61/3.30 vs 2.60/3.29 ms/帧）；一次性 300 层重叠压力资产 draws 303→4，720p 1.97–1.98 vs 1.98–2.04 ms/帧，1080p 3.66–3.72 vs 3.57–3.61 ms/帧（+3%，仅同会话内可比）。额外显存为两张全屏目标（12 B/px）× 2 帧在飞：720p 约 21.1 MiB、1080p 约 47.5 MiB。
+- 点光/聚光（M2-07）：`lights_showcase.glb` 加载 4 个实例（1 directional + 2 point + 1 spot），关键光强度 1.40；`light_probe.glb` 加载 3 个无 directional 灯，打印关键光缺失 warning、阴影通道跳过。`mr_gltf` 覆盖导入，`mr_render` 覆盖重要性截断、range 不可达与三种衰减。`light_probe.glb` 三个 pad 中心在曝光 1.1 下同通道跨 pad 差 ≤2.1/255、曝光 0.5 下 ≤5.4/255；`--light-scale 0` 时只剩环境光且三处一致。无灯资产 `pbr_showcase.glb` 的 OIT/`--no-oit` 720p 截图分别与 M2-06/M2-04 基线逐字节一致，`transparency_showcase.glb` 两条路径与 M2-06 基线逐字节一致。Debug/Release CTest 3/3；Debug `--gpu-debug` 下 lights 与纯透明 `--no-oit` 各 120 帧 0 验证错误。Release 720p 3000 帧 `--novsync` 每秒 FPS 采样均值（4–5 个样本）：pbr 590.3 FPS（540.6–632.5）、lights 653.3（577.7–680.3）、纯透明 `--no-oit` 669.9（658.7–684.0），与 M2-06 的 607–637/625–679 同量级（仅同会话内可比）。验证中顺带修复纯透明场景在 `--no-oit` 下只剩天空的问题——天空改为主 HDR 通道第一笔，所有既有基线仍逐字节一致。
 
 ## 已知限制
 
-- 阴影为单张固定方向光 shadow map，无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
-- 阴影调试视图只覆盖当前固定光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
+- 阴影为单张关键方向光 shadow map（默认内置太阳，导入 directional 时由第一个接管），无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
+- 阴影调试视图只覆盖当前关键光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
 - 天空为启动时生成的程序化立方图（512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产，也不支持运行期改变光照。
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
 - 无 MSAA、Bloom/FXAA。
-- 无动画/蒙皮/morph、点光/聚光、KTX2/BasisU、Draco。
+- 点光/聚光：只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8 个、按加载时重要性截断，无 Forward+/分簇或光源视锥剔除；directional 按 lux、point/spot 按 candela，单位不一致，需 `--light-scale` 校准；range 窗为 UE4 平滑近似，spot 半影为固定 `smoothstep`、无纹理调制。
+- 无动画/蒙皮/morph、KTX2/BasisU、Draco。
 - 半透明：默认加权混合 OIT（不做逐三角形排序）。它是近似——异色多层按「权重平均 + 精确覆盖度」合成，不等于真前到后；fp16 累加极亮自发光的多层可能丢精度；累加目标固定全分辨率，无低分辨率透明链路，也未与 MSAA 交互验证；BLEND 仍不参与阴影投射。`--no-oit` 退回 M1 的物体级远到近排序。
 - 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw，不影响画面结果）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖需 M2-08。
 - 缺切线时使用屏幕空间导数 TBN，尚未接入 MikkTSpace。

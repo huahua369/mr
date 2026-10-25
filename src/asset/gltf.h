@@ -31,6 +31,28 @@ enum class AlphaMode : std::uint8_t
     Blend
 };
 
+enum class LightType : std::uint8_t
+{
+    Directional,
+    Point,
+    Spot
+};
+
+// One KHR_lights_punctual node instance in world space. Direction follows the
+// glTF convention: the node's world -Z axis, normalized. Cone cosines are stored
+// instead of radians because both the selector and the shader consume them.
+struct PunctualLight
+{
+    LightType type = LightType::Point;
+    glm::vec3 color{ 1.0f };
+    glm::vec3 position{ 0.0f };
+    glm::vec3 direction{ 0.0f, 0.0f, -1.0f };
+    float intensity = 1.0f;
+    float range = 0.0f;
+    float innerConeCos = 1.0f;
+    float outerConeCos = 0.0f;
+};
+
 struct Material
 {
     glm::vec4 baseColorFactor{ 1.0f };
@@ -96,6 +118,7 @@ struct Scene
     std::vector<Material> materials;
     std::vector<ImageData> images;
     std::vector<SamplerDesc> samplers;
+    std::vector<PunctualLight> lights;
 
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };

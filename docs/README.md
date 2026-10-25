@@ -2,7 +2,7 @@
 
 面向游戏场景的轻量级 3D 渲染器，技术栈为 **SDL3 GPU + Slang + GLM + tinygltf**，依赖由 vcpkg 管理。
 
-> 当前状态（2026-10-24）：**M0 垂直切片与 M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批与逐像素半透明合成已完成**。Windows D3D12 + DXIL 下可加载 `.glb/.gltf`，渲染金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放节点，经 HDR + ACES 输出；支持 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度/光源视锥调试视图，GPU 生成的天空立方图（512²×6 面×8 mip）同时作为背景与图像化环境光源（漫反射辐照度、镜面预过滤、BRDF LUT，`--no-ibl` 或任一环节失败时回退半球环境光）；透明几何默认走加权混合 OIT（`--no-oit` 退回物体级远到近排序）；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图与统计。M0 的 DXIL 签名与 10 分钟长稳等硬化项仍待完成，后续里程碑设计保留在文档中。
+> 当前状态（2026-10-25）：**M0 垂直切片与 M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成与点光/聚光已完成**。Windows D3D12 + DXIL 下可加载 `.glb/.gltf`，渲染金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放节点，经 HDR + ACES 输出；支持 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度/光源视锥调试视图、`KHR_lights_punctual` 点光/聚光（第一个 directional 接管关键光，最多 8 个 punctual）、GPU 生成的天空立方图（512²×6 面×8 mip）同时作为背景与图像化环境光源（漫反射辐照度、镜面预过滤、BRDF LUT，`--no-ibl` 或任一环节失败时回退半球环境光）；透明几何默认走加权混合 OIT（`--no-oit` 退回物体级远到近排序）；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图与统计。M0 的 DXIL 签名与 10 分钟长稳等硬化项仍待完成，后续里程碑设计保留在文档中。
 
 ## 目标
 
@@ -20,21 +20,22 @@
 - SDL3 窗口（可缩放、高 DPI、最小尺寸、F11 无边框全屏）、D3D12 设备、VSYNC 交换链；2 帧在飞、槽位 fence 回收、resize 目标延迟释放。
 - glTF 2.0 导入：GLB/GLTF、节点层级、TRS/matrix、多 primitive、interleaved/normalized/sparse accessor、uint8/16/32 索引、缺法线生成、负缩放绕序修正、Unicode 路径与资产根约束。
 - PBR 材质：baseColor、metallic/roughness、normal、occlusion、emissive；OPAQUE/MASK/BLEND、双面；缺图使用默认纹理。纹理按槽位区分 sRGB/线性，CPU mip 链，sampler 缓存。
-- 渲染：GGX/Smith/Schlick 方向光 + 环境光（IBL split-sum 或半球近似）、法线贴图、顶点色、自发光；HDR `R16G16B16A16_FLOAT` + `D32_FLOAT`，天空立方图背景，ACES 后输出，交换链 UNORM 时手动做一次 sRGB 编码。
-- 天空盒：启动时逐面逐 mip 离屏渲染解析天空（`sky_cube.slang`）得到常驻 512²×6 面×8 mip `RGBA16F` 立方图（48 个 pass、Release 约 2.2–3.0 ms、16.00 MiB）；`sky.slang` 用逆 VP 求视线方向后采样该立方图，因此背景与 IBL 同源。天空在不透明批次之后以远平面（NDC `z = 1.0`）+ 深度测试 `LESS_OR_EQUAL`、关闭深度写绘制，只填充未被几何覆盖的像素；`--no-ibl` 不影响天空，生成失败则跳过天空绘制并退回清景色。
+- 渲染：GGX/Smith/Schlick 方向光 + 点光/聚光 + 环境光（IBL split-sum 或半球近似）、法线贴图、顶点色、自发光；HDR `R16G16B16A16_FLOAT` + `D32_FLOAT`，天空立方图背景，ACES 后输出，交换链 UNORM 时手动做一次 sRGB 编码。
+- 天空盒：启动时逐面逐 mip 离屏渲染解析天空（`sky_cube.slang`）得到常驻 512²×6 面×8 mip `RGBA16F` 立方图（48 个 pass、Release 约 2.2–3.0 ms、16.00 MiB）；`sky.slang` 用逆 VP 求视线方向后采样该立方图，因此背景与 IBL 同源。天空是主 HDR 通道的第一笔（M2-07 起），以远平面（NDC `z = 1.0`）+ 深度测试 `LESS_OR_EQUAL`、关闭深度写铺满背景，随后才开始不透明/半透明批次；`--no-ibl` 不影响天空，生成失败则跳过天空绘制并退回清景色。
 - IBL：以天空立方图为源，离屏预计算余弦加权辐照度立方图（32²、源 mip 2）、GGX 重要性采样镜面预过滤立方图（128²×8 mip）与 BRDF LUT（256² `R16G16_FLOAT`），55 个 pass、Release 约 8.4–9.1 ms、常驻 1.30 MiB；`--no-ibl` 或任一环节失败回退半球环境光，并用 1×1 占位贴图保证采样器绑定合法。
 - 阴影：光空间 AABB 拟合的正交投影、texel snapping、世界空间 normal offset、深度 bias、3×3 PCF；`D32_FLOAT` shadow map（256–4096 可调），alphaMask 投射；参数经 CLI 调整。调试视图含灰度阴影因子、阴影图深度色带（等比、边框）与光源视锥/场景 AABB 线框叠加。
+- 点光/聚光（M2-07）：读取 `KHR_lights_punctual`，按节点世界矩阵生成实例；第一个 directional 取代内置太阳并拥有唯一阴影，其余灯按 `intensity/max(dNear,0.5)²` 保留最多 8 个，range 不可达直接丢弃。scene/oit 共用 PS `b2, space3` 的 `SceneLightsPS`（528 B），point/spot 按 `1/d²` + UE4 range 窗 + spot `smoothstep` 着色；`--no-gltf-lights` 完全退回内置太阳，`--light-scale` 校准导入强度。
 - 半透明：默认加权混合 OIT——主 HDR 通道之后另开一个通道，透明几何以 `RGBA16F`（`color·α·w, α·w`）+ `R16G16_FLOAT`（`w, ln(1-α)`）两张全屏目标做 `ONE/ONE/ADD` 累加，关闭深度写、深度 `LOADOP_LOAD` 复用主通道结果，合成折进 tonemap 通道；覆盖度取 `1 - exp(Σln(1-α))` 因此多层叠加不会变淡，权重上界 1 保证 fp16 不溢出。`--no-oit` 退回 M1 的物体级远到近排序；BLEND 不投射阴影但透明表面自身照常采样阴影与 IBL。
 - 场景：世界 AABB 视锥剔除；不透明按双面/材质分组并把同段几何 + 同材质的节点合成实例流（OIT 路径下透明段同样合批，`--no-oit` 保持逐对象远到近）；轨道/飞行相机，失焦释放鼠标。
 - 诊断：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/visible/culled、阴影 draw 数、FPS 与帧耗时日志；BMP 截图。
 
-已知限制：天空与 IBL 环境都来自启动时生成的程序化天空立方图，不支持外部 HDR 全景/立方图资产，也不支持运行期切换环境（样本数/尺寸为编译期常量，天空立方图常驻 16 MiB）；无 MSAA/Bloom；无动画/蒙皮/点光/KTX2/Draco；阴影为单张固定方向光 shadow map、无 CSM，PCF 固定 3×3，低角度光下可能需按场景调 bias；半透明 OIT 是近似——异色多层按「权重平均 + 精确覆盖度」合成而非真前到后，fp16 累加极亮自发光多层可能丢精度，累加目标固定全分辨率（720p 约 21.1 MiB、1080p 约 47.5 MiB 额外显存）且未与 MSAA 交互验证，BLEND 仍不参与阴影投射；实例化每帧全量重传实例缓冲（无脏区间/增量更新），未接间接绘制与 GPU 剔除，per-instance 颜色/材质覆盖待 M2-08；缺切线使用导数 TBN；DXIL 未签名（依赖 Windows 开发者模式）；SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器；10 分钟长稳与通用管线缓存仍属 M0 硬化缺口。具体进度见[实施清单](implementation-checklist.md)。
+已知限制：天空与 IBL 环境都来自启动时生成的程序化天空立方图，不支持外部 HDR 全景/立方图资产，也不支持运行期切换环境（样本数/尺寸为编译期常量，天空立方图常驻 16 MiB）；无 MSAA/Bloom；无动画/蒙皮/KTX2/Draco；阴影为单张关键方向光 shadow map、无 CSM，PCF 固定 3×3，低角度光下可能需按场景调 bias；点光/聚光只有关键方向光投影，punctual 灯无阴影/cookie/IES，上限固定 8 个且按加载时重要性截断、无 Forward+/分簇，directional 按 lux 与 point/spot 按 candela 的单位不一致、需 `--light-scale` 校准；半透明 OIT 是近似——异色多层按「权重平均 + 精确覆盖度」合成而非真前到后，fp16 累加极亮自发光多层可能丢精度，累加目标固定全分辨率（720p 约 21.1 MiB、1080p 约 47.5 MiB 额外显存）且未与 MSAA 交互验证，BLEND 仍不参与阴影投射；实例化每帧全量重传实例缓冲（无脏区间/增量更新），未接间接绘制与 GPU 剔除，per-instance 颜色/材质覆盖待 M2-08；缺切线使用导数 TBN；DXIL 未签名（依赖 Windows 开发者模式）；SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器；10 分钟长稳与通用管线缓存仍属 M0 硬化缺口。具体进度见[实施清单](implementation-checklist.md)。
 
 ## 里程碑
 
 - **M0**：工程基线、窗口、设备、交换链、着色器构建、深度测试、纹理立方体、约定测试（已完成；签名/10 分钟长稳等硬化项遗留）。
 - **M1**：静态 glTF PBR 查看器，含相机、剔除、HDR/ACES、贴图、mip、截图与性能基线（已完成）。
-- **M2**：阴影与 IBL、天空盒、实例化、逐像素半透明 OIT（M2-01～M2-06 已完成）、点光/聚光、MSAA 与材质扩展。
+- **M2**：阴影与 IBL、天空盒、实例化、逐像素半透明 OIT（M2-01～M2-06 已完成）、点光/聚光（M2-07 已完成）、MSAA 与材质扩展。
 - **M3**：动画/蒙皮/morph、异步加载、LOD、GPU mip、Bloom/FXAA、KTX2。
 - **M4**：Vulkan/Linux、Metal/macOS、DXIL 签名、发布打包与 CI。
 

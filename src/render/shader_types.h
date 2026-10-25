@@ -1,5 +1,7 @@
 #pragma once
 
+#include "render/punctual_light.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -46,6 +48,22 @@ struct SceneMaterialPS
     glm::vec4 textureParams;
 };
 
+// Mirrors SceneLightPS/SceneLightsPS in mr_shared.slang. type: 0 directional,
+// 1 point, 2 spot; cone is (inner cosine, outer cosine) for spots.
+struct SceneLightPS
+{
+    glm::vec4 positionRange;
+    glm::vec4 directionType;
+    glm::vec4 colorIntensity;
+    glm::vec4 cone;
+};
+
+struct SceneLightsPS
+{
+    glm::vec4 counts;
+    SceneLightPS lights[light::kMaxPunctualLights];
+};
+
 struct SkyPSUniforms
 {
     glm::mat4 inverseViewProjection;
@@ -87,6 +105,7 @@ static_assert(std::is_trivially_copyable_v<SceneFrameVS>);
 static_assert(std::is_trivially_copyable_v<SceneDrawVS>);
 static_assert(std::is_trivially_copyable_v<SceneFramePS>);
 static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
+static_assert(std::is_trivially_copyable_v<SceneLightsPS>);
 static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
 static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
 static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
@@ -104,6 +123,9 @@ static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(offsetof(SceneFramePS, oitParams) == 192);
 static_assert(sizeof(SceneMaterialPS) == 64);
+static_assert(sizeof(SceneLightPS) == 64);
+static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
+static_assert(offsetof(SceneLightsPS, lights) == 16);
 static_assert(sizeof(SkyPSUniforms) == 64);
 static_assert(sizeof(TonemapPSUniforms) == 16);
 static_assert(sizeof(ShadowDebugPSUniforms) == 16);
