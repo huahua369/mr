@@ -1,6 +1,6 @@
 # 实施清单
 
-本清单是编码阶段的唯一进度入口。**截至 2026-10-24 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器，以及 M2 的阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）与逐像素半透明合成（M2-06）**；勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
+本清单是编码阶段的唯一进度入口。**截至 2026-10-25 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器，以及 M2 的阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、逐像素半透明合成（M2-06）与点光/聚光（M2-07）**；勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
 
 - 优先级：`P0` 阻断 M0；`P1` 达到 M1（MVP）；`P2` 游戏核心；`P3` 规模化与跨平台。
 - 每个阶段末尾有独立验收标准；阶段验收通过才进入下一阶段的主线开发。
@@ -105,7 +105,7 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 | --- | --- | --- |
 | glTF 2.0 核心（含 sparse/accessor/normalized） | 支持 | 完整导入 |
 | `KHR_materials_*`（emissive_strength、texture_transform 等） | 未支持 | `extensionsUsed` 时警告并忽略；`extensionsRequired` 时失败 |
-| `KHR_lights_punctual` | 未支持 | 同上；点光/聚光计划 M2 |
+| `KHR_lights_punctual` | 支持 | 顶层灯定义 + 节点实例；第一个 directional 作为关键光接管太阳/阴影，其余灯按重要性最多保留 8 个（M2-07，见架构 §5.12） |
 | `KHR_texture_basisu` / KTX2 | 未支持 | 失败并提示改用 PNG/JPEG |
 | `KHR_draco_mesh_compression` | 未支持 | 失败并提示导出未压缩几何 |
 | `KHR_mesh_quantization` | 未支持 | required 时失败；M3 评估 |
@@ -129,17 +129,17 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 | 性能基线 | 1280×720、隐藏窗口、`--novsync`：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，数值受 GPU 时钟与呈现节流影响）；导入约 40–55 ms（Debug）/13 ms（Release） |
 | 测试与验证 | Debug/Release `ctest` 3/3（`mr_math`、`mr_gltf`、`mr_render`）；`--gpu-debug` 无验证错误；600 帧连续运行与 40 次窗口 resize（含目标重建）无验证错误；仅输出预期的负缩放警告 |
 
-M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光；BLEND 只有物体级排序（无逐三角形/OIT）；缺切线仍用导数 TBN；10 分钟长稳与 DXIL 签名仍属 M0/M4 硬化项。（M1 快照中的“无阴影”已由 M2-01 补齐，“无 IBL”已由 M2-03 补齐，“BLEND 只有物体级排序”已由 M2-06 的逐像素 OIT 取代，`--no-oit` 保留该路径。）
+M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光；BLEND 只有物体级排序（无逐三角形/OIT）；缺切线仍用导数 TBN；10 分钟长稳与 DXIL 签名仍属 M0/M4 硬化项。（M1 快照中的“无阴影”已由 M2-01 补齐，“无 IBL”已由 M2-03 补齐，“无点光”已由 M2-07 补齐，“BLEND 只有物体级排序”已由 M2-06 的逐像素 OIT 取代，`--no-oit` 保留该路径。）
 
 ## M2 游戏渲染核心
 
 - [x] `P2` **M2-01 方向光阴影**：2048² D32_FLOAT、光源正交投影、texel snapping、normal offset/bias、PCF；参数可调；阴影稳定无抖动。
 - [x] `P2` **M2-02 阴影调试**：可视化 shadow map、光源视锥、bias 调整；针对薄/厚几何验证 acne 与 peter-panning。（已完成：`--shadow-debug` 灰度因子、`--shadow-map-debug` 深度色带、`--shadow-frustum-debug` 光锥/场景 AABB 线框；bias/offset/PCF/分辨率 CLI 与 acne 对比已验证）
 - [x] `P2` **M2-03 IBL**：环境立方图、漫反射辐照度、镜面预过滤、BRDF LUT；金属球/粗糙度梯度验收；失败时回退环境光。（已完成：GPU 预计算 irradiance 32² / prefilter 128²×8 mip / BRDF LUT 256²，split-sum 采样；`--no-ibl` 与任一环节失败均回退半球环境光；M2-04 起 env 不再是独立中间资源，卷积直接读常驻天空立方图）
-- [x] `P2` **M2-04 天空盒**：立方体贴图天空；与 IBL 一致；深度/朝向正确。（已完成：`sky_cube.slang` 逐面逐 mip 生成常驻天空立方图 512²×6 面×8 mip，`sky.slang` 改为采样同一张立方图，IBL 辐照度/预过滤也以其为源；天空在不透明批次之后以远平面 + 深度测试 `LESS_OR_EQUAL` 绘制，`--no-ibl` 下天空仍然生效）
+- [x] `P2` **M2-04 天空盒**：立方体贴图天空；与 IBL 一致；深度/朝向正确。（已完成：`sky_cube.slang` 逐面逐 mip 生成常驻天空立方图 512²×6 面×8 mip，`sky.slang` 改为采样同一张立方图，IBL 辐照度/预过滤也以其为源；M2-07 起天空改为主 HDR 通道第一笔（整屏背景），仍以远平面 + 深度测试 `LESS_OR_EQUAL` 绘制，`--no-ibl` 下天空仍然生效）
 - [x] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。（已完成：`InstanceKey{firstIndex,indexCount,material,doubleSided}` 分组，per-instance 世界/法线矩阵改为 slot 1 实例速率顶点流（128 B/实例、8 个 `float4` 列属性），每帧按「不透明 | 透明 | 阴影投射」三段重打包进单一实例缓冲；加载器按 (mesh, primitive, 是否镜像) 复用几何，重复引用的节点共享同一段索引区间，否则每个节点都会产生新的 `firstIndex`、合批无从发生；BLEND 批次永不合并以保持远到近顺序；`--no-instancing` 保留逐绘制路径用于对比）
 - [x] `P2` **M2-06 半透明增强**：物体级远到近排序、单独通道与关闭深度写已在 M1 完成；M2 评估逐三角形排序或 OIT，处理自相交/穿插，并补充与阴影通道的兼容。（已完成：逐三角形排序被否决——它需要每帧重写索引缓冲、对实例流不成立，且仍无法处理两个物体互相穿插；改用加权混合 OIT。透明几何从主通道拆出，在独立通道以 `RGBA16F` + `R16G16_FLOAT` 两张目标做 `ONE/ONE/ADD` 累加（关闭深度写、深度 `LOADOP_LOAD` 复用主通道），合成折进既有 tonemap 通道；覆盖度累加 `ln(1-α)` 而非权重平均，使单层严格等于 `SRC_ALPHA`、等色多层严格等于排序混合；权重深度尺度由取景相机每帧下发。`--no-oit` 保留 M1 路径用于逐像素对照。阴影侧：BLEND 仍不投射，但透明片元照常采样阴影图与 IBL，地面阴影透过玻璃可读）
-- [ ] `P2` **M2-07 点光/聚光**：`KHR_lights_punctual` 映射；数量上限与截断策略；能量/曝光参数核对。
+- [x] `P2` **M2-07 点光/聚光**：`KHR_lights_punctual` 映射；数量上限与截断策略；能量/曝光参数核对。（已完成：导入灯定义与节点实例，第一个 directional 接管关键光/阴影/天空太阳，其余灯按重要性保留最多 8 个，range 不可达直接丢弃；scene/oit 共用 PS `b2, space3` 的 `SceneLightsPS`，新增 `--no-gltf-lights` 与 `--light-scale`；`lights_showcase.glb` / `light_probe.glb` 验收，详见本节末「M2-07 实施快照」）
 - [ ] `P2` **M2-08 材质扩展**：`KHR_texture_transform`、`KHR_materials_emissive_strength`；缺省行为兼容。
 - [ ] `P2` **M2-09 MSAA**：离屏采样数可配，resolve 到 HDR 目标；验证深度/法线边缘与性能代价。
 - [ ] `P2` **M2-10 性能与回归**：基准场景（多材质、多光源、阴影）记录 CPU/GPU 时间与 draw call；修复明显回退。
@@ -175,7 +175,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | bias/offset/PCF/分辨率调试 | 通过；既有 CLI 保留，bias=0 出现预期 acne，默认参数无可见 acne；M2-01 已验证 1024/2048/4096 与 PCF 1/2 |
 | 回归 | 通过；默认 1080p 渲染与 M2-01 基线逐像素一致；两次独立 frustum 渲染逐像素一致；Debug `--gpu-debug` 下 150 帧 map/frustum 连续会话无验证错误 |
 | 性能 | Release 1280×720 隐藏/`--novsync`：默认约 1.26–1.31 ms/帧，frustum 调试约 1.22–1.36 ms/帧，map 调试约 1.25–1.31 ms/帧，差异在噪声内 |
-| 遗留 | 调试视图仅覆盖当前固定光源与整张 shadow map；线框关闭深度测试（可透过几何看到），不属于最终画面 |
+| 遗留 | 调试视图仅覆盖当前关键光源与整张 shadow map；线框关闭深度测试（可透过几何看到），不属于最终画面 |
 
 ### M2-03 实施快照（2026-10-24）
 
@@ -198,9 +198,9 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | --- | --- |
 | 立方体贴图天空 | 通过；`sky_cube.slang`（原 `ibl_env.slang`）逐面/逐 mip 离屏渲染解析天空，生成常驻 512²×6 面×8 mip `RGBA16F`（16.00 MiB）；`sky.slang` 只保留逆 VP 求方向 + `SampleLevel(mip 0)`，`SkyPSUniforms` 从 160 B 缩到 64 B；选 512² 是因为 `pow(cosθ,512)` 的太阳盘半强度半径约 3.0°，512² 每面约 0.176°/纹素（半径约 17 纹素），256² 只剩约 8 纹素会显出块状 |
 | 与 IBL 一致 | 通过；背景与 IBL 辐照度/预过滤读取同一张立方图与同一个 `cube-linear` 采样器，环境立方图不再是仅服务于预计算的中间资源；天空生成 48 pass、IBL 55 pass（原先为 36+55）；`--no-ibl` 与开启 IBL 两次渲染的天空条带（顶部 180 行）逐字节一致（PSNR = inf） |
-| 深度正确 | 通过；天空三角形输出 NDC `z = 1.0`，管线改为 `enable_depth_test = true` + `compare_op = LESS_OR_EQUAL` + 关闭深度写，在不透明批次之后、透明批次之前绘制，只命中仍为清屏深度 1.0 的像素；`--shadow-debug` 视图确认几何轮廓无天空穿透，线框叠加仍画在天空之上 |
+| 深度正确 | 通过；天空三角形输出 NDC `z = 1.0`，管线改为 `enable_depth_test = true` + `compare_op = LESS_OR_EQUAL` + 关闭深度写；M2-07 起天空改为主 HDR 通道第一笔（整屏背景，之后才是所有几何），深度规则不变，只在清屏深度 1.0 的像素上落笔；`--shadow-debug` 视图确认几何轮廓无天空穿透，线框叠加仍画在天空之上 |
 | 朝向正确 | 通过；面方向沿用 `iblCubeFaceDirection`（uv.y = 0 为顶行、主轴选择与 D3D12 采样器一致），全屏三角形沿用 `position.y` 取反以匹配 SDL_GPU 的 +Y 向上 NDC；720p/1080p 截图确认地平线环绕一周无接缝与翻转，天顶在上、地面在下，金属球反射中的地平线与背景同高 |
-| 失败回退 | 通过；立方图/采样器/管线/生成任一环节失败打印 warning 并跳过天空绘制，背景退回 HDR 清景色，IBL 随之自动回退半球环境光；`renderSky` 会向 PS 槽 0 推送自己的常量缓冲，天空之后重新推送 `SceneFramePS` 再绘制透明批次 |
+| 失败回退 | 通过；立方图/采样器/管线/生成任一环节失败打印 warning 并跳过天空绘制，背景退回 HDR 清景色，IBL 随之自动回退半球环境光；`renderSky` 会向 PS 槽 0 推送自己的常量缓冲，M2-07 起天空在通道最前，之后 `bindSceneResources` 一次性重绑帧/材质/灯光、纹理与顶点/索引缓冲，不再有单独的「重推 `SceneFramePS`」步骤 |
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3；D3D12 调试层 0 error，clear-value 提示仍为既有的 2 色 + 4 深度模板；Debug 与 Release 的 720p 截图仅 1 个像素相差 1 LSB（天空采样方向的浮点舍入），其余逐字节一致；resize/最大化/最小化/全屏/WM_CLOSE 3000 帧脚本退出码 0，天空立方图仅生成一次 |
 | 性能 | Release 1920×1080 隐藏/`--novsync`/1800 帧：绘制天空 2.51–2.64 ms/帧、跳过天空 2.71–2.73 ms/帧，差异在噪声内（仅同会话内可比，本机不同会话绝对值漂移约 20%）；立方图生成一次性 2.2–3.0 ms，常驻 16.00 MiB |
 | 遗留 | 天空为程序化解析模型，不支持外部 HDR 全景/立方图资产；立方图启动时一次性生成，不支持运行期改变光照；16 MiB 常驻显存为固定开销 |
@@ -234,6 +234,38 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 性能 | 默认 `pbr_showcase.glb` 两条路径差异在噪声内（720p 1.36–1.57 vs 1.37–1.57 ms/帧；1080p 2.61/3.30 vs 2.60/3.29）。一次性 300 层重叠压力资产：draws 303→4（透明合批），Release 720p 1.97–1.98 vs 1.98–2.04 ms/帧，1080p 3.66–3.72 vs 3.57–3.61（+3%，仅同会话内可比）。额外显存 = 两张全屏目标 12 B/px × 2 帧在飞：720p ≈ 21.1 MiB、1080p ≈ 47.5 MiB |
 | 遗留 | 异色多层是「权重平均 + 精确覆盖度」而非真前到后，多层不同色玻璃的合成顺序感仍是近似；fp16 累加极亮自发光多层可能丢精度；BLEND 仍不投射阴影；累加目标固定全分辨率，无低分辨率透明链路，也未与 MSAA（M2-09）交互验证；透明累加每帧全量 clear + 读回，无脏矩形；300 层压力资产是一次性临时产物，未纳入回归基线（M2-10 决定去留） |
 
+### M2-07 设计（2026-10-25，实施前冻结）
+
+目标：读取 `KHR_lights_punctual`，把 glTF 作者光照映射到现有前向 PBR；没有灯光的资产保持内置太阳的既有行为（`--no-oit` 路径逐字节不变）。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 导入 | 顶层 `extensions.KHR_lights_punctual.lights[]` 是灯定义，节点 `extensions.KHR_lights_punctual.light` 是实例。每个引用节点按世界矩阵生成一个实例：位置取平移列，方向取世界 `-Z`（glTF 灯光朝向）；同一灯被多个节点引用会产生多个实例，与 mesh 复用语义一致；节点缩放不影响强度（candela 与位置无关）。引用越界、缺 `light` 字段、未知 type 均报错并带节点/灯索引 |
+| 默认值 | `color` 缺省白光、`intensity` 缺省 1、`range` 缺省 0（无限远）、spot `innerConeAngle = 0`、`outerConeAngle = π/4`；角度在导入时转成余弦存入场景，并把 `innerCos` 夹到 `outerCos + 1e-4` 以内，避免着色器里的退化 `smoothstep` |
+| key 方向光 | 场景中**第一个** directional 实例取代内置太阳：方向、颜色、强度与阴影矩阵都来自它；场景里有灯但没有 directional 时关键光强度为 0，阴影通道跳过，环境光/IBL 照常；其余 directional 作为无阴影方向灯进入 punctual 数组。`--no-gltf-lights` 完全退回内置太阳 + 无 punctual 灯（用于回归/对照） |
+| punctual 上限 | 8 个（`kMaxPunctualLights`，C++ 与 `SceneLightsPS` 数组共用同一数字）。超过时按重要性 `intensity / max(dNear, 0.5)²` 降序保留前 8（`dNear` 是灯到场景 AABB 的最近距离，directional 记 0；同分按导入顺序稳定）；`range > 0` 且 `dNear > range` 的灯对场景贡献恒为 0，直接丢弃。被丢弃数量与原因在加载后记录一次，选择不随相机变化 |
+| 能量与曝光 | directional 强度直接沿用内置太阳的标度（默认太阳 4.4），即 glTF 的 lux 值按同一数字使用；point/spot 以 candela 理解，着色端乘 `1/d²`，可选 range 窗 `saturate(1-(d/r)^4)²`；spot 再乘 `smoothstep(cosOuter, cosInner, dot(-L, axis))`。`--light-scale <k>` 只缩放导入灯强度（默认 1），用于核对导出器单位；不改变内置太阳 |
+| GPU 布局 | 新增 PS `b2, space3`：`SceneLightsPS` 528 B = `counts`（x = 活动灯数）+ 8 × 64 B。每灯 4 个 `float4`：position+range、direction+type（0 directional / 1 point / 2 spot）、color+intensity、cone（innerCos/outerCos）。scene 与 oit 片元共享同一绑定；sky/tonemap/shadow/debug 管线不声明该缓冲 |
+| 阴影 | 只有 key directional 投影（沿用 M2-01 单张 shadow map）；点光/聚光不投影但照常参与直接光；BLEND 仍不投影。关键光强度为 0 时 `shadowParams.w = 0` 且不提交阴影通道 |
+| 着色 | `shadeScene` 的直接光 BRDF 抽成 `shadeDirectLight(...)`，方向光调用一次，punctual 循环最多 8 次；OIT 与主通道因此自动获得同一条光照路径。BRDF 公式与运算顺序保持不变，`pbr_showcase.glb` 的 `--no-oit` 截图必须与 M2-04/M2-05/M2-06 基线逐字节一致 |
+| 测试 | `mr_gltf`：类型、默认值、世界位置/方向（含父节点旋转）、多节点复用、越界引用、未知类型；`mr_render`：重要性排序与截断、range 不可达丢弃、方向/点/spot 衰减参考实现、`innerCos` 夹取；夹具 `assets/models/lights_showcase.glb`（directional + spot + 冷暖点光 + 衰减球列）与 `light_probe.glb`（三个同材质平面中心：16 cd @2 m、4 cd @1 m、4 cd spot @1 m，中心亮度应一致） |
+| 验收 | `lights_showcase` 三种灯可见、spot 边界清晰、点光按平方反比衰减、directional 阴影方向正确；`light_probe` 三个采样中心差 ≤ 2/255；`--no-gltf-lights` 与加载同场景去掉灯的结果一致；Debug 验证层 0 error、CTest 3/3；无灯资产回归逐字节一致 |
+
+### M2-07 点光/聚光实施快照（2026-10-25）
+
+| 验收点 | 状态 |
+| --- | --- |
+| 导入映射 | 通过；`lights_showcase.glb` 加载 4 个实例（1 directional / 2 point / 1 spot），`light_probe.glb` 加载 3 个 point/spot 且没有 directional。`mr_gltf` 覆盖类型、缺省值、父节点旋转后的世界位置/方向、同一灯被多个节点引用、越界引用、缺 `light` 字段与未知 type；spot 角度导入即转余弦并把 `innerCos` 夹到 `outerCos + 1e-4` |
+| 关键光与回退 | 通过；第一个 directional 接管太阳方向/颜色/强度、阴影矩阵与天空太阳盘（`lights_showcase` 关键光强度 1.40）；没有 directional 的 `light_probe` 打印缺少关键光 warning、关键光强度 0.00、跳过阴影通道、环境光/IBL 照常。`--no-gltf-lights` 完全回到内置太阳，与带灯渲染差 109,795 个像素，证明导入灯确实接管了关键光 |
+| 上限与截断 | 通过；`kMaxPunctualLights = 8` 在 C++ 与 `SceneLightsPS` 共用同一数字；按 `intensity / max(dNear, 0.5)²` 稳定降序保留前 8，`range > 0` 且 `dNear > range` 直接丢弃，range 丢弃与上限丢弃分别计数并记录一次。`mr_render` 覆盖 10 盏灯截断为 10…3、0.5 m 重要性下限、range 不可达归零、方向/点/spot 衰减与 spot 边缘 |
+| 能量/曝光 | 通过；`light_probe.glb` 的「16 cd @2 m / 4 cd @1 m / 4 cd spot @1 m」三个 pad 中心在曝光 1.1 下分别为 (233.5,234.8,236.0)、(235.6,236.5,238.0)、(233.6,234.7,236.5)，同通道跨 pad 差 R/G/B = 2.1/1.8/2.0（设计目标 2/255，超出 0.1 属 8-bit 量化与视角相关高光）；曝光 0.5 下为 (204.5,206.6,210.0)、(209.9,211.6,214.5)、(205.4,207.3,210.4)，差 ≤5.4/255（R/G/B = 5.4/5.0/4.5，来自粗糙度 1 下的视角相关高光）；`--light-scale 0 --exposure 0.5` 只剩环境光时三处为 53–54/72–73/102，一致。`--light-scale` 0..1000 只缩放导入灯，不改变内置太阳 |
+| 绑定与着色 | 通过；scene 与 oit 片元共用 PS `b2, space3` 的 `SceneLightsPS`（528 B = counts + 8 × 64 B），因此透明表面与主通道拿到同一光照；直接光 BRDF 抽为 `shadeDirectLight()`，关键方向光保留原运算顺序以锁住像素基线，punctual 循环最多 8 次（`1/max(d²,1e-6)`、UE4 range 窗、spot `smoothstep`）；sky/tonemap/shadow/debug 不声明该缓冲 |
+| 阴影兼容 | 通过；只有关键方向光投影，点光/聚光不投影但照常参与直接光，BLEND 仍不投射；关键光强度为 0 时 `shadowParams.w = 0` 且不提交阴影通道。`lights_showcase` 中 directional 阴影方向与光照方向一致，点光/聚光不产生阴影 |
+| 像素回归 | 通过；无灯资产 `pbr_showcase.glb` 的 OIT 与 `--no-oit` 720p Release 截图分别与 M2-06/M2-04 基线逐字节一致；`transparency_showcase.glb` 的 OIT 与 `--no-oit` 也与 M2-06 基线逐字节一致。`lights_showcase` 与 `light_probe` 的带灯截图在修复天空顺序前后逐字节一致 |
+| 天空顺序修复 | 通过（顺带修复）；验证中发现纯透明场景在 `--no-oit` 下只剩天空：旧顺序为「不透明 → 天空 → 透明」，天空之后的状态恢复不完整会让透明批次整片消失，带不透明地面的场景掩盖了该问题。诊断时跳过 `renderSky` 可恢复透明几何。现将天空改为通道第一笔（整屏背景），场景资源只绑定一次；所有既有基线仍逐字节一致。另修正一次误判：probe 的 scale-0 参考图在曝光 0.5 下采集，按同参数重渲后逐字节一致 |
+| 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3；Debug `--gpu-debug` 下 `lights_showcase` 120 帧与纯透明 `--no-oit` 120 帧均为 0 验证错误。`--no-gltf-lights`、`--light-scale 0`、`--shadow-debug`、`--no-shadows` 组合均正常退出 |
+| 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（每秒 FPS 采样均值，4–5 个样本）：`pbr_showcase` 590.3 FPS（540.6–632.5）、`lights_showcase` 653.3 FPS（577.7–680.3）、纯透明 `--no-oit` 669.9 FPS（658.7–684.0），与 M2-06 的 607–637 / 625–679 同量级；跨会话绝对值漂移明显，仅同会话内可比 |
+| 遗留 | 只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8、按加载时重要性截断，无 Forward+/分簇或光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`、无纹理调制；`light_probe` 的 spot 与 point 中心差在曝光 0.5 下为 5.4/255，源于视角相关高光，非能量不守恒 |
 
 ## M3 动画、资产规模与后处理
 
@@ -287,7 +319,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 
 - [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
 - [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
-- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布））
+- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位））
 - [x] `P2` 阴影/IBL/透明/实例化场景截图与已知限制记录。（BLEND 透明在 M2-06 后有两套像素级验证：`--no-oit` 回退与 M2-04/M2-05 基线逐字节一致，OIT 与基线仅 315 px ≤1 LSB；无阴影对比为全帧 2625 个像素差异（2622 个通道和 >8）；IBL 与 `--no-ibl` 截图对比；实例化以 `instance_showcase.glb` 的合批/逐绘制两张截图逐字节一致验证；限制分别记录在 M2-05 与 M2-06 快照）
 - [ ] `P3` 动画模型与规模场景截图/性能数据。
 

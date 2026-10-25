@@ -196,6 +196,54 @@ void testInterleavedNormalizedAttributes()
     check(std::abs(top.color.a - 128.0f / 255.0f) < 1.0e-6f, "uint8 color alpha normalizes");
 }
 
+void testPunctualLights()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/lights_punctual.gltf", scene, error),
+        "KHR_lights_punctual fixture loads");
+    check(scene.lights.size() == 3, "every light node becomes one instance");
+    if (scene.lights.size() != 3) {
+        return;
+    }
+
+    // Traversal order: the point light is a child of a rotated parent, then the
+    // directional and spot nodes follow as siblings.
+    const mr::asset::PunctualLight& point = scene.lights[0];
+    check(point.type == mr::asset::LightType::Point, "first instance is the point light");
+    check(std::abs(point.position.x - 1.0f) < 1.0e-4f &&
+            std::abs(point.position.y - 2.0f) < 1.0e-4f &&
+            std::abs(point.position.z) < 1.0e-4f,
+        "point light position comes from the parent transform");
+    check(std::abs(point.intensity - 25.0f) < 1.0e-4f, "point light intensity is imported");
+    check(std::abs(point.range - 12.0f) < 1.0e-4f, "point light range is imported");
+    check(std::abs(point.color.r - 0.8f) < 1.0e-4f &&
+            std::abs(point.color.g - 0.9f) < 1.0e-4f &&
+            std::abs(point.color.b - 1.0f) < 1.0e-4f,
+        "point light colour is imported");
+
+    const mr::asset::PunctualLight& directional = scene.lights[1];
+    check(directional.type == mr::asset::LightType::Directional, "second instance is directional");
+    check(std::abs(directional.direction.x + 1.0f) < 1.0e-4f &&
+            std::abs(directional.direction.y) < 1.0e-4f &&
+            std::abs(directional.direction.z) < 1.0e-4f,
+        "directional light aims along the rotated world -Z axis");
+    check(std::abs(directional.intensity - 3.0f) < 1.0e-4f, "directional intensity is imported");
+
+    const mr::asset::PunctualLight& spot = scene.lights[2];
+    check(spot.type == mr::asset::LightType::Spot, "third instance is spot");
+    check(std::abs(spot.innerConeCos - std::cos(0.3f)) < 1.0e-4f, "spot inner cone converts to cosine");
+    check(std::abs(spot.outerConeCos - std::cos(0.5f)) < 1.0e-4f, "spot outer cone converts to cosine");
+    check(std::abs(spot.direction.z + 1.0f) < 1.0e-4f, "unrotated spot aims at world -Z");
+    check(std::abs(spot.color.r - 1.0f) < 1.0e-4f && std::abs(spot.intensity - 40.0f) < 1.0e-4f,
+        "spot defaults and intensity are imported");
+
+    mr::asset::Scene unlit;
+    check(load(std::string(MR_ASSET_DIR) + "/models/pbr_showcase.glb", unlit, error),
+        "asset without punctual lights loads");
+    check(unlit.lights.empty(), "assets without KHR_lights_punctual have no lights");
+}
+
 void expectFailure(const char* file, const char* message)
 {
     mr::asset::Scene scene;
@@ -211,6 +259,9 @@ void testFailures()
     expectFailure("missing_image.gltf", "missing external image is rejected");
     expectFailure("bad_accessor.gltf", "out-of-range accessor is rejected");
     expectFailure("required_extension.gltf", "unsupported required extension is rejected");
+    expectFailure("light_bad_index.gltf", "out-of-range light reference is rejected");
+    expectFailure("light_bad_cone.gltf", "spot cone angles are validated");
+    expectFailure("light_bad_type.gltf", "unknown light types are rejected");
     expectFailure("does_not_exist.glb", "missing file is rejected");
 }
 
@@ -224,6 +275,7 @@ int main()
     testSparseAccessor();
     testMissingNormals();
     testInterleavedNormalizedAttributes();
+    testPunctualLights();
     testFailures();
 
     if (failures != 0) {

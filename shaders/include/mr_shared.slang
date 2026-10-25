@@ -39,6 +39,24 @@ struct SceneMaterialPS
     float4 textureParams;           // x: normal scale, y: occlusion strength
 };
 
+// Keep the count in sync with mr::light::kMaxPunctualLights in
+// src/render/punctual_light.h; SceneLightsPS is 16 + 64 * count bytes.
+static const uint kMaxPunctualLights = 8;
+
+struct SceneLightPS
+{
+    float4 positionRange;   // xyz: world position, w: range (0 = infinite)
+    float4 directionType;   // xyz: direction the light travels, w: 0 directional / 1 point / 2 spot
+    float4 colorIntensity;  // rgb: color, w: candela (point/spot) or lux (directional)
+    float4 cone;            // x: inner cone cosine, y: outer cone cosine
+};
+
+struct SceneLightsPS
+{
+    float4 counts;          // x: active light count (<= kMaxPunctualLights)
+    SceneLightPS lights[kMaxPunctualLights];
+};
+
 struct SkyPSUniforms
 {
     float4x4 inverseViewProjection;

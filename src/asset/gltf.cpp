@@ -949,8 +949,7 @@ bool convertMaterial(
 
 bool supportedRequiredExtension(const std::string& extension)
 {
-    (void)extension;
-    return false;
+    return extension == "KHR_lights_punctual";
 }
 
 std::string extensionHint(const std::string& extension)
@@ -1403,6 +1402,173 @@ bool appendPrimitive(
     return true;
 }
 
+bool readOptionalNumber(
+    const tinygltf::Value& object,
+    const char* key,
+    float fallback,
+    float& result)
+{
+    if (!object.Has(key)) {
+        result = fallback;
+        return true;
+    }
+    const tinygltf::Value& value = object.Get(key);
+    if (!value.IsNumber()) {
+        return false;
+    }
+    result = static_cast<float>(value.GetNumberAsDouble());
+    return std::isfinite(result);
+}
+
+bool appendNodeLight(
+    const tinygltf::Model& model,
+    const tinygltf::Node& node,
+    int nodeIndex,
+    const glm::mat4& world,
+    Scene& scene,
+    std::string& error)
+{
+    const auto extension = node.extensions.find("KHR_lights_punctual");
+    if (extension == node.extensions.end()) {
+        return true;
+    }
+
+    const std::string prefix =
+        "node[" + std::to_string(nodeIndex) + "] KHR_lights_punctual: ";
+    const tinygltf::Value& extensionValue = extension->second;
+    if (!extensionValue.IsObject() || !extensionValue.Has("light")) {
+        error = prefix + "missing light index.";
+        return false;
+    }
+    const tinygltf::Value& indexValue = extensionValue.Get("light");
+    if (!indexValue.IsInt()) {
+        error = prefix + "light index is not an integer.";
+        return false;
+    }
+    const int lightIndex = indexValue.GetNumberAsInt();
+
+    const auto document = model.extensions.find("KHR_lights_punctual");
+    if (document == model.extensions.end() || !document->second.IsObject()) {
+        error = prefix + "the document has no KHR_lights_punctual extension object.";
+        return false;
+    }
+    const tinygltf::Value& definitions = document->second.Get("lights");
+    if (!definitions.IsArray()) {
+        error = prefix + "the document has no lights array.";
+        return false;
+    }
+    if (lightIndex < 0 || static_cast<std::size_t>(lightIndex) >= definitions.ArrayLen()) {
+        error = prefix + "light " + std::to_string(lightIndex) + " is out of range (" +
+            std::to_string(definitions.ArrayLen()) + " defined).";
+        return false;
+    }
+    const tinygltf::Value& definition = definitions.Get(static_cast<std::size_t>(lightIndex));
+    if (!definition.IsObject()) {
+        error = prefix + "light " + std::to_string(lightIndex) + " is not an object.";
+        return false;
+    }
+
+    const tinygltf::Value& typeValue = definition.Get("type");
+    if (!typeValue.IsString()) {
+        error = prefix + "light " + std::to_string(lightIndex) + " has no type.";
+        return false;
+    }
+    const std::string& typeName = typeValue.Get<std::string>();
+    PunctualLight light;
+    if (typeName == "directional") {
+        light.type = LightType::Directional;
+    } else if (typeName == "point") {
+        light.type = LightType::Point;
+    } else if (typeName == "spot") {
+        light.type = LightType::Spot;
+    } else {
+        error = prefix + "unsupported light type '" + typeName + "'.";
+        return false;
+    }
+
+    if (definition.Has("color")) {
+        const tinygltf::Value& color = definition.Get("color");
+        if (!color.IsArray() || color.ArrayLen() != 3) {
+            error = prefix + "color must be an array of three numbers.";
+            return false;
+        }
+        for (int channel = 0; channel < 3; ++channel) {
+            const tinygltf::Value& component = color.Get(static_cast<std::size_t>(channel));
+            if (!component.IsNumber()) {
+                error = prefix + "color must be an array of three numbers.";
+                return false;
+            }
+            const double value = component.GetNumberAsDouble();
+            if (!std::isfinite(value) || value < 0.0) {
+                error = prefix + "color components must be finite and non-negative.";
+                return false;
+            }
+            light.color[channel] = static_cast<float>(value);
+        }
+    }
+
+    float intensity = 1.0f;
+    if (!readOptionalNumber(definition, "intensity", 1.0f, intensity) || intensity < 0.0f) {
+        error = prefix + "intensity must be a finite, non-negative number.";
+        return false;
+    }
+    light.intensity = intensity;
+
+    if (light.type != LightType::Directional) {
+        float range = 0.0f;
+        if (!readOptionalNumber(definition, "range", 0.0f, range)) {
+            error = prefix + "range must be a finite number.";
+            return false;
+        }
+        if (range < 0.0f) {
+            logWarn("%snegative range %.3f treated as unlimited.", prefix.c_str(), range);
+            range = 0.0f;
+        }
+        light.range = range;
+    }
+
+    if (light.type == LightType::Spot) {
+        constexpr float kDefaultOuterAngle = 0.7853981633974483f;
+        constexpr float kHalfPi = 1.5707963267948966f;
+        float innerAngle = 0.0f;
+        float outerAngle = kDefaultOuterAngle;
+        if (definition.Has("spot")) {
+            const tinygltf::Value& spot = definition.Get("spot");
+            if (!spot.IsObject()) {
+                error = prefix + "spot must be an object.";
+                return false;
+            }
+            if (!readOptionalNumber(spot, "innerConeAngle", 0.0f, innerAngle) ||
+                !readOptionalNumber(spot, "outerConeAngle", kDefaultOuterAngle, outerAngle)) {
+                error = prefix + "spot cone angles must be finite numbers.";
+                return false;
+            }
+        }
+        if (innerAngle < 0.0f || outerAngle <= 0.0f || innerAngle >= outerAngle ||
+            outerAngle > kHalfPi) {
+            error = prefix + "spot cone angles are invalid (inner " +
+                std::to_string(innerAngle) + " rad, outer " + std::to_string(outerAngle) + " rad).";
+            return false;
+        }
+        light.innerConeCos = std::cos(innerAngle);
+        light.outerConeCos = std::cos(outerAngle);
+        // Keep the smoothstep edges strictly ordered even when an exporter
+        // writes nearly equal angles.
+        light.innerConeCos = std::min(1.0f, std::max(light.innerConeCos, light.outerConeCos + 1.0e-4f));
+    }
+
+    light.position = glm::vec3(world[3]);
+    const glm::vec3 axis = glm::vec3(world[2]);
+    const float axisLength = glm::length(axis);
+    if (!std::isfinite(axisLength) || axisLength < 1.0e-8f) {
+        error = prefix + "the node transform collapses the -Z light axis.";
+        return false;
+    }
+    light.direction = -axis / axisLength;
+    scene.lights.push_back(light);
+    return true;
+}
+
 bool traverseNode(
     const tinygltf::Model& model,
     int nodeIndex,
@@ -1472,6 +1638,10 @@ bool traverseNode(
         logWarn("node[%d] '%s' has a camera; glTF cameras are not used by the viewer.",
             nodeIndex,
             node.name.c_str());
+    }
+
+    if (!appendNodeLight(model, node, nodeIndex, world, scene, error)) {
+        return false;
     }
 
     if (node.mesh >= 0) {
@@ -1748,6 +1918,24 @@ bool loadGltf(
     logInfo("Shared geometry: %zu mesh ranges back %zu draws.",
         geometry.size(),
         scene.primitives.size());
+
+    if (!scene.lights.empty()) {
+        std::size_t directional = 0;
+        std::size_t point = 0;
+        std::size_t spot = 0;
+        for (const PunctualLight& light : scene.lights) {
+            switch (light.type) {
+            case LightType::Directional: ++directional; break;
+            case LightType::Point: ++point; break;
+            case LightType::Spot: ++spot; break;
+            }
+        }
+        logInfo("KHR_lights_punctual: %zu node instance(s) | %zu directional, %zu point, %zu spot",
+            scene.lights.size(),
+            directional,
+            point,
+            spot);
+    }
 
     for (size_t i = 0; i < scene.images.size(); ++i) {
         const tinygltf::Image& image = model.images[i];

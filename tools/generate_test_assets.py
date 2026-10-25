@@ -35,6 +35,7 @@ class GltfBuilder:
         self.textures: list[dict] = []
         self.samplers: list[dict] = []
         self.scenes: list[dict] = []
+        self.document_extensions: dict = {}
 
     def add_view(self, data: bytes, target: int | None = None, byte_stride: int | None = None) -> int:
         while len(self.binary) % 4:
@@ -300,6 +301,58 @@ def vertical_quad(half_width: float, height: float):
     uvs = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
     indices = [0, 1, 2, 0, 2, 3]
     return positions, normals, uvs, indices
+
+
+def quat_from_direction(direction: tuple[float, float, float]):
+    """Rotation whose local -Z axis points along `direction` (glTF light aim)."""
+    length = math.sqrt(sum(component * component for component in direction))
+    forward = tuple(component / length for component in direction)
+    up_hint = (0.0, 1.0, 0.0) if abs(forward[1]) < 0.99 else (0.0, 0.0, 1.0)
+    right = (
+        forward[1] * up_hint[2] - forward[2] * up_hint[1],
+        forward[2] * up_hint[0] - forward[0] * up_hint[2],
+        forward[0] * up_hint[1] - forward[1] * up_hint[0],
+    )
+    right_length = math.sqrt(sum(component * component for component in right))
+    right = tuple(component / right_length for component in right)
+    # right x forward completes a right-handed basis whose third column is
+    # -forward, matching the glTF convention that a light aims down local -Z.
+    up = (
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    )
+    # Columns are (right, up, -forward); convert the matrix to a quaternion.
+    m00, m01, m02 = right[0], up[0], -forward[0]
+    m10, m11, m12 = right[1], up[1], -forward[1]
+    m20, m21, m22 = right[2], up[2], -forward[2]
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        scale = math.sqrt(trace + 1.0) * 2.0
+        w = 0.25 * scale
+        x = (m21 - m12) / scale
+        y = (m02 - m20) / scale
+        z = (m10 - m01) / scale
+    elif m00 > m11 and m00 > m22:
+        scale = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        w = (m21 - m12) / scale
+        x = 0.25 * scale
+        y = (m01 + m10) / scale
+        z = (m02 + m20) / scale
+    elif m11 > m22:
+        scale = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        w = (m02 - m20) / scale
+        x = (m01 + m10) / scale
+        y = 0.25 * scale
+        z = (m12 + m21) / scale
+    else:
+        scale = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        w = (m10 - m01) / scale
+        x = (m02 + m20) / scale
+        y = (m12 + m21) / scale
+        z = 0.25 * scale
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    return (x / length, y / length, z / length, w / length)
 
 
 def translate_geometry(geometry, offset):
@@ -1053,6 +1106,206 @@ def build_transparency_showcase() -> None:
     write_glb(document, bytes(builder.binary), MODEL_DIR / "transparency_showcase.glb")
 
 
+def add_punctual_lights(
+    builder: GltfBuilder,
+    definitions: list[dict],
+    instances: list[tuple[int, int, tuple[float, float, float] | None, tuple[float, float, float] | None]],
+) -> None:
+    """Attach KHR_lights_punctual definitions and node instances.
+
+    Each instance is (light index, node index, translation, aim direction);
+    the aim direction is applied as a node rotation so the importer has to
+    derive world position and direction from the hierarchy like any viewer.
+    """
+    for light, node, translation, direction in instances:
+        if translation is not None:
+            builder.nodes[node]["translation"] = list(translation)
+        if direction is not None:
+            builder.nodes[node]["rotation"] = list(quat_from_direction(direction))
+        builder.nodes[node]["extensions"] = {"KHR_lights_punctual": {"light": light}}
+    builder.document_extensions = {"KHR_lights_punctual": {"lights": definitions}}
+
+
+def build_lights_showcase() -> None:
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Matte ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.34, 0.35, 0.37, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.92,
+            },
+        }
+    )
+    sphere = builder.add_material(
+        {
+            "name": "Neutral sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.8, 0.8, 1.0],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.38,
+            },
+        }
+    )
+    block = builder.add_material(
+        {
+            "name": "Shadow block",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.62, 0.65, 0.7, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.55,
+            },
+        }
+    )
+    marker = builder.add_material(
+        {
+            "name": "Light marker",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.0, 0.0, 0.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+            "emissiveFactor": [4.0, 3.6, 3.0],
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(6.0, 1.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(0.62, segments=40, rings=20)
+    sphere_mesh = builder.add_mesh(
+        "Sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, sphere
+    )
+    block_positions, block_normals, block_uvs, block_indices = box(0.45)
+    block_mesh = builder.add_mesh(
+        "Block", block_positions, block_normals, block_uvs, block_indices, block
+    )
+    marker_positions, marker_normals, marker_uvs, marker_indices = uv_sphere(0.1, segments=16, rings=8)
+    marker_mesh = builder.add_mesh(
+        "Marker", marker_positions, marker_normals, marker_uvs, marker_indices, marker
+    )
+
+    warm_position = (-3.4, 1.7, 1.0)
+    cool_position = (3.4, 1.7, -0.8)
+    spot_position = (0.0, 3.4, 0.8)
+    spot_target = (0.0, 0.0, -0.2)
+    spot_direction = tuple(spot_target[i] - spot_position[i] for i in range(3))
+    directional_direction = (0.4, -1.0, 0.35)
+
+    roots: list[int] = [builder.add_node("Ground node", mesh=ground_mesh)]
+    for index, x in enumerate((-3.2, -1.6, 0.0, 1.6, 3.2)):
+        roots.append(builder.add_node(f"Sphere {index}", mesh=sphere_mesh, translation=(x, 0.62, 0.0)))
+    roots.append(builder.add_node("Shadow block", mesh=block_mesh, translation=(0.0, 0.45, -2.0)))
+    for name, position in (
+        ("Warm marker", warm_position),
+        ("Cool marker", cool_position),
+        ("Spot marker", spot_position),
+    ):
+        roots.append(builder.add_node(name, mesh=marker_mesh, translation=position))
+
+    directional_node = builder.add_node("Sun node")
+    warm_node = builder.add_node("Warm point node")
+    cool_node = builder.add_node("Cool point node")
+    spot_node = builder.add_node("Spot node")
+    roots.extend((directional_node, warm_node, cool_node, spot_node))
+
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.96, 0.9], "intensity": 1.4},
+        {
+            "name": "Warm fill",
+            "type": "point",
+            "color": [1.0, 0.55, 0.22],
+            "intensity": 26.0,
+            "range": 8.0,
+        },
+        {
+            "name": "Cool fill",
+            "type": "point",
+            "color": [0.32, 0.55, 1.0],
+            "intensity": 26.0,
+            "range": 8.0,
+        },
+        {
+            "name": "Ceiling spot",
+            "type": "spot",
+            "color": [1.0, 0.93, 0.78],
+            "intensity": 80.0,
+            "range": 12.0,
+            "spot": {"innerConeAngle": 0.28, "outerConeAngle": 0.46},
+        },
+    ]
+    add_punctual_lights(
+        builder,
+        definitions,
+        [
+            (0, directional_node, None, directional_direction),
+            (1, warm_node, warm_position, None),
+            (2, cool_node, cool_position, None),
+            (3, spot_node, spot_position, spot_direction),
+        ],
+    )
+
+    document = builder.document(roots, "mr test asset generator")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "lights_showcase.glb")
+
+
+def build_light_probe() -> None:
+    builder = GltfBuilder()
+    pad = builder.add_material(
+        {
+            "name": "Probe pad",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.7, 0.7, 0.7, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+        }
+    )
+    positions, normals, _, indices = ground_plane(1.25, 1.0)
+    pad_mesh = builder.add_mesh("Probe pad", positions, normals, None, indices, pad)
+
+    roots = [
+        builder.add_node("Point 16 cd at 2 m", mesh=pad_mesh, translation=(-3.2, 0.0, 0.0)),
+        builder.add_node("Point 4 cd at 1 m", mesh=pad_mesh, translation=(0.0, 0.0, 0.0)),
+        builder.add_node("Spot 4 cd at 1 m", mesh=pad_mesh, translation=(3.2, 0.0, 0.0)),
+    ]
+    point_16_node = builder.add_node("Point 16 cd node")
+    point_4_node = builder.add_node("Point 4 cd node")
+    spot_4_node = builder.add_node("Spot 4 cd node")
+    roots.extend((point_16_node, point_4_node, spot_4_node))
+
+    definitions = [
+        {"name": "Point 16 cd", "type": "point", "color": [1.0, 1.0, 1.0], "intensity": 16.0},
+        {"name": "Point 4 cd", "type": "point", "color": [1.0, 1.0, 1.0], "intensity": 4.0},
+        {
+            "name": "Spot 4 cd",
+            "type": "spot",
+            "color": [1.0, 1.0, 1.0],
+            "intensity": 4.0,
+            "spot": {"innerConeAngle": 0.4363323129985824, "outerConeAngle": 0.6108652381980153},
+        },
+    ]
+    add_punctual_lights(
+        builder,
+        definitions,
+        [
+            (0, point_16_node, (-3.2, 2.0, 0.0), None),
+            (1, point_4_node, (0.0, 1.0, 0.0), None),
+            (2, spot_4_node, (3.2, 1.0, 0.0), (0.0, -1.0, 0.0)),
+        ],
+    )
+
+    document = builder.document(roots, "mr test asset generator")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "light_probe.glb")
+
+
 def build_minimal_cube() -> None:
     builder = GltfBuilder()
     material = builder.add_material(
@@ -1464,6 +1717,115 @@ def build_fixtures() -> None:
         json.dumps(document, indent=2), encoding="utf-8"
     )
 
+    triangle_positions = [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    triangle_position_bytes = b"".join(struct.pack("<3f", *p) for p in triangle_positions)
+    triangle_buffer = triangle_position_bytes + struct.pack("<3H", 0, 1, 2)
+    triangle_document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1, 3, 4]}],
+        "nodes": [
+            {"mesh": 0},
+            {
+                "rotation": [0.0, math.sin(math.pi / 4.0), 0.0, math.cos(math.pi / 4.0)],
+                "children": [2],
+            },
+            {
+                "translation": [0.0, 2.0, 1.0],
+                "extensions": {"KHR_lights_punctual": {"light": 1}},
+            },
+            {
+                "rotation": [0.0, math.sin(math.pi / 4.0), 0.0, math.cos(math.pi / 4.0)],
+                "extensions": {"KHR_lights_punctual": {"light": 0}},
+            },
+            {
+                "translation": [2.0, 3.0, 0.0],
+                "extensions": {"KHR_lights_punctual": {"light": 2}},
+            },
+        ],
+        "meshes": [
+            {
+                "primitives": [
+                    {"attributes": {"POSITION": 0}, "indices": 1, "material": 0}
+                ]
+            }
+        ],
+        "materials": [{"name": "Default"}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": COMPONENT_FLOAT,
+                "count": 3,
+                "type": "VEC3",
+                "min": [-1.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0],
+            },
+            {"bufferView": 1, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(triangle_position_bytes)},
+            {
+                "buffer": 0,
+                "byteOffset": len(triangle_position_bytes),
+                "byteLength": 6,
+            },
+        ],
+        "buffers": [{"byteLength": len(triangle_buffer), "uri": data_uri(triangle_buffer)}],
+        "extensionsUsed": ["KHR_lights_punctual"],
+        "extensionsRequired": ["KHR_lights_punctual"],
+        "extensions": {
+            "KHR_lights_punctual": {
+                "lights": [
+                    {
+                        "name": "Directional",
+                        "type": "directional",
+                        "color": [1.0, 0.9, 0.8],
+                        "intensity": 3.0,
+                    },
+                    {
+                        "name": "Point",
+                        "type": "point",
+                        "color": [0.8, 0.9, 1.0],
+                        "intensity": 25.0,
+                        "range": 12.0,
+                    },
+                    {
+                        "name": "Spot",
+                        "type": "spot",
+                        "intensity": 40.0,
+                        "spot": {"innerConeAngle": 0.3, "outerConeAngle": 0.5},
+                    },
+                ]
+            }
+        },
+    }
+    (FIXTURE_DIR / "lights_punctual.gltf").write_text(
+        json.dumps(triangle_document, indent=2), encoding="utf-8"
+    )
+
+    def write_light_failure(name: str, lights: list[dict], light_index: int) -> None:
+        document = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"extensions": {"KHR_lights_punctual": {"light": light_index}}}],
+            "extensionsUsed": ["KHR_lights_punctual"],
+            "extensions": {"KHR_lights_punctual": {"lights": lights}},
+        }
+        (FIXTURE_DIR / name).write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    write_light_failure(
+        "light_bad_index.gltf",
+        [{"type": "point", "intensity": 1.0}],
+        1,
+    )
+    write_light_failure(
+        "light_bad_cone.gltf",
+        [{"type": "spot", "spot": {"innerConeAngle": 0.6, "outerConeAngle": 0.4}}],
+        0,
+    )
+    write_light_failure("light_bad_type.gltf", [{"type": "area"}], 0)
+
 
 def main() -> None:
     MODELS = MODEL_DIR
@@ -1471,6 +1833,8 @@ def main() -> None:
     build_pbr_showcase()
     build_instance_showcase()
     build_transparency_showcase()
+    build_lights_showcase()
+    build_light_probe()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

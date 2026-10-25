@@ -32,6 +32,8 @@ struct RendererConfig
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    bool gltfLights = true;
+    float lightScale = 1.0f;
     int shadowMapSize = 2048;
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
@@ -177,6 +179,7 @@ private:
     void releaseIblResources();
     bool uploadShadowDebugLines(std::string& error);
     bool createOverlayLinePipeline(std::string& error);
+    void prepareLights();
     void updateShadowMatrix();
     bool createFullscreenPipeline(
         SDL_GPUShader* vertexShader,
@@ -305,6 +308,18 @@ private:
     float shadowBias_ = 0.0015f;
     float shadowNormalOffsetTexels_ = 2.0f;
     float shadowPcfRadius_ = 1.0f;
+
+    // The key directional starts as the built-in sun and may be replaced by the
+    // first imported directional. Point/spot entries live in lightsPS_ and do
+    // not cast shadows yet.
+    glm::vec3 keyLightDirection_{ 0.0f };
+    glm::vec3 keyLightColor_{ 1.0f, 0.94f, 0.85f };
+    float keyLightIntensity_ = 4.4f;
+    shader::SceneLightsPS lightsPS_{};
+    std::size_t importedLightCount_ = 0;
+    std::size_t selectedLightCount_ = 0;
+    std::size_t droppedLightsByRange_ = 0;
+    std::size_t droppedLightsByLimit_ = 0;
 
     gpu::Texture skyCube_;
     gpu::Texture irradianceCube_;
