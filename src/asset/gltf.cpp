@@ -840,10 +840,100 @@ bool localTransform(const tinygltf::Node& node, glm::mat4& result, std::string& 
     return true;
 }
 
+bool readTransformVector(
+    const tinygltf::Value& transform,
+    const char* key,
+    const std::string& materialName,
+    const char* slot,
+    glm::vec2& result,
+    std::string& error)
+{
+    if (!transform.Has(key)) {
+        return true;
+    }
+    const tinygltf::Value& value = transform.Get(key);
+    if (!value.IsArray() || value.ArrayLen() != 2 ||
+        !value.Get(0).IsNumber() || !value.Get(1).IsNumber()) {
+        error = "material '" + materialName + "' " + slot + " KHR_texture_transform." + key +
+            " must be an array of two numbers.";
+        return false;
+    }
+    const float x = static_cast<float>(value.Get(0).GetNumberAsDouble());
+    const float y = static_cast<float>(value.Get(1).GetNumberAsDouble());
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        error = "material '" + materialName + "' " + slot + " KHR_texture_transform." + key +
+            " contains a non-finite value.";
+        return false;
+    }
+    result = glm::vec2(x, y);
+    return true;
+}
+
+bool readTextureTransform(
+    const tinygltf::ExtensionMap& extensions,
+    int coreTexCoord,
+    const std::string& materialName,
+    const char* slot,
+    TextureTransform& transform,
+    int& texCoord,
+    bool& hasTransform,
+    std::string& error)
+{
+    transform = TextureTransform{};
+    texCoord = coreTexCoord;
+    hasTransform = false;
+
+    const auto found = extensions.find("KHR_texture_transform");
+    if (found == extensions.end()) {
+        return true;
+    }
+    const tinygltf::Value& extension = found->second;
+    if (!extension.IsObject()) {
+        error = "material '" + materialName + "' " + slot +
+            " KHR_texture_transform must be an object.";
+        return false;
+    }
+
+    if (!readTransformVector(extension, "offset", materialName, slot, transform.offset, error) ||
+        !readTransformVector(extension, "scale", materialName, slot, transform.scale, error)) {
+        return false;
+    }
+
+    if (extension.Has("rotation")) {
+        const tinygltf::Value& rotation = extension.Get("rotation");
+        if (!rotation.IsNumber()) {
+            error = "material '" + materialName + "' " + slot +
+                " KHR_texture_transform.rotation must be a number.";
+            return false;
+        }
+        transform.rotation = static_cast<float>(rotation.GetNumberAsDouble());
+        if (!std::isfinite(transform.rotation)) {
+            error = "material '" + materialName + "' " + slot +
+                " KHR_texture_transform.rotation contains a non-finite value.";
+            return false;
+        }
+    }
+
+    if (extension.Has("texCoord")) {
+        const tinygltf::Value& override = extension.Get("texCoord");
+        if (!override.IsInt() || override.GetNumberAsInt() < 0) {
+            error = "material '" + materialName + "' " + slot +
+                " KHR_texture_transform.texCoord must be a non-negative integer.";
+            return false;
+        }
+        texCoord = override.GetNumberAsInt();
+    }
+
+    hasTransform = true;
+    return true;
+}
+
 bool textureRefFromInfo(
     const tinygltf::Model& model,
+    const tinygltf::ExtensionMap& extensions,
     int textureIndex,
-    int texCoord,
+    int coreTexCoord,
+    const std::string& materialName,
     const char* slot,
     TextureRef& reference,
     std::string& error)
@@ -880,15 +970,56 @@ bool textureRefFromInfo(
         return false;
     }
 
-    if (texCoord != 0) {
+    int effectiveTexCoord = coreTexCoord;
+    if (!readTextureTransform(extensions, coreTexCoord, materialName, slot,
+            reference.transform, effectiveTexCoord, reference.hasTransform, error)) {
+        return false;
+    }
+
+    if (effectiveTexCoord != 0) {
         logWarn("%s uses TEXCOORD_%d; M1 only supports TEXCOORD_0 and will use it instead.",
             slot,
-            texCoord);
+            effectiveTexCoord);
     }
 
     reference.image = texture.source;
     reference.sampler = texture.sampler;
     reference.texCoord = 0;
+    return true;
+}
+
+bool readEmissiveStrength(
+    const tinygltf::Material& source,
+    float& strength,
+    std::string& error)
+{
+    strength = 1.0f;
+    const auto found = source.extensions.find("KHR_materials_emissive_strength");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    const tinygltf::Value& extension = found->second;
+    if (!extension.IsObject()) {
+        error = "material '" + source.name +
+            "' KHR_materials_emissive_strength must be an object.";
+        return false;
+    }
+    if (!extension.Has("emissiveStrength")) {
+        return true;
+    }
+    const tinygltf::Value& value = extension.Get("emissiveStrength");
+    if (!value.IsNumber()) {
+        error = "material '" + source.name +
+            "' KHR_materials_emissive_strength.emissiveStrength must be a number.";
+        return false;
+    }
+    const float parsed = static_cast<float>(value.GetNumberAsDouble());
+    if (!std::isfinite(parsed) || parsed < 0.0f) {
+        error = "material '" + source.name +
+            "' KHR_materials_emissive_strength.emissiveStrength must be finite and non-negative.";
+        return false;
+    }
+    strength = parsed;
     return true;
 }
 
@@ -909,10 +1040,21 @@ bool convertMaterial(
         static_cast<float>(source.pbrMetallicRoughness.baseColorFactor[1]),
         static_cast<float>(source.pbrMetallicRoughness.baseColorFactor[2]),
         static_cast<float>(source.pbrMetallicRoughness.baseColorFactor[3]));
-    material.emissiveFactor = glm::vec3(
+    const glm::vec3 emissiveFactor(
         static_cast<float>(source.emissiveFactor[0]),
         static_cast<float>(source.emissiveFactor[1]),
         static_cast<float>(source.emissiveFactor[2]));
+    if (!readEmissiveStrength(source, material.emissiveStrength, error)) {
+        return false;
+    }
+    material.emissiveFactor = emissiveFactor * material.emissiveStrength;
+    if (!std::isfinite(material.emissiveFactor.x) ||
+        !std::isfinite(material.emissiveFactor.y) ||
+        !std::isfinite(material.emissiveFactor.z)) {
+        error = "material '" + source.name +
+            "' emissive factor overflows after applying emissiveStrength.";
+        return false;
+    }
     material.metallicFactor = static_cast<float>(source.pbrMetallicRoughness.metallicFactor);
     material.roughnessFactor = static_cast<float>(source.pbrMetallicRoughness.roughnessFactor);
     material.alphaCutoff = static_cast<float>(source.alphaCutoff);
@@ -932,24 +1074,40 @@ bool convertMaterial(
     }
 
     const auto& pbr = source.pbrMetallicRoughness;
-    if (!textureRefFromInfo(model, pbr.baseColorTexture.index, pbr.baseColorTexture.texCoord,
-            "baseColorTexture", material.baseColorTexture, error) ||
-        !textureRefFromInfo(model, pbr.metallicRoughnessTexture.index, pbr.metallicRoughnessTexture.texCoord,
-            "metallicRoughnessTexture", material.metallicRoughnessTexture, error) ||
-        !textureRefFromInfo(model, source.normalTexture.index, source.normalTexture.texCoord,
-            "normalTexture", material.normalTexture, error) ||
-        !textureRefFromInfo(model, source.occlusionTexture.index, source.occlusionTexture.texCoord,
-            "occlusionTexture", material.occlusionTexture, error) ||
-        !textureRefFromInfo(model, source.emissiveTexture.index, source.emissiveTexture.texCoord,
-            "emissiveTexture", material.emissiveTexture, error)) {
+    if (!textureRefFromInfo(model, pbr.baseColorTexture.extensions,
+            pbr.baseColorTexture.index, pbr.baseColorTexture.texCoord,
+            source.name, "baseColorTexture", material.baseColorTexture, error) ||
+        !textureRefFromInfo(model, pbr.metallicRoughnessTexture.extensions,
+            pbr.metallicRoughnessTexture.index, pbr.metallicRoughnessTexture.texCoord,
+            source.name, "metallicRoughnessTexture", material.metallicRoughnessTexture, error) ||
+        !textureRefFromInfo(model, source.normalTexture.extensions,
+            source.normalTexture.index, source.normalTexture.texCoord,
+            source.name, "normalTexture", material.normalTexture, error) ||
+        !textureRefFromInfo(model, source.occlusionTexture.extensions,
+            source.occlusionTexture.index, source.occlusionTexture.texCoord,
+            source.name, "occlusionTexture", material.occlusionTexture, error) ||
+        !textureRefFromInfo(model, source.emissiveTexture.extensions,
+            source.emissiveTexture.index, source.emissiveTexture.texCoord,
+            source.name, "emissiveTexture", material.emissiveTexture, error)) {
         return false;
+    }
+
+    if (material.normalTexture.hasTransform) {
+        const glm::mat2 matrix = textureTransformMatrix(material.normalTexture.transform);
+        if (std::abs(glm::determinant(matrix)) < 1.0e-8f) {
+            logWarn("material '%s' normalTexture has a zero-area KHR_texture_transform; "
+                    "tangent frames fall back to the untransformed basis.",
+                source.name.c_str());
+        }
     }
     return true;
 }
 
 bool supportedRequiredExtension(const std::string& extension)
 {
-    return extension == "KHR_lights_punctual";
+    return extension == "KHR_lights_punctual" ||
+        extension == "KHR_texture_transform" ||
+        extension == "KHR_materials_emissive_strength";
 }
 
 std::string extensionHint(const std::string& extension)
@@ -1873,6 +2031,28 @@ bool loadGltf(
             return false;
         }
         scene.materials.push_back(material);
+    }
+
+    std::size_t transformedSlots = 0;
+    std::size_t emissiveStrengths = 0;
+    for (const Material& material : scene.materials) {
+        for (const TextureRef* texture : { &material.baseColorTexture,
+                 &material.metallicRoughnessTexture,
+                 &material.normalTexture,
+                 &material.occlusionTexture,
+                 &material.emissiveTexture }) {
+            if (texture->hasTransform) {
+                ++transformedSlots;
+            }
+        }
+        if (material.emissiveStrength != 1.0f) {
+            ++emissiveStrengths;
+        }
+    }
+    if (transformedSlots != 0 || emissiveStrengths != 0) {
+        logInfo("KHR_texture_transform: %zu slot(s) | KHR_materials_emissive_strength: %zu material(s)",
+            transformedSlots,
+            emissiveStrengths);
     }
 
     int sceneIndex = requestedScene;

@@ -1,6 +1,6 @@
 # 实施清单
 
-本清单是编码阶段的唯一进度入口。**截至 2026-10-25 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器，以及 M2 的阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、逐像素半透明合成（M2-06）与点光/聚光（M2-07）**；勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
+本清单是编码阶段的唯一进度入口。**截至 2026-10-25 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器，以及 M2 的阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、逐像素半透明合成（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）与 MSAA 离屏解析（M2-09）**；M2 仅剩性能与回归收尾（M2-10）。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
 
 - 优先级：`P0` 阻断 M0；`P1` 达到 M1（MVP）；`P2` 游戏核心；`P3` 规模化与跨平台。
 - 每个阶段末尾有独立验收标准；阶段验收通过才进入下一阶段的主线开发。
@@ -104,7 +104,9 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 | 扩展 | 状态 | 行为 |
 | --- | --- | --- |
 | glTF 2.0 核心（含 sparse/accessor/normalized） | 支持 | 完整导入 |
-| `KHR_materials_*`（emissive_strength、texture_transform 等） | 未支持 | `extensionsUsed` 时警告并忽略；`extensionsRequired` 时失败 |
+| `KHR_texture_transform` | 支持 | baseColor / metallicRoughness / normal / occlusion / emissive 五个槽位各自的 offset/rotation/scale；`texCoord` 覆盖仍只支持 UV0，非 0 时警告并回退（M2-08，见架构 §5.13） |
+| `KHR_materials_emissive_strength` | 支持 | `emissiveStrength` 在导入时乘进 `emissiveFactor`，缺省 1（M2-08，见架构 §5.13） |
+| 其他 `KHR_materials_*` | 未支持 | `extensionsUsed` 时警告并忽略；`extensionsRequired` 时失败 |
 | `KHR_lights_punctual` | 支持 | 顶层灯定义 + 节点实例；第一个 directional 作为关键光接管太阳/阴影，其余灯按重要性最多保留 8 个（M2-07，见架构 §5.12） |
 | `KHR_texture_basisu` / KTX2 | 未支持 | 失败并提示改用 PNG/JPEG |
 | `KHR_draco_mesh_compression` | 未支持 | 失败并提示导出未压缩几何 |
@@ -140,8 +142,8 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 - [x] `P2` **M2-05 实例化**：相同 mesh+材质 + 不同变换合批；per-instance 数据缓冲；与剔除/阴影兼容。（已完成：`InstanceKey{firstIndex,indexCount,material,doubleSided}` 分组，per-instance 世界/法线矩阵改为 slot 1 实例速率顶点流（128 B/实例、8 个 `float4` 列属性），每帧按「不透明 | 透明 | 阴影投射」三段重打包进单一实例缓冲；加载器按 (mesh, primitive, 是否镜像) 复用几何，重复引用的节点共享同一段索引区间，否则每个节点都会产生新的 `firstIndex`、合批无从发生；BLEND 批次永不合并以保持远到近顺序；`--no-instancing` 保留逐绘制路径用于对比）
 - [x] `P2` **M2-06 半透明增强**：物体级远到近排序、单独通道与关闭深度写已在 M1 完成；M2 评估逐三角形排序或 OIT，处理自相交/穿插，并补充与阴影通道的兼容。（已完成：逐三角形排序被否决——它需要每帧重写索引缓冲、对实例流不成立，且仍无法处理两个物体互相穿插；改用加权混合 OIT。透明几何从主通道拆出，在独立通道以 `RGBA16F` + `R16G16_FLOAT` 两张目标做 `ONE/ONE/ADD` 累加（关闭深度写、深度 `LOADOP_LOAD` 复用主通道），合成折进既有 tonemap 通道；覆盖度累加 `ln(1-α)` 而非权重平均，使单层严格等于 `SRC_ALPHA`、等色多层严格等于排序混合；权重深度尺度由取景相机每帧下发。`--no-oit` 保留 M1 路径用于逐像素对照。阴影侧：BLEND 仍不投射，但透明片元照常采样阴影图与 IBL，地面阴影透过玻璃可读）
 - [x] `P2` **M2-07 点光/聚光**：`KHR_lights_punctual` 映射；数量上限与截断策略；能量/曝光参数核对。（已完成：导入灯定义与节点实例，第一个 directional 接管关键光/阴影/天空太阳，其余灯按重要性保留最多 8 个，range 不可达直接丢弃；scene/oit 共用 PS `b2, space3` 的 `SceneLightsPS`，新增 `--no-gltf-lights` 与 `--light-scale`；`lights_showcase.glb` / `light_probe.glb` 验收，详见本节末「M2-07 实施快照」）
-- [ ] `P2` **M2-08 材质扩展**：`KHR_texture_transform`、`KHR_materials_emissive_strength`；缺省行为兼容。
-- [ ] `P2` **M2-09 MSAA**：离屏采样数可配，resolve 到 HDR 目标；验证深度/法线边缘与性能代价。
+- [x] `P2` **M2-08 材质扩展**：`KHR_texture_transform`、`KHR_materials_emissive_strength`；缺省行为兼容。（已完成：五个贴图槽独立 UV 变换、`emissiveStrength` 导入时乘进 `emissiveFactor`、MASK 阴影复用变换后的 baseColor UV、顶点切线帧逆变换；无扩展资产基线逐字节一致，详见本节末「M2-08 材质扩展实施快照」）
+- [x] `P2` **M2-09 MSAA**：离屏采样数可配，resolve 到 HDR 目标；验证深度/法线边缘与性能代价。（已完成：`--msaa 1/2/4/8`，默认 4；主 HDR 通道与 OIT 累加通道多采样后 resolve，深度复用多采样目标；`--msaa 1` 与 M2-08 六份基线逐字节一致，4× 差异只落在几何/透明边缘，详见本节末「M2-09 MSAA 实施快照」）
 - [ ] `P2` **M2-10 性能与回归**：基准场景（多材质、多光源、阴影）记录 CPU/GPU 时间与 draw call；修复明显回退。
 
 ### M2 验收标准
@@ -217,7 +219,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 像素一致性 | 通过；`pbr_showcase.glb` 720p Release 截图与合批前的 M2-04 基线 `out/m2-04-sky-720p-release.bmp` 逐字节一致；`instance_showcase.glb` 的合批与 `--no-instancing` 两次截图逐字节一致 |
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3；Debug（默认开验证层）3000 帧 + resize/最大化/最小化/全屏/WM_CLOSE 脚本退出码 0、0 验证错误（默认模型与新夹具各一次）；`--shadow-debug`/`--shadow-map-debug`/`--shadow-frustum-debug`/`--no-ibl`/`--no-shadows` 全部正常退出；`test_gltf` 的 showcase 10 primitive/10 材质计数不变（几何复用只影响索引区间归属） |
 | 性能 | 937 实例压力资产（2 网格 2 材质）：draws 939→4、shadow draws 937→2；320×180 低填充 Release 隐藏/`--novsync` 0.95 vs 1.09 ms/帧（1052 vs 914 FPS，约 −13%）；720p 下 1.53 vs 1.66 ms，收益被填充率稀释（仅同会话内可比） |
-| 遗留 | 合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（仅影响 overdraw）；实例缓冲每帧全量重传，无脏区间/增量更新；未接入间接绘制（`SDL_DrawGPUIndexedPrimitivesIndirect`）与 GPU 剔除；per-instance 颜色/材质覆盖需 M2-08 材质扩展；主视锥部分剔除样本待一个可脚本化的相机入口（或直接在 M2-10 回归里补） |
+| 遗留 | 合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（仅影响 overdraw）；实例缓冲每帧全量重传，无脏区间/增量更新；未接入间接绘制（`SDL_DrawGPUIndexedPrimitivesIndirect`）与 GPU 剔除；per-instance 颜色/材质覆盖仍留待后续；主视锥部分剔除样本待一个可脚本化的相机入口（或直接在 M2-10 回归里补） |
 
 ### M2-06 半透明增强实施快照（2026-10-24）
 
@@ -232,7 +234,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 像素一致性 | 通过（回退路径零改动）：`--no-oit` 的 `pbr_showcase.glb` 720p Release 截图与 M2-04/M2-05 基线 `out/m2-04-sky-720p-release.bmp` 逐字节一致；OIT 开启时与同一基线仅 315 个像素不同且全部 ≤1 LSB（PSNR 87.54 dB）——单层透明区域两条路径应当近似，这组数字是「OIT 没有改动不透明/天空链路」的判据。`transparency_showcase.glb` 的 OIT vs `--no-oit` 有 14456 个像素差异、单通道最大 35（通道和最大 85，PSNR 48.08 dB），集中在多层堆叠与穿插带，正是本项要修的行为差异 |
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3（`mr_render` 新增 OIT 参考实现检查）；Debug 默认开验证层，以 `transparency_showcase.glb` 复跑 3000 帧与窗口状态脚本（resize/最大化/最小化/恢复/全屏/WM_CLOSE）退出码 0、0 验证错误，尺寸切换会话内离屏目标重建 9 次（初始 1 + 8 次切换）；cdb 挂 D3D12 调试层复测 6 帧：0 validation error，clear-value 性能警告仍是每帧 1 条 color + 2 条 depth-stencil（两张累加目标清成全零，不新增警告）；`--no-oit`/`--no-instancing`/`--no-shadows`/`--no-ibl`/`--shadow-map-debug` 组合全部正常退出；OIT 目标缺失时 tonemap 绑定无条件创建的 1×1 占位贴图并置 `oitEnabled=0`（该帧无透明但画面不坏） |
 | 性能 | 默认 `pbr_showcase.glb` 两条路径差异在噪声内（720p 1.36–1.57 vs 1.37–1.57 ms/帧；1080p 2.61/3.30 vs 2.60/3.29）。一次性 300 层重叠压力资产：draws 303→4（透明合批），Release 720p 1.97–1.98 vs 1.98–2.04 ms/帧，1080p 3.66–3.72 vs 3.57–3.61（+3%，仅同会话内可比）。额外显存 = 两张全屏目标 12 B/px × 2 帧在飞：720p ≈ 21.1 MiB、1080p ≈ 47.5 MiB |
-| 遗留 | 异色多层是「权重平均 + 精确覆盖度」而非真前到后，多层不同色玻璃的合成顺序感仍是近似；fp16 累加极亮自发光多层可能丢精度；BLEND 仍不投射阴影；累加目标固定全分辨率，无低分辨率透明链路，也未与 MSAA（M2-09）交互验证；透明累加每帧全量 clear + 读回，无脏矩形；300 层压力资产是一次性临时产物，未纳入回归基线（M2-10 决定去留） |
+| 遗留 | 异色多层是「权重平均 + 精确覆盖度」而非真前到后，多层不同色玻璃的合成顺序感仍是近似；fp16 累加极亮自发光多层可能丢精度；BLEND 仍不投射阴影；累加目标固定全分辨率，无低分辨率透明链路；已在 M2-09 与 4× MSAA 联合验证（累加/权重逐样本 resolve）；透明累加每帧全量 clear + 读回，无脏矩形；300 层压力资产是一次性临时产物，未纳入回归基线（M2-10 决定去留） |
 
 ### M2-07 设计（2026-10-25，实施前冻结）
 
@@ -266,6 +268,73 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3；Debug `--gpu-debug` 下 `lights_showcase` 120 帧与纯透明 `--no-oit` 120 帧均为 0 验证错误。`--no-gltf-lights`、`--light-scale 0`、`--shadow-debug`、`--no-shadows` 组合均正常退出 |
 | 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（每秒 FPS 采样均值，4–5 个样本）：`pbr_showcase` 590.3 FPS（540.6–632.5）、`lights_showcase` 653.3 FPS（577.7–680.3）、纯透明 `--no-oit` 669.9 FPS（658.7–684.0），与 M2-06 的 607–637 / 625–679 同量级；跨会话绝对值漂移明显，仅同会话内可比 |
 | 遗留 | 只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8、按加载时重要性截断，无 Forward+/分簇或光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`、无纹理调制；`light_probe` 的 spot 与 point 中心差在曝光 0.5 下为 5.4/255，源于视角相关高光，非能量不守恒 |
+
+### M2-08 材质扩展设计（2026-10-25，实施前冻结）
+
+目标：支持 `KHR_texture_transform` 与 `KHR_materials_emissive_strength`；没有这两个扩展的资产继续走恒等路径，既有截图必须逐字节一致。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 范围 | 仅这两个扩展：baseColor / metallicRoughness / normal / occlusion / emissive 五个 textureInfo 均可带 UV 变换，emissiveStrength 作用于 emissiveFactor。其他 `KHR_materials_*`、UV1、per-instance 颜色/材质覆盖不在本项；不支持的扩展仍按 used=警告、required=失败处理 |
+| 导入 | 读取 textureInfo.extensions["KHR_texture_transform"] 的 `offset` / `rotation` / `scale` / `texCoord`，缺省 (0,0) / 0 / (1,1) / 沿用 textureInfo.texCoord。offset/scale 必须是长度 2 的有限数值数组，rotation 必须有限，texCoord 必须为非负整数；畸形扩展带材质名与槽位报错。`emissiveStrength` 缺省 1、必须有限且 ≥0，乘进 emissiveFactor 后再次检查有限性 |
+| texCoord | 引擎仍只有 UV0：扩展的 texCoord 覆盖值（或核心 textureInfo.texCoord）若不为 0，警告一次并回退 UV0；扩展把 texCoord 显式覆盖为 0 时不警告。这不是 UV1 支持 |
+| UV 变换语义 | 按规范 `uv' = offset + R(rotation) * diag(scale) * uv`，矩阵在 CPU 生成：m00=cos·sx、m01=−sin·sy、m10=sin·sx、m11=cos·sy。offset 在旋转/缩放之后相加；只改变采样坐标，不改顶点或几何 |
+| 法线贴图 | 用变换后的 UV 采样。顶点带切线时按线性部分的逆变换 T/B：T'=(m11·T−m10·B)/det、B'=(−m01·T+m00·B)/det，再对 N 正交化并保留 tangentSign；无顶点切线时用变换后 UV 的导数 TBN。det 接近 0（零缩放）时回退原切线帧并警告一次；非均匀缩放下的 TBN 是近似，登记为已知限制 |
+| GPU 布局 | `SceneMaterialPS` 64→224 B：保留 4 个 float4 头，新增 `uvTransformA[5]`（m00,m01,m10,m11）与 `uvTransformB[5]`（offset.xy），每槽 32 B。恒等变换也显式写入，shader 不做存在性分支；emissiveStrength 在 CPU 乘进 `emissiveFactor`，不新增字段或绑定。scene/oit/shadow 共用同一结构，shadow 只用 baseColor 的 UV 与 factor |
+| 阴影兼容 | shadow 片元的 alphaMask 丢弃使用变换后的 baseColor UV，保证变换过的 MASK 轮廓与主通道一致；深度-only、实例流与阴影矩阵不变 |
+| 回归 | 无扩展资产的材质 uniform 仅多出恒等矩阵，原有采样与直接光运算顺序不变；`pbr_showcase`、`transparency_showcase`、`lights_showcase`、`light_probe` 的 720p 截图与既有基线逐字节一致 |
+| 测试 | `mr_gltf`：默认值、五槽位变换、texCoord 覆盖与回退、extensionsRequired 接受、畸形 offset/scale/rotation/texCoord/负 strength 失败、emissiveStrength 缺省/有效；`mr_render`：UV 变换矩阵与参考 apply、恒等快速判定、法线 T/B 逆变换参考（含 det 退化）；夹具 `material_extensions_showcase.glb` 与「扩展 vs 烘焙 UV」两份等价资产 |
+| 验收 | baseColor/法线/occlusion/emissive 的变换方向与预期一致；扩展资产与烘焙 UV 资产差异 ≤1 LSB（浮点运算顺序差异）；factor 0.25 × strength 4 与 factor 1.0 渲染一致；MASK 阴影轮廓随变换一致；Debug 验证层 0 error、CTest 3/3；无扩展基线逐字节一致 |
+
+### M2-08 材质扩展实施快照（2026-10-25）
+
+| 验收点 | 状态 |
+| --- | --- |
+| 导入与校验 | 通过；`KHR_texture_transform` 的 `offset`/`rotation`/`scale`/`texCoord` 与 `KHR_materials_emissive_strength` 的 `emissiveStrength` 按冻结设计读取，畸形数值、负数/非有限 strength 均带材质名与槽位失败。`material_extensions.glb` 的 3 个材质覆盖五槽位独立变换、默认 strength 与 strength 4；`material_texcoord_override.glb` 的扩展 `texCoord: 1` 警告一次并回退 UV0。加载日志汇总 `KHR_texture_transform: N slot(s) | KHR_materials_emissive_strength: M material(s)`，两个扩展均加入 `supportedRequiredExtension` |
+| UV 变换语义 | 通过；CPU 矩阵 `m00=cos·sx, m01=−sin·sy, m10=sin·sx, m11=cos·sy`，offset 最后相加；`mr_render` 用参考实现验证恒等、缩放/旋转/offset 顺序与逆矩阵往返。scene/OIT 的五个槽位各自采样，`material_extensions_showcase.glb` 的贴图球（baseColor + normal）与 MASK 板方向符合预期 |
+| 法线贴图 | 通过；顶点切线按 `T'=(m11·T−m10·B)/det`、`B'=(−m01·T+m00·B)/det` 逆变换后再正交化；`mr_render` 用四分之一转与零缩放（det 退化）核对参考值。无切线网格继续用变换后 UV 的导数 TBN |
+| GPU 布局 | 通过；`SceneMaterialPS` 64→224 B（4×float4 头 + `uvTransformA[5]` + `uvTransformB[5]`），C++ 与 Slang 各保留一份字段并在定义处 `static_assert` 大小/偏移；恒等变换也显式写入，shader 不做扩展存在性分支。scene、OIT 与 shadow 片元共用同一结构，shadow 只用 baseColor 槽与因子 |
+| MASK 阴影 | 通过；shadow 片元的 alphaMask 丢弃使用变换后的 baseColor UV，`--shadow-map-debug` 截图确认水平 MASK 板的镂空轮廓随纹理变换投射，主通道与阴影不再错位 |
+| 像素回归 | 通过；六份无扩展 720p Release 基线逐字节一致（0 差异）：`pbr_showcase` OIT / `--no-oit`、`transparency_showcase` OIT / `--no-oit`、`lights_showcase`、`light_probe` |
+| 扩展 vs 烘焙等价 | 通过；`uv_transform_extended.glb` 与 `uv_transform_baked.glb` 在 1280×720 Release 下最大差 1 LSB、232 个像素不同（Debug 239 个，均 ≤1 LSB）；差异来自 UV 矩阵乘法与烘焙 UV 的浮点运算顺序。`uv_transform_tangents_extended/baked.glb` 闭环验证顶点切线分支：1523 个像素差 1 LSB，仅 2 个像素 >1（单像素最大 11，位于高光边缘，源于逐顶点烘焙帧与插值后逆变换的非线性差异） |
+| 自发光强度 | 通过；扩展资产 `0.25 × strength 4` 与烘焙资产 `1.0` 参与上述等价对比并落在同一差异预算内；`mr_gltf` 断言 strength 4 后 `emissiveFactor [0.25,0.5,0.75] → [1,2,3]`，缺省与空扩展对象均为 1 |
+| 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3（`mr_gltf` 新增扩展导入/畸形夹具，`mr_render` 新增 UV/切线参考数学）；Debug `--gpu-debug` 下 `material_extensions_showcase` 与 `uv_transform_extended` 各 120 帧、顶点切线资产 30 帧，均 0 验证错误 |
+| 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（4 个 1 秒 FPS 样本）：`pbr_showcase` 630.6 FPS（580.7–665.2）、`material_extensions_showcase` 631.8 FPS（611.3–658.3），与 M2-07 的 590–670 FPS 同量级；材质 uniform 每批次增加 160 B，未见可测回退 |
+| 截图 | `docs/images/m2-08-material-extensions.png`（贴图球 + 法线变换、MASK 板、strength 4 自发光球）与 `docs/images/m2-08-shadow-mask.png`（变换后 MASK 板的阴影图镂空轮廓） |
+| 遗留 | 仍只支持 UV0，扩展 `texCoord` 非 0 时警告并回退；非均匀缩放下切线帧是近似（按线性部分逆变换后逐轴正交化，不保证与 MikkTSpace 一致）；det <1e-8 时回退未变换切线帧并警告；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内 |
+
+### M2-09 MSAA 离屏解析设计（2026-10-25，实施前冻结）
+
+目标：主 HDR 通道与 OIT 累加通道以可配置采样数离屏渲染，pass 结束时 resolve 到既有 1× 目标；`--msaa 1` 必须保持 M2-08 的逐字节输出。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 范围 | 只做 MSAA 离屏解析：主 HDR 通道（天空、不透明、`--no-oit` 的 BLEND、frustum 线框）与 OIT 累加通道。阴影贴图、天空/IBL 预计算、tonemap、交换链保持 1×；不做 alpha-to-coverage、sample shading、深度 resolve、FXAA |
+| CLI/默认 | `--msaa N`，N ∈ {1,2,4,8}，默认 4；`--msaa 1` 关闭。采样数启动时固定；运行期用 `SDL_GPUTextureSupportsSampleCount` 查询 HDR/权重/深度三种格式，任一不支持则逐级回退（8→4→2→1）并 warning。深度不支持 resolve 是 SDL_GPU 的显式限制，OIT 直接复用多采样深度 |
+| 目标 | 每帧在飞新增 msaaColor（RGBA16F、COLOR_TARGET、N×、1 mip）与 msaaDepth（D32_FLOAT、DEPTH_STENCIL_TARGET、N×）；OIT 开启时再加 msaaAccum（RGBA16F）与 msaaWeights（RG16F），均为 COLOR_TARGET、N×。既有 1× hdrColor 与 oitAccum/oitWeights 保留为 resolve 目标并被 tonemap 采样；多采样纹理不可带 SAMPLER 用法 |
+| Pass/resolve | 主通道 color=msaaColor、`STOREOP_RESOLVE`、`resolve_texture=hdrColor`；深度清 1.0，OIT 开启时 STORE（供透明通道逐样本深度测试），否则 DONT_CARE。OIT 通道 color=msaaAccum/msaaWeights、各自 `STOREOP_RESOLVE` 到 1× 目标，深度 LOAD、DONT_CARE。`cycle_resolve_texture=false`，两帧在飞靠既有 fence 保证 resolve 目标未被读时就绪 |
+| 管线 | scene 4 变体 + OIT 2 变体 + sky + overlay line 的 `multisample_state.sample_count` 跟随配置，保证与通道附件一致；shadow/tonemap/shadow-map debug 固定 1×。sample count 变化需重建管线，故只允许启动时配置 |
+| 语义 | MSAA 只平滑几何边缘；天空为全屏三角形，画面不因 MSAA 改变。MASK 仍用 discard，不启用 alpha-to-coverage，镂空边缘不额外抗锯齿。OIT 逐样本累加后 resolve：边缘像素未覆盖样本贡献零权重/零颜色，合成仍走既有 tonemap 公式，属与 OIT 一致的近似 |
+| 回归 | `--msaa 1` 下六份既有 720p Release 基线逐字节一致；`--msaa 4` 的差异只出现在几何/透明边缘，画面中心不变。Debug 验证层 0 error；600 帧、resize/最小化/全屏与 2 帧在飞稳定；`--no-oit`、`--no-ibl`、`--no-shadows`、`--shadow-map-debug`、`--shadow-frustum-debug` 组合可运行 |
+| 性能/内存 | 记录 720p/1080p 1/2/4/8× FPS 与 4× 相对 1× 的代价（仅同会话内可比）。1080p 4× 的多采样目标约 96 B/px/帧（HDR 32 + 深度 16 + 累加 32 + 权重 16），两帧在飞约 380 MiB，另加 1× resolve 目标 |
+| 限制 | 无 alpha-to-coverage/sample shading/深度 resolve；阴影贴图不加 MSAA，阴影边缘仍由 PCF 处理；OIT 合成仍是近似；Vulkan 运行路径未适配，只在 D3D12 验证；8× 依赖硬件支持，不支持时自动回退 |
+| 截图 | 1× 与 4× 的边缘对比图，含不透明边缘与透明/OIT 边缘；保存为 `docs/images/m2-09-msaa-compare.png` |
+
+### M2-09 MSAA 实施快照（2026-10-25）
+
+| 验收点 | 状态 |
+| --- | --- |
+| 配置与能力查询 | 通过；`--msaa N` 接受 1/2/4/8，默认 4，非法值（如 `--msaa 3`）退出码 1 并报错；采样数启动时固定。`SDL_GPUTextureSupportsSampleCount` 逐级回退 8→4→2→1，本机 GTX 1650 D3D12 对 RGBA16F / D32_FLOAT / RG16F 均支持 1/2/4/8，未触发回退；日志打印 `MSAA: 4 samples | HDR RGBA16F + D32 depth + OIT accumulation` 与目标重建时的采样数 |
+| 目标与 resolve | 通过；每帧在飞新增多采样 HDR 色与 D32 深度，OIT 开启时再加多采样累加/权重目标，均为 1 mip、仅 COLOR_TARGET/DEPTH_STENCIL_TARGET（多采样纹理不带 SAMPLER）。主通道 `STOREOP_RESOLVE` 到 1× `hdrColor`，OIT 通道两目标各自 resolve 到 1× 累加/权重；resolve 在 `EndRenderPass` 执行，`cycle_resolve_texture=false`。`--msaa 1` 不分配多采样目标，走原 STORE 路径 |
+| 管线一致性 | 通过；scene 4 变体、OIT 2 变体、sky、overlay line 的 `multisample_state.sample_count` 跟随配置；shadow/tonemap/shadow-map debug 保持 1×。4× 下 `--shadow-frustum-debug` 线框、`--shadow-map-debug` 视图与 `--no-oit` 的 BLEND 路径均正常渲染，无 pipeline/attachment 不匹配报错 |
+| 像素回归（关闭） | 通过；`--msaa 1` 与 M2-08 六份 720p Release 基线逐字节一致（0 差异）：`pbr_showcase` OIT / `--no-oit`、`transparency_showcase` OIT / `--no-oit`、`lights_showcase`、`light_probe`；`material_extensions_showcase` 也与 M2-08 展示基线一致 |
+| 边缘质量（开启） | 通过；4× 与 1× 的差异全部落在几何/透明边缘：`pbr_showcase` OIT 3585 px（0.39%，单通道最大 180，>1 LSB 2899）、`transparency_showcase` OIT 3745 px（最大 131）、`material_extensions_showcase` 4005 px（最大 116）、`pbr --no-oit` 3585 px、`transp --no-oit` 3790 px；差异包围盒与物体轮廓/地面网格一致，画面内部无变化。2× 2415 px、8× 4169 px（均相对 1×）。对比图 `docs/images/m2-09-msaa-compare.png` 可见球体轮廓、地面网格与 OIT 玻璃球边缘变平滑 |
+| OIT 交互 | 通过；透明通道在多采样深度上逐样本做深度测试，累加色与 `ln(1-α)` 权重随 resolve 取平均，边缘像素的部分覆盖自然转为部分权重/覆盖度；4× 下玻璃球穿插、地面网格透过玻璃的边缘均无明显跳变。OIT 仍是权重平均近似，与 MSAA 的合成属近似而非解析正确 |
+| 调试与组合 | 通过；`--shadow-frustum-debug`、`--shadow-map-debug`、`--no-oit`、`--no-ibl`、`--no-shadows`、`--no-instancing` 的 4× 组合均正常退出；`--no-ibl --no-shadows --no-instancing --msaa 4` 60 帧 Debug `--gpu-debug` 0 验证错误 |
+| 稳定性 | 通过；Debug `--gpu-debug` 下 `pbr_showcase` 与 `transparency_showcase` 各 120 帧 4×，0 验证错误（仅既有负缩放 warning）；resize/最大化/最小化/全屏/关闭脚本 4000 帧、9 次目标重建、8 次尺寸变化，退出码 0、0 验证错误；Release 720p/1080p 3000 帧与 1440p/4K 各档位均正常退出 |
+| 性能 | 通过（Release、隐藏、`--novsync`、同会话内）：720p 1× 658.2 / 2× 651.2 / 4× 677.2 / 8× 664.4 FPS，差异在噪声内；1080p 1× 339.9 / 2× 346.4 / 4× 343.6 / 8× 333.5 FPS，亦在噪声内；1440p 1/4/8× 两轮重复为 211–221 / 203–221 / 202–203 FPS，差异不超出会话漂移。填充受限的 4K 下 1× 107.7 / 4× 87.3 / 8× 88.3 FPS，4× 约 −19%，与「片段着色次数不变、带宽与 resolve 增加」的预期一致。绝对值仅同会话可比 |
+| 显存 | 记录；4× 每帧约 116 B/px（1× HDR 8 + 4× HDR 32 + 4× 深度 16 + 1× 累加 8 + 4× 累加 32 + 1× 权重 4 + 4× 权重 16）。两帧在飞：1080p 约 458.8 MiB（较 1× 增加 363.9 MiB）、1440p 约 815.6 MiB、4K 约 1835.2 MiB；8× 4K 约 3353.9 MiB，属高显存档 |
+| 遗留 | 无 alpha-to-coverage/sample shading/深度 resolve；MASK 的 discard 边缘不因 MSAA 额外抗锯齿；阴影贴图仍 1×，阴影边缘由 PCF 处理；OIT 合成仍是近似；Vulkan 运行路径未适配，只在 D3D12 验证；8× 在 4K 下目标显存约 3.3 GiB，需按硬件选择 |
 
 ## M3 动画、资产规模与后处理
 
@@ -310,7 +379,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 ### 单元测试
 
 - [x] `P2` 数学：RH/ZO 投影深度、视图方向、TRS/世界矩阵、视锥/AABB、负缩放 determinant。（投影/视图/列主序/绕序在 `mr_math`；相机取景、视锥剔除在 `mr_render`；世界矩阵与负缩放由 `mr_gltf` 的镜像节点与 AABB 校验覆盖）
-- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形与 required 扩展）
+- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展）
 - [ ] `P2` 资产路径：相对 URI、空格/中文、大小写、资产根逃逸。（部分完成：空格/中文路径与外部 URI 已测；资产根逃逸在加载器中拒绝但无专门夹具；大小写敏感需 Linux 环境）
 - [ ] `P3` 动画采样：step/linear/cubic、循环边界、骨骼矩阵合成。
 - [ ] `P3` 管线键/材质变体：相同输入命中缓存，不同输入不误命中。
@@ -319,8 +388,8 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 
 - [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
 - [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
-- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位））
-- [x] `P2` 阴影/IBL/透明/实例化场景截图与已知限制记录。（BLEND 透明在 M2-06 后有两套像素级验证：`--no-oit` 回退与 M2-04/M2-05 基线逐字节一致，OIT 与基线仅 315 px ≤1 LSB；无阴影对比为全帧 2625 个像素差异（2622 个通道和 >8）；IBL 与 `--no-ibl` 截图对比；实例化以 `instance_showcase.glb` 的合批/逐绘制两张截图逐字节一致验证；限制分别记录在 M2-05 与 M2-06 快照）
+- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
+- [x] `P2` 阴影/IBL/透明/实例化/材质扩展场景截图与已知限制记录。（BLEND 透明在 M2-06 后有两套像素级验证：`--no-oit` 回退与 M2-04/M2-05 基线逐字节一致，OIT 与基线仅 315 px ≤1 LSB；无阴影对比为全帧 2625 个像素差异（2622 个通道和 >8）；IBL 与 `--no-ibl` 截图对比；实例化以 `instance_showcase.glb` 的合批/逐绘制两张截图逐字节一致验证；材质扩展以 `material_extensions_showcase.glb` 截图、MASK 阴影图与「扩展 vs 烘焙 UV」等价资产验证；限制分别记录在 M2-05、M2-06 与 M2-08 快照）
 - [ ] `P3` 动画模型与规模场景截图/性能数据。
 
 ### 每次合并前门禁
@@ -348,7 +417,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 1. 参考硬件与性能预算（决定 M3 验收数值）。
 2. M2 是否同时做 Windows Vulkan 验证，还是集中 D3D12 到 M4。
 3. 调试 UI 是否引入 ImGui（会新增依赖与渲染路径，不默认加入）。
-4. MSAA 默认级别与 HDR 显示支持是否进入 M2/M3。
+4. MSAA 默认级别与 HDR 显示支持是否进入 M2/M3。（已决：M2-09 默认 4×、`--msaa 1` 关闭；HDR 显示仍不在 M2，留待发布阶段评估）
 5. KTX2/Draco 的优先级与资产管线投入。
 6. 是否提供运行时着色器热重载（会引入运行期 Slang 编译器依赖，需单独评审）。
 7. MikkTSpace 切线生成的引入时机（影响法线贴图与 glTF 规范一致性）。

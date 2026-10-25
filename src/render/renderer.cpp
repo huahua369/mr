@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "platform/window.h"
+#include "asset/texture_transform.h"
 #include "render/frustum.h"
 #include "render/oit.h"
 #include "render/shader_types.h"
@@ -69,6 +70,30 @@ bool isSrgbFormat(SDL_GPUTextureFormat format)
     }
 }
 
+SDL_GPUSampleCount sdlSampleCount(int samples)
+{
+    switch (samples) {
+    case 8:
+        return SDL_GPU_SAMPLECOUNT_8;
+    case 4:
+        return SDL_GPU_SAMPLECOUNT_4;
+    case 2:
+        return SDL_GPU_SAMPLECOUNT_2;
+    default:
+        return SDL_GPU_SAMPLECOUNT_1;
+    }
+}
+
+bool supportsMsaaSampleCount(gpu::Device& device, int samples, bool oit)
+{
+    const SDL_GPUSampleCount count = sdlSampleCount(samples);
+    if (!SDL_GPUTextureSupportsSampleCount(device.handle(), kHdrFormat, count) ||
+        !SDL_GPUTextureSupportsSampleCount(device.handle(), kDepthFormat, count)) {
+        return false;
+    }
+    return !oit || SDL_GPUTextureSupportsSampleCount(device.handle(), kOitWeightsFormat, count);
+}
+
 shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
 {
     shader::SceneMaterialPS uniforms{};
@@ -89,8 +114,26 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
     uniforms.textureParams = glm::vec4(
         material.normalScale,
         material.occlusionStrength,
-        0.0f,
+        asset::isIdentity(material.normalTexture.transform) ? 0.0f : 1.0f,
         0.0f);
+
+    const asset::TextureRef* textures[shader::kMaterialTextureSlots] = {
+        &material.baseColorTexture,
+        &material.metallicRoughnessTexture,
+        &material.normalTexture,
+        &material.occlusionTexture,
+        &material.emissiveTexture,
+    };
+    for (std::size_t slot = 0; slot < shader::kMaterialTextureSlots; ++slot) {
+        const asset::TextureTransform transform = textures[slot]->transform;
+        const glm::mat2 matrix = asset::textureTransformMatrix(transform);
+        uniforms.uvTransformA[slot] = glm::vec4(
+            matrix[0][0],
+            matrix[1][0],
+            matrix[0][1],
+            matrix[1][1]);
+        uniforms.uvTransformB[slot] = glm::vec4(transform.offset, 0.0f, 0.0f);
+    }
     return uniforms;
 }
 
@@ -457,6 +500,23 @@ bool Renderer::initialize(
     instancingEnabled_ = config.instancing;
     oitEnabled_ = config.oit;
 
+    const int requestedMsaa = std::clamp(config.msaa, 1, 8);
+    int selectedMsaa = 1;
+    for (int candidate = requestedMsaa; candidate >= 1; candidate /= 2) {
+        if (candidate == 1 || supportsMsaaSampleCount(*device_, candidate, oitEnabled_)) {
+            selectedMsaa = candidate;
+            break;
+        }
+    }
+    msaaSamples_ = selectedMsaa;
+    sampleCount_ = sdlSampleCount(selectedMsaa);
+    if (selectedMsaa < requestedMsaa) {
+        logWarn("MSAA %dx is not supported for the HDR/depth%s targets; falling back to %dx",
+            requestedMsaa,
+            oitEnabled_ ? "/OIT weights" : "",
+            selectedMsaa);
+    }
+
     const auto loadStart = std::chrono::steady_clock::now();
     if (!loadScene(error)) {
         shutdown();
@@ -545,6 +605,10 @@ bool Renderer::initialize(
         oitEnabled_
             ? "OIT | weighted-blended per-fragment accumulation, depth scale follows the framed camera"
             : "object-level far-to-near sort (--no-oit)");
+    logInfo("MSAA: %s | %d samples | HDR RGBA16F + D32 depth%s",
+        msaaEnabled() ? "offscreen resolve" : "off (--msaa 1)",
+        msaaSamples_,
+        oitEnabled_ ? " + OIT accumulation" : "");
     if (config_.shadowMapDebug) {
         logInfo("Shadow debug view: shadow map depth ramp (%dx%d, near = warm, far = blue)",
             shadowMapSize_,
@@ -569,9 +633,12 @@ void Renderer::shutdown()
     retiredTargets_.clear();
     for (FrameResources& frame : frames_) {
         frame.hdrColor.reset();
+        frame.msaaColor.reset();
         frame.depth.reset();
         frame.oitAccum.reset();
         frame.oitWeights.reset();
+        frame.msaaOitAccum.reset();
+        frame.msaaOitWeights.reset();
         frame.fence.reset();
         frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
@@ -1080,7 +1147,7 @@ bool Renderer::createScenePipeline(
         doubleSided ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.rasterizer_state.enable_depth_clip = true;
-    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.multisample_state.sample_count = sampleCount_;
     pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
     pipelineInfo.depth_stencil_state.enable_depth_test = true;
     pipelineInfo.depth_stencil_state.enable_depth_write = !blend;
@@ -1121,7 +1188,7 @@ bool Renderer::createSkyPipeline(std::string& error)
     pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.multisample_state.sample_count = sampleCount_;
     // The fullscreen triangle is emitted on the far plane and drawn as the first
     // geometry of the HDR pass. Depth writes stay off, so it acts as a background
     // that every later opaque or blended draw composites over.
@@ -1324,7 +1391,7 @@ bool Renderer::createOverlayLinePipeline(std::string& error)
     pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.rasterizer_state.enable_depth_clip = true;
-    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.multisample_state.sample_count = sampleCount_;
     pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
     pipelineInfo.depth_stencil_state.enable_depth_test = false;
     pipelineInfo.depth_stencil_state.enable_depth_write = false;
@@ -2616,8 +2683,14 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     bool targetsReady = true;
     for (const FrameResources& frame : frames_) {
         targetsReady = targetsReady && frame.hdrColor && frame.depth;
+        if (msaaEnabled()) {
+            targetsReady = targetsReady && frame.msaaColor;
+        }
         if (oitEnabled_) {
             targetsReady = targetsReady && frame.oitAccum && frame.oitWeights;
+            if (msaaEnabled()) {
+                targetsReady = targetsReady && frame.msaaOitAccum && frame.msaaOitWeights;
+            }
         }
     }
     if (width == targetWidth_ && height == targetHeight_ && targetsReady) {
@@ -2625,12 +2698,15 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     }
 
     std::vector<gpu::Texture> oldTargets;
-    oldTargets.reserve(kFramesInFlight * 4 + 1);
+    oldTargets.reserve(kFramesInFlight * 7 + 1);
     for (FrameResources& frame : frames_) {
         oldTargets.push_back(std::move(frame.hdrColor));
+        oldTargets.push_back(std::move(frame.msaaColor));
         oldTargets.push_back(std::move(frame.depth));
         oldTargets.push_back(std::move(frame.oitAccum));
         oldTargets.push_back(std::move(frame.oitWeights));
+        oldTargets.push_back(std::move(frame.msaaOitAccum));
+        oldTargets.push_back(std::move(frame.msaaOitWeights));
     }
     oldTargets.push_back(std::move(screenshotTarget_));
     screenshotWidth_ = 0;
@@ -2642,7 +2718,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     for (std::size_t slot = 0; slot < frames_.size(); ++slot) {
         FrameResources& frame = frames_[slot];
         const std::string hdrName = "hdr-color-" + std::to_string(slot);
-        const std::string depthName = "depth-" + std::to_string(slot);
+        const std::string depthName =
+            (msaaEnabled() ? "msaa-depth-" : "depth-") + std::to_string(slot);
 
         frame.hdrColor = createTexture(
             *device_,
@@ -2658,6 +2735,23 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             return false;
         }
 
+        if (msaaEnabled()) {
+            const std::string msaaName = "msaa-hdr-color-" + std::to_string(slot);
+            frame.msaaColor = createTexture(
+                *device_,
+                kHdrFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                targetWidth,
+                targetHeight,
+                1,
+                sampleCount_,
+                msaaName.c_str(),
+                error);
+            if (!frame.msaaColor) {
+                return false;
+            }
+        }
+
         frame.depth = createTexture(
             *device_,
             kDepthFormat,
@@ -2665,7 +2759,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             targetWidth,
             targetHeight,
             1,
-            SDL_GPU_SAMPLECOUNT_1,
+            sampleCount_,
             depthName.c_str(),
             error);
         if (!frame.depth) {
@@ -2673,6 +2767,36 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         }
 
         if (oitEnabled_) {
+            if (msaaEnabled()) {
+                frame.msaaOitAccum = createTexture(
+                    *device_,
+                    kHdrFormat,
+                    SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                    targetWidth,
+                    targetHeight,
+                    1,
+                    sampleCount_,
+                    "msaa-oit-accum-color",
+                    error);
+                if (!frame.msaaOitAccum) {
+                    return false;
+                }
+
+                frame.msaaOitWeights = createTexture(
+                    *device_,
+                    kOitWeightsFormat,
+                    SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                    targetWidth,
+                    targetHeight,
+                    1,
+                    sampleCount_,
+                    "msaa-oit-weight-sum",
+                    error);
+                if (!frame.msaaOitWeights) {
+                    return false;
+                }
+            }
+
             frame.oitAccum = createTexture(
                 *device_,
                 kHdrFormat,
@@ -2705,7 +2829,14 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
 
     targetWidth_ = width;
     targetHeight_ = height;
-    logInfo("Render targets recreated: %dx%d (%zu frames in flight)", width, height, frames_.size());
+    const std::string msaaLabel = msaaEnabled()
+        ? "MSAA " + std::to_string(msaaSamples_) + "x"
+        : "MSAA off";
+    logInfo("Render targets recreated: %dx%d | %s (%zu frames in flight)",
+        width,
+        height,
+        msaaLabel.c_str(),
+        frames_.size());
     return true;
 }
 
@@ -3140,10 +3271,18 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         0.0f);
 
     SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = frame.hdrColor.get();
+    colorTarget.texture =
+        msaaEnabled() ? frame.msaaColor.get() : frame.hdrColor.get();
     colorTarget.clear_color = SDL_FColor{ 0.01f, 0.015f, 0.025f, 1.0f };
     colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+    if (msaaEnabled()) {
+        // The resolve happens at EndRenderPass, after the sky and every opaque
+        // or blended draw has landed in the multisample target.
+        colorTarget.store_op = SDL_GPU_STOREOP_RESOLVE;
+        colorTarget.resolve_texture = frame.hdrColor.get();
+    } else {
+        colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+    }
 
     SDL_GPUDepthStencilTargetInfo depthTarget{};
     depthTarget.texture = frame.depth.get();
@@ -3280,16 +3419,28 @@ void Renderer::renderOitPass(
     const shader::SceneFramePS& framePS)
 {
     SDL_GPUColorTargetInfo accumTarget{};
-    accumTarget.texture = frame.oitAccum.get();
+    accumTarget.texture =
+        msaaEnabled() ? frame.msaaOitAccum.get() : frame.oitAccum.get();
     accumTarget.clear_color = SDL_FColor{ 0.0f, 0.0f, 0.0f, 0.0f };
     accumTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    accumTarget.store_op = SDL_GPU_STOREOP_STORE;
+    if (msaaEnabled()) {
+        accumTarget.store_op = SDL_GPU_STOREOP_RESOLVE;
+        accumTarget.resolve_texture = frame.oitAccum.get();
+    } else {
+        accumTarget.store_op = SDL_GPU_STOREOP_STORE;
+    }
 
     SDL_GPUColorTargetInfo weightsTarget{};
-    weightsTarget.texture = frame.oitWeights.get();
+    weightsTarget.texture =
+        msaaEnabled() ? frame.msaaOitWeights.get() : frame.oitWeights.get();
     weightsTarget.clear_color = SDL_FColor{ 0.0f, 0.0f, 0.0f, 0.0f };
     weightsTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    weightsTarget.store_op = SDL_GPU_STOREOP_STORE;
+    if (msaaEnabled()) {
+        weightsTarget.store_op = SDL_GPU_STOREOP_RESOLVE;
+        weightsTarget.resolve_texture = frame.oitWeights.get();
+    } else {
+        weightsTarget.store_op = SDL_GPU_STOREOP_STORE;
+    }
 
     SDL_GPUColorTargetInfo colorTargets[2] = { accumTarget, weightsTarget };
 

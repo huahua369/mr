@@ -6,6 +6,8 @@
 
 #include <glm/glm.hpp>
 
+#include "texture_transform.h"
+
 namespace mr::asset {
 
 struct ImageData
@@ -20,6 +22,8 @@ struct TextureRef
     int image = -1;
     int sampler = -1;
     int texCoord = 0;
+    TextureTransform transform;
+    bool hasTransform = false;
 
     explicit operator bool() const { return image >= 0; }
 };
@@ -57,6 +61,7 @@ struct Material
 {
     glm::vec4 baseColorFactor{ 1.0f };
     glm::vec3 emissiveFactor{ 0.0f };
+    float emissiveStrength = 1.0f;
     float metallicFactor = 1.0f;
     float roughnessFactor = 1.0f;
     float alphaCutoff = 0.5f;

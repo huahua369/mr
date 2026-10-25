@@ -32,6 +32,7 @@ struct RendererConfig
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    int msaa = 4;
     bool gltfLights = true;
     float lightScale = 1.0f;
     int shadowMapSize = 2048;
@@ -123,7 +124,10 @@ private:
 
     struct FrameResources
     {
+        // hdrColor is the 1x resolve target sampled by tonemap; msaaColor only
+        // exists while MSAA is on. depth follows the same rule.
         gpu::Texture hdrColor;
+        gpu::Texture msaaColor;
         gpu::Texture depth;
         gpu::Fence fence;
         // One instance buffer per slot so a slot is only rewritten after its
@@ -132,8 +136,11 @@ private:
         gpu::Buffer instanceBuffer;
         gpu::TransferBuffer instanceTransfer;
         // Weighted-blended OIT accumulation, allocated only while OIT is on.
+        // The msaa* variants are resolve sources when MSAA is enabled.
         gpu::Texture oitAccum;
         gpu::Texture oitWeights;
+        gpu::Texture msaaOitAccum;
+        gpu::Texture msaaOitWeights;
     };
 
     struct RetiredTargets
@@ -357,6 +364,10 @@ private:
     std::uint32_t instanceCapacity_ = 0;
     bool instancingEnabled_ = true;
     bool oitEnabled_ = true;
+    int msaaSamples_ = 1;
+    SDL_GPUSampleCount sampleCount_ = SDL_GPU_SAMPLECOUNT_1;
+
+    bool msaaEnabled() const { return msaaSamples_ > 1; }
 
     std::array<FrameResources, kFramesInFlight> frames_;
     std::size_t frameSlot_ = 0;

@@ -40,12 +40,20 @@ struct SceneFramePS
     glm::vec4 oitParams;
 };
 
+// Texture slots follow the bind order in scene_shade.slang: baseColor,
+// metallicRoughness, normal, occlusion, emissive. uvTransformA holds
+// (m00, m01, m10, m11) and uvTransformB holds (offset.x, offset.y). Identity
+// transforms are written explicitly so the shader never branches on presence.
+inline constexpr std::size_t kMaterialTextureSlots = 5;
+
 struct SceneMaterialPS
 {
     glm::vec4 baseColorFactor;
     glm::vec4 emissiveFactor;
     glm::vec4 factors;
     glm::vec4 textureParams;
+    glm::vec4 uvTransformA[kMaterialTextureSlots];
+    glm::vec4 uvTransformB[kMaterialTextureSlots];
 };
 
 // Mirrors SceneLightPS/SceneLightsPS in mr_shared.slang. type: 0 directional,
@@ -122,7 +130,9 @@ static_assert(offsetof(SceneFramePS, shadowParams) == 144);
 static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(offsetof(SceneFramePS, oitParams) == 192);
-static_assert(sizeof(SceneMaterialPS) == 64);
+static_assert(sizeof(SceneMaterialPS) == 224);
+static_assert(offsetof(SceneMaterialPS, uvTransformA) == 64);
+static_assert(offsetof(SceneMaterialPS, uvTransformB) == 144);
 static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);

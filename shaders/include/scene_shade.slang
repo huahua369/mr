@@ -164,8 +164,7 @@ struct TangentFrame
 };
 
 TangentFrame derivativeTangentFrame(float3 normal, float3 worldPosition, float2 uv)
-{
-    float3 dpdx = ddx(worldPosition);
+{    float3 dpdx = ddx(worldPosition);
     float3 dpdy = ddy(worldPosition);
     float2 duvdx = ddx(uv);
     float2 duvdy = ddy(uv);
@@ -191,6 +190,34 @@ TangentFrame derivativeTangentFrame(float3 normal, float3 worldPosition, float2 
     }
 
     return frame;
+}
+
+// KHR_texture_transform rotates and scales the normal-map UV axes, so the
+// vertex tangent frame has to follow the inverse linear part or the decoded
+// normal points along the wrong world direction. The frame is re-orthonormalised
+// afterwards; non-uniform scale therefore stays an approximation. A zero-area
+// transform keeps the untransformed basis, matching the importer's warning.
+void applyNormalUvTransform(
+    float4 transformA,
+    float3 normal,
+    inout float3 tangent,
+    inout float3 bitangent)
+{
+    float determinant = transformA.x * transformA.w - transformA.y * transformA.z;
+    if (abs(determinant) < 1.0e-8)
+    {
+        return;
+    }
+
+    float3 correctedTangent =
+        (transformA.w * tangent - transformA.z * bitangent) / determinant;
+    float3 correctedBitangent =
+        (-transformA.y * tangent + transformA.x * bitangent) / determinant;
+
+    tangent = correctedTangent - normal * dot(normal, correctedTangent);
+    bitangent = correctedBitangent - normal * dot(normal, correctedBitangent);
+    tangent = normalize(tangent);
+    bitangent = normalize(bitangent - tangent * dot(tangent, bitangent));
 }
 
 float sampleDirectionalShadow(float3 worldPosition, float3 geometricNormal)
@@ -239,7 +266,18 @@ float sampleDirectionalShadow(float3 worldPosition, float3 geometricNormal)
 // happens here so both passes cut the same holes.
 float4 shadeScene(PSInput input)
 {
-    float4 baseColor = baseColorTexture.Sample(baseColorSampler, input.uv) *
+    float2 baseColorUv = applyMaterialUvTransform(
+        input.uv, materialPS.uvTransformA[0], materialPS.uvTransformB[0]);
+    float2 metallicRoughnessUv = applyMaterialUvTransform(
+        input.uv, materialPS.uvTransformA[1], materialPS.uvTransformB[1]);
+    float2 normalUv = applyMaterialUvTransform(
+        input.uv, materialPS.uvTransformA[2], materialPS.uvTransformB[2]);
+    float2 occlusionUv = applyMaterialUvTransform(
+        input.uv, materialPS.uvTransformA[3], materialPS.uvTransformB[3]);
+    float2 emissiveUv = applyMaterialUvTransform(
+        input.uv, materialPS.uvTransformA[4], materialPS.uvTransformB[4]);
+
+    float4 baseColor = baseColorTexture.Sample(baseColorSampler, baseColorUv) *
         materialPS.baseColorFactor * input.color;
 
     float alphaMode = materialPS.factors.w;
@@ -248,10 +286,11 @@ float4 shadeScene(PSInput input)
         discard;
     }
 
-    float3 metallicRoughness = metallicRoughnessTexture.Sample(metallicRoughnessSampler, input.uv).rgb;
+    float3 metallicRoughness =
+        metallicRoughnessTexture.Sample(metallicRoughnessSampler, metallicRoughnessUv).rgb;
     float metallic = saturate(metallicRoughness.b * materialPS.factors.x);
     float roughness = clamp(metallicRoughness.g * materialPS.factors.y, 0.04, 1.0);
-    float occlusion = lerp(1.0, occlusionTexture.Sample(occlusionSampler, input.uv).r,
+    float occlusion = lerp(1.0, occlusionTexture.Sample(occlusionSampler, occlusionUv).r,
         materialPS.textureParams.y);
 
     float3 normal = normalize(input.worldNormal);
@@ -266,15 +305,19 @@ float4 shadeScene(PSInput input)
     {
         tangent = normalize(tangent - normal * dot(normal, tangent));
         bitangent = cross(normal, tangent) * (input.tangentSign < 0.0 ? -1.0 : 1.0);
+        if (materialPS.textureParams.z > 0.5)
+        {
+            applyNormalUvTransform(materialPS.uvTransformA[2], normal, tangent, bitangent);
+        }
     }
     else
     {
-        TangentFrame frame = derivativeTangentFrame(normal, input.worldPosition, input.uv);
+        TangentFrame frame = derivativeTangentFrame(normal, input.worldPosition, normalUv);
         tangent = frame.tangent;
         bitangent = frame.bitangent;
     }
 
-    float3 tangentNormal = normalTexture.Sample(normalSampler, input.uv).xyz * 2.0 - 1.0;
+    float3 tangentNormal = normalTexture.Sample(normalSampler, normalUv).xyz * 2.0 - 1.0;
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
@@ -362,7 +405,7 @@ float4 shadeScene(PSInput input)
     }
     float3 ambient = (ambientDiffuse + ambientSpecular) * occlusion;
 
-    float3 emissive = emissiveTexture.Sample(emissiveSampler, input.uv).rgb *
+    float3 emissive = emissiveTexture.Sample(emissiveSampler, emissiveUv).rgb *
         materialPS.emissiveFactor.rgb;
 
     return float4(direct + ambient + emissive, baseColor.a);

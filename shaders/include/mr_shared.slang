@@ -31,13 +31,28 @@ struct SceneFramePS
     float4 oitParams;               // x: weight depth range in world units
 };
 
+// Keep in sync with mr::shader::kMaterialTextureSlots. Slots follow the
+// scene_shade.slang binding order: baseColor, metallicRoughness, normal,
+// occlusion, emissive. A holds (m00, m01, m10, m11) for
+// uv' = A.xy * uv.x + A.zw * uv.y + offset, B holds the offset in xy.
+static const uint kMaterialTextureSlots = 5;
+
 struct SceneMaterialPS
 {
     float4 baseColorFactor;
     float4 emissiveFactor;          // rgb: emissive multiplier
     float4 factors;                 // x: metallic, y: roughness, z: alpha cutoff, w: alpha mode
-    float4 textureParams;           // x: normal scale, y: occlusion strength
+    float4 textureParams;           // x: normal scale, y: occlusion strength, z: 1 when the normal UV transform is non-identity
+    float4 uvTransformA[kMaterialTextureSlots];
+    float4 uvTransformB[kMaterialTextureSlots];
 };
+
+float2 applyMaterialUvTransform(float2 uv, float4 transformA, float4 transformB)
+{
+    return float2(
+        transformA.x * uv.x + transformA.y * uv.y,
+        transformA.z * uv.x + transformA.w * uv.y) + transformB.xy;
+}
 
 // Keep the count in sync with mr::light::kMaxPunctualLights in
 // src/render/punctual_light.h; SceneLightsPS is 16 + 64 * count bytes.
