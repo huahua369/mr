@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / vcpkg
 
-当前状态（2026-10-25）：**M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）、点光/聚光、材质扩展与 MSAA 离屏解析已完成**。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，以及基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、默认 4× 的 MSAA 离屏解析（`--msaa 1/2/4/8`，关闭时输出与旧版逐字节一致）、轨道/飞行相机、视锥剔除、2 帧在飞、截图和统计。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-25）：**M1 静态 glTF PBR 查看器与 M2 全部十项已完成并验证**——方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）、点光/聚光、材质扩展、MSAA 离屏解析与性能回归。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，以及基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、默认 4× 的 MSAA 离屏解析（`--msaa 1/2/4/8`，关闭时输出与旧版逐字节一致）、轨道/飞行相机、视锥剔除、2 帧在飞、截图，以及 `--benchmark` 性能基准（参考硬件 1080p 4× 的 GPU 提交跨度中位数预算 4.0 ms，实测 0.45 ms）。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -86,6 +86,14 @@ MASK 板的阴影图：镂空条纹随 UV 变换，而不是完整矩形：
 
 2×2 对比：上排不透明球体/地面网格，下排 OIT 玻璃球边缘；左 1×、右 4×。差异只出现在高对比几何/透明边缘，画面内部不变；4K 填充受限场景从 1× 107.7 FPS 降到 4× 87.3 FPS（约 −19%）。
 
+### M2-10 性能与回归
+
+新增 `benchmark_showcase.glb`：48 个实例立方体、5 种材质球、4 层 OIT 玻璃、MASK 卡、3 个遮挡块、6 盏灯（1 directional + 3 point + 2 spot）与方向光阴影，共 62 primitive / 10 材质，单帧 draws 12 / shadow draws 9 / batches 10：
+
+![Benchmark showcase](docs/images/m2-10-benchmark.png)
+
+`--benchmark` 在预热后输出单行摘要：CPU（`renderFrame` 全程，含 2 帧在飞槽位 fence 背压）、record（录制 + tonemap + 提交）、GPU 提交跨度（提交后等待该帧 fence，串行化；SDL 3.4.14 无 timestamp API，不是逐 pass 时间）与墙钟的 mean/median/p95/max，以及 draws/batches/instances/visible/culled。参考硬件（i7-9750H / 23.9 GiB / GTX 1650 4 GiB）上 1080p 4× 墙钟中位数 2.72 ms（368 FPS），GPU 提交跨度中位数 0.45 ms，低于 4.0 ms 预算；全部 M2-09 720p 像素基线与开关对照无回退。`--camera-yaw/pitch/zoom` 可脚本化取景，`--camera-zoom 0.3` 的剔除样本为 visible 46 / culled 16、draws 12→7。
+
 ## 快速开始
 
 前置：Windows x64、已安装 Visual Studio（含 CMake/Ninja），并设置 `VCPKG_ROOT`。在 VS Developer 终端中执行：
@@ -104,6 +112,7 @@ cmake --preset x64-release
 cmake --build --preset x64-release
 ctest --preset x64-release
 out\build\x64-release\bin\mr.exe --hidden --screenshot out\m1-release.bmp
+out\build\x64-release\bin\mr.exe --model assets\models\benchmark_showcase.glb --benchmark --hidden --novsync --width 1920 --height 1080 --msaa 4
 ```
 
 默认加载 `assets/models/pbr_showcase.glb`。也可以指定自己的模型：
@@ -143,6 +152,9 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--light-scale K` | 缩放导入灯强度，0–1000，默认 1；不影响内置太阳 |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
 | `--hidden` / `--frames N` | 隐藏窗口 / 渲染 N 帧后退出，用于冒烟 |
+| `--benchmark` | 预热后统计 CPU/record/GPU 提交跨度/墙钟与 draw 统计（默认 600 帧），与 `--screenshot` 互斥 |
+| `--camera-yaw DEG` / `--camera-pitch DEG` | 覆盖自动取景后的轨道朝向，默认 35 / −22 |
+| `--camera-zoom K` | 缩放自动取景距离，0.1–10，用于脚本化取景与部分剔除样本 |
 | `--screenshot FILE` | 离屏渲染一帧到 BMP 后退出 |
 | `--asset-root DIR` | 资产根，默认 exe 所在目录 |
 | `--driver NAME` | 指定 SDL_GPU 驱动，如 `direct3d12`、`vulkan` |
@@ -243,6 +255,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 
 - 材质扩展（M2-08）：`KHR_texture_transform` 的五槽位 UV 变换与 `KHR_materials_emissive_strength` 已接入 scene/OIT 与 shadow alphaMask。`material_extensions_showcase.glb` 的贴图球、MASK 板与 strength 4 自发光球显示正确，`--shadow-map-debug` 确认 MASK 镂空轮廓随变换投射。等价性：`uv_transform_extended` vs `uv_transform_baked` 720p Release 最大差 1 LSB、232 个像素不同（Debug 239 个均 ≤1 LSB）；带顶点切线的对照资产 1523 个像素差 1 LSB、仅 2 个超过 1（单像素最大 11）。六份无扩展 720p Release 基线逐字节一致。Debug/Release CTest 3/3；Debug `--gpu-debug` 下 showcase/uv extended 各 120 帧、切线资产 30 帧均 0 验证错误。Release 720p 3000 帧采样均值 pbr 630.6 FPS、showcase 631.8 FPS，与 M2-07 同量级。
 - MSAA 离屏解析（M2-09）：`--msaa 1/2/4/8`（默认 4，`--msaa 3` 退出码 1），启动用 `SDL_GPUTextureSupportsSampleCount` 查询并按 8→4→2→1 回退（本机全档支持）。主 HDR 与 OIT 通道 resolve 到 1×，深度复用多采样目标且不 resolve。`--msaa 1` 与 M2-08 六份 720p Release 基线逐字节一致（pbr OIT/`--no-oit`、transparency OIT/`--no-oit`、lights、probe），`material_extensions_showcase` 也与 M2-08 展示基线一致。4× 相对 1× 的差异只在几何/透明边缘：pbr OIT 3585 px（单通道最大 180）、transp OIT 3745（131）、material ext 4005（116）、pbr/transp `--no-oit` 3585/3790；2× 2415（204）、8× 4169（180），画面内部无变化。对比图 `docs/images/m2-09-msaa-compare.png` 可见球体轮廓、地面网格与 OIT 玻璃边界变平滑。Debug `--gpu-debug` 下 pbr/transparency 各 120 帧 4× 0 验证错误；resize/最小化/全屏 4000 帧脚本 9 次目标重建、8 次尺寸变化、0 验证错误、退出码 0。Release 4K 1×/4×/8× = 107.7/87.3/88.3 FPS（4× 约 −19%），720p/1080p/1440p 各档差异在会话噪声内；4× 两帧在飞显存 1080p 约 458.8 MiB、4K 约 1835.2 MiB，8× 4K 约 3353.9 MiB。
+- 性能与回归（M2-10）：`benchmark_showcase.glb`（62 primitive / 10 材质 / 6 灯）单帧 draws 12、shadow draws 9、batches 10；1080p 4× 三次重复的墙钟中位数 2.72 ms / 368 FPS，CPU 1.96 ms、record 1.93 ms、GPU 提交跨度中位数 0.45 ms（预算 4.0 ms）。720p/1080p 1/2/4/8× 墙钟中位数 1.35/1.33/1.44/1.54 与 2.44/2.84/2.72/2.89 ms；1440p 4× 4.98 ms；4K 1/2/4/8× GPU 提交跨度中位数 3.20/4.37/4.32/4.72 ms（4K 受 CPU/呈现主导）。1080p 4× 开关对照 2.84–2.92 ms（`--no-oit`/`--no-instancing`/`--no-shadows`/`--no-ibl`，均 <10%）；`--camera-zoom 0.3` 得到 visible 46 / culled 16、draws 12→7。产品化 `oit_layers_300.glb`：1080p 4× OIT / `--no-oit` GPU 中位数 49.67 / 38.99 ms，OIT 与排序路径中心最大差 3/255、无 NaN。全部 720p Release 像素基线与 M2-09 逐字节一致；Debug `--gpu-debug` 基准场景 120 帧、300 层 60 帧 0 验证错误；resize/最小化/全屏 4000 帧退出码 0、9 次目标重建、0 验证错误。MSAA 显存估算 4K 4× 1835.2 MiB、4K 8× 3353.9 MiB 并触发 warning。
 
 ## 已知限制
 
@@ -257,6 +270,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw，不影响画面结果）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖仍留待后续。
 - 材质扩展：仍只支持 UV0，`KHR_texture_transform.texCoord` 或核心 `texCoord` 非 0 时警告并回退；非均匀缩放下切线基为近似，零面积变换回退原帧并警告；只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等扩展未实现。
 - 缺切线时使用屏幕空间导数 TBN（带切线网格在 UV 变换下会逆变换切线基），尚未接入 MikkTSpace。
+- 性能：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 时间，也没有逐 pass 数据；4K 墙钟受 CPU 提交与呈现影响、波动明显；基准夹具是合成场景；尚无 CI 性能门禁与自动资源泄漏检测。
 - 10 分钟长稳、通用管线缓存与 Debug 断言仍为 M0 硬化缺口；运行期目标已使用 fence 延迟释放。
 - DXIL 未签名，依赖 Windows 开发者模式加载；SPIR-V 仅做编译校验，Vulkan 运行路径未适配。
 - 截图格式为 BMP；10/16 位 HDR 显示与色彩管理未做。

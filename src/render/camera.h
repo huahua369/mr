@@ -25,6 +25,7 @@ public:
 
     void handleEvent(const SDL_Event& event, SDL_Window* window);
     void update(float deltaSeconds);
+    void setOrbitView(float yawDegrees, float pitchDegrees, float zoom);
     void setMode(CameraMode mode, SDL_Window* window);
     void toggleMode(SDL_Window* window);
     void releaseMouse(SDL_Window* window);

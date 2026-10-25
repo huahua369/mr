@@ -2837,6 +2837,33 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         height,
         msaaLabel.c_str(),
         frames_.size());
+
+    if (msaaEnabled()) {
+        const double samples = static_cast<double>(msaaSamples_);
+        double bytesPerPixel = 8.0 + samples * 8.0 + samples * 4.0;
+        if (oitEnabled_) {
+            bytesPerPixel += 12.0 + samples * 12.0;
+        }
+        const double totalMiB =
+            static_cast<double>(width) * static_cast<double>(height) * bytesPerPixel *
+            static_cast<double>(frames_.size()) / (1024.0 * 1024.0);
+        logInfo("MSAA target memory: %.1f MiB (%dx%d, %dx, %zu frames in flight)",
+            totalMiB,
+            width,
+            height,
+            msaaSamples_,
+            frames_.size());
+        if (totalMiB >= 1024.0 && !msaaMemoryWarningLogged_) {
+            msaaMemoryWarningLogged_ = true;
+            logWarn(
+                "MSAA targets use %.1f MiB at %dx%d with %dx; "
+                "consider --msaa 2 or 1 on low-memory GPUs.",
+                totalMiB,
+                width,
+                height,
+                msaaSamples_);
+        }
+    }
     return true;
 }
 
@@ -2876,6 +2903,7 @@ bool Renderer::renderFrame(std::string& error)
     lastCulledPrimitives_ = 0;
     lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
+    lastRecordMs_ = 0.0;
 
     int width = 0;
     int height = 0;
@@ -2919,6 +2947,7 @@ bool Renderer::renderFrame(std::string& error)
         return true;
     }
 
+    const auto recordStart = std::chrono::steady_clock::now();
     renderContent(command, frame);
     if (config_.shadowMapDebug && shadowMap_) {
         renderShadowMapDebug(
@@ -2942,9 +2971,17 @@ bool Renderer::renderFrame(std::string& error)
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") + SDL_GetError();
         return false;
     }
+    lastRecordMs_ = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - recordStart).count();
     frame.fence = gpu::Fence(device_->handle(), rawFence);
     frameSlot_ = (frameSlot_ + 1) % frames_.size();
     return true;
+}
+
+bool Renderer::waitForLastFrame(std::string& error)
+{
+    const std::size_t last = (frameSlot_ + frames_.size() - 1) % frames_.size();
+    return waitForFence(frames_[last].fence, error);
 }
 
 bool Renderer::captureScreenshot(const std::string& path, std::string& error)

@@ -2,7 +2,7 @@
 
 面向游戏场景的轻量级 3D 渲染器，技术栈为 **SDL3 GPU + Slang + GLM + tinygltf**，依赖由 vcpkg 管理。
 
-> 当前状态（2026-10-25）：**M0 垂直切片与 M1 静态 glTF PBR 查看器已实现并验证，M2 方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成、点光/聚光、材质扩展与 MSAA 离屏解析已完成**。Windows D3D12 + DXIL 下可加载 `.glb/.gltf`，渲染金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放节点、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，经 HDR + ACES 输出；支持 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度/光源视锥调试视图、`KHR_lights_punctual` 点光/聚光（第一个 directional 接管关键光，最多 8 个 punctual）、GPU 生成的天空立方图（512²×6 面×8 mip）同时作为背景与图像化环境光源（漫反射辐照度、镜面预过滤、BRDF LUT，`--no-ibl` 或任一环节失败时回退半球环境光）；透明几何默认走加权混合 OIT（`--no-oit` 退回物体级远到近排序）；默认 4× MSAA 离屏解析（`--msaa 1/2/4/8`，`--msaa 1` 与旧版逐字节一致）；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图与统计。M0 的 DXIL 签名与 10 分钟长稳等硬化项仍待完成，后续里程碑设计保留在文档中。
+> 当前状态（2026-10-25）：**M0 垂直切片与 M1 静态 glTF PBR 查看器已实现并验证，M2 全部十项（方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）已完成**。Windows D3D12 + DXIL 下可加载 `.glb/.gltf`，渲染金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放节点、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，经 HDR + ACES 输出；支持 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度/光源视锥调试视图、`KHR_lights_punctual` 点光/聚光（第一个 directional 接管关键光，最多 8 个 punctual）、GPU 生成的天空立方图（512²×6 面×8 mip）同时作为背景与图像化环境光源（漫反射辐照度、镜面预过滤、BRDF LUT，`--no-ibl` 或任一环节失败时回退半球环境光）；透明几何默认走加权混合 OIT（`--no-oit` 退回物体级远到近排序）；默认 4× MSAA 离屏解析（`--msaa 1/2/4/8`，`--msaa 1` 与旧版逐字节一致）；具备轨道/飞行相机、视锥剔除、2 帧在飞、截图与统计。M0 的 DXIL 签名与 10 分钟长稳等硬化项仍待完成，后续里程碑设计保留在文档中。
 
 ## 目标
 
@@ -27,16 +27,17 @@
 - 点光/聚光（M2-07）：读取 `KHR_lights_punctual`，按节点世界矩阵生成实例；第一个 directional 取代内置太阳并拥有唯一阴影，其余灯按 `intensity/max(dNear,0.5)²` 保留最多 8 个，range 不可达直接丢弃。scene/oit 共用 PS `b2, space3` 的 `SceneLightsPS`（528 B），point/spot 按 `1/d²` + UE4 range 窗 + spot `smoothstep` 着色；`--no-gltf-lights` 完全退回内置太阳，`--light-scale` 校准导入强度。
 - 半透明：默认加权混合 OIT——主 HDR 通道之后另开一个通道，透明几何以 `RGBA16F`（`color·α·w, α·w`）+ `R16G16_FLOAT`（`w, ln(1-α)`）两张全屏目标做 `ONE/ONE/ADD` 累加，关闭深度写、深度 `LOADOP_LOAD` 复用主通道结果，合成折进 tonemap 通道；覆盖度取 `1 - exp(Σln(1-α))` 因此多层叠加不会变淡，权重上界 1 保证 fp16 不溢出。`--no-oit` 退回 M1 的物体级远到近排序；BLEND 不投射阴影但透明表面自身照常采样阴影与 IBL。
 - MSAA（M2-09）：`--msaa 1/2/4/8`（默认 4），主 HDR 与 OIT 累加通道在 N× `RGBA16F`/`D32_FLOAT`/`R16G16_FLOAT` 目标上光栅化后 `STOREOP_RESOLVE` 到 1× HDR/累加/权重目标；深度复用多采样目标且不 resolve，tonemap 只采样 1× 结果。启动时用 `SDL_GPUTextureSupportsSampleCount` 查询并按 8→4→2→1 回退；scene/OIT/sky/overlay 管线采样数跟随配置，shadow/tonemap/debug 固定 1×。`--msaa 1` 不分配多采样资源，输出与旧版逐字节一致。
+- 性能基准（M2-10）：`benchmark_showcase.glb`（62 primitive / 10 材质 / 6 灯）与 `oit_layers_300.glb` 压力资产；`--benchmark` 输出 CPU/record/GPU 提交跨度/墙钟统计与 draw 数，`--camera-yaw/pitch/zoom` 可脚本化取景。参考硬件 1080p 4× 的 GPU 提交跨度中位数 0.45 ms（预算 4.0 ms），墙钟 2.72 ms / 368 FPS；全部 M2-09 像素基线与开关对照无回退。GPU 数字是串行化 submit→fence 跨度，非逐 pass 时间。
 - 场景：世界 AABB 视锥剔除；不透明按双面/材质分组并把同段几何 + 同材质的节点合成实例流（OIT 路径下透明段同样合批，`--no-oit` 保持逐对象远到近）；轨道/飞行相机，失焦释放鼠标。
 - 诊断：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/visible/culled、阴影 draw 数、FPS 与帧耗时日志；BMP 截图。
 
-已知限制：天空与 IBL 环境都来自启动时生成的程序化天空立方图，不支持外部 HDR 全景/立方图资产，也不支持运行期切换环境（样本数/尺寸为编译期常量，天空立方图常驻 16 MiB）；无 Bloom/FXAA/TAA，MSAA 只做几何覆盖抗锯齿（无 alpha-to-coverage/sample shading/深度 resolve），MASK 与阴影贴图不额外平滑，OIT 的 MSAA 合成是近似，采样数启动时固定，8× 4K 目标约 3.3 GiB；无动画/蒙皮/KTX2/Draco；阴影为单张关键方向光 shadow map、无 CSM，PCF 固定 3×3，低角度光下可能需按场景调 bias；点光/聚光只有关键方向光投影，punctual 灯无阴影/cookie/IES，上限固定 8 个且按加载时重要性截断、无 Forward+/分簇，directional 按 lux 与 point/spot 按 candela 的单位不一致、需 `--light-scale` 校准；半透明 OIT 是近似——异色多层按「权重平均 + 精确覆盖度」合成而非真前到后，fp16 累加极亮自发光多层可能丢精度，累加目标固定全分辨率（720p 约 21.1 MiB、1080p 约 47.5 MiB 额外显存），已与 4× MSAA 联合验证但合成仍非解析排序，BLEND 仍不参与阴影投射；实例化每帧全量重传实例缓冲（无脏区间/增量更新），未接间接绘制与 GPU 剔除，per-instance 颜色/材质覆盖仍留待后续；材质扩展只支持 UV0（扩展 `texCoord` 非 0 时警告并回退），非均匀缩放下切线基是近似，clearcoat/sheen 等材质扩展未实现；缺切线使用导数 TBN；DXIL 未签名（依赖 Windows 开发者模式）；SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器；10 分钟长稳与通用管线缓存仍属 M0 硬化缺口。具体进度见[实施清单](implementation-checklist.md)。
+已知限制：天空与 IBL 环境都来自启动时生成的程序化天空立方图，不支持外部 HDR 全景/立方图资产，也不支持运行期切换环境（样本数/尺寸为编译期常量，天空立方图常驻 16 MiB）；无 Bloom/FXAA/TAA，MSAA 只做几何覆盖抗锯齿（无 alpha-to-coverage/sample shading/深度 resolve），MASK 与阴影贴图不额外平滑，OIT 的 MSAA 合成是近似，采样数启动时固定，8× 4K 目标约 3.3 GiB；无动画/蒙皮/KTX2/Draco；阴影为单张关键方向光 shadow map、无 CSM，PCF 固定 3×3，低角度光下可能需按场景调 bias；点光/聚光只有关键方向光投影，punctual 灯无阴影/cookie/IES，上限固定 8 个且按加载时重要性截断、无 Forward+/分簇，directional 按 lux 与 point/spot 按 candela 的单位不一致、需 `--light-scale` 校准；半透明 OIT 是近似——异色多层按「权重平均 + 精确覆盖度」合成而非真前到后，fp16 累加极亮自发光多层可能丢精度，累加目标固定全分辨率（720p 约 21.1 MiB、1080p 约 47.5 MiB 额外显存），已与 4× MSAA 联合验证但合成仍非解析排序，BLEND 仍不参与阴影投射；实例化每帧全量重传实例缓冲（无脏区间/增量更新），未接间接绘制与 GPU 剔除，per-instance 颜色/材质覆盖仍留待后续；材质扩展只支持 UV0（扩展 `texCoord` 非 0 时警告并回退），非均匀缩放下切线基是近似，clearcoat/sheen 等材质扩展未实现；缺切线使用导数 TBN；DXIL 未签名（依赖 Windows 开发者模式）；SPIR-V 运行路径未适配 SDL Vulkan 的合并图像采样器；性能基准的 GPU 数字是串行化 submit→fence 跨度、无逐 pass 计时，4K 墙钟波动大，尚无 CI 性能门禁与自动泄漏检测；10 分钟长稳与通用管线缓存仍属 M0 硬化缺口。具体进度见[实施清单](implementation-checklist.md)。
 
 ## 里程碑
 
 - **M0**：工程基线、窗口、设备、交换链、着色器构建、深度测试、纹理立方体、约定测试（已完成；签名/10 分钟长稳等硬化项遗留）。
 - **M1**：静态 glTF PBR 查看器，含相机、剔除、HDR/ACES、贴图、mip、截图与性能基线（已完成）。
-- **M2**：阴影与 IBL、天空盒、实例化、逐像素半透明 OIT（M2-01～M2-06 已完成）、点光/聚光（M2-07 已完成）、材质扩展（M2-08 已完成）、MSAA 离屏解析（M2-09 已完成）、性能与回归收尾（M2-10，待完成）。
+- **M2**：阴影与 IBL、天空盒、实例化、逐像素半透明 OIT（M2-01～M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，M2 收尾。
 - **M3**：动画/蒙皮/morph、异步加载、LOD、GPU mip、Bloom/FXAA、KTX2。
 - **M4**：Vulkan/Linux、Metal/macOS、DXIL 签名、发布打包与 CI。
 

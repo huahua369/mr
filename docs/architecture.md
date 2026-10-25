@@ -2,7 +2,7 @@
 
 本文是渲染器的技术分析，回答「用什么、怎么分层、数据怎么流动、哪些约定必须先固定、风险在哪里」。具体任务与验收标准见 [实施清单](implementation-checklist.md)，构建细节见 [构建与工具链](build-and-toolchain.md)。
 
-> 状态说明（2026-10-25）：M0 垂直切片、M1 静态 glTF PBR 查看器与 M2 前九项（方向光阴影、阴影调试、IBL、天空立方图、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析）已落地。本文同时记录已实现行为与后续目标；尚未实现的条目以清单勾选状态为准。
+> 状态说明（2026-10-25）：M0 垂直切片、M1 静态 glTF PBR 查看器与 M2 全部十项（方向光阴影、阴影调试、IBL、天空立方图、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）已落地。本文同时记录已实现行为与后续目标；尚未实现的条目以清单勾选状态为准。
 
 ## 1. 目标
 
@@ -48,7 +48,7 @@
 | 异步加载/LOD/KTX2 |  |  |  | ✓ |  |
 | Vulkan/Linux、Metal/macOS |  |  |  |  | ✓ |
 
-M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空立方图（M2-04）、实例化合批（M2-05）、逐像素半透明（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）与 MSAA 离屏解析（M2-09）已完成，M2 仅剩 M2-10 性能与回归收尾。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
+M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空立方图（M2-04）、实例化合批（M2-05）、逐像素半透明（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，**M2 已收尾**。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
 
 ## 3. 技术选型分析
 
@@ -535,12 +535,36 @@ M3 增量：
 
 - **减少 CPU 开销**：视锥剔除、按管线/材质排序、实例化合批（M2-05 已实现，见 §5.10）、避免每帧堆分配（帧分配器）、避免逐 draw 管线创建。
 - **减少 GPU 开销**：不透明前到后排序、mip/anisotropy、可选的深度预通道、阴影图尺寸与更新频率控制、Bloom 使用低分辨率链路。
-- **透明的成本上限**：OIT 的额外开销是「透明覆盖像素 × 层数」的一次 MRT 写入加两张全屏目标的读写，与 draw 数无关；权重上界 1 让 fp16 累加不会溢出，也不需要为层数分配任何东西。300 层压力资产实测 1080p +3%（§5.11）。透明段因此可以同时享受实例化合批（draw 303→4）。
-- **MSAA 的成本与上限**：片元着色次数不随采样数增加（无 per-sample shading），主要成本是多采样附件的带宽与 resolve；4× 每帧约 116 B/px，是 1× 的 4.8 倍。Release 实测 720p/1080p/1440p 各档差异在会话噪声内，填充受限的 4K 从 1× 107.7 FPS 降到 4× 87.3 FPS（约 −19%）；8× 并未比 4× 更快，说明瓶颈是带宽而非光栅化。默认 4× 是画质/显存折中，8× 在 4K 下约 3.3 GiB，需显式选择（§5.14）。
+- **透明的成本上限**：OIT 的额外开销是「透明覆盖像素 × 层数」的一次 MRT 写入加两张全屏目标的读写，与 draw 数无关；权重上界 1 让 fp16 累加不会溢出，也不需要为层数分配任何东西。产品化的 300 层全屏压力资产（`oit_layers_300.glb`）在 1080p 4× 下串行化 GPU 提交跨度中位数 49.67 ms，`--no-oit` 为 38.99 ms；实例化把 302 draw 合到 3，但覆盖层数带来的带宽成本仍在（§5.11、M2-10 快照）。这是最坏情况用例，不是默认场景成本。
+- **MSAA 的成本与上限**：片元着色次数不随采样数增加（无 per-sample shading），主要成本是多采样附件的带宽与 resolve；4× 每帧约 116 B/px，是 1× 的 4.8 倍。M2-10 串行化基准（1080p 4×、3 次重复中位数）：720p 4× 墙钟 1.44 ms、1080p 4× 2.72 ms、1440p 4× 4.98 ms；GPU 提交跨度中位数从 1080p 1× 的 0.44 ms 升至 4× 的 0.45 ms、8× 的 0.90 ms（墙钟主要由 CPU/呈现主导）。4K 1×/2×/4×/8× 的 GPU 提交跨度中位数为 3.20/4.37/4.32/4.72 ms，4K 8× 目标约 3.35 GiB。默认 4× 是画质/显存折中，8× 在 4K 下需显式选择（§5.14）。
 - **着色器变体最小化**：默认纹理代替分支；只保留 alphaMode、法线贴图等必要维度；管线 cache key 统一。
 - **纹理与带宽**：M1 已用 CPU mip；M3 评估 GPU mip/KTX2；图片单边上限 8192、每模型最多 128 张。
-- **度量（部分实现）**：draw/visible/culled、FPS、帧耗时、上传字节与导入耗时会周期性输出；GPU 时间戳接口未接入。Debug 构建默认启用验证层。
-- **M1 基线（GTX 1650，1280×720，隐藏窗口、`--novsync`）**：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，序列噪声仍大）；场景导入约 40–55 ms（Debug）与 13 ms（Release）。性能目标待选定参考硬件后再冻结。
+- **度量（已实现）**：draw/visible/culled、FPS、帧耗时、上传字节与导入耗时会周期性输出；M2-10 新增 `--benchmark`，预热后统计 CPU（`renderFrame` 全程，含槽位 fence 背压）、record（录制 + tonemap + 提交）、GPU 提交跨度（提交后等待该帧 fence，串行化）与墙钟的 mean/median/p95/max，并输出 draw 统计。SDL 3.4.14 没有 GPU timestamp/query API，因此**没有逐 pass GPU 时间**；需要逐 pass 数据用 PIX/NSight。Debug 构建默认启用验证层。
+- **参考硬件与预算（M2-10 冻结）**：Intel i7-9750H、23.9 GiB RAM、NVIDIA GTX 1650 4 GiB、驱动 32.0.16.2101、Windows 25620、D3D12/DXIL、静态 CRT。1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 **≤4.0 ms**，实测 0.45 ms；跨会话漂移约 20%，只做同会话/同硬件判定，>10% 回退需登记。
+- **M1 基线（GTX 1650，1280×720，隐藏窗口、`--novsync`）**：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，序列噪声仍大）；场景导入约 40–55 ms（Debug）与 13 ms（Release）。
+
+### 10.1 M2-10 基准结果（2026-10-25）
+
+Release、隐藏窗口、`--novsync`；每配置 3 次重复后取 run 级中位数（4K 8× 为 3×120 帧，其余 600 帧）。绝对值仅同会话/同硬件可比。
+
+| 场景 | 1080p 4× 墙钟 ms（FPS） | GPU 提交跨度中位数 ms | draws / shadow draws / batches |
+| --- | --- | --- | --- |
+| `benchmark_showcase`（62 primitive / 10 材质 / 6 灯） | 2.72（368） | 0.45 | 12 / 9 / 10 |
+| `pbr_showcase` | 2.79（359） | — | 12 / 9 / 10 |
+| `instance_showcase` | 2.77（361） | — | 9 / 6 / 7 |
+| `transparency_showcase` | 2.76（362） | — | 14 / 3 / 12 |
+| `lights_showcase` | 2.78（360） | — | 6 / 4 / 4 |
+| `material_extensions_showcase` | 3.00（333） | — | 6 / 4 / 4 |
+
+| 对照 | 1080p 4× 墙钟 ms | GPU 中位数 ms | 结论 |
+| --- | --- | --- | --- |
+| 默认 | 2.72 | 0.45 | 基准 |
+| `--no-oit` | 2.84 | 0.41 | +4.4%，透明不再合批（15 draws / 13 batches） |
+| `--no-instancing` | 2.90 | 0.61 | +6.6%，64 draws / 62 batches |
+| `--no-shadows` | 2.92 | 0.52 | +7.4%，shadow draws 0 |
+| `--no-ibl` | 2.88 | 0.48 | +5.9%，draw 统计不变 |
+
+开关对照均 <10% 且在会话漂移内；`--camera-zoom 0.3` 的剔除样本为 visible 46 / culled 16、draws 7 / batches 5（720p 1.82 ms、1080p 3.48 ms；相机拉近后剩余几何覆盖更多像素，因此不宣称提速）。M2-10 的全部 720p Release 像素基线（pbr/transparency 的 OIT 与 `--no-oit`、lights、probe、material extensions）与 M2-09 逐字节一致，未发现需修复的渲染回退。
 
 ## 11. 风险登记
 
@@ -589,6 +613,7 @@ M3 增量：
 19. 点光/聚光（M2-07）：`KHR_lights_punctual` 的导入（类型/默认值/父节点旋转/多节点复用/越界与未知类型）与选择/衰减数学（1/d²、range 窗、spot 边缘、0.5 m 重要性下限、range 不可达、前 8 截断）分别进 `mr_gltf` 与 `mr_render` 单测。新夹具 `lights_showcase.glb`（1 directional + 1 spot + 2 point + 衰减球列）加载出 4 个实例，关键光强度 1.40，选中 3 个 punctual、0 丢弃；`light_probe.glb` 三个 pad 中心在曝光 1.1 下为 (233.5,234.8,236.0)/(235.6,236.5,238.0)/(233.6,234.7,236.5)，同通道跨 pad 差 ≤2.1/255；曝光 0.5 下 ≤5.4/255（视角相关高光），`--light-scale 0 --exposure 0.5` 只剩环境光时三个 pad 一致。`--no-gltf-lights` 与带灯渲染差 109,795 个像素，确认导入灯接管了关键光；无灯资产 `pbr_showcase.glb` 的 OIT 与 `--no-oit` 720p 基线分别与 M2-06/M2-04 逐字节一致。Debug/Release CTest 3/3，Debug `--gpu-debug` 120 帧 0 验证错误；Release 720p `--novsync` 3000 帧均值 590–670 FPS，与 M2-06 同量级。顺带修复天空顺序（§5.9）：天空改为通道第一笔，纯透明场景的 `--no-oit` 路径恢复，所有既有基线仍逐字节一致。
 20. 材质扩展（M2-08）：`KHR_texture_transform` 与 `KHR_materials_emissive_strength` 的导入、五槽位矩阵、`texCoord` 回退、`emissiveStrength` 乘算与五类畸形夹具进 `mr_gltf`；UV 矩阵/逆矩阵与切线基参考值进 `mr_render`。`SceneMaterialPS` 64→224 B（`uvTransformA[5]` + `uvTransformB[5]`），scene/OIT 各自按槽位采样，shadow 的 alphaMask 复用变换后的 baseColor UV；顶点切线按 UV 线性部分的逆变换后再正交化，无切线仍用导数 TBN。`material_extensions_showcase.glb` 的贴图球、MASK 板与 strength 4 自发光球显示正确，`--shadow-map-debug` 确认 MASK 镂空轮廓随变换。等价性：`uv_transform_extended` vs `uv_transform_baked` 在 720p Release 下最大差 1 LSB、232 个像素不同（Debug 239 个、≤1 LSB）；带顶点切线的对照资产有 1523 个像素差 1 LSB、2 个像素超过 1（单像素最大 11，属插值后逆变换与逐顶点烘焙帧的非线性差异）。六份无扩展 720p Release 基线（pbr OIT/`--no-oit`、transparency OIT/`--no-oit`、lights、probe）逐字节一致。Debug/Release CTest 3/3、无新增警告；Debug `--gpu-debug` 下 showcase/uv extended 各 120 帧、切线资产 30 帧均 0 验证错误。Release 720p `--novsync` 3000 帧采样均值：pbr 630.6 FPS、showcase 631.8 FPS，与 M2-07 的 590–670 同量级。
 21. MSAA 离屏解析（M2-09）：`--msaa 1/2/4/8`（默认 4，非法值退出码 1），启动时用 `SDL_GPUTextureSupportsSampleCount` 查询 `RGBA16F`/`D32_FLOAT`/`R16G16_FLOAT` 并按 8→4→2→1 回退（本机全支持，未触发）。主 HDR 通道与 OIT 累加通道在 N× 目标光栅化后以 `STOREOP_RESOLVE` 写入既有 1× 目标，深度复用多采样目标且不 resolve；scene/OIT/sky/overlay 管线采样数与附件一致，shadow/tonemap/debug 保持 1×。`--msaa 1` 与 M2-08 六份 720p Release 基线逐字节一致（pbr OIT/`--no-oit`、transparency OIT/`--no-oit`、lights、probe），`material_extensions_showcase` 也与 M2-08 展示基线一致。4× 相对 1× 的差异只落在边缘：pbr OIT 3585 px（单通道最大 180）、transp OIT 3745（131）、material ext 4005（116）、pbr `--no-oit` 3585、transp `--no-oit` 3790；2× 2415（204）、8× 4169（180）。对比图 `docs/images/m2-09-msaa-compare.png` 可见球体轮廓、地面网格与 OIT 玻璃边界变平滑。显存 4× 约 116 B/px，两帧在飞 1080p 约 458.8 MiB（较 1× +363.9）、1440p 815.6、4K 1835.2，8× 4K 3353.9。Release 隐藏/`--novsync`：720p 1×/2×/4×/8× 依次 658.2/651.2/677.2/664.4 FPS，1080p 339.9/346.4/343.6/333.5，1440p 两轮 211–221/203–221/202–203；填充受限的 4K 1× 107.7 → 4× 87.3（约 −19%）→ 8× 88.3。Debug/Release CTest 3/3、无新增警告；Debug `--gpu-debug` 下 pbr/transparency 各 120 帧 4× 0 验证错误，resize/最小化/全屏 4000 帧脚本 9 次重建、8 次尺寸变化、0 验证错误、退出码 0；`--shadow-frustum-debug`/`--shadow-map-debug`/`--no-oit`/`--no-ibl`/`--no-shadows`/`--no-instancing` 组合正常。
+22. 性能与回归（M2-10）：新增 `benchmark_showcase.glb`（62 primitive/10 材质/6 灯，draws 12 / shadow 9 / batches 10）与 `oit_layers_300.glb`（300 张 α=0.04 双面卡）；`--benchmark` 统计 CPU（含 fence 背压）、record、GPU 提交跨度（串行化 submit→fence）与墙钟的 mean/median/p95/max，`--camera-yaw/pitch/zoom` 让剔除样本可脚本化。参考硬件冻结为 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 4× benchmark 场景 GPU 提交跨度中位数 0.45 ms（预算 4.0 ms），墙钟 2.72 ms / 368 FPS；720p/1080p/1440p/4K 的 1/2/4/8× 矩阵见 §10.1 与清单 M2-10 快照。开关对照（`--no-oit`/`--no-instancing`/`--no-shadows`/`--no-ibl`）墙钟 2.84–2.92 ms，相对默认 +4.4%～+7.4%，均 <10%；剔除样本 visible 46 / culled 16、draws 12→7。300 层 OIT 在 1080p 4× 下 OIT/`--no-oit` GPU 中位数 49.67/38.99 ms，OIT 与排序路径中心最大差 3/255、无 NaN。全部 720p Release 基线（pbr/transparency 的 OIT 与 `--no-oit`、lights、probe、material extensions）逐字节一致；Debug `--gpu-debug` 基准场景 120 帧与 300 层 60 帧 0 验证错误；resize/最小化/全屏 4000 帧退出码 0、9 次目标重建、0 验证错误。未发现需修复的回退；M2-10 只新增计时与相机 CLI，未改渲染结果。
 
 遗留风险与未完成项：
 
@@ -601,9 +626,10 @@ M3 增量：
 - 天空同样是程序化解析模型（不支持外部 HDR 全景/立方图资产），立方图在启动时一次性生成、常驻 16.00 MiB，运行期改变光照需要重新生成。
 - 阴影为单张关键方向光 shadow map，无 CSM/光锥裁剪；PCF 固定 3×3；低角度光可能需要按场景调 bias/normal offset。调试视图只覆盖当前关键光源与整张 shadow map，线框关闭深度测试（可透过几何看到），仅用于诊断。
 - 点光/聚光：只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8 个、按加载时重要性截断，无 Forward+/分簇，也尚未做光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`，无纹理调制。
-- 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖仍留待后续。主相机视锥的部分剔除尚未取到实测样本（取景后场景整体可见，脚本键位驱动不了 `SDL_GetKeyboardState` 轮询的飞行前进），阴影段已验证剔除与重打包共存。
+- 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制与 GPU 剔除；per-instance 颜色/材质覆盖仍留待后续。主相机视锥的部分剔除样本已由 M2-10 的 `--camera-zoom 0.3` 补齐（visible 46 / culled 16、draws 12→7、batches 10→5），阴影段也验证了剔除与重打包共存。
 - 材质扩展：仍只支持 UV0，扩展 `texCoord` 非 0 或核心 `texCoord` 非 0 时警告并回退；非均匀缩放下切线基是近似，det <1e-8 时回退未变换帧；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内。
 - MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve，也没有后处理 AA；MASK `discard` 轮廓不额外平滑，阴影贴图仍为 1×（边缘靠 PCF）；OIT 的 MSAA 合成是「权重平均 + 覆盖近似」而非解析正确；采样数启动时固定，运行期不能切换；显存随采样数线性增长，8× 4K 约 3.3 GiB；只在 D3D12 验证，Vulkan 运行路径留待 M4。
+- 性能度量：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 执行时间，也没有逐 pass 数据；4K 墙钟受 CPU 提交与隐藏窗口呈现影响，波动明显；基准夹具是合成场景，不能替代真实游戏负载；尚无自动 leak detection、CI 性能门禁与跨机器预算校准。
 - 没有按路径键控的资产注册表，CPU 图像数据上传后未释放；M2 引入多模型时补。
 - 尚未用真实 Khronos 样例做回归，showcase 为自有生成资产；M2 引入阴影/IBL 时补外部样例与许可证记录。
 - D3D12 clear-value 性能警告仍存在（执行警告，非验证错误；M2-08 及之前每 2 帧会话 2 条 color + 4 条 depth-stencil，来自 HDR 颜色目标与主/阴影深度目标；M2-09 默认 4× 后清屏目标集合改变，条数未单独统计，警告类别不变）。新增全屏 pass 若覆盖全部纹素，用 `LOADOP_DONT_CARE` 可避开。
@@ -612,7 +638,7 @@ M3 增量：
 
 - **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，签名遗留）。
 - **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
-- **M2**：阴影（M2-01、M2-02 已完成）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、半透明增强（M2-06 逐像素 OIT）、点光/聚光（M2-07）、材质扩展（M2-08）与 MSAA 离屏解析（M2-09）已完成，剩余 M2-10 性能与回归收尾。
+- **M2**：阴影（M2-01、M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、半透明增强（M2-06 逐像素 OIT）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，M2 收尾。
 - **M3**：骨骼动画/变形、异步加载、LOD、GPU mip、Bloom/FXAA、KTX2、调试可视化。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 

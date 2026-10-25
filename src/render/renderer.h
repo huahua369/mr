@@ -58,6 +58,7 @@ public:
     void shutdown();
 
     bool renderFrame(std::string& error);
+    bool waitForLastFrame(std::string& error);
     bool captureScreenshot(const std::string& path, std::string& error);
 
     Camera& camera() { return camera_; }
@@ -76,6 +77,11 @@ public:
     std::uint32_t lastCulledPrimitives() const { return lastCulledPrimitives_; }
     std::uint32_t lastVisiblePrimitives() const { return lastVisiblePrimitives_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
+
+    double lastRecordMilliseconds() const { return lastRecordMs_; }
+    int msaaSamples() const { return msaaSamples_; }
+    int targetWidth() const { return targetWidth_; }
+    int targetHeight() const { return targetHeight_; }
 
 private:
     struct SamplerEntry
@@ -366,6 +372,7 @@ private:
     bool oitEnabled_ = true;
     int msaaSamples_ = 1;
     SDL_GPUSampleCount sampleCount_ = SDL_GPU_SAMPLECOUNT_1;
+    bool msaaMemoryWarningLogged_ = false;
 
     bool msaaEnabled() const { return msaaSamples_ > 1; }
 
@@ -387,6 +394,7 @@ private:
     std::uint32_t lastCulledPrimitives_ = 0;
     std::uint32_t lastVisiblePrimitives_ = 0;
     bool lastFrameSkipped_ = false;
+    double lastRecordMs_ = 0.0;
 };
 
 }

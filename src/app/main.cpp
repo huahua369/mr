@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -44,6 +45,11 @@ struct Options
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
+    bool benchmark = false;
+    bool cameraOverride = false;
+    float cameraYaw = 35.0f;
+    float cameraPitch = -22.0f;
+    float cameraZoom = 1.0f;
     const char* driver = nullptr;
 #ifdef NDEBUG
     bool gpuDebug = false;
@@ -81,6 +87,10 @@ void printUsage()
         "  --novsync            disable vertical sync\n"
         "  --hidden             create the window hidden\n"
         "  --frames N           render N frames, then exit\n"
+        "  --benchmark          measure CPU/GPU frame time and draw stats (600 frames)\n"
+        "  --camera-yaw DEG     override the orbit yaw applied by automatic framing\n"
+        "  --camera-pitch DEG   override the orbit pitch (default -22)\n"
+        "  --camera-zoom K      scale the framed orbit distance, 0.1-10 (default 1)\n"
         "  --screenshot FILE    render one offscreen frame to a BMP file, then exit\n"
         "  --asset-root DIR     directory containing assets/ (default: executable directory)\n"
         "  --driver NAME        SDL_GPU driver, e.g. direct3d12 or vulkan\n"
@@ -248,6 +258,38 @@ bool parseOptions(int argc, char** argv, Options& options)
                 mr::logError("Unknown camera mode: %.*s", static_cast<int>(mode.size()), mode.data());
                 return false;
             }
+        } else if (argument == "--camera-yaw") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --camera-yaw");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.cameraYaw, -360.0f, 360.0f)) {
+                mr::logError("Camera yaw must be between -360 and 360 degrees.");
+                return false;
+            }
+            options.cameraOverride = true;
+        } else if (argument == "--camera-pitch") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --camera-pitch");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.cameraPitch, -89.0f, 89.0f)) {
+                mr::logError("Camera pitch must be between -89 and 89 degrees.");
+                return false;
+            }
+            options.cameraOverride = true;
+        } else if (argument == "--camera-zoom") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --camera-zoom");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.cameraZoom, 0.1f, 10.0f)) {
+                mr::logError("Camera zoom must be between 0.1 and 10.");
+                return false;
+            }
+            options.cameraOverride = true;
+        } else if (argument == "--benchmark") {
+            options.benchmark = true;
         } else if (argument == "--screenshot") {
             if (index + 1 >= argc) {
                 mr::logError("Missing path for --screenshot");
@@ -286,7 +328,50 @@ bool parseOptions(int argc, char** argv, Options& options)
             return false;
         }
     }
+
+    if (options.benchmark) {
+        if (options.screenshotPath) {
+            mr::logWarn("--benchmark is ignored with --screenshot.");
+            options.benchmark = false;
+        } else {
+            if (options.frames == 0) {
+                options.frames = 600;
+            }
+            if (options.vsync) {
+                mr::logWarn("Benchmark with vsync enabled measures present throttling; use --novsync.");
+            }
+        }
+    }
     return true;
+}
+
+struct TimingSummary
+{
+    double mean = 0.0;
+    double median = 0.0;
+    double p95 = 0.0;
+    double max = 0.0;
+};
+
+TimingSummary summarizeTiming(std::vector<double> samples)
+{
+    TimingSummary summary;
+    if (samples.empty()) {
+        return summary;
+    }
+    std::sort(samples.begin(), samples.end());
+    double total = 0.0;
+    for (double value : samples) {
+        total += value;
+    }
+    summary.mean = total / static_cast<double>(samples.size());
+    summary.median = samples[samples.size() / 2];
+    const std::size_t p95Index = std::min(
+        samples.size() - 1,
+        static_cast<std::size_t>(static_cast<double>(samples.size()) * 0.95));
+    summary.p95 = samples[p95Index];
+    summary.max = samples.back();
+    return summary;
 }
 
 }
@@ -382,9 +467,45 @@ int main(int argc, char** argv)
             return 1;
         }
 
+        if (options.cameraOverride) {
+            if (renderer.camera().mode() == mr::CameraMode::Orbit) {
+                renderer.camera().setOrbitView(
+                    options.cameraYaw,
+                    options.cameraPitch,
+                    options.cameraZoom);
+            } else {
+                mr::logWarn(
+                    "--camera-yaw/--camera-pitch/--camera-zoom apply to orbit mode only; ignored for fly.");
+            }
+        }
+
         if (!options.hidden) {
             const std::string title = "mr | " + renderer.modelName();
             SDL_SetWindowTitle(window.handle(), title.c_str());
+        }
+
+        const bool benchmark = options.benchmark;
+        const int benchmarkWarmup = benchmark
+            ? (options.frames > 120 ? 120 : std::max(1, options.frames / 5))
+            : 0;
+        std::vector<double> benchmarkCpuMs;
+        std::vector<double> benchmarkRecordMs;
+        std::vector<double> benchmarkGpuMs;
+        std::vector<double> benchmarkWallMs;
+        if (benchmark) {
+            benchmarkCpuMs.reserve(static_cast<std::size_t>(options.frames));
+            benchmarkRecordMs.reserve(static_cast<std::size_t>(options.frames));
+            benchmarkGpuMs.reserve(static_cast<std::size_t>(options.frames));
+            benchmarkWallMs.reserve(static_cast<std::size_t>(options.frames));
+            mr::logInfo(
+                "Benchmark: %d frames, %d warmup, %dx%d requested, MSAA %dx requested | "
+                "CPU = renderFrame (record + submit), record = command encoding + tonemap, "
+                "GPU = serialized submit-to-fence span",
+                options.frames,
+                benchmarkWarmup,
+                options.width,
+                options.height,
+                options.msaa);
         }
 
         bool running = true;
@@ -460,6 +581,8 @@ int main(int argc, char** argv)
             renderer.camera().update(deltaSeconds);
 
             bool frameFailed = false;
+            const std::uint64_t frameStartTicks = SDL_GetTicksNS();
+            const std::uint64_t cpuStartTicks = frameStartTicks;
             if (screenshotRequested) {
                 if (!renderer.captureScreenshot(pendingScreenshot, error)) {
                     mr::logError("Screenshot failed: %s", error.c_str());
@@ -475,9 +598,29 @@ int main(int argc, char** argv)
                 exitCode = 1;
                 frameFailed = true;
             }
+            const std::uint64_t cpuEndTicks = SDL_GetTicksNS();
+            const bool frameSkipped = renderer.lastFrameSkipped();
+            if (!frameFailed && benchmark && !frameSkipped) {
+                if (!renderer.waitForLastFrame(error)) {
+                    mr::logError("GPU wait failed: %s", error.c_str());
+                    exitCode = 1;
+                    frameFailed = true;
+                }
+            }
+            const std::uint64_t frameEndTicks = SDL_GetTicksNS();
 
             if (frameFailed) {
                 break;
+            }
+
+            if (benchmark && !frameSkipped && renderedFrames >= benchmarkWarmup) {
+                benchmarkCpuMs.push_back(
+                    static_cast<double>(cpuEndTicks - cpuStartTicks) / 1'000'000.0);
+                benchmarkRecordMs.push_back(renderer.lastRecordMilliseconds());
+                benchmarkGpuMs.push_back(
+                    static_cast<double>(frameEndTicks - cpuEndTicks) / 1'000'000.0);
+                benchmarkWallMs.push_back(
+                    static_cast<double>(frameEndTicks - frameStartTicks) / 1'000'000.0);
             }
 
             ++renderedFrames;
@@ -523,6 +666,52 @@ int main(int argc, char** argv)
 
             if (options.frames > 0 && renderedFrames >= options.frames) {
                 break;
+            }
+        }
+
+        if (benchmark && exitCode == 0) {
+            if (benchmarkCpuMs.empty()) {
+                mr::logWarn("Benchmark produced no samples (all frames were skipped).");
+            } else {
+                const TimingSummary cpu = summarizeTiming(benchmarkCpuMs);
+                const TimingSummary record = summarizeTiming(benchmarkRecordMs);
+                const TimingSummary gpu = summarizeTiming(benchmarkGpuMs);
+                const TimingSummary wall = summarizeTiming(benchmarkWallMs);
+                const double fps = wall.mean > 0.0 ? 1000.0 / wall.mean : 0.0;
+                mr::logInfo(
+                    "Benchmark: frames %zu (warmup %d) | model %s | %dx%d | MSAA %dx | "
+                    "CPU mean %.2f median %.2f p95 %.2f max %.2f ms | "
+                    "record mean %.2f median %.2f p95 %.2f max %.2f ms | "
+                    "GPU submit-span mean %.2f median %.2f p95 %.2f max %.2f ms | "
+                    "wall mean %.2f ms (%.1f FPS) | draws %u | shadow draws %u | batches %u | "
+                    "instances %u | shadow instances %u | visible %u | culled %u",
+                    benchmarkCpuMs.size(),
+                    benchmarkWarmup,
+                    renderer.modelName().c_str(),
+                    renderer.targetWidth(),
+                    renderer.targetHeight(),
+                    renderer.msaaSamples(),
+                    cpu.mean,
+                    cpu.median,
+                    cpu.p95,
+                    cpu.max,
+                    record.mean,
+                    record.median,
+                    record.p95,
+                    record.max,
+                    gpu.mean,
+                    gpu.median,
+                    gpu.p95,
+                    gpu.max,
+                    wall.mean,
+                    fps,
+                    renderer.lastDrawCalls(),
+                    renderer.lastShadowDrawCalls(),
+                    renderer.lastBatches(),
+                    renderer.lastInstances(),
+                    renderer.lastShadowInstances(),
+                    renderer.lastVisiblePrimitives(),
+                    renderer.lastCulledPrimitives());
             }
         }
 

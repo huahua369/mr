@@ -94,6 +94,21 @@ void Camera::frame(
         farPlane_);
 }
 
+void Camera::setOrbitView(float yawDegrees, float pitchDegrees, float zoom)
+{
+    yaw_ = glm::radians(yawDegrees);
+    pitch_ = clampPitch(glm::radians(pitchDegrees));
+    distance_ = std::max(distance_ * std::clamp(zoom, 0.1f, 10.0f), 0.05f);
+    flyPosition_ = position();
+    rotating_ = false;
+    panning_ = false;
+    logInfo("Camera override: yaw %.1f, pitch %.1f, zoom %.2f -> distance %.2f",
+        yawDegrees,
+        pitchDegrees,
+        zoom,
+        distance_);
+}
+
 void Camera::handleEvent(const SDL_Event& event, SDL_Window* window)
 {
     switch (event.type) {
