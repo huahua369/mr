@@ -4,7 +4,7 @@
 
 技术栈：SDL3 GPU / Slang / GLM / tinygltf / libktx / Google Draco / vcpkg
 
-当前状态（2026-10-26）：**M1 静态 glTF PBR 查看器、M2 全部十项，以及 M3 的节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载（M3-04）、GPU mip 生成（M3-05）、KTX2/BasisU 压缩纹理（M3-06）与 Draco 几何压缩（M3-07）已完成并验证**——方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）、点光/聚光、材质扩展、MSAA 离屏解析、性能回归，glTF 节点 TRS 动画（STEP/LINEAR/CUBICSPLINE、循环/暂停/seek、动画包围盒、动画附着灯），基于 `skins`/JOINTS_0/WEIGHTS_0 的 GPU 线性混合蒙皮（多 skin、逐关节调色板、逐关节影响包围盒、`--no-skinning`），`mesh.primitives[].targets`/`mesh.weights` 的 GPU 加法变形目标（位置/法线/切线增量、逐图元权重切片与 `weights` 动画通道、先 morph 后 skin、权重无关的保守包围盒、`--no-morph`），以及 worker 线程解码 + 按预算分帧的 GPU 上传 + 一帧内运行期替换（`--no-async-load`、`--load-budget`、`--load-slice`、`--load-during`、F3），和默认由计算着色器逐级生成 mip 链的纹路上传（`--no-gpu-mip` 回到 CPU 链、`--mip-probe` 质量探针），`KHR_texture_basisu`/KTX2 的 BasisU→BC7 转码与压缩链直传（`--no-ktx2` 回到 RGBA8 + 生成链），以及 `KHR_draco_mesh_compression` 位流在 worker 内的解码与 accessor 注入（`--no-draco`、无损 Draco 与未压缩孪生逐字节一致）。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，以及基于图像的环境光（split-sum IBL），经 HDR + ACES 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、默认 4× 的 MSAA 离屏解析（`--msaa 1/2/4/8`，关闭时输出与旧版逐字节一致）、节点动画播放（`--animation`、`--animation-time`、`--animation-speed`、暂停与循环控制）、轨道/飞行相机、视锥剔除、2 帧在飞、截图，以及 `--benchmark` 性能基准（参考硬件 1080p 4× 的 GPU 提交跨度中位数预算 4.0 ms，M3-07 复测 1.95–1.99 ms）。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
+当前状态（2026-10-26）：**M1 静态 glTF PBR 查看器、M2 全部十项，以及 M3 的节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载（M3-04）、GPU mip 生成（M3-05）、KTX2/BasisU 压缩纹理（M3-06）、Draco 几何压缩（M3-07）与后处理（M3-08）已完成并验证**——方向光阴影、阴影调试、IBL、天空盒、实例化合批、逐像素半透明合成（OIT）、点光/聚光、材质扩展、MSAA 离屏解析、性能回归，glTF 节点 TRS 动画（STEP/LINEAR/CUBICSPLINE、循环/暂停/seek、动画包围盒、动画附着灯），基于 `skins`/JOINTS_0/WEIGHTS_0 的 GPU 线性混合蒙皮（多 skin、逐关节调色板、逐关节影响包围盒、`--no-skinning`），`mesh.primitives[].targets`/`mesh.weights` 的 GPU 加法变形目标（位置/法线/切线增量、逐图元权重切片与 `weights` 动画通道、先 morph 后 skin、权重无关的保守包围盒、`--no-morph`），以及 worker 线程解码 + 按预算分帧的 GPU 上传 + 一帧内运行期替换（`--no-async-load`、`--load-budget`、`--load-slice`、`--load-during`、F3），和默认由计算着色器逐级生成 mip 链的纹路上传（`--no-gpu-mip` 回到 CPU 链、`--mip-probe` 质量探针），`KHR_texture_basisu`/KTX2 的 BasisU→BC7 转码与压缩链直传（`--no-ktx2` 回到 RGBA8 + 生成链），以及 `KHR_draco_mesh_compression` 位流在 worker 内的解码与 accessor 注入（`--no-draco`、无损 Draco 与未压缩孪生逐字节一致），以及线性 HDR 上的 Bloom 金字塔与 sRGB LDR 上的 FXAA 后处理链、运行期曝光（`--no-bloom`、`--no-fxaa`、`--bloom-threshold`、`--bloom-intensity`、`[`/`]`）。在 Windows D3D12 + DXIL 上加载 `.glb/.gltf` 场景，渲染金属度-粗糙度 PBR、完整材质贴图组合、alphaMask/BLEND、双面材质、方向光、`KHR_lights_punctual` 点光/聚光、`KHR_texture_transform` UV 变换与 `KHR_materials_emissive_strength`，以及基于图像的环境光（split-sum IBL），经 Bloom、HDR + ACES 与 FXAA 输出；具备 2048² 方向光阴影（PCF、normal offset、texel snapping）、shadow map 深度与光源视锥调试视图、GPU 预计算的天空立方图（背景与 IBL 同源）、辐照度/镜面预过滤/BRDF LUT、同 mesh+材质的实例化合批、加权混合 OIT 半透明通道（`--no-oit` 可退回物体级排序）、默认 4× 的 MSAA 离屏解析（`--msaa 1/2/4/8`，关闭时输出与旧版逐字节一致）、节点动画播放（`--animation`、`--animation-time`、`--animation-speed`、暂停与循环控制）、轨道/飞行相机、视锥剔除、2 帧在飞、截图，以及 `--benchmark` 性能基准（参考硬件 1080p 4× 的 GPU 提交跨度中位数预算 4.0 ms，M3-08 后处理全开复测 1.63–1.74 ms）。M0 的若干硬化项（DXIL 签名、10 分钟长稳）仍待完成，详见[实施清单](docs/implementation-checklist.md)。
 
 ![M1 showcase](docs/images/m1-showcase.png)
 
@@ -168,6 +168,21 @@ out\build\x64-release\bin\mr.exe --model assets\models\draco_showcase.glb --no-d
 
 `draco_showcase.glb` 为 612,100 B（18,749 顶点 / 110,634 索引 / 4 primitive / 3 材质：高模球 192×96、共享球节点、立方体与地面，其中 3 个 primitive 使用 Draco），同数据未压缩孪生 `draco_showcase_raw.glb` 为 824,408 B（压缩版小 25.8%）。无损编码（量化位宽 0）下属性值逐位精确，但 Draco 会重排点/面并旋转三角形角点，索引流本身不同；测试以规范化三角形集合等价为判据。Draco 与 raw 孪生、异步与 `--no-async-load` 的 720p 截图均**逐字节一致**；换入日志 `Draco: 3 primitive(s) | 595.24 KiB compressed -> 801.99 KiB decoded | 13.52 ms decode`。Release 导入 31.34 ms（raw 9.30 ms），Debug 解码 346–583 ms；GPU 上传 2.14 MiB 与 raw 相同。六份 720p 基线与 56/56 着色器产物不变；1080p 4× 的 Draco 1.94 ms vs raw 2.02 ms，差异在会话噪声内。8 套 Debug `--gpu-debug` 稳定性用例（替换/突发/6 次 churn/坏资产/`--no-draco`）0 验证错误，每次换入的等待销毁组恒为 0。
 
+### M3-08 后处理
+
+默认开启的两段后处理夹在色调映射两侧：Bloom 在线性 HDR 上做软膝阈值 + 6 级半分辨率金字塔（半分辨率 prefilter → 5 次 13-tap 降采样 → 5 次 9-tap tent 升采样，加性原地写回上一级），合成不新增全屏 pass，折进 tonemap 变成 `ACES((hdr + intensity · bloom) · exposure)`；FXAA 在 tonemap 之后作用于 sRGB 编码的 LDR 离屏目标。阈值以「屏幕上的白」为单位、取曝光之后的亮度，所以与 `--exposure`/`--light-scale` 无关；透明几何的 OIT resolve 抽成 `shaders/include/oit_resolve.slang` 后由 prefilter 与 tonemap 共用，两处看到的是同一张合成画面：
+
+```bat
+out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --screenshot out\post.bmp
+out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --screenshot out\nopost.bmp --no-bloom --no-fxaa
+out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --screenshot out\bloom.bmp --no-fxaa
+out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --screenshot out\fxaa.bmp --no-bloom
+```
+
+![后处理 Bloom 与 FXAA](docs/images/m3-08-post.png)
+
+默认阈值 1.0、软膝 `0.6 × threshold`、合成强度 0.10。`out/m3-08-postdiff.sh` 的单项量化：仅开 Bloom 时 `pbr_showcase` 有 254,307 px（27.594%）变化、单通道最大 107、mean 0.4045，`lights` 290,748 px（31.548%、最大 218）——差异铺在太阳盘、自发光与金属高光周围；仅开 FXAA 时 `pbr` 只变 29,135 px（3.161%）但 30,668 个通道 >8、最大 143，`transparency` 28,759 px（3.121%），差异集中在几何与透明卡片边缘。两者合并的 23 用例矩阵变化 18.2–44.4%、mean 0.1331–0.6863。判据侧：`--no-bloom --no-fxaa` 的 23 个用例与 M3-07 状态**逐字节一致**，六份冻结 720p 基线全部不变，后处理开启时同一命令重复截图逐字节一致，23 用例异步与 `--no-async-load` 亦逐字节一致。着色器 28 入口/56 产物 → 36/72，既有产物中只有 `tonemap.frag` 的 DXIL 与 SPIR-V 变化。1080p 4×、480 帧、同会话 4 档 × 3 轮：draws 12 → 24（Bloom 链 +11、FXAA +1），GPU 提交跨度中位数 0.67–1.74 ms、12 次运行全部在 4.0 ms 预算内，墙钟 2.66–3.23 ms；档位间差异落在同档跨轮漂移内。显存代价是每帧槽 720p 5.87 MiB、1080p 13.18 MiB（金字塔 + LDR 目标，两帧在飞翻倍）。Debug `--gpu-debug` 的 7 个后处理组合用例与 7 次换入 0 验证错误、等待销毁组恒为 0；`mr_render` 新增 CPU 参考函数覆盖金字塔尺寸、软膝权重与 FXAA 亮度/方向。逐值见架构 §5.22/§10.9 与清单 M3-08 快照。
+
 ## 快速开始
 
 前置：Windows x64、已安装 Visual Studio（含 CMake/Ninja），并设置 `VCPKG_ROOT`。在 VS Developer 终端中执行：
@@ -197,6 +212,7 @@ out\build\x64-release\bin\mr.exe --model assets\models\ktx2_showcase.glb --scree
 out\build\x64-release\bin\mr.exe --model assets\models\ktx2_showcase.glb --screenshot out\ktx2-no.bmp --no-ktx2
 out\build\x64-release\bin\mr.exe --model assets\models\draco_showcase.glb --screenshot out\draco.bmp
 out\build\x64-release\bin\mr.exe --model assets\models\draco_showcase_raw.glb --screenshot out\draco-raw.bmp
+out\build\x64-release\bin\mr.exe --screenshot out\post-off.bmp --no-bloom --no-fxaa
 ```
 
 默认加载 `assets/models/pbr_showcase.glb`。也可以指定自己的模型：
@@ -210,6 +226,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 
 - `Esc`：退出；飞行模式下先释放鼠标。`F11`：无边框全屏。`F12`：保存 `screenshot.bmp`。`C`：切换轨道/飞行相机。`F3`：异步重新加载当前模型（验证运行期替换与延迟销毁）。
 - 动画：`Space` 暂停/继续，`Left`/`Right` 前后 0.5 s，`R` 回到 0，`L` 切换循环。
+- 曝光：`[`/`]` 按 ÷/×1.1 调整并打日志，钳制 0.01–100；同时影响 Bloom 阈值的输入，因为阈值取曝光之后的亮度。
 - 轨道：左键拖动旋转，右键/中键拖动平移，滚轮缩放。
 - 飞行：右键拖动捕获鼠标，`WASD` 移动，`Q/E` 下降/上升，`Shift/Ctrl` 调速，滚轮调速。
 
@@ -220,7 +237,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--model FILE` | 加载 `.glb`/`.gltf`，默认为内置 PBR showcase |
 | `--scene N` | 选择 glTF 场景索引；缺省使用文件默认场景 |
 | `--camera orbit\|fly` | 初始相机模式，默认 orbit |
-| `--exposure VALUE` | ACES 曝光，默认 1.1 |
+| `--exposure VALUE` | ACES 曝光，默认 1.1，0.01–100；运行期用 `[`/`]` 调整，同时决定 Bloom 阈值输入 |
 | `--no-shadows` | 关闭方向光阴影 |
 | `--shadow-debug` | 以灰度输出阴影因子，便于检查漏光/acne |
 | `--shadow-map-debug` | 用深度色带显示整张 shadow map（近暖远蓝，等比加边框） |
@@ -249,6 +266,10 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--mip-probe` | 六个合成用例逐级对比 GPU 与 CPU mip 链后退出，不加载场景 |
 | `--no-ktx2` | 关闭 KTX2 BC7 转码，可转码 KTX2 一律转 RGBA8 并走 M3-05 的 mip 链（A/B、排障与退路；原生 BC7 无法转 RGBA8） |
 | `--no-draco` | 关闭 Draco 几何解码，任何使用 `KHR_draco_mesh_compression` 的 primitive 都会使加载失败并提示原因（排障与错误路径验证） |
+| `--no-bloom` | 跳过整条 Bloom 金字塔链，tonemap 合成 1×1 黑占位（与 M3-07 输出逐字节一致的路径） |
+| `--bloom-threshold V` | Bloom 软膝阈值，作用于曝光之后的亮度，0–100，默认 1.0；knee 固定为 `0.6 × threshold` |
+| `--bloom-intensity V` | Bloom 在 tonemap 合成中的强度，0–10，默认 0.10 |
+| `--no-fxaa` | 关闭 FXAA，tonemap 直接写交换链/截图目标，不分配 LDR 离屏目标 |
 | `--no-gltf-lights` | 忽略 `KHR_lights_punctual`，完全退回内置太阳与无 punctual 灯（用于对比与回归） |
 | `--light-scale K` | 缩放导入灯强度，0–1000，默认 1；不影响内置太阳 |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
@@ -271,6 +292,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **几何压缩**：`KHR_draco_mesh_compression`（M3-07）在 worker 内解码并按 accessor 声明的 componentType 注入，支持三角形网格的映射属性与无损/有损编码；要求 indices、禁止 morph targets 与 sparse 属性；`--no-draco` 只用于排障与错误路径验证。
 - **渲染**：GGX/Smith/Schlick 直接光 + 环境光（IBL 或半球近似）、法线贴图、顶点色、自发光；HDR RGBA16F、曝光 + ACES、交换链 sRGB 编码；天空立方图背景；不透明/半透明分通道。
 - **场景**：世界 AABB 视锥剔除、不透明按材质/双面分组并合批实例化、透明按视深从远到近、材质 uniform 逐批次推送。
+- **后处理**：线性 HDR 上的 Bloom（软膝阈值取曝光之后的亮度、半分辨率 6 级 `RGBA16F` 金字塔：prefilter → 5 次 13-tap 降采样 → 5 次 9-tap tent 加性升采样），合成折进 tonemap 成 `ACES((hdr + intensity · bloom) · exposure)`；tonemap 之后的自写 FXAA 作用于 sRGB 编码的 LDR 离屏目标（M3-08）。`--no-bloom`/`--no-fxaa` 互不依赖，`[`/`]` 运行期调曝光。
 - **帧与资源**：2 帧在飞、每槽位独立 HDR/D32 目标与 fence；resize 后旧目标按在飞 fence 延迟释放。
 - **诊断**：Debug 默认 GPU 验证层；加载耗时、上传字节、draw/可见/剔除数、FPS 与帧耗时日志；BMP 截图。
 
@@ -322,6 +344,20 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **量化结果**（`load_stress.glb`，Release、隐藏、`--novsync`、同会话）：解码 250–450 ms 期间 231–270 FPS 持续出帧；上传窗口 121–147 帧、最重单帧提交 16.00 MiB、上传帧 CPU max 14.7–29.5 ms；去掉两个预算的对照只有 2 帧窗口，但单帧 87.31 MiB / 318–359 ms。swap 17.92–22.53 ms（其中 frame fences 0.00），换入后 280 帧 CPU 中位 0.99 ms、GPU 提交跨度均值 0.58 ms、墙钟 1.60 ms（623 FPS）。详见架构 §10.5。
 - **一致性**：23 个用例的异步与 `--no-async-load` 截图**逐字节一致**；六份冻结 720p 基线与 M3-01/02/03 夹具不变；23 个既有 DXIL 不变（本项零着色器改动）。八个资产的「GPU upload」字节数在两条路径下完全相同——修复了 `beginPendingUpload` 在 buffer 创建侧与拷贝侧重复计几何的 bug（此前异步多报 23.31 MiB），6 次替换后不漂移。Debug `--gpu-debug` 的替换/突发/极端预算/错误传播六套件 0 验证错误，每次替换的等待销毁组恒为 0。
 - **已知限制**：解码不可中断，取消只是丢结果；只有一个待上传槽，无上传优先级与可见性驱动的作业排序，被取代的槽已提交字节白花；单张 2048² 的 level 0 拷贝仍是 16 MiB 的原子块（≈9–15 ms）；CPU 派生状态（skin/morph/animation 初始化）仍留在主线程，构成 swap 里 6.9–7.1 ms 的主要部分；没有按路径键控的资产注册表，重复加载同一模型会完整再解码、再上传一份；无加载进度显示。
+
+## M3-08 后处理（已完成）
+
+- **链路与顺序**：`renderContent`（天空 + 不透明 + OIT 累加，多采样先 resolve 到 1× HDR）→ Bloom 金字塔 → tonemap（曝光 → bloom 合成 → ACES → 按目标格式手动 sRGB 编码）→ FXAA → 交换链或截图目标。Bloom 作用于线性 HDR、FXAA 作用于 sRGB 编码的 LDR，两个开关互不依赖；`--shadow-map-debug` 走独立分支，整条后处理（含 tonemap）都不参与。
+- **Bloom 金字塔**：固定 6 级 `RGBA16F`，level 0 是 1× HDR 目标的半分辨率、其后逐级减半并钳到 1 texel（`bloom::levelSize`）。prefilter 在半分辨率上做 4 个 ±0.5 **源** texel 的盒式 tap + 软膝（`texelSize` 传 1/1× 源尺寸，四个 tap 正好合成精确 2×2 盒）；随后 5 次 13-tap 降采样（9 个外圈 tap@2 texel + 4 个内圈对角 tap 权重 ×2，`(outer + 2·inner)/3`）与 5 次 9-tap tent 升采样，升采样以 `ONE/ONE` 加性混合**原地**写回上一级，`bloom[0]` 即合成源。全链无 jitter、无时间累积，截图确定性可复现。
+- **阈值与合成**：亮度取曝光之后 `c = hdr · exposure` 上的 `dot(c, (0.2126, 0.7152, 0.0722))`，所以阈值以「屏幕上的白」为单位、与 `--exposure`/`--light-scale` 无关；软膝 `knee = 0.6 × threshold`，膝内二次 ramp、膝顶之后线性尾巴，贡献按 `contribution / max(L, 1e-6)` 缩放整色因此保留色相。合并不新增全屏 pass，折进 tonemap：`ACES((hdr + intensity · bloom) · exposure)`。Bloom 关闭时绑定 1×1 黑色 `RGBA16F` 占位并置 `bloomEnabled = 0`，走与 M3-07 逐位相同的分支——占位用 `createTexture` 直接建，不能走 `createTextureWithPixels`（其 `mipByteSize` 在 `byteSize == 0` 时按 4 B/px 估算，16F 会少填一半）。
+- **与 OIT 的一致性**：tonemap 里内联的 OIT resolve 抽成 `shaders/include/oit_resolve.slang` 的纯函数，prefilter 的 4 个 tap 各自 resolve 后再取阈值，因此 bloom 看到的是与 tonemap 相同的合成画面；`oit.slang` 本身不受影响，M2-06 的单层/多层代数性质与全部像素结果不变。
+- **FXAA**：自写紧凑一档（不做质量预设与子像素混合）：3×3 邻域在 sRGB 编码值上取 `dot(rgb, (0.299, 0.587, 0.114))` 亮度，边缘阈值 1/6（最小 1/12）、方向缩减 `max(corners/32, 1/128)`、方向跨度上限 8，沿方向 4-tap 平均并按亮度回退到 2-tap 结果。输入是 tonemap 写出的 LDR 离屏目标（`R8G8B8A8_UNORM`，与截图同格式），目标为 sRGB 时先反编码再写；本机交换链与截图目标都是 UNORM，因此永远是「tonemap 手动编码、FXAA 直传」。
+- **目标与显存**：LDR 目标只在 FXAA 开启时分配，每帧槽一张 1×，保证屏幕与截图走同一条着色器链（截图路径复用 `frames_[0]` 的目标）。金字塔 + LDR 每帧槽 720p 5.87 MiB（2.34 + 3.52）、1080p 13.18 MiB（5.27 + 7.91），两帧在飞翻倍；与 HDR/OIT 目标同样走 `ensureTargets` 重建与 `retireTargets` 延迟销毁。
+- **CLI 与统计**：`--no-bloom`、`--no-fxaa`（默认都开）、`--bloom-threshold` 0–100（默认 1.0）、`--bloom-intensity` 0–10（默认 0.10）；knee 系数、金字塔级数与采样模式为编译期常量。启动日志 `Post: bloom on | threshold 1.00 | intensity 0.10 | 6 half-res pyramid levels | FXAA on (sRGB-space luma) | exposure 1.10`，管线日志新增 `3 bloom, 2 fxaa`（始终创建）。FPS 行的 draw 数包含后处理全屏 pass：1080p 4× 基准场景 12 → 24（bloom 11 + FXAA 1）。`[`/`]` 运行期按 ÷/×1.1 调曝光（钳制 0.01–100）并打日志。
+- **着色器与产物**：新增 `bloom_prefilter`/`bloom_downsample`/`bloom_upsample`/`fxaa` 四个文件、8 个入口，28 入口/56 产物 → 36/72；uniform 布局 `TonemapPSUniforms` 16 → 32 B（新增 `bloomEnabled`/`bloomIntensity`，采样槽 +1 到 `t3/s3`）、`BloomPSUniforms` 32 B（三个 bloom pass 共用）、`FxaaPSUniforms` 16 B。既有 56 份产物中只有 `tonemap.frag` 的 DXIL 与 SPIR-V 变化，其余 54 份与 M3-05 基线逐字节一致。CPU 侧参考常量与函数在 `src/render/post.h`，由 `mr_render` 的 `testPostPipeline` 钉住金字塔尺寸、软膝权重与 FXAA 亮度/方向。
+- **一致性**：`--no-bloom --no-fxaa` 的 23 个用例与 M3-07 状态**逐字节一致**、六份冻结 720p 基线不变；后处理开启时同一命令重复截图逐字节一致，异步与 `--no-async-load` 逐字节一致。单项差异量化：仅 Bloom 时 `pbr` 254,307 px（27.594%，单通道最大 107、mean 0.4045）、`lights` 290,748 px（31.548%，最大 218）；仅 FXAA 时 `pbr` 29,135 px（3.161%、30,668 个通道 >8）。Debug `--gpu-debug` 的 7 个后处理组合用例与 7 次换入 0 验证错误、等待销毁组恒为 0。
+- **成本**：1080p 4×、480 帧、4 档 × 3 轮同会话：GPU 提交跨度中位数 0.67–1.74 ms，12 次运行全部在 4.0 ms 预算内（最差中位 1.74 ms ≈ 预算 43%），墙钟 2.66–3.23 ms。档位之间的差值小于同档跨轮的漂移，因此不单独归因给 bloom 或 FXAA。逐值见架构 §10.9。
+- **已知限制**：无 firefly clamp（13-tap 已足够，太阳盘等极亮源靠 `--bloom-intensity` 校准）；无时间抖动、lens dirt 与跨帧累积；升采样原地写回，金字塔不能作为其他用途的中间纹理；FXAA 只有一档，对 MASK `discard` 轮廓与 1× 下的透明边缘改善有限，边缘质量主力仍是 4× MSAA；无自动曝光/直方图/眼适应，也无色差/暗角/景深/运动模糊；开关启动时固定、运行期只有曝光可调；`--shadow-map-debug` 绕过整条后处理。
 
 ## M2 逐像素半透明 OIT（已完成）
 
@@ -415,19 +451,22 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - KTX2/BasisU（M3-06）：`asset::ktx2` 用 libktx 在 worker 线程读 KTX2，BasisU（UASTC/ETC1S）统一转 BC7、原生 RGBA8 取 level 0、缺级与 `--no-ktx2` 转 RGBA8 交给现有 mip 链；`KHR_texture_basisu` 源优先、核心 `source` 回退。`ktx2_showcase.glb`（5 KTX2 + 5 张同像素 PNG 回退，6 primitive / 6 材质）的异步与 `--no-async-load` **逐字节一致**，全 KTX2 与同像素 PNG 孪生场景 `ktx2_showcase_png.glb` 也**逐字节一致**；KTX2 与 `--no-ktx2` 最大差 51 / mean 0.0056 / 5191 px（0.563%，28 通道 >8）。六份 720p 基线与 28 入口/56 产物不变；`out/m3-06-stability.sh` Debug 九套件（KTX2 视口/同步/关 KTX2/CPU mip/替换/突发/churn/首场景坏文件/不支持格式）0 验证错误、每次换入等待销毁组 0，运行期坏 KTX2 保留旧场景并 warning；CTest 4/4（Debug 与 Release）。1080p 4× 基准墙钟 2.61–2.77 ms、GPU 提交跨度中位数 1.32–1.48 ms，与 M3-05 的 2.58–2.71 ms 持平；KTX2 场景与 `--no-ktx2` 交错墙钟 2.63–2.83 ms。首次转码 Release 25.1–37.0 ms、同进程第二次 0.91 ms（libktx/BasisU 一次性初始化）。截图见 `docs/images/m3-06-ktx2.png`。
 - Draco（M3-07）：`asset::draco` 在 worker 线程解码 `KHR_draco_mesh_compression`，按 uniqueId 取属性并写成 accessor componentType，索引统一 uint32，注入合成 bufferView 后完全复用既有 `AccessorDecoder`/上传/渲染路径；`--no-draco` 对压缩 primitive 直接失败并提示去掉开关或导出未压缩几何。`draco_showcase.glb`（612,100 B / 18,749 顶点 / 110,634 索引 / 4 primitive，3 个 Draco）对未压缩孪生（824,408 B，小 25.8%）：Draco 与 raw、异步与 `--no-async-load` 的 720p 截图均**逐字节一致**；`--no-draco` 退出码 1 且错误包含 `KHR_draco_mesh_compression`。Release 解码 13.52 ms、导入 31.34 ms（raw 9.30 ms），Debug 解码 346–583 ms，上传 2.14 MiB 与 raw 相同；1080p 4× Draco 1.94 ms vs raw 2.02 ms。六份 720p 基线与 56/56 着色器产物不变；`mr_gltf` 的 `testDraco` 覆盖无损三角形等价、共享 mesh 只解一次、`--no-draco`、坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝；`out/m3-07-stability.sh` Debug 八套件 0 验证错误、等待销毁组恒为 0；CTest 4/4（Debug 与 Release）。截图见 `docs/images/m3-07-draco.png`。
 
+- 后处理（M3-08）：Bloom（软膝阈值 + 6 级半分辨率 `RGBA16F` 金字塔）与 FXAA 默认开启，链路是线性 HDR → bloom → 曝光/合成/ACES/sRGB → FXAA → 交换链或截图目标。`out/m3-08-verify.sh`：`--no-bloom --no-fxaa` 的 23 个用例与 M3-07 状态**逐字节一致**、六份冻结 720p 基线 6/6 不变、后处理开启时 4 例重复截图逐字节一致、23 用例异步与 `--no-async-load` **逐字节一致**；着色器 36 入口/72 产物，既有 56 份中 54 份逐字节不变、只 `tonemap.frag` 的 DXIL 与 SPIR-V 变化。`out/m3-08-postdiff.sh`：合并矩阵 23 用例变化 18.2–44.4%、mean 0.1331–0.6863；仅 Bloom `pbr` 254,307 px（27.594%、最大 107）、`lights` 290,748 px（31.548%、最大 218）；仅 FXAA `pbr` 29,135 px（3.161%、30,668 通道 >8）、`transp` 28,759 px（3.121%）。`out/m3-08-perf.sh` 1080p 4× 4 档 × 3 轮：draws 12/23/13/24（bloom +11、FXAA +1、合并 +12），GPU 提交跨度中位数 0.67–1.74 ms、12 次运行全部 ≤4.0 ms，墙钟 2.66–3.23 ms。`out/m3-08-stability.sh`：Debug `--gpu-debug` 的 7 个后处理组合用例 + 7 次换入 0 验证错误、等待销毁组恒为 0，窗口脚本 10 次目标重建、退出码 0。`mr_render` 的 `testPostPipeline` 覆盖金字塔尺寸、软膝权重与 FXAA 亮度/方向；CTest 4/4（Debug 与 Release）。截图见 `docs/images/m3-08-post.png`。
+
 ## 已知限制
 
 - 阴影为单张关键方向光 shadow map（默认内置太阳，导入 directional 时由第一个接管），无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
 - 阴影调试视图只覆盖当前关键光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
 - 天空为启动时生成的程序化立方图（512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产，也不支持运行期改变光照。
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
-- MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve，也没有后处理 AA（Bloom/FXAA/TAA 均未实现）；MASK `discard` 轮廓与阴影贴图不额外平滑（后者仍靠 PCF）；OIT 的 MSAA 合成是近似；采样数启动时固定，运行期不能切换；显存随采样数线性增长（8× 4K 约 3.3 GiB）。
+- MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve；后处理 AA 只有 M3-08 的单档 FXAA，无 TAA/SMAA/CMAA；MASK `discard` 轮廓与阴影贴图不额外平滑（后者仍靠 PCF）；OIT 的 MSAA 合成是近似；采样数启动时固定，运行期不能切换；显存随采样数线性增长（8× 4K 约 3.3 GiB）。
 - 点光/聚光：只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8 个、按加载时重要性截断，无 Forward+/分簇或光源视锥剔除；directional 按 lux、point/spot 按 candela，单位不一致，需 `--light-scale` 校准；range 窗为 UE4 平滑近似，spot 半影为固定 `smoothstep`、无纹理调制。
 - 节点动画只支持 TRS 与 morph 权重轨道（蒙皮见下文、变形目标见再下文），无动画混合/事件/时间轴 UI/倒放；matrix 节点不参与 TRS 动画；动画包围盒采样上限 256 个关键帧+中点，cubic 过冲可能漏检；动画绕序符号变化不自动修正；`--shadow-frustum-debug` 停留在初始化姿态；关键方向光动画路径已实现但当前夹具未做像素级覆盖。
 - 异步加载（M3-04）：解码不可中断，「取消」只是丢弃结果，延迟上界为该任务剩余解码时间；只有一个待上传槽，无上传优先级与可见性驱动的作业排序，被 latest-wins 取代的槽已提交字节白花；单张 2048² 的 level 0 拷贝仍是 16 MiB 的原子块（≈9–15 ms）；CPU 派生状态（skin/morph/animation 初始化）仍在主线程，构成换入成本的主要部分；没有按路径键控的资产注册表，重复加载同一模型会完整再解码、再上传一份；无加载进度显示。`--no-async-load` 回到同步阻塞路径。
 - GPU mip（M3-05）：生成以「图片视图整条链」为原子作业（一条命令缓冲、一个 fence），无法跨帧拆分，最重的 2048² 视图仍有一个 16 MiB 的 level 0 拷贝加 5.33 MiB 生成落在同一提交；scratch 每个视图临时分配并在 fence 后释放（最大 1024² `RGBA16F`，约 8 MiB），不跨作业复用；过滤固定为 2×2 盒式平均（法线贴图只多做一次重归一化），无 Kaiser/各向异性/自定义滤镜；运行时生成只针对 RGBA8 图片，KTX2 携带完整 BC7 链时直接上传、不走此路径（M3-06）；生成失败时整条视图退回 CPU 链并 warning，`--no-gpu-mip` 可整体关闭。
 - KTX2/BasisU（M3-06）：只接受 2D、单层、非立方图、非数组的 KTX2；BasisU 统一转 BC7，不按 GPU 选 BC1/BC3/BC5/ASTC/ETC2；原生 RGBA8 只取 level 0、原生 BC7 直接使用，其它原生格式报出格式名并回退核心图片（不隐式降级）。原生 BC7 无法在 `--no-ktx2` 下转成 RGBA8，缺级原生 BC7 也无法重过滤，二者在没有核心回退图时会使场景加载失败。BasisU 缺级时退回 RGBA8 level 0 + 生成链。同一 KTX2 同时被 sRGB 与线性槽引用时两份视图各存一份 BC7 块（SDL 3.4.14 无 texture view API），但仍只有 RGBA8 单份的一半；不支持 KTX2 立方图/纹理数组/mip 流式/运行时编码，压缩纹理不参与 GPU mip 生成；首次 libktx/BasisU 转码有一次性初始化延迟（Release 25–37 ms、Debug 107–131 ms），同进程后续约 1–3 ms。
 - Draco（M3-07）：只支持三角形网格、必须带 indices、不得带 morph targets，扩展映射中的属性不得 sparse；point cloud/线框/条带、`KHR_mesh_quantization` 组合、meshopt 与运行期编码均未实现。解码在 worker 内一次完成、不可中断，复杂资产的解码延迟与内存峰值仍是已知成本（300 万点级生产资产未压测）。Draco 会重排点/面顺序并旋转角点，本项目只承诺「属性值逐位 + 三角形集合」等价，不承诺索引流逐元素相同；有损量化的误差由资产方导出时决定，渲染器不补偿。`--no-draco` 不是回退路径，压缩位流绝不会被当作几何读取。
+- 后处理（M3-08）：Bloom 无 firefly clamp（13-tap 已足够，极亮源靠强度校准）、无时间抖动/lens dirt/跨帧累积，升采样原地写回上一级使金字塔不能复用为其他中间纹理；可调的只有阈值与强度两个启动旋钮，knee 系数、级数与采样模式是编译期常量。FXAA 只有一档，无子像素混合与质量预设，对 MASK `discard` 轮廓与 1× 下的透明边缘改善有限，边缘质量主力仍是 4× MSAA。无自动曝光/直方图/眼适应，也没有色差/暗角/景深/运动模糊；开关启动时固定，运行期只有曝光可调（`[`/`]`）；`--shadow-map-debug` 绕过整条后处理。常驻显存为每帧槽 720p 5.87 MiB、1080p 13.18 MiB（金字塔 + LDR 目标，两帧在飞翻倍）。
 - 蒙皮：仅线性混合蒙皮（LBS），不做对偶四元数；每顶点最多 4 个影响，`JOINTS_1..n` 被忽略；法线/切线用混合矩阵线性部分变换而非逐关节逆转置，强非均匀关节缩放下有偏差；蒙皮行列式符号变化不自动翻转烘焙绕序；无 CPU 蒙皮回退、调色板压缩或蒙皮实例合批优化，调色板静止时仍每帧上传；单 skin 1024 关节、全局 65536 矩阵上限，超限回退绑定姿态；蒙皮网格节点自身 TRS 按 glTF 规范忽略；`--shadow-frustum-debug` 线框不随蒙皮姿态更新。
 - 变形目标：只支持相对（additive）增量，绝对目标（`mesh.extras.targetAttributes`）按属性丢弃并 warning；只有 POSITION/NORMAL/TANGENT 三类，无 UV/颜色/自定义属性、无纹理式 morph；每图元 16 个目标、全场景 32 MiB 增量上限，超限分别截断或整块作废；不解析 `extras.targetNames`，没有目标名与 shape-key 选择；无量化压缩（M3-04 起 CPU 侧增量在换入后释放，双侧并存只持续到上传完成），`--no-morph` 也只关渲染路径不省导入；包围盒取与权重无关的保守上界，最小姿态下剔除偏保守；morph 图元按 `morphed` 标志单独成批，与静态图元不共享批次。
 - 半透明：默认加权混合 OIT（不做逐三角形排序）。它是近似——异色多层按「权重平均 + 精确覆盖度」合成，不等于真前到后；fp16 累加极亮自发光的多层可能丢精度；累加目标固定全分辨率，无低分辨率透明链路；已与 4× MSAA 联合验证（累加/权重逐样本 resolve），但合成仍不等于解析排序；BLEND 仍不参与阴影投射。`--no-oit` 退回 M1 的物体级远到近排序。
