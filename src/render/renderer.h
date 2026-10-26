@@ -59,6 +59,9 @@ struct RendererConfig
     // KTX2/BasisU textures become BC7 by default; false transcodes them to
     // RGBA8 so they take the same mip path as PNG.
     bool ktx2 = true;
+    // KHR_draco_mesh_compression is decoded by default; false rejects any
+    // Draco primitive with an actionable error.
+    bool draco = true;
     std::uint32_t loadBudgetKib = 8192;
     // Wall clock one frame may spend preparing uploads, which is what bounds the
     // mip filtering that no byte budget can cover.

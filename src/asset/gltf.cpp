@@ -1,5 +1,6 @@
 #include "asset/gltf.h"
 
+#include "asset/draco.h"
 #include "asset/ktx2.h"
 #include "asset/morph.h"
 #include "asset/skinning.h"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstddef>
@@ -1313,14 +1315,12 @@ bool supportedRequiredExtension(const std::string& extension)
     return extension == "KHR_lights_punctual" ||
         extension == "KHR_texture_transform" ||
         extension == "KHR_materials_emissive_strength" ||
-        extension == "KHR_texture_basisu";
+        extension == "KHR_texture_basisu" ||
+        extension == "KHR_draco_mesh_compression";
 }
 
 std::string extensionHint(const std::string& extension)
 {
-    if (extension == "KHR_draco_mesh_compression") {
-        return " Draco-compressed meshes are not supported; export an uncompressed glTF.";
-    }
     if (extension == "KHR_texture_basisu") {
         return " KTX2/BasisU needs a BC7-capable KTX2 image; re-export the texture or "
                "run with --no-ktx2 for the RGBA8 path.";
@@ -1842,8 +1842,10 @@ struct GeometryRange
 
 using GeometryCache = std::map<GeometryKey, GeometryRange>;
 
+struct DracoLoadContext;
+
 bool traverseNode(
-    const tinygltf::Model& model,
+    tinygltf::Model& model,
     int nodeIndex,
     int parentNodeIndex,
     const glm::mat4& parentTransform,
@@ -1852,6 +1854,7 @@ bool traverseNode(
     const MorphAnalysis& morphs,
     std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
+    DracoLoadContext& draco,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::string& error);
@@ -1981,8 +1984,300 @@ bool validateSkinAttributes(
     return true;
 }
 
+struct DracoLoadContext
+{
+    bool enabled = true;
+    std::vector<std::vector<bool>> prepared;
+    std::size_t primitives = 0;
+    std::set<int> views;
+    std::uint64_t compressedBytes = 0;
+    std::uint64_t decodedBytes = 0;
+    std::uint64_t decodeNs = 0;
+};
+
+bool dracoComponentType(int componentType, DracoComponentType& type)
+{
+    switch (componentType) {
+    case TINYGLTF_COMPONENT_TYPE_BYTE:
+        type = DracoComponentType::Int8;
+        return true;
+    case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
+        type = DracoComponentType::Uint8;
+        return true;
+    case TINYGLTF_COMPONENT_TYPE_SHORT:
+        type = DracoComponentType::Int16;
+        return true;
+    case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
+        type = DracoComponentType::Uint16;
+        return true;
+    case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
+        type = DracoComponentType::Uint32;
+        return true;
+    case TINYGLTF_COMPONENT_TYPE_FLOAT:
+        type = DracoComponentType::Float32;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Replaces accessors that KHR_draco_mesh_compression owns with synthetic
+// tightly packed buffers. Everything downstream keeps reading accessors, so
+// the import, skinning, morph and upload paths need no Draco awareness.
+bool prepareDracoPrimitive(
+    tinygltf::Model& model,
+    int meshIndex,
+    int primitiveIndex,
+    DracoLoadContext& context,
+    std::string& error)
+{
+    if (meshIndex < 0 || static_cast<std::size_t>(meshIndex) >= model.meshes.size() ||
+        primitiveIndex < 0 ||
+        static_cast<std::size_t>(primitiveIndex) >= model.meshes[static_cast<std::size_t>(meshIndex)].primitives.size()) {
+        error = "Draco primitive index is out of range.";
+        return false;
+    }
+    tinygltf::Primitive& primitive =
+        model.meshes[static_cast<std::size_t>(meshIndex)].primitives[static_cast<std::size_t>(primitiveIndex)];
+    const auto extension = primitive.extensions.find("KHR_draco_mesh_compression");
+    if (extension == primitive.extensions.end()) {
+        return true;
+    }
+    if (static_cast<std::size_t>(meshIndex) < context.prepared.size() &&
+        static_cast<std::size_t>(primitiveIndex) < context.prepared[static_cast<std::size_t>(meshIndex)].size() &&
+        context.prepared[static_cast<std::size_t>(meshIndex)][static_cast<std::size_t>(primitiveIndex)]) {
+        return true;
+    }
+
+    if (!context.enabled) {
+        error = "uses KHR_draco_mesh_compression but Draco is disabled by --no-draco; "
+            "remove the flag or export an uncompressed glTF.";
+        return false;
+    }
+    if (primitive.mode != -1 && primitive.mode != TINYGLTF_MODE_TRIANGLES) {
+        error = "uses Draco with mode " + std::to_string(primitive.mode) +
+            "; only TRIANGLES is supported.";
+        return false;
+    }
+    if (!primitive.targets.empty()) {
+        error = "combines Draco with morph targets, which the extension does not support.";
+        return false;
+    }
+    if (primitive.indices < 0 ||
+        static_cast<std::size_t>(primitive.indices) >= model.accessors.size()) {
+        error = "uses Draco without a valid indices accessor.";
+        return false;
+    }
+
+    const tinygltf::Value& value = extension->second;
+    if (!value.IsObject()) {
+        error = "has a malformed KHR_draco_mesh_compression object.";
+        return false;
+    }
+    const tinygltf::Value& bufferViewValue = value.Get("bufferView");
+    const tinygltf::Value& attributesValue = value.Get("attributes");
+    if (!bufferViewValue.IsInt() || !attributesValue.IsObject()) {
+        error = "needs an integer bufferView and an attributes object.";
+        return false;
+    }
+    const int bufferViewIndex = bufferViewValue.Get<int>();
+    const std::uint8_t* compressed = nullptr;
+    std::size_t compressedSize = 0;
+    if (!getBufferView(model, bufferViewIndex, compressed, compressedSize, error)) {
+        return false;
+    }
+
+    const tinygltf::Value::Object& attributes = attributesValue.Get<tinygltf::Value::Object>();
+    if (attributes.empty()) {
+        error = "maps no Draco attributes.";
+        return false;
+    }
+
+    std::vector<DracoAttributeRequest> requests;
+    std::vector<int> accessorIndices;
+    requests.reserve(attributes.size());
+    accessorIndices.reserve(attributes.size());
+    for (const auto& entry : attributes) {
+        const tinygltf::Value& uniqueId = entry.second;
+        if (!uniqueId.IsInt() || uniqueId.Get<int>() < 0) {
+            error = "has a non-integer Draco attribute id for '" + entry.first + "'.";
+            return false;
+        }
+        const auto attributeIt = primitive.attributes.find(entry.first);
+        if (attributeIt == primitive.attributes.end() || attributeIt->second < 0) {
+            error = "maps Draco attribute '" + entry.first +
+                "' which the primitive does not declare.";
+            return false;
+        }
+        const int accessorIndex = attributeIt->second;
+        if (static_cast<std::size_t>(accessorIndex) >= model.accessors.size()) {
+            error = "attribute '" + entry.first + "' references accessor " +
+                std::to_string(accessorIndex) + " which does not exist.";
+            return false;
+        }
+        const tinygltf::Accessor& accessor = model.accessors[static_cast<std::size_t>(accessorIndex)];
+        if (accessor.sparse.isSparse) {
+            error = "attribute '" + entry.first + "' is sparse; Draco accessors must not be.";
+            return false;
+        }
+        const int components = componentCount(accessor.type);
+        DracoComponentType componentType = DracoComponentType::Float32;
+        if (components < 1 || components > 4 ||
+            !dracoComponentType(accessor.componentType, componentType)) {
+            error = "attribute '" + entry.first +
+                "' uses an accessor layout Draco cannot decode.";
+            return false;
+        }
+        requests.push_back(DracoAttributeRequest{
+            entry.first,
+            static_cast<std::uint32_t>(uniqueId.Get<int>()),
+            componentType,
+            components });
+        accessorIndices.push_back(accessorIndex);
+    }
+
+    for (const auto& entry : primitive.attributes) {
+        if (attributes.find(entry.first) != attributes.end()) {
+            continue;
+        }
+        if (entry.second < 0 ||
+            static_cast<std::size_t>(entry.second) >= model.accessors.size()) {
+            error = "attribute '" + entry.first + "' references accessor " +
+                std::to_string(entry.second) + " which does not exist.";
+            return false;
+        }
+        const tinygltf::Accessor& accessor =
+            model.accessors[static_cast<std::size_t>(entry.second)];
+        if (accessor.bufferView < 0 && !accessor.sparse.isSparse) {
+            error = "attribute '" + entry.first +
+                "' is not in the Draco mapping and has no uncompressed bufferView.";
+            return false;
+        }
+    }
+
+    const tinygltf::Accessor& indexAccessor =
+        model.accessors[static_cast<std::size_t>(primitive.indices)];
+    if (indexAccessor.sparse.isSparse || indexAccessor.normalized ||
+        !isUnsignedIntegerType(indexAccessor.componentType) ||
+        componentCount(indexAccessor.type) != 1) {
+        error = "indices must be an unnormalized unsigned scalar accessor.";
+        return false;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    DracoDecodedMesh decoded;
+    std::string decodeError;
+    const bool decodedOk =
+        decodeDracoMesh(compressed, compressedSize, requests, decoded, decodeError);
+    context.decodeNs += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+    if (!decodedOk) {
+        error = decodeError;
+        return false;
+    }
+    if (decoded.vertexCount == 0 || decoded.indices.size() % 3 != 0) {
+        error = "decoded no triangle geometry.";
+        return false;
+    }
+    if (decoded.vertexCount > kMaxVertices || decoded.indices.size() > kMaxIndices) {
+        error = "exceeds the vertex or index limit after Draco decode.";
+        return false;
+    }
+    for (std::size_t i = 0; i < accessorIndices.size(); ++i) {
+        const tinygltf::Accessor& accessor =
+            model.accessors[static_cast<std::size_t>(accessorIndices[i])];
+        if (accessor.count != decoded.vertexCount) {
+            error = "attribute '" + requests[i].semantic + "' counts " +
+                std::to_string(accessor.count) + " vertices but Draco decoded " +
+                std::to_string(decoded.vertexCount) + ".";
+            return false;
+        }
+    }
+    if (indexAccessor.count != decoded.indices.size()) {
+        error = "indices count " + std::to_string(indexAccessor.count) +
+            " but Draco decoded " + std::to_string(decoded.indices.size()) + " indices.";
+        return false;
+    }
+
+    std::uint64_t attributeBytes = 0;
+    for (const DracoAttributeBuffer& attribute : decoded.attributes) {
+        attributeBytes += attribute.bytes.size();
+    }
+
+    const int indexSize = componentSize(indexAccessor.componentType);
+    std::uint64_t maxIndex = 0;
+    for (const std::uint32_t index : decoded.indices) {
+        maxIndex = std::max<std::uint64_t>(maxIndex, index);
+    }
+    const std::uint64_t indexLimit = indexAccessor.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE
+        ? 0xFFu
+        : (indexAccessor.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT ? 0xFFFFu : 0xFFFFFFFFu);
+    if (maxIndex > indexLimit) {
+        error = "decoded an index above the accessor's component type.";
+        return false;
+    }
+
+    const auto appendView = [&model](std::vector<std::uint8_t> bytes, int target) {
+        tinygltf::Buffer buffer;
+        buffer.data = std::move(bytes);
+        model.buffers.push_back(std::move(buffer));
+        tinygltf::BufferView view;
+        view.buffer = static_cast<int>(model.buffers.size()) - 1;
+        view.byteOffset = 0;
+        view.byteLength = static_cast<int>(model.buffers.back().data.size());
+        view.byteStride = 0;
+        view.target = target;
+        model.bufferViews.push_back(view);
+        return static_cast<int>(model.bufferViews.size()) - 1;
+    };
+
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        const int view = appendView(
+            std::move(decoded.attributes[i].bytes), TINYGLTF_TARGET_ARRAY_BUFFER);
+        tinygltf::Accessor& accessor =
+            model.accessors[static_cast<std::size_t>(accessorIndices[i])];
+        accessor.bufferView = view;
+        accessor.byteOffset = 0;
+        accessor.count = decoded.vertexCount;
+    }
+
+    std::vector<std::uint8_t> indexBytes(decoded.indices.size() * static_cast<std::size_t>(indexSize));
+    for (std::size_t i = 0; i < decoded.indices.size(); ++i) {
+        std::uint8_t* destination = indexBytes.data() + i * static_cast<std::size_t>(indexSize);
+        if (indexSize == 1) {
+            const std::uint8_t packed = static_cast<std::uint8_t>(decoded.indices[i]);
+            std::memcpy(destination, &packed, 1);
+        } else if (indexSize == 2) {
+            const std::uint16_t packed = static_cast<std::uint16_t>(decoded.indices[i]);
+            std::memcpy(destination, &packed, 2);
+        } else {
+            std::memcpy(destination, &decoded.indices[i], 4);
+        }
+    }
+    const int indexView = appendView(std::move(indexBytes), TINYGLTF_TARGET_ELEMENT_ARRAY_BUFFER);
+    tinygltf::Accessor& patchedIndices =
+        model.accessors[static_cast<std::size_t>(primitive.indices)];
+    patchedIndices.bufferView = indexView;
+    patchedIndices.byteOffset = 0;
+    patchedIndices.count = decoded.indices.size();
+
+    if (context.views.insert(bufferViewIndex).second) {
+        context.compressedBytes += compressedSize;
+    }
+    context.decodedBytes += static_cast<std::uint64_t>(decoded.indices.size() * static_cast<std::size_t>(indexSize));
+    context.decodedBytes += attributeBytes;
+    ++context.primitives;
+    if (static_cast<std::size_t>(meshIndex) < context.prepared.size() &&
+        static_cast<std::size_t>(primitiveIndex) < context.prepared[static_cast<std::size_t>(meshIndex)].size()) {
+        context.prepared[static_cast<std::size_t>(meshIndex)][static_cast<std::size_t>(primitiveIndex)] = true;
+    }
+    return true;
+}
+
 bool appendPrimitive(
-    const tinygltf::Model& model,
+    tinygltf::Model& model,
     const tinygltf::Primitive& primitive,
     int meshIndex,
     int primitiveIndex,
@@ -1995,9 +2290,13 @@ bool appendPrimitive(
     const std::vector<Material>& materials,
     std::size_t& fallbackMaterialIndex,
     GeometryCache& geometry,
+    DracoLoadContext& draco,
     Scene& scene,
     std::string& error)
 {
+    if (!prepareDracoPrimitive(model, meshIndex, primitiveIndex, draco, error)) {
+        return false;
+    }
     if (static_cast<size_t>(primitive.material) >= materials.size() && primitive.material >= 0) {
         error = "primitive references material " + std::to_string(primitive.material) +
             " which does not exist.";
@@ -2613,7 +2912,7 @@ bool appendNodeLight(
 }
 
 bool traverseNode(
-    const tinygltf::Model& model,
+    tinygltf::Model& model,
     int nodeIndex,
     int parentNodeIndex,
     const glm::mat4& parentTransform,
@@ -2622,6 +2921,7 @@ bool traverseNode(
     const MorphAnalysis& morphs,
     std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
+    DracoLoadContext& draco,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::string& error)
@@ -2733,6 +3033,7 @@ bool traverseNode(
                     scene.materials,
                     fallbackMaterialIndex,
                     geometry,
+                    draco,
                     scene,
                     error)) {
                 error = "mesh[" + std::to_string(node.mesh) + "] primitive[" +
@@ -2776,6 +3077,7 @@ bool traverseNode(
                 morphs,
                 morphDeltaFloat4s,
                 geometry,
+                draco,
                 scene,
                 fallbackMaterialIndex,
                 error)) {
@@ -3544,6 +3846,12 @@ bool loadGltf(
     scene.nodes.resize(model.nodes.size());
     scene.nodeMorphWeights.assign(model.nodes.size(), MorphWeightRange{});
     GeometryCache geometry;
+    DracoLoadContext draco;
+    draco.enabled = options.draco;
+    draco.prepared.resize(model.meshes.size());
+    for (std::size_t mesh = 0; mesh < model.meshes.size(); ++mesh) {
+        draco.prepared[mesh].assign(model.meshes[mesh].primitives.size(), false);
+    }
     const tinygltf::Scene& selectedScene = model.scenes[static_cast<size_t>(sceneIndex)];
     for (const int root : selectedScene.nodes) {
         if (!traverseNode(
@@ -3556,12 +3864,21 @@ bool loadGltf(
                 morphs,
                 morphDeltaFloat4s,
                 geometry,
+                draco,
                 scene,
                 fallbackMaterialIndex,
                 error)) {
             return false;
         }
     }
+    if (draco.primitives != 0) {
+        logInfo("Draco: %zu primitive(s) | %.2f KiB compressed -> %.2f KiB decoded | %.2f ms decode",
+            draco.primitives,
+            static_cast<double>(draco.compressedBytes) / 1024.0,
+            static_cast<double>(draco.decodedBytes) / 1024.0,
+            static_cast<double>(draco.decodeNs) / 1.0e6);
+    }
+    scene.dracoPrimitives = draco.primitives;
     finalizeSkinning(scene);
     logMorphStats(scene, morphDeltaFloat4s);
     loadAnimations(model, scene);

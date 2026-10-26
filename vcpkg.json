@@ -8,6 +8,7 @@
     "glm",
     "tinygltf",
     "ktx",
+    "draco",
     {
       "name": "shader-slang",
       "host": true

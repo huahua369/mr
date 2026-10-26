@@ -254,6 +254,9 @@ struct Scene
     // keep an empty entry. The flat defaults come from mesh.weights.
     std::vector<MorphWeightRange> nodeMorphWeights;
     std::vector<float> morphWeightDefaults;
+    // Primitives whose geometry was decoded from KHR_draco_mesh_compression.
+    // Nodes sharing a compressed mesh add to the draw count, not this one.
+    std::size_t dracoPrimitives = 0;
 
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };
@@ -264,6 +267,9 @@ struct LoadOptions
     // False transcodes every BasisU KTX2 to RGBA8 and rebuilds the mip chain,
     // which is the A/B and troubleshooting path (--no-ktx2).
     bool ktx2 = true;
+    // False rejects assets that use KHR_draco_mesh_compression instead of
+    // decoding them (--no-draco), which keeps the failure path observable.
+    bool draco = true;
 };
 
 bool loadGltf(

@@ -109,7 +109,7 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 | 其他 `KHR_materials_*` | 未支持 | `extensionsUsed` 时警告并忽略；`extensionsRequired` 时失败 |
 | `KHR_lights_punctual` | 支持 | 顶层灯定义 + 节点实例；第一个 directional 作为关键光接管太阳/阴影，其余灯按重要性最多保留 8 个（M2-07，见架构 §5.12） |
 | `KHR_texture_basisu` / KTX2 | 支持（M3-06） | 只接受 2D/单层/非立方图/非数组；UASTC/ETC1S→BC7、原生 BC7 直传、原生 RGBA8 取 level 0，其它格式报错；扩展 `source` 优先、核心 `texture.source` 回退；缺级与 `--no-ktx2` 退回 RGBA8 + mip 生成链（见架构 §5.20） |
-| `KHR_draco_mesh_compression` | 未支持 | 失败并提示导出未压缩几何 |
+| `KHR_draco_mesh_compression` | 支持（M3-07） | 自有解码模块按 uniqueId 解出三角形网格并注入 accessor，支持无损/有损编码的 POSITION/NORMAL/TEXCOORD_0 等映射属性；要求 indices、禁止 morph targets 与 sparse 属性；坏位流/越界/非三角形报错；`--no-draco` 对压缩资产直接失败（见架构 §5.21） |
 | `KHR_mesh_quantization` | 未支持 | required 时失败；M3 评估 |
 
 ### M1 验收标准
@@ -419,7 +419,7 @@ mr.exe --model assets/models/benchmark_showcase.glb --benchmark --hidden --novsy
 - [x] `P3` **M3-04 异步加载**：后台解码/解析、主线程 GPU 上传；加载队列、取消、错误传播；帧时间不因大模型突增。（已完成：`asset::AssetLoader` 单 worker 线程 + 请求队列与六态状态机、`gpu::Device` 分块非阻塞上传 API、渲染器单待上传槽的五阶段预算化上传与 latest-wins 替换、激活期一次性换入 + 纹理延迟销毁 + CPU 副本释放、`--no-async-load`/`--load-budget`/`--load-slice`/`--load-during`/F3；新增第 4 个测试目标 `mr_loader`（10 项）与压力夹具 `load_stress.glb`（145.98 MiB 上传）；23 个用例的异步与 `--no-async-load` 截图逐字节一致、六份既有基线与全部既有 DXIL 不变；`load_stress` 的单帧上传 spike 从 318–359 ms 降到 14.7–29.5 ms（默认 8 MiB/4 ms），见架构 §5.18 与 §10.5；详见本节末「M3-04 异步加载实施快照」与「M3-04 像素/性能验收快照」）
 - [x] `P3` **M3-05 GPU mip**：计算着色器生成 mip 链；替代 CPU mip；验证质量/性能。（已完成：`mip_filter` compute + `mip_copy` 拷贝 pass 生成 1..N 级，默认路径即 GPU mip、`--no-gpu-mip` 回到 M3-04 的 CPU 链；`--mip-probe` 六用例全过（max ≤2、mean ≤0.10），`load_stress` 上传窗口从 121–147 帧降到 11 帧、上传帧 max 从 14.7–29.5 ms 降到 8.58–9.64 ms，异步与 `--no-async-load` 的 23 个用例截图逐字节一致；六份 720p 基线以 GPU mip 重新冻结；新增 3 个着色器入口/6 份产物；详见本节末「M3-05 GPU mip 验收快照」）
 - [x] `P3` **M3-06 KTX2/BasisU 与压缩纹理**：装载/转码路径；与 sRGB 规则一致；资产规范更新。（已完成：libktx 4.4.2 读入与 UASTC/ETC1S→BC7、原生 BC7 直传、原生 RGBA8 level 0、缺级/`--no-ktx2` 退回 RGBA8 + mip 链、`KHR_texture_basisu` 源选择与核心回退、完整 BC7 链直传、按材质槽位建 sRGB/线性双视图；`ktx2_showcase.glb` 的 KTX2 与 PNG 孪生、异步与 `--no-async-load` 截图逐字节一致，KTX2 vs `--no-ktx2` max 51/mean 0.0056/5191 px，六份 720p 基线与 56/56 着色器产物不变，Debug 九套件 0 验证错误；上传 30 作业/0.71 MiB、首次转码 25.1–37.0 ms、1080p 4× 无回退，见架构 §5.20 与 §10.7；详见本节末「M3-06 KTX2/BasisU 验收快照」）
-- [ ] `P3` **M3-07 Draco**：评估并接入（新增依赖需单独评审）；不支持的压缩资产保持明确报错。
+- [x] `P3` **M3-07 Draco**：评估并接入（新增依赖需单独评审）；不支持的压缩资产保持明确报错。（已完成：vcpkg `draco` 1.5.7#1 依赖评审通过，运行时只链接解码器；自有 `src/asset/draco.{h,cpp}` 按 uniqueId 解出三角形网格并注入合成 accessor，覆盖无损位置/法线/UV/索引、同 mesh 多节点只解一次、坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝与 `--no-draco`；`draco_showcase.glb` 与未压缩孪生、异步与 `--no-async-load` 的 720p 截图逐字节一致，六份基线与 56/56 着色器产物不变，Debug 八套件 0 验证错误；压缩 612,100 vs 824,408 B（小 25.8%），导入 31.34 ms（解码 13.52 ms）vs raw 9.30 ms，1080p 4× 1.94 vs 2.02 ms，见架构 §5.21 与 §10.8；详见本节末「M3-07 Draco 验收快照」）
 - [ ] `P3` **M3-08 后处理**：Bloom（阈值/降采样/升采样）、FXAA；曝光控制；HDR 链路保持正确。
 - [ ] `P3` **M3-09 LOD/剔除增强**：多级 LOD、屏幕误差切换、GPU 剔除评估；统计与可视化。
 - [ ] `P3` **M3-10 大场景基准**：引入可公开使用的规模场景；明确目标硬件与预算；记录回归基线。
@@ -762,7 +762,50 @@ bash out/m3-06-stability.sh   # Debug --gpu-debug 的九套件
 | 性能 | 1080p 4×、隐藏、`--novsync`、480 帧 + 120 预热、同会话交替 3 轮：KTX2 墙钟 2.68–2.76 ms vs `--no-ktx2` 2.63–2.83 ms，区间重叠；GPU 提交跨度中位数 0.80–1.41 vs 1.30–1.42 ms。同会话 `benchmark_showcase` 2.61–2.77 ms，与 M3-05 的 2.58–2.71 ms 持平，仍低于 4.0 ms 预算。顺序执行的 A/B 有整段会话漂移，不作为判据 |
 | 稳定性 | `out/m3-06-stability.sh` 九套件（KTX2 查看、同步、`--no-ktx2`、`--no-ktx2 --no-gpu-mip`、7 次替换、突发、6 次 KTX2 churn、坏资产首场景、不支持格式）：Debug `--gpu-debug` 0 验证错误，每次换入的等待销毁组恒为 0；坏资产/不支持格式按预期退出码 1，运行期坏资产保留旧场景 |
 | 文档与资产规范 | 支持矩阵、README、架构 §5.20/§10.7/§12、构建文档与本节已同步；资产建议：baseColor/emissive 用 sRGB KTX2，normal/MR/AO 用线性 KTX2，导出完整 mip 链，并保留核心 PNG/JPEG 回退源 |
-| 本项遗留 | 首次 libktx/BasisU 初始化不可消除；转码目标固定 BC7（无 BC5 法线 Z 重建、无 BC6/ASTC/ETC2 选择）；原生 BC7 在 `--no-ktx2`/缺级时无法降级；跨用途同图各存一份块；只接受 2D/单层/非立方图/非数组；无压缩纹理 GPU mip、流式与运行期编码；夹具为合成资产，真实 Khronos KTX2 样例未纳入回归；Draco 留 M3-07。顺带修复 `src/asset/gltf.cpp` 一处错误信息重复句号 |
+| 本项遗留 | 首次 libktx/BasisU 初始化不可消除；转码目标固定 BC7（无 BC5 法线 Z 重建、无 BC6/ASTC/ETC2 选择）；原生 BC7 在 `--no-ktx2`/缺级时无法降级；跨用途同图各存一份块；只接受 2D/单层/非立方图/非数组；无压缩纹理 GPU mip、流式与运行期编码；夹具为合成资产，真实 Khronos KTX2 样例未纳入回归；Draco 已在 M3-07 完成（见下文）。顺带修复 `src/asset/gltf.cpp` 一处错误信息重复句号 |
+
+### M3-07 Draco 设计（2026-10-26，实施前冻结）
+
+目标：让 glTF 的 `KHR_draco_mesh_compression` 资产可加载——在加载线程里把 Draco 位流解成紧凑的顶点属性与索引，注入现有 accessor/`AccessorDecoder` 路径，渲染、蒙皮、morph 与上传逻辑保持不变。夹具用无损编码，压缩与未压缩孪生资产的 720p 截图要求逐字节一致。
+
+现状基线：`KHR_draco_mesh_compression` 在 required 列表中直接失败、在 used 列表中被 warning 忽略；`extensionHint` 仍提示导出未压缩几何；tinygltf 以 `TINYGLTF_NO_STB_IMAGE` 等宏编译，未启用内置 Draco 支持；异步加载的 `AssetLoader` 使用默认 `LoadOptions`。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 依赖评审 | 采用 vcpkg 基线（`45f9f39362`）已带的 `draco` 1.5.7#1（Google Draco，Apache-2.0），`vcpkg.json` 增加 `draco`；运行时只链接解码器（`draco::draco`），不启用 JS glue，不引入第二个几何压缩库。静态 `draco.lib` 约 101 MiB（含编码器、工具与符号），链接器只拉取解码所需对象，最终 exe 增量在实施快照中实测；`draco_encoder`/`draco_decoder` 工具只在资产生成与排障时使用，不随程序发布。许可证与第三方声明按 Apache-2.0 在 M4-06 清单登记 |
+| 不使用 tinygltf 内置 Draco | tinygltf 的 `ParseDracoExtension` 直接下标 `model.bufferViews`/`buffers`/`accessors`，且 `ParsePrimitive` 忽略其返回 false，损坏或恶意资产会越界或把压缩字节当几何读取；改为自有解码模块，所有索引先验证，失败带 mesh/primitive 上下文 |
+| 解码模块 | 新增 `src/asset/draco.{h,cpp}`：从 bufferView 内存用 `draco::Decoder::DecodeMeshFromBuffer` 解出三角形网格；按扩展 `attributes` 的 uniqueId 取 Draco 属性，用 `ConvertValue` 写成 accessor.componentType 的紧凑字节，索引统一输出 uint32；校验点/面数、属性组件数、索引越界与 `kMaxVertices`/`kMaxIndices` 上限 |
+| glTF 导入 | `KHR_draco_mesh_compression` 加入支持列表；扩展的 `bufferView` 与每个 `attributes` 条目先做范围与类型校验；只对选中场景实际遍历到的 primitive 解码一次（按 mesh/primitive 的 prepared 集合），把解出的紧凑数据追加为 `model.buffers`/`bufferViews` 并改写 `accessor.bufferView`/`count`/`byteOffset`，后续 `AccessorDecoder` 与导入逻辑零改动；primitive 必须为 TRIANGLES、必须带 indices、不得带 morph targets；不在映射中的未压缩属性仍按普通 accessor 读取 |
+| 支持子集 | 任意在 `primitive.attributes` 中声明且出现在扩展映射里的语义（POSITION/NORMAL/TEXCOORD_0/TANGENT/COLOR_0/JOINTS_0/WEIGHTS_0 等），只要 Draco 属性组件数与 `accessor.type` 一致，支持 BYTE/UNSIGNED_BYTE/SHORT/UNSIGNED_SHORT/UNSIGNED_INT/FLOAT；属性 accessor 不得为 sparse；normalized 整数 accessor 保留原整数值，由 `AccessorDecoder` 归一化。夹具与验收以 FLOAT POSITION/NORMAL/TEXCOORD_0 为准 |
+| 错误语义 | 坏 Draco 位流、bufferView/uniqueId 越界、accessor 计数或组件数不匹配、缺 indices、非三角形、Draco+morph：整份加载失败并带 `mesh[i] primitive[j]` 与原因，绝不把压缩字节当几何；`--no-draco` 遇到任何使用该扩展的 primitive 直接失败，提示去掉开关或导出未压缩几何；扩展仍在 required 列表时通过支持检查 |
+| 开关与统计 | `--no-draco` 默认关闭（`draco = true`），仅用于排障与错误路径验证；换入日志新增 `Draco: N primitive(s) | C KiB compressed -> D KiB decoded | T ms decode`；解出的几何字节计入既有 `uploadedBytes_`/`sceneBytes_`，压缩位流本身不常驻；不新增着色器入口 |
+| 夹具与资产生成 | 新增 `tools/draco_encode.cpp`（`mr_draco_encode`，离线）：读 Python 写出的 float32/uint32 二进制数组，按 POSITION=0、NORMAL=1、TEXCOORD_0=2 的 uniqueId 建 `draco::Mesh`，量化位宽设为 0（Draco 走无损原生值编码），输出 `.drc`。`tools/generate_draco_assets.py` 用同一组数组生成 `assets/models/draco_showcase.glb`（高模球 + 立方体 + 地面）与同数据未压缩的 `draco_showcase_raw.glb`，以及 `tests/fixtures/draco_{triangle,corrupt,bad_buffer_view,missing_attribute,non_triangle,morph}.glb`。编码工具只在资产生成时使用 |
+| 验收 | `mr_gltf` 覆盖无损位置/法线/UV/索引、bounds、同 mesh 多节点只解一次、坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝、`--no-draco` 与 required 语义；Draco 与 raw 孪生 720p 截图**逐字节一致**；异步与 `--no-async-load` 逐字节一致；`--no-draco` 退出码 1 且错误可执行；六份既有 720p 基线与全部既有着色器产物不变；Debug `--gpu-debug` 0 验证错误；CTest 全绿；1080p 4× 稳态不回退；文档同步支持矩阵、资产规范与已知限制 |
+| 范围外 | point cloud/线框/条带（mode ≠ TRIANGLES）、Draco 动画与增量/流式解码、`KHR_mesh_quantization` 的量化 accessor 组合、meshopt、运行期 Draco 编码、逐 primitive 并行解码、把解码拆到多帧（解码仍在 worker 线程一次完成）、Draco 位流与纹理压缩的加载优先级 |
+
+### M3-07 Draco 验收快照（2026-10-26）
+
+验证入口（Git-Bash、仓库根目录）：
+
+```bash
+bash out/m3-07-verify.sh      # Draco/raw/同步三种路径 + --no-draco + 六份冻结 720p 基线 + 56 份着色器产物
+bash out/m3-07-stability.sh   # Debug --gpu-debug 的八套件
+```
+
+| 项 | 结果 |
+| --- | --- |
+| 依赖与链接 | vcpkg 基线 `45f9f39362` 自带 `draco` 1.5.7#1（Apache-2.0），`vcpkg.json` 增加 `draco`；运行时只链接 `draco::draco` 的解码对象，不启用编码器/JS glue；`draco_encoder`/`draco_decoder` 与自建 `mr_draco_encode` 只用于资产生成与排障。发布 exe 5,205,504 B（4.96 MiB，静态 CRT），`draco.lib` 104,981,518 B（100.1 MiB，含编码器与工具符号）；未保留 M3-06 的无 Draco exe，故不单列 exe 增量 |
+| 解码模块 | `src/asset/draco.{h,cpp}`：`DecodeMeshFromBuffer` 解三角形网格，按扩展 `attributes` 的 uniqueId 取属性，`ConvertValue<T>` 按 accessor componentType 写出，索引统一 uint32；校验点数/面数、属性组件数、索引越界与 `kMaxVertices`/`kMaxIndices`。解码只在 worker 内一次完成，共享 mesh 只解一次 |
+| 导入注入 | `prepareDracoPrimitive` 先校验扩展对象、bufferView 范围、accessor 布局、非 sparse、无符号标量索引、TRIANGLES、必须带 indices、禁止 morph targets；解出的属性/索引追加为合成 `model.buffers`/`bufferViews` 并改写 accessor 的 `bufferView`/`byteOffset`/`count`，后续 `AccessorDecoder`/渲染路径零改动；未映射属性仍走普通 accessor |
+| 夹具 | `draco_showcase.glb` 612,100 B（18,749 顶点 / 110,634 索引 / 4 primitive / 3 材质 / 0 图片；高模球 192×96 + 共享球节点 + 立方体 + 地面，3 个 primitive 由 Draco 解码），同数据未压缩孪生 `draco_showcase_raw.glb` 824,408 B（压缩版小 25.8%）；`tests/fixtures/draco_{triangle,corrupt,bad_buffer_view,missing_attribute,non_triangle,morph}.glb` 覆盖单测与运行期错误路径 |
+| 单元测试 | `mr_gltf` 覆盖无损位置/法线/UV/索引解码、bounds、同 mesh 多节点只解一次、坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝、`--no-draco` 与 required 语义；解码后索引流因 Draco 重排而不逐元素等于 raw，测试以「属性值逐位 + 三角形集合规范化后一致」为判据；Debug/Release CTest 4/4 |
+| 像素验收 | `out/m3-07-verify.sh`：Draco 与未压缩孪生 720p **逐字节一致**；异步与 `--no-async-load` **逐字节一致**；`--no-draco` 退出码 1，错误为 `uses KHR_draco_mesh_compression but Draco is disabled by --no-draco`；六份冻结 720p 基线全部逐字节一致；对比图 `docs/images/m3-07-draco.png` |
+| 着色器 | 28 入口 / 56 产物，与 `out/shader-baseline-m3-05` 全部逐字节一致；本项零着色器改动 |
+| 导入成本 | 压缩 612,100 B → 解码 801.99 KiB 几何（595.24 KiB 位流按唯一 bufferView 计）；Release 解码 13.52 ms、导入 31.34 ms（raw 孪生 9.30 ms）；Debug 解码 346–583 ms；GPU 上传 2.14 MiB 与 raw 相同。小三角形夹具 0.15 KiB → 0.10 KiB / 0.34–0.48 ms |
+| 性能 | 1080p 4×、隐藏、`--novsync`、480 帧 + 120 预热：Draco 1.94 ms vs raw 2.02 ms，差异在会话噪声内；同会话 `benchmark_showcase` 1.95–1.99 ms（503–513 FPS），远低于 4.0 ms 预算（跨会话 GPU 时钟漂移约 20%，只作同会话比较） |
+| 稳定性 | `out/m3-07-stability.sh` 八套件（异步/同步/未压缩查看、10 次替换覆盖 5 个坏夹具与缺文件、突发、6 次 Draco/raw churn、坏资产首场景、`--no-draco` 拒绝）：Debug `--gpu-debug` 0 验证错误，每次换入的等待销毁组恒为 0；运行期坏位流/越界 bufferView/缺属性/非三角形/morph 均保留旧场景并报出可执行错误；窗口 resize/最大化/最小化/全屏/`WM_CLOSE` 退出码 0 |
+| 文档与资产规范 | 支持矩阵、README、架构 §3.5/§5.21/§6/§10.8/§11/§12、构建文档与本节已同步；资产建议：优先无损 Draco（量化位宽 0）以保持与未压缩孪生像素一致，导出时必须保留 indices，不要与 morph targets、sparse accessor 或 `KHR_mesh_quantization` 组合，并保留未压缩孪生用于 A/B |
+| 本项遗留 | 解码延迟与内存峰值不可中断（300 万点级生产资产未压测）；只承诺三角形集合 + 属性值等价，不承诺索引流逐元素相同；只支持 TRIANGLES/带 indices/无 morph；point cloud、线框、条带、meshopt、`KHR_mesh_quantization` 组合与运行期编码未实现；有损量化误差不由渲染器补偿；夹具为合成资产，真实 Khronos Draco 样例未纳入回归 |
 
 ## M4 跨平台、发布与硬化
 
@@ -786,7 +829,7 @@ bash out/m3-06-stability.sh   # Debug --gpu-debug 的九套件
 ### 单元测试
 
 - [x] `P2` 数学：RH/ZO 投影深度、视图方向、TRS/世界矩阵、视锥/AABB、负缩放 determinant。（投影/视图/列主序/绕序在 `mr_math`；相机取景、视锥剔除在 `mr_render`；世界矩阵与负缩放由 `mr_gltf` 的镜像节点与 AABB 校验覆盖）
-- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展；M3-03 的 `testMorph` 覆盖 morph 增量三档 stride 打包、16 目标截断、坏 accessor/非 FLOAT/绝对目标/未知属性/非有限值六类回退、`mesh.weights` 拼接与缺省，`testMorphShowcase` 逐值核对展示资产的 6 个几何块 / 15 目标 / 13,264 delta float4 与逐图元权重切片）
+- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展；M3-03 的 `testMorph` 覆盖 morph 增量三档 stride 打包、16 目标截断、坏 accessor/非 FLOAT/绝对目标/未知属性/非有限值六类回退、`mesh.weights` 拼接与缺省，`testMorphShowcase` 逐值核对展示资产的 6 个几何块 / 15 目标 / 13,264 delta float4 与逐图元权重切片；M3-07 的 `testDraco` 覆盖无损解码逐三角形等价、bounds/布局一致、共享 mesh 只解一次、`--no-draco` 与坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝）
 - [ ] `P2` 资产路径：相对 URI、空格/中文、大小写、资产根逃逸。（部分完成：空格/中文路径与外部 URI 已测；资产根逃逸在加载器中拒绝但无专门夹具；大小写敏感需 Linux 环境）
 - [x] `P3` 动画采样：step/linear/cubic、循环边界、骨骼矩阵合成。（M3-01 覆盖 STEP/LINEAR/CUBICSPLINE、首尾钳制、四元数最短路径、循环/非循环时间推进与父子节点矩阵合成，见 `tests/test_gltf.cpp` 的 `testAnimationSampling`/`testAnimationShowcase` 与 `tests/test_render.cpp` 的 `testAnimationTime`；M3-02 的 `testSkinning` 覆盖 joint 世界矩阵 + inverse bind 调色板、LBS 顶点/法线参考值、逐关节包围盒与回退；M3-03 的 `testMorph` 覆盖 weights 通道三种插值逐 target 采样、通道形状/无 morph 节点拒绝、权重钳制与整片归一化、`applyMorph{Position,Normal,Tangent}` 参考值与基址无关性）
 - [x] `P2` 资产加载队列：顺序、取消、失败与线程交接。（M3-04 的第 4 个测试目标 `mr_loader`：FIFO 顺序与载荷逐字段、解码前取消为 `Cancelled`、解码中取消为 `Discarded` 且不泄漏、未知/已收集 id 的取消被拒、失败任务 message 非空且绝不产生 `Ready`、worker 内异常转成失败、真实资产异步结果与同步 `loadGltf` 逐字段等值、并发入队不丢任务、`stop()` 等完当前解码后拒绝新请求、析构停止空闲 worker）
@@ -796,9 +839,9 @@ bash out/m3-06-stability.sh   # Debug --gpu-debug 的九套件
 
 - [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
 - [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
-- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`animation_showcase.glb`（TRS/STEP/CUBICSPLINE 与动画灯）、`skinning_showcase.glb`（双 skin 关节柱 + 非蒙皮标记）、`morph_showcase.glb`（6 段 morph 几何 + 蒙皮变形叠加柱 + 一个应回退的坏目标 + weights clip）、`load_stress.glb`（M3-04 压力资产：20.5 万顶点 + 五张大图，用于加载/替换量化而非外观）、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
+- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`animation_showcase.glb`（TRS/STEP/CUBICSPLINE 与动画灯）、`skinning_showcase.glb`（双 skin 关节柱 + 非蒙皮标记）、`morph_showcase.glb`（6 段 morph 几何 + 蒙皮变形叠加柱 + 一个应回退的坏目标 + weights clip）、`load_stress.glb`（M3-04 压力资产：20.5 万顶点 + 五张大图，用于加载/替换量化而非外观）、`draco_showcase.glb`（M3-07：高模球 + 共享球节点 + 立方体 + 地面，3 个 Draco primitive）与同数据未压缩孪生 `draco_showcase_raw.glb`、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
 - [x] `P2` 阴影/IBL/透明/实例化/材质扩展场景截图与已知限制记录。（BLEND 透明在 M2-06 后有两套像素级验证：`--no-oit` 回退与 M2-04/M2-05 基线逐字节一致，OIT 与基线仅 315 px ≤1 LSB；无阴影对比为全帧 2625 个像素差异（2622 个通道和 >8）；IBL 与 `--no-ibl` 截图对比；实例化以 `instance_showcase.glb` 的合批/逐绘制两张截图逐字节一致验证；材质扩展以 `material_extensions_showcase.glb` 截图、MASK 阴影图与「扩展 vs 烘焙 UV」等价资产验证；限制分别记录在 M2-05、M2-06 与 M2-08 快照）
-- [x] `P3` 异步加载与同步路径的像素等价。（M3-04 的 `out/m3-04-verify.sh`：23 个用例各截「异步」与 `--no-async-load` 两张并逐字节比对，23/23 一致；其中 `load_stress.glb` 用 145.98 MiB 上传 / 97 个作业真正跨越了分帧窗口。同时对照六份冻结 720p 基线与 M3-01/02/03 夹具截图，均逐字节不变）
+- [x] `P3` 异步加载与同步路径的像素等价。（M3-04 的 `out/m3-04-verify.sh`：23 个用例各截「异步」与 `--no-async-load` 两张并逐字节比对，23/23 一致；其中 `load_stress.glb` 用 145.98 MiB 上传 / 97 个作业真正跨越了分帧窗口。同时对照六份冻结 720p 基线与 M3-01/02/03 夹具截图，均逐字节不变。M3-07 再次验证 Draco 资产的异步与 `--no-async-load` 截图逐字节一致，见 `out/m3-07-verify.sh`）
 - [x] `P3` mip 链质量与异步/同步一致。（M3-05：`--mip-probe` 六用例逐级对照 CPU `buildMipChain`，max ≤2、mean ≤0.10，重复生成逐字节一致；23 用例的 GPU mip 异步与 `--no-async-load` 截图逐字节一致。GPU 与 CPU 链的差异 16 例为零、其余均值最大 0.0109，六份 720p 基线以 GPU mip 重新冻结）
 - [ ] `P3` 动画模型与规模场景截图/性能数据。（部分完成：M3-01 动画、M3-02 蒙皮与 M3-03 变形目标均有截图画廊与 1080p 4× 性能对照，见 `docs/images/m3-01-animation.png`、`docs/images/m3-02-skinning.png`、`docs/images/m3-03-morph.png` 与架构 §10.2–§10.4；M3-04 的压力资产只有加载/替换的量化数据（架构 §10.5），1080p 4× 规模场景渲染预算留待 M3-10）
 
@@ -807,7 +850,7 @@ bash out/m3-06-stability.sh   # Debug --gpu-debug 的九套件
 - [x] Debug 与 Release 构建通过；单元测试通过。（CTest 4/4：`mr_math`、`mr_gltf`、`mr_render`、`mr_loader`）
 - [x] GPU 验证层无错误（允许的已知警告需登记）。（`--gpu-debug` 无验证错误；clear-value 性能警告仍登记在构建文档）
 - [x] 窗口 resize/最小化/退出冒烟测试通过。（M1 阶段及 M2-01 阴影版本复测通过；M3-04 改动帧循环后又跑 Debug 3000 帧脚本，退出码 0、60.0–60.1 FPS）
-- [ ] 无新增未登记的资源泄漏；无未登记的性能回退。（部分完成：M2-10 已冻结参考硬件/预算并跑完性能与像素回归，未发现 >10% 回退；泄漏检测仍未启用，无法自动化确认）
+- [ ] 无新增未登记的资源泄漏；无未登记的性能回退。（部分完成：M2-10 已冻结参考硬件/预算并跑完性能与像素回归，未发现 >10% 回退；M3-07 的 Draco/raw 反复换入由等待销毁组计数佐证几何释放，泄漏检测本身仍未启用，无法自动化确认）
 - [x] 文档（支持矩阵/已知限制/配置项）随功能同步更新。
 
 ## 完成定义（DoD）
@@ -828,7 +871,7 @@ bash out/m3-06-stability.sh   # Debug --gpu-debug 的九套件
 2. M2 是否同时做 Windows Vulkan 验证，还是集中 D3D12 到 M4。
 3. 调试 UI 是否引入 ImGui（会新增依赖与渲染路径，不默认加入）。
 4. MSAA 默认级别与 HDR 显示支持是否进入 M2/M3。（已决：M2-09 默认 4×、`--msaa 1` 关闭；HDR 显示仍不在 M2，留待发布阶段评估）
-5. KTX2/Draco 的优先级与资产管线投入。
+5. KTX2/Draco 的优先级与资产管线投入。（已决：KTX2/BasisU 于 M3-06、Draco 于 M3-07 落地；运行时只读压缩资产、编码工具仅离线；后续资产管线优先无损 Draco 与完整 BC7 mip 链）
 6. 是否提供运行时着色器热重载（会引入运行期 Slang 编译器依赖，需单独评审）。
 7. MikkTSpace 切线生成的引入时机（影响法线贴图与 glTF 规范一致性）。
 8. 资产规范的最终约束（最大纹理尺寸、压缩格式、模型面数/材质数上限）。
