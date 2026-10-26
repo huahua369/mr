@@ -55,6 +55,7 @@ struct Options
     bool asyncLoad = true;
     bool gpuMip = true;
     bool ktx2 = true;
+    bool draco = true;
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
     bool mipProbe = false;
@@ -104,6 +105,7 @@ void printUsage()
         "  --no-async-load      decode and upload the model in one blocking step\n"
         "  --no-gpu-mip         filter asset mip levels on the CPU instead of the GPU\n"
         "  --no-ktx2            decode KTX2 textures to RGBA8 instead of BC7\n"
+        "  --no-draco           reject KHR_draco_mesh_compression instead of decoding it\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
         "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
@@ -308,6 +310,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.gpuMip = false;
         } else if (argument == "--no-ktx2") {
             options.ktx2 = false;
+        } else if (argument == "--no-draco") {
+            options.draco = false;
         } else if (argument == "--mip-probe") {
             options.mipProbe = true;
         } else if (argument == "--load-budget") {
@@ -620,6 +624,7 @@ int main(int argc, char** argv)
         rendererConfig.asyncLoad = options.asyncLoad;
         rendererConfig.gpuMip = options.gpuMip;
         rendererConfig.ktx2 = options.ktx2;
+        rendererConfig.draco = options.draco;
         rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
         rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
 

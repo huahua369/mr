@@ -5,6 +5,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1627,12 +1628,118 @@ void expectFailure(const char* file, const char* message)
     check(!error.empty(), "failure reports an error message");
 }
 
+void testDraco()
+{
+    const std::string fixture = MR_FIXTURE_DIR;
+    std::string error;
+
+    mr::asset::Scene compressed;
+    check(load(std::string(MR_ASSET_DIR) + "/models/draco_showcase.glb", compressed, error),
+        "Draco showcase loads");
+    mr::asset::Scene uncompressed;
+    check(load(std::string(MR_ASSET_DIR) + "/models/draco_showcase_raw.glb", uncompressed, error),
+        "uncompressed Draco twin loads");
+
+    check(compressed.dracoPrimitives == 3,
+        "three compressed meshes decode once despite four node instances");
+    check(uncompressed.dracoPrimitives == 0,
+        "the uncompressed twin reports no Draco primitives");
+    check(compressed.primitives.size() == uncompressed.primitives.size(),
+        "compressed and raw twins draw the same primitive count");
+    check(compressed.vertices.size() == uncompressed.vertices.size(),
+        "compressed and raw twins import the same vertex count");
+
+    // Draco remaps points and cyclically rotates face corners, so compare the
+    // triangle stream as a sorted multiset with a canonical first corner.
+    using CornerKey = std::array<float, 8>;
+    using TriangleKey = std::array<float, 24>;
+    const auto triangleKeys = [](const mr::asset::Scene& scene) {
+        std::vector<TriangleKey> keys;
+        keys.reserve(scene.indices.size() / 3);
+        for (std::size_t i = 0; i + 2 < scene.indices.size(); i += 3) {
+            std::array<CornerKey, 3> corners{};
+            for (std::size_t corner = 0; corner < 3; ++corner) {
+                const mr::asset::Vertex& vertex = scene.vertices[scene.indices[i + corner]];
+                CornerKey& key = corners[corner];
+                for (int component = 0; component < 3; ++component) {
+                    key[component] = vertex.position[component];
+                    key[component + 3] = vertex.normal[component];
+                }
+                key[6] = vertex.uv.x;
+                key[7] = vertex.uv.y;
+            }
+            std::size_t first = 0;
+            if (corners[1] < corners[first]) {
+                first = 1;
+            }
+            if (corners[2] < corners[first]) {
+                first = 2;
+            }
+            TriangleKey key{};
+            for (std::size_t corner = 0; corner < 3; ++corner) {
+                const CornerKey& source = corners[(first + corner) % 3];
+                std::copy(source.begin(), source.end(), key.begin() + corner * source.size());
+            }
+            keys.push_back(key);
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    };
+    check(triangleKeys(compressed) == triangleKeys(uncompressed),
+        "lossless Draco reproduces every triangle's positions, normals and UVs");
+
+    bool primitivesMatch = compressed.primitives.size() == uncompressed.primitives.size();
+    for (std::size_t i = 0; primitivesMatch && i < compressed.primitives.size(); ++i) {
+        const mr::asset::Primitive& actual = compressed.primitives[i];
+        const mr::asset::Primitive& expected = uncompressed.primitives[i];
+        if (actual.firstIndex != expected.firstIndex ||
+            actual.indexCount != expected.indexCount ||
+            actual.baseVertex != expected.baseVertex ||
+            actual.vertexCount != expected.vertexCount ||
+            actual.material != expected.material ||
+            actual.node != expected.node ||
+            !(actual.localBoundsMin == expected.localBoundsMin) ||
+            !(actual.localBoundsMax == expected.localBoundsMax)) {
+            primitivesMatch = false;
+        }
+    }
+    check(primitivesMatch, "Draco primitives share the uncompressed layout and bounds");
+
+    mr::asset::Scene triangle;
+    check(load(fixture + "/draco_triangle.glb", triangle, error),
+        "a required KHR_draco_mesh_compression is supported");
+    check(triangle.primitives.size() == 1 && triangle.vertices.size() == 3 &&
+            triangle.indices == std::vector<std::uint32_t>{ 0, 1, 2 } &&
+            triangle.dracoPrimitives == 1,
+        "the Draco triangle decodes three vertices and one face");
+    if (triangle.vertices.size() == 3) {
+        check(triangle.vertices[0].position == glm::vec3(-0.35f, -0.3f, 0.0f) &&
+                triangle.vertices[1].position == glm::vec3(0.4f, -0.25f, 0.0f) &&
+                triangle.vertices[2].position == glm::vec3(0.0f, 0.4f, 0.0f) &&
+                triangle.vertices[1].uv == glm::vec2(1.0f, 0.0f),
+            "Draco triangle positions and UVs are bit-exact");
+    }
+
+    mr::asset::Scene disabled;
+    error.clear();
+    check(!mr::asset::loadGltf(fixture + "/draco_triangle.glb", -1, disabled, error,
+              mr::asset::LoadOptions{ true, false }),
+        "--no-draco rejects a Draco-compressed primitive");
+    check(error.find("--no-draco") != std::string::npos,
+        "--no-draco failure names the flag and the fix");
+}
+
 void testFailures()
 {
     expectFailure("triangles_strip.gltf", "triangle strips are rejected");
     expectFailure("missing_image.gltf", "missing external image is rejected");
     expectFailure("bad_accessor.gltf", "out-of-range accessor is rejected");
     expectFailure("required_extension.gltf", "unsupported required extension is rejected");
+    expectFailure("draco_corrupt.glb", "a corrupt Draco bitstream is rejected");
+    expectFailure("draco_bad_buffer_view.glb", "an out-of-range Draco bufferView is rejected");
+    expectFailure("draco_missing_attribute.glb", "a missing attribute mapping is rejected");
+    expectFailure("draco_non_triangle.glb", "a non-triangle Draco primitive is rejected");
+    expectFailure("draco_morph.glb", "Draco with morph targets is rejected");
     expectFailure("light_bad_index.gltf", "out-of-range light reference is rejected");
     expectFailure("light_bad_cone.gltf", "spot cone angles are validated");
     expectFailure("light_bad_type.gltf", "unknown light types are rejected");
@@ -1664,6 +1771,7 @@ int main()
     testMorphShowcase();
     testKtx2Textures();
     testMaterialExtensions();
+    testDraco();
     testFailures();
 
     if (failures != 0) {

@@ -535,11 +535,12 @@ bool Renderer::initialize(
     const auto loadStart = std::chrono::steady_clock::now();
     if (config_.asyncLoad) {
         const bool ktx2 = config_.ktx2;
+        const bool draco = config_.draco;
         loader_ = std::make_unique<asset::AssetLoader>(
-            [ktx2](const std::string& path, int sceneIndex, asset::Scene& scene,
+            [ktx2, draco](const std::string& path, int sceneIndex, asset::Scene& scene,
                 std::string& error) {
                 return asset::loadGltf(
-                    path, sceneIndex, scene, error, asset::LoadOptions{ ktx2 });
+                    path, sceneIndex, scene, error, asset::LoadOptions{ ktx2, draco });
             });
         if (loader_->request(config_.modelPath, config_.sceneIndex) == 0) {
             error = "Could not queue '" + config_.modelPath + "' for background loading.";
@@ -895,7 +896,7 @@ bool Renderer::loadScene(std::string& error)
     }
 
     if (!asset::loadGltf(config_.modelPath, config_.sceneIndex, scene_, error,
-            asset::LoadOptions{ config_.ktx2 })) {
+            asset::LoadOptions{ config_.ktx2, config_.draco })) {
         error = "Could not load '" + config_.modelPath + "': " + error;
         return false;
     }
