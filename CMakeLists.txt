@@ -144,6 +144,9 @@ mr_add_shader_variant(ibl_filter vertex VSMain)
 mr_add_shader_variant(ibl_filter fragment PSMain)
 mr_add_shader_variant(brdf_lut vertex VSMain)
 mr_add_shader_variant(brdf_lut fragment PSMain)
+mr_add_shader_variant(mip_filter compute CSMain)
+mr_add_shader_variant(mip_copy vertex VSMain)
+mr_add_shader_variant(mip_copy fragment FSMain)
 
 add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 
@@ -154,6 +157,7 @@ add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 add_library(mr_core STATIC
   src/asset/animation.cpp
   src/asset/gltf.cpp
+  src/asset/loader.cpp
   src/asset/morph.cpp
   src/asset/skinning.cpp
   src/asset/texture.cpp
@@ -162,6 +166,7 @@ add_library(mr_core STATIC
   src/gpu/device.cpp
   src/platform/window.cpp
   src/render/camera.cpp
+  src/render/mip.cpp
   src/render/renderer.cpp
 )
 target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -204,3 +209,10 @@ add_test(NAME mr_gltf COMMAND mr_asset_tests)
 add_executable(mr_render_tests tests/test_render.cpp)
 target_link_libraries(mr_render_tests PRIVATE mr_core glm::glm)
 add_test(NAME mr_render COMMAND mr_render_tests)
+
+add_executable(mr_loader_tests tests/test_loader.cpp)
+target_link_libraries(mr_loader_tests PRIVATE mr_core glm::glm)
+target_compile_definitions(mr_loader_tests PRIVATE
+  MR_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+)
+add_test(NAME mr_loader COMMAND mr_loader_tests)

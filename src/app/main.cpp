@@ -1,6 +1,7 @@
 #include "core/log.h"
 #include "gpu/device.h"
 #include "platform/window.h"
+#include "render/mip.h"
 #include "render/renderer.h"
 
 #include <SDL3/SDL.h>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -50,6 +52,14 @@ struct Options
     float animationSpeed = 1.0f;
     bool animationPaused = false;
     bool animationLoop = true;
+    bool asyncLoad = true;
+    bool gpuMip = true;
+    int loadBudgetKib = 8192;
+    int loadTimeSliceMs = 4;
+    bool mipProbe = false;
+    // Presented-frame index paired with the model to queue at that point, as
+    // written by --load-during; kept in command-line order.
+    std::vector<std::pair<int, std::string>> loadDuring;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -90,6 +100,12 @@ void printUsage()
         "  --no-skinning        render skinned meshes in bind pose through node transforms\n"
         "  --no-morph           ignore morph targets and draw the base geometry\n"
         "  --msaa N             offscreen MSAA samples: 1, 2, 4 or 8 (default 4)\n"
+        "  --no-async-load      decode and upload the model in one blocking step\n"
+        "  --no-gpu-mip         filter asset mip levels on the CPU instead of the GPU\n"
+        "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
+        "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
+        "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
+        "  --load-during FRAME=MODEL  queue MODEL after FRAME presented frames (repeatable)\n"
         "  --no-gltf-lights     ignore KHR_lights_punctual and keep the built-in sun\n"
         "  --light-scale V      scale imported light intensities (default 1.0)\n"
         "  --no-animation       ignore glTF animations and keep the static default pose\n"
@@ -114,7 +130,7 @@ void printUsage()
         "  --no-gpu-debug       disable the GPU debug/validation layer\n"
         "  --help               show this help\n"
         "\n"
-        "Keys: Esc quit (or release the mouse), F11 fullscreen, F12 screenshot, C camera mode.\n"
+        "Keys: Esc quit (or release the mouse), F11 fullscreen, F12 screenshot, F3 reload, C camera mode.\n"
         "Animation: Space pause/resume, Left/Right seek 0.5 s, R restart, L toggle loop.\n"
         "Orbit: left-drag rotate, right/middle-drag pan, wheel zoom.\n"
         "Fly: right-drag capture the mouse, WASD move, Q/E down/up, Shift/Ctrl speed, wheel speed.\n");
@@ -284,6 +300,52 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.animationPaused = true;
         } else if (argument == "--no-animation-loop") {
             options.animationLoop = false;
+        } else if (argument == "--no-async-load") {
+            options.asyncLoad = false;
+        } else if (argument == "--no-gpu-mip") {
+            options.gpuMip = false;
+        } else if (argument == "--mip-probe") {
+            options.mipProbe = true;
+        } else if (argument == "--load-budget") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --load-budget");
+                return false;
+            }
+            if (!parseInteger(argv[++index], options.loadBudgetKib, 64)) {
+                mr::logError("Load budget must be between 64 and 100000 KiB.");
+                return false;
+            }
+        } else if (argument == "--load-slice") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --load-slice");
+                return false;
+            }
+            if (!parseInteger(argv[++index], options.loadTimeSliceMs, 1) ||
+                options.loadTimeSliceMs > 500) {
+                mr::logError("Load slice must be between 1 and 500 ms.");
+                return false;
+            }
+        } else if (argument == "--load-during") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing FRAME=MODEL for --load-during");
+                return false;
+            }
+            const std::string_view spec(argv[++index]);
+            const std::size_t separator = spec.find('=');
+            int frame = 0;
+            if (separator == std::string_view::npos ||
+                separator + 1 >= spec.size() ||
+                !parseInteger(
+                    std::string(spec.substr(0, separator)).c_str(),
+                    frame,
+                    1)) {
+                mr::logError(
+                    "Expected FRAME=MODEL for --load-during, got %.*s",
+                    static_cast<int>(spec.size()),
+                    spec.data());
+                return false;
+            }
+            options.loadDuring.emplace_back(frame, std::string(spec.substr(separator + 1)));
         } else if (argument == "--no-shadows") {
             options.shadows = false;
         } else if (argument == "--shadow-debug") {
@@ -383,6 +445,16 @@ bool parseOptions(int argc, char** argv, Options& options)
     if (!options.animation && !options.animationSelection.empty()) {
         mr::logError("--animation cannot be combined with --no-animation.");
         return false;
+    }
+    if (!options.asyncLoad && !options.loadDuring.empty()) {
+        mr::logWarn("--load-during is ignored with --no-async-load.");
+        options.loadDuring.clear();
+    }
+    if (options.screenshotPath && !options.loadDuring.empty()) {
+        // A capture has to describe one deterministic scene, and a scheduled
+        // swap would make the file depend on frame timing instead.
+        mr::logWarn("--load-during is ignored with --screenshot.");
+        options.loadDuring.clear();
     }
     if (options.screenshotPath) {
         // Offscreen captures default to the initial pose so repeated runs match.
@@ -497,6 +569,21 @@ int main(int argc, char** argv)
         mr::logInfo("Shader dir: %s", shaderDir.c_str());
         mr::logInfo("Model: %s", modelPath.c_str());
 
+        if (options.mipProbe) {
+            // The probe runs before any scene exists: it only needs the device
+            // and the compute shader, and it exits with the comparison result.
+            const std::string mipShader = mr::joinPath(
+                shaderDir,
+                "mip_filter.compute." + std::string(device.shaderExtension()));
+            const bool passed = mr::runMipProbe(device, mipShader, error);
+            if (!passed) {
+                mr::logError("Mip probe failed: %s", error.c_str());
+            }
+            device.destroy();
+            SDL_Quit();
+            return passed ? 0 : 1;
+        }
+
         mr::RendererConfig rendererConfig;
         rendererConfig.assetRoot = assetRoot;
         rendererConfig.shaderDir = shaderDir;
@@ -526,6 +613,10 @@ int main(int argc, char** argv)
         rendererConfig.animationSpeed = options.animationSpeed;
         rendererConfig.animationPaused = options.animationPaused;
         rendererConfig.animationLoop = options.animationLoop;
+        rendererConfig.asyncLoad = options.asyncLoad;
+        rendererConfig.gpuMip = options.gpuMip;
+        rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
+        rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
@@ -535,21 +626,20 @@ int main(int argc, char** argv)
             return 1;
         }
 
-        if (options.cameraOverride) {
-            if (renderer.camera().mode() == mr::CameraMode::Orbit) {
-                renderer.camera().setOrbitView(
-                    options.cameraYaw,
-                    options.cameraPitch,
-                    options.cameraZoom);
-            } else {
-                mr::logWarn(
-                    "--camera-yaw/--camera-pitch/--camera-zoom apply to orbit mode only; ignored for fly.");
-            }
+        // Automatic framing needs the real bounds, so an explicit --camera-*
+        // override waits for the first scene to land and the loop applies it.
+        const bool orbitOverride = options.cameraOverride &&
+            renderer.camera().mode() == mr::CameraMode::Orbit;
+        if (options.cameraOverride && !orbitOverride) {
+            mr::logWarn(
+                "--camera-yaw/--camera-pitch/--camera-zoom apply to orbit mode only; ignored for fly.");
         }
+        bool applyCameraOverride = orbitOverride;
 
         if (!options.hidden) {
-            const std::string title = "mr | " + renderer.modelName();
-            SDL_SetWindowTitle(window.handle(), title.c_str());
+            const std::string model =
+                renderer.modelName().empty() ? std::string("loading") : renderer.modelName();
+            SDL_SetWindowTitle(window.handle(), ("mr | " + model).c_str());
         }
 
         const bool benchmark = options.benchmark;
@@ -560,11 +650,17 @@ int main(int argc, char** argv)
         std::vector<double> benchmarkRecordMs;
         std::vector<double> benchmarkGpuMs;
         std::vector<double> benchmarkWallMs;
+        // Sky-only frames: they are what the async worker's decode and the
+        // amortized upload happen behind, so they need their own spike numbers.
+        std::vector<double> benchmarkLoadingCpuMs;
+        std::vector<double> benchmarkLoadingWallMs;
         if (benchmark) {
             benchmarkCpuMs.reserve(static_cast<std::size_t>(options.frames));
             benchmarkRecordMs.reserve(static_cast<std::size_t>(options.frames));
             benchmarkGpuMs.reserve(static_cast<std::size_t>(options.frames));
             benchmarkWallMs.reserve(static_cast<std::size_t>(options.frames));
+            benchmarkLoadingCpuMs.reserve(1024);
+            benchmarkLoadingWallMs.reserve(1024);
             mr::logInfo(
                 "Benchmark: %d frames, %d warmup, %dx%d requested, MSAA %dx requested | "
                 "CPU = renderFrame (record + submit), record = command encoding + tonemap, "
@@ -580,6 +676,8 @@ int main(int argc, char** argv)
         bool screenshotRequested = options.screenshotPath.has_value();
         std::string pendingScreenshot = options.screenshotPath.value_or(std::string{});
         int renderedFrames = 0;
+        int presentedFrames = 0;
+        std::size_t loadDuringIndex = 0;
         int fpsFrames = 0;
         std::uint64_t previousTicks = SDL_GetTicksNS();
         std::uint64_t fpsStartTicks = previousTicks;
@@ -600,6 +698,22 @@ int main(int argc, char** argv)
                     if (event.key.repeat) {
                         break;
                     }
+                    switch (event.key.scancode) {
+                    case SDL_SCANCODE_W:
+                    case SDL_SCANCODE_A:
+                    case SDL_SCANCODE_S:
+                    case SDL_SCANCODE_D:
+                    case SDL_SCANCODE_E:
+                    case SDL_SCANCODE_Q:
+                        // Fly movement never reaches handleEvent, so a scene
+                        // swap must not steal a camera the user has flown.
+                        if (renderer.camera().mode() == mr::CameraMode::Fly) {
+                            renderer.markCameraUserAdjusted();
+                        }
+                        break;
+                    default:
+                        break;
+                    }
                     if (event.key.key == SDLK_ESCAPE) {
                         if (renderer.camera().mouseCaptured()) {
                             renderer.camera().releaseMouse(window.handle());
@@ -611,8 +725,17 @@ int main(int argc, char** argv)
                     } else if (event.key.key == SDLK_F12) {
                         pendingScreenshot = mr::joinPath(basePath, "screenshot.bmp");
                         screenshotRequested = true;
+                    } else if (event.key.key == SDLK_F3) {
+                        if (renderer.requestModelLoad(modelPath, rendererConfig.sceneIndex)) {
+                            mr::logInfo("Reload queued: %s", modelPath.c_str());
+                        } else {
+                            mr::logWarn(
+                                "Cannot reload '%s': background loading is off.",
+                                modelPath.c_str());
+                        }
                     } else if (event.key.key == SDLK_C) {
                         renderer.camera().toggleMode(window.handle());
+                        renderer.markCameraUserAdjusted();
                     } else if (event.key.key == SDLK_SPACE) {
                         renderer.toggleAnimationPaused();
                     } else if (event.key.key == SDLK_LEFT) {
@@ -630,6 +753,10 @@ int main(int argc, char** argv)
                 case SDL_EVENT_MOUSE_BUTTON_UP:
                 case SDL_EVENT_MOUSE_WHEEL:
                     renderer.camera().handleEvent(event, window.handle());
+                    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                        event.type == SDL_EVENT_MOUSE_WHEEL) {
+                        renderer.markCameraUserAdjusted();
+                    }
                     break;
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                     mr::logInfo("Window pixel size changed: %dx%d",
@@ -659,10 +786,30 @@ int main(int argc, char** argv)
             renderer.camera().update(deltaSeconds);
             renderer.advanceAnimation(deltaSeconds);
 
+            if (applyCameraOverride && renderer.sceneReady()) {
+                renderer.camera().setOrbitView(
+                    options.cameraYaw, options.cameraPitch, options.cameraZoom);
+                renderer.markCameraUserAdjusted();
+                applyCameraOverride = false;
+            }
+
+            while (loadDuringIndex < options.loadDuring.size() &&
+                presentedFrames + 1 >= options.loadDuring[loadDuringIndex].first) {
+                const int frameNumber = options.loadDuring[loadDuringIndex].first;
+                const std::string& path = options.loadDuring[loadDuringIndex].second;
+                ++loadDuringIndex;
+                if (renderer.requestModelLoad(path, rendererConfig.sceneIndex)) {
+                    mr::logInfo("Load queued at frame %d: %s", frameNumber, path.c_str());
+                } else {
+                    mr::logWarn("Could not queue '%s' at frame %d.", path.c_str(), frameNumber);
+                }
+            }
+
             bool frameFailed = false;
             const std::uint64_t frameStartTicks = SDL_GetTicksNS();
             const std::uint64_t cpuStartTicks = frameStartTicks;
-            if (screenshotRequested) {
+            const bool captureFrame = screenshotRequested && renderer.sceneReady();
+            if (captureFrame) {
                 if (!renderer.captureScreenshot(pendingScreenshot, error)) {
                     mr::logError("Screenshot failed: %s", error.c_str());
                     exitCode = 1;
@@ -691,8 +838,16 @@ int main(int argc, char** argv)
             if (frameFailed) {
                 break;
             }
+            if (renderer.loadFailed() && !renderer.sceneReady()) {
+                mr::logError("Load failed: nothing to draw.");
+                exitCode = 1;
+                break;
+            }
 
-            if (benchmark && !frameSkipped && renderedFrames >= benchmarkWarmup) {
+            // The frames before the first scene lands only draw the sky, so they
+            // count towards neither the --frames budget nor the samples.
+            const bool counting = renderer.sceneReady();
+            if (counting && benchmark && !frameSkipped && renderedFrames >= benchmarkWarmup) {
                 benchmarkCpuMs.push_back(
                     static_cast<double>(cpuEndTicks - cpuStartTicks) / 1'000'000.0);
                 benchmarkRecordMs.push_back(renderer.lastRecordMilliseconds());
@@ -700,9 +855,19 @@ int main(int argc, char** argv)
                     static_cast<double>(frameEndTicks - cpuEndTicks) / 1'000'000.0);
                 benchmarkWallMs.push_back(
                     static_cast<double>(frameEndTicks - frameStartTicks) / 1'000'000.0);
+            } else if (!counting && benchmark && !frameSkipped) {
+                benchmarkLoadingCpuMs.push_back(
+                    static_cast<double>(cpuEndTicks - cpuStartTicks) / 1'000'000.0);
+                benchmarkLoadingWallMs.push_back(
+                    static_cast<double>(frameEndTicks - frameStartTicks) / 1'000'000.0);
             }
 
-            ++renderedFrames;
+            if (counting) {
+                ++renderedFrames;
+            }
+            if (!frameSkipped) {
+                ++presentedFrames;
+            }
             ++fpsFrames;
             if (renderer.lastFrameSkipped()) {
                 SDL_Delay(16);
@@ -712,6 +877,9 @@ int main(int argc, char** argv)
                 const double seconds = static_cast<double>(nowTicks - fpsStartTicks) / 1'000'000'000.0;
                 const double fps = static_cast<double>(fpsFrames) / seconds;
                 std::string frameNotes = renderer.lastFrameSkipped() ? " | minimized" : "";
+                if (!renderer.sceneReady()) {
+                    frameNotes += " | loading";
+                }
                 if (renderer.hasAnimation()) {
                     char animationNote[256];
                     std::snprintf(
@@ -808,6 +976,24 @@ int main(int argc, char** argv)
                     renderer.lastShadowInstances(),
                     renderer.lastVisiblePrimitives(),
                     renderer.lastCulledPrimitives());
+            }
+            if (!benchmarkLoadingWallMs.empty()) {
+                const TimingSummary cpu = summarizeTiming(benchmarkLoadingCpuMs);
+                const TimingSummary wall = summarizeTiming(benchmarkLoadingWallMs);
+                mr::logInfo(
+                    "Benchmark loading frames: %zu (sky only) | CPU mean %.2f median %.2f "
+                    "p95 %.2f max %.2f ms | wall mean %.2f ms (%.1f FPS) median %.2f p95 %.2f "
+                    "max %.2f ms",
+                    benchmarkLoadingWallMs.size(),
+                    cpu.mean,
+                    cpu.median,
+                    cpu.p95,
+                    cpu.max,
+                    wall.mean,
+                    wall.mean > 0.0 ? 1000.0 / wall.mean : 0.0,
+                    wall.median,
+                    wall.p95,
+                    wall.max);
             }
         }
 

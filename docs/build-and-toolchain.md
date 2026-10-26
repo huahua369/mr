@@ -1,6 +1,6 @@
 # 构建与工具链
 
-本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-25）。M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影、阴影调试、IBL、天空、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）与 M3-01 节点动画均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
+本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-26）。M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影、阴影调试、IBL、天空、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）与 M3-01～M3-05（节点动画、GPU 蒙皮、变形目标、异步加载、GPU mip）均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
 
 ## 1. 本机环境与实际状态
 
@@ -11,7 +11,7 @@
 | CMake / Ninja | 随 VS 安装；需在 VS Developer 终端中使用（`cl.exe`、`ninja` 在 PATH） |
 | 依赖版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、shader-slang 2026.7.1#1（host） |
 | 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe` |
-| 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + 三个测试可执行文件（`mr_tests`/`mr_asset_tests`/`mr_render_tests`） |
+| 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + 四个测试可执行文件（`mr_tests`/`mr_asset_tests`/`mr_render_tests`/`mr_loader_tests`） |
 | 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/`、`assets/`（含 `models/`）复制到 exe 旁 |
 | 实测 GPU | NVIDIA GeForce GTX 1650 4 GiB，驱动 32.0.16.2101；D3D12 后端 |
 | 参考 CPU / RAM | Intel Core i7-9750H（6C/12T）、23.9 GiB；M2-10 性能预算以此组合冻结 |
@@ -70,9 +70,10 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 | `mr_tests` | 数学/着色器布局/绕序测试；CTest 名称 `mr_math` |
 | `mr_asset_tests` | glTF 夹具与导入测试；CTest 名称 `mr_gltf`（宏注入 `MR_ASSET_DIR`/`MR_FIXTURE_DIR`） |
 | `mr_render_tests` | 相机取景/视锥/相机模式测试；CTest 名称 `mr_render` |
+| `mr_loader_tests` | 异步解码队列/取消/失败传播测试；CTest 名称 `mr_loader`（宏注入 `MR_ASSET_DIR`） |
 | `mr_runtime_assets` | ALL：始终把构建出的 `shaders/` 与源 `assets/` 复制到 exe 旁 |
 
-三个测试目标均不依赖第三方测试框架；测试直接从源树读取 `assets/` 与 `tests/fixtures/`，不依赖 exe 旁副本。
+四个测试目标均不依赖第三方测试框架；测试直接从源树读取 `assets/` 与 `tests/fixtures/`，不依赖 exe 旁副本。`mr_loader_tests` 只测 CPU 侧的 `asset::AssetLoader`（不经 device、不开窗口），因此它能在无 GPU 的环境下运行，也不参与任何像素基线；它注入 `MR_ASSET_DIR` 以便对真实资产做「异步结果 == 同步 `loadGltf`」的逐字段等值用例。
 
 为支持“只改 Slang 也更新运行时着色器”，`mr_runtime_assets` 是始终运行的 custom target，并依赖 `mr_shaders`；`mr` 依赖 `mr_runtime_assets`。`mr_shaders` 的输出只出现在构建目录，源树不保存产物。
 
@@ -84,8 +85,8 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 
 - 源语言：Slang（`.slang`；共享结构在 `shaders/include/mr_shared.slang`）。
 - 编译：构建期调用 vcpkg host 工具 `slangc`，运行时无 shader 编译器。
-- 入口：`VSMain`、`PSMain`；每个入口显式指定 stage。
-- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment` 映射为 `vert`/`frag`；当前为 `scene`、`scene_morph`（只有 vertex）、`scene_skin`（只有 vertex）、`scene_skin_morph`（只有 vertex）、`oit`（只有 fragment）、`shadow`、`shadow_morph`（只有 vertex）、`shadow_skin`（只有 vertex）、`shadow_skin_morph`（只有 vertex）、`sky`、`sky_cube`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_filter`、`brdf_lut` 的 vert/frag 共 25 个入口（25 个运行时文件，DXIL 与 SPIR-V 各一份共 50 个构建产物）。`scene_morph`/`scene_skin`/`scene_skin_morph` 与 `shadow_*` 同族是薄包装：先 `#define MR_MORPH 1` 与/或 `#define MR_SKINNING 1` 再 include 基础 `scene.slang`/`shadow.slang`，按需启用增量属性、变形状态块与调色板绑定；因此四个顶点变体共享同一份基础源码与像素阶段。构建目录里可能残留早期 `scene.vertex.*`、`tonemap.fragment.*` 或 `ibl_env.*` 命名的旧产物，运行时不会加载。
+- 入口：`VSMain`、`PSMain`、`CSMain`（compute）；每个入口显式指定 stage。
+- 产物：`<name>.<stage>.dxil` 与 `<name>.<stage>.spv`，stage 后缀把 `vertex`/`fragment`/`compute` 映射为 `vert`/`frag`/`compute`；当前为 `scene`、`scene_morph`（只有 vertex）、`scene_skin`（只有 vertex）、`scene_skin_morph`（只有 vertex）、`oit`（只有 fragment）、`shadow`、`shadow_morph`（只有 vertex）、`shadow_skin`（只有 vertex）、`shadow_skin_morph`（只有 vertex）、`sky`、`sky_cube`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_filter`、`brdf_lut`、`mip_copy` 的 vert/frag，以及 `mip_filter` 的 compute，共 28 个入口（28 个运行时文件，DXIL 与 SPIR-V 各一份共 56 个构建产物）。`scene_morph`/`scene_skin`/`scene_skin_morph` 与 `shadow_*` 同族是薄包装：先 `#define MR_MORPH 1` 与/或 `#define MR_SKINNING 1` 再 include 基础 `scene.slang`/`shadow.slang`，按需启用增量属性、变形状态块与调色板绑定；因此四个顶点变体共享同一份基础源码与像素阶段。构建目录里可能残留早期 `scene.vertex.*`、`tonemap.fragment.*` 或 `ibl_env.*` 命名的旧产物，运行时不会加载。
 
 ### 5.2 实际 CLI 参数
 
@@ -93,8 +94,8 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 | --- | --- |
 | `-target dxil` / `-target spirv` | 输出格式；两者都在构建期生成 |
 | `-profile sm_6_0` | DXIL shader model |
-| `-stage vertex / fragment` | 着色器阶段 |
-| `-entry VSMain / PSMain` | 入口函数名 |
+| `-stage vertex / fragment / compute` | 着色器阶段 |
+| `-entry VSMain / PSMain / CSMain` | 入口函数名 |
 | `-matrix-layout-column-major` | 与 GLM 列主序一致 |
 | `-I shaders/include` | 共享模块搜索路径 |
 | `-depfile <output>.d` | 增量构建依赖 |
@@ -123,7 +124,7 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
 
 SPIR-V 状态：
 
-- 25 个 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
+- 28 个 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
 - **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8/10）与 sampler（set 2, binding 1/3/5/7/9/11）。Vulkan 运行时适配推迟到 M4，当前只做编译验证。
 
 ### 5.4 构建集成
@@ -143,6 +144,7 @@ SPIR-V 状态：
 - 顶点属性使用 `TEXCOORDn` 语义并映射到 SDL `location n`：slot 0 的 `TEXCOORD0..4` 是 position、normal、uv、tangent、color；slot 1（实例速率，pitch 144 B）的 `TEXCOORD5..12` 是 `SceneDrawVS` 的 model/normalMatrix 列，深度-only 的 shadow 顶点输入只声明 `TEXCOORD5..8`。蒙皮管线在槽 0 追加 `TEXCOORD5/6`（JOINTS_0/WEIGHTS_0），实例槽只读 `TEXCOORD7`（`skinOffset`，UINT），共 8 个属性；静态管线仍是 13 个属性。M3-03 的 morph 变体只在实例槽追加一个 `TEXCOORD13`（UINT2 = `skinOffset` + `morphOffset`，两者在 `SceneDrawVS` 中相邻，所以一个属性喂饱两个消费者；非蒙皮的 `scene_morph` 因此是 14 个属性，蒙皮的 `scene_skin_morph` 用这个 uint2 取代原 `TEXCOORD7`，仍是 8 个），并要求 `SV_VertexID`——它是系统值，不占输入槽，只有 morph 变体声明它。`morphOffset` 缺省 `0xffffffff` 表示该实例的几何没有 morph 块，着色器据此完全跳过采样。布局不靠手写偏移：属性 offset 由 `offsetof` 生成。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
 - **`instance_step_rate` 必须为 0**：SDL 3.4.14 的 `SDL_CreateGPUGraphicsPipeline` 对每个 vertex buffer description 做 release 断言 `instance_step_rate == 0`，且没有任何后端读取该字段——实例步进恒为 1，只能靠 `SDL_GPU_VERTEXINPUTRATE_INSTANCE` 表达分频需求。置 1 会让管线创建直接失败（实测报 `SDL_CreateGPUGraphicsPipeline failed for scene-opaque-cull-back`）。
 - **列主序与实例矩阵**：`-matrix-layout-column-major` 下每个 `float4` 属性是矩阵的一**列**，而 Slang 的 `float4x4(a,b,c,d)` 按**行**取参，因此 `mr_shared.slang` 的 `columnsToMatrix` 必须 `transpose` 才能还原合批前 UBO 携带的值。判据是像素级对比：`pbr_showcase.glb` 的 720p 截图与合批前基线逐字节一致。
+- M3-05 的 mip 着色器：`mip_filter` compute 用 `Texture2D t0, space0`（整条链 SRV，`Load` 由硬件解码 sRGB）+ 占位 `SamplerState s0, space0`（SDL 要求每个采样槽都有 sampler，即使 `Load` 不参与过滤）+ `RWTexture2D u0, space1`（scratch UAV）+ `ConstantBuffer<MipFilterParams> b0, space2`（32 B：目标/源宽高、`sourceLevel`、`normalMap`、`linearTarget`、padding）。`mip_copy` 顶点无资源，片元用 `t0/s0, space2`；目标格式 `R8G8B8A8_UNORM_SRGB`/`UNORM` 各一条管线，sRGB 编码由 RTV 完成。拷贝 pass 的 viewport/scissor 必须显式设置（见 §8 的 SDL 退化 mip 行）。
 - 颜色空间：颜色贴图（baseColor、emissive）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
 - 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
 - scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 2 条 OIT 管线（背面剔除/双面，与 scene 共用顶点输入与实例流，两张 `FLOAT` 目标混合为 `ONE/ONE/ADD`、颜色写掩码全开、深度写入关闭、比较 `LESS`）、1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）、sky、2 条 tonemap、2 条 shadow-map debug 全屏管线（交换链/截图格式，无深度附件）、1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试/写入）、1 条天空立方图生成管线（`RGBA16F` 立方图颜色目标）与 2 条 IBL 预计算管线（滤波、BRDF LUT）。**M3-03 起管线按顶点变体惰性创建**：`selectVertexVariants()` 先按每个图元所需的变体（静态 / morph / skin / skin+morph，静态恒含）汇成位集，再只为集合内的变体建管线，每个变体 6 条 scene（不透明/混合 × 两剔除态 + OIT 两态，顶点文件按变体选 `scene`/`scene_morph`/`scene_skin`/`scene_skin_morph`）+ 1 条同族阴影管线，片元阶段四个变体完全共用，因此纯静态场景仍只建 6 条 scene + 1 条阴影（实测 `pbr_showcase.glb`），`skinning_showcase.glb` 为 12 + 2，含 morph 的 `morph_showcase.glb` 为 18 + 3（Static/Morph/SkinMorph），`--no-morph` 让它退回 12 + 2。OIT 打开时透明几何只用 OIT 管线，`--no-oit` 时只用 scene 的混合管线，两条路径各 2 条变体但同一帧不会同时提交。
@@ -166,6 +168,7 @@ assets/
 │  ├─ animation_showcase.glb   # 节点 TRS 动画（showcase / idle）
 │  ├─ skinning_showcase.glb    # 双 skin 关节柱 + 非蒙皮标记
 │  ├─ morph_showcase.glb       # 6 个 morph 几何块 / 15 目标 + 权重动画
+│  ├─ load_stress.glb          # M3-04 异步加载压力资产：20.5 万顶点 + 5 张 1–2 K 图，145.98 MiB 上传
 │  └─ 外部 资产/外部场景.gltf
 └─ textures/checker.bmp        # 256x256，四角带方向标记
 shaders/
@@ -230,18 +233,36 @@ out\build\x64-release\bin\mr.exe --model assets\models\morph_showcase.glb --scre
 out\build\x64-release\bin\mr.exe --model assets\models\morph_showcase.glb --screenshot out\morph-t225.bmp --animation-time 2.25
 out\build\x64-release\bin\mr.exe --model assets\models\morph_showcase.glb --screenshot out\morph-off-t225.bmp --animation-time 2.25 --no-morph
 out\build\x64-release\bin\mr.exe --model assets\models\morph_showcase.glb --benchmark --hidden --novsync --width 1920 --height 1080 --animation-paused --animation-time 2.25
+out\build\x64-release\bin\mr.exe --model assets\models\load_stress.glb --benchmark --frames 400 --novsync
+out\build\x64-release\bin\mr.exe --model assets\models\load_stress.glb --no-async-load --frames 3 --novsync
+out\build\x64-release\bin\mr.exe --model assets\models\load_stress.glb --benchmark --frames 400 --novsync --load-budget 100000 --load-slice 500
+out\build\x64-release\bin\mr.exe --model assets\models\minimal_cube.glb --frames 200 --novsync --load-during 2=assets/models/load_stress.glb
+out\build\x64-release\bin\mr.exe --mip-probe
+out\build\x64-release\bin\mr.exe --model assets\models\load_stress.glb --benchmark --frames 400 --novsync --no-gpu-mip
+out\build\x64-release\bin\mr.exe --model assets\models\load_stress.glb --benchmark --frames 400 --novsync --no-gpu-mip --load-budget 100000 --load-slice 500
 ```
+
+异步加载与 GPU mip 的验收脚本（在 Git-Bash、仓库根目录下执行）把上面这些调用串成回归：
+
+```bash
+bash out/m3-04-verify.sh      # 23 个用例各截异步与 --no-async-load 两张 + 六份冻结 720p 基线 + md5 汇总
+bash out/m3-04-stability.sh   # Debug --gpu-debug 的替换/突发/极端预算/错误传播六套件
+bash out/m3-05-verify.sh      # 23 个用例的 GPU/CPU mip 对照 + 六份基线重新冻结 + 截图 md5 汇总
+bash out/m3-05-stability.sh   # Debug --gpu-debug 的替换/scratch churn/错误传播八场景
+```
+
+`--load-during <frame=path>` 的分隔符是 `=`（不是 `:`），`--load-budget` 单位是 KiB（CLI 接受 64–100000，运行期再 clamp 到 64–262144），`--load-slice` 单位是 ms（1–500）。`--load-during` 与 `--screenshot` 互斥、在 `--no-async-load` 下被 warning 忽略，所以截图矩阵一律用默认异步路径。**夹具不在 exe 旁**：`tests/fixtures/` 不会被复制，坏资产用例必须传绝对 Windows 路径。`--frames N` 只统计「场景已就绪」的帧，纯天空加载帧单独计为 `Benchmark loading frames`。
 
 `out/configure-*.bat`、`out/build-*.bat`、`out/test-*.bat` 是同一套命令的封装（内部先 `VsDevCmd.bat` 再执行 preset）。`test-*.bat` **先构建再 ctest，构建失败即以非零码退出且不跑测试**：单独调用 `ctest` 会在上一次构建中断时继续执行残留的旧测试二进制，从而报告「全部通过」。同理，把构建输出直接管道给 `grep`/`tail` 会让 shell 只看到过滤命令的退出码，验证时必须 `> log 2>&1` 后读 `$?`。
 
-实测结果（2026-10-25）：
+实测结果（2026-10-26）：
 
 | 项目 | 结果 |
 | --- | --- |
 | manifest 解析/安装 | 通过；版本与 baseline 一致 |
 | Debug 配置/构建 | 通过，无 MSVC 警告 |
 | Release 配置/构建 | 通过，无 MSVC 警告 |
-| CTest | Debug 3/3、Release 3/3（`mr_math`、`mr_gltf`、`mr_render`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界；M2-07 后 `mr_gltf` 覆盖 punctual 灯导入（类型/默认值/父节点旋转/多节点复用/坏引用），`mr_render` 覆盖重要性截断、0.5 m 重要性下限、range 不可达丢弃与方向/点/spot 衰减参考实现；M2-08 后 `mr_gltf` 覆盖 UV 变换五槽位、`texCoord` 回退、emissiveStrength 默认/乘算与五类畸形扩展，`mr_render` 覆盖 UV 矩阵/逆矩阵与切线基参考值；M2-09 只改 GPU 资源与管线状态，未新增 CPU 单测，以 `--msaa 1` 基线逐字节回归、4× 边缘像素对比与 Debug 验证层为准；M2-10 新增计时与 `--camera-*` 覆盖，同样不改变 CPU 数学，以基准矩阵、像素回归与稳定性脚本为准；M3-01 在 `mr_gltf` 新增动画导入/STEP-LINEAR-CUBICSPLINE 采样/父子世界矩阵参考值，在 `mr_render` 新增循环/非循环时间推进，并以 t=0 与 `--no-animation` 逐字节一致、动画差异与稳定性脚本为验收；M3-02 在 `mr_gltf` 新增 skin 导入/调色板/LBS 顶点与法线/逐关节包围盒/回退链路（`testSkinning`，夹具 `skinning_sampling.glb`），以蒙皮 A/B 像素差异、六份静态基线逐字节一致、Debug 验证层与 1080p 4× 性能对照为验收；M3-03 在 `mr_gltf` 新增 morph 目标/权重导入、三类属性布局、非法 accessor 丢弃与 CPU 相对增量形状参考（`testMorph`，夹具 `morph_sampling.glb`）和 showcase 的逐时刻权重切片与归一化（`testMorphShowcase`，夹具 `morph_showcase.glb`） |
+| CTest | Debug 4/4、Release 4/4（`mr_math`、`mr_gltf`、`mr_render`、M3-04 起另有 `mr_loader`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界；M2-07 后 `mr_gltf` 覆盖 punctual 灯导入（类型/默认值/父节点旋转/多节点复用/坏引用），`mr_render` 覆盖重要性截断、0.5 m 重要性下限、range 不可达丢弃与方向/点/spot 衰减参考实现；M2-08 后 `mr_gltf` 覆盖 UV 变换五槽位、`texCoord` 回退、emissiveStrength 默认/乘算与五类畸形扩展，`mr_render` 覆盖 UV 矩阵/逆矩阵与切线基参考值；M2-09 只改 GPU 资源与管线状态，未新增 CPU 单测，以 `--msaa 1` 基线逐字节回归、4× 边缘像素对比与 Debug 验证层为准；M2-10 新增计时与 `--camera-*` 覆盖，同样不改变 CPU 数学，以基准矩阵、像素回归与稳定性脚本为准；M3-01 在 `mr_gltf` 新增动画导入/STEP-LINEAR-CUBICSPLINE 采样/父子世界矩阵参考值，在 `mr_render` 新增循环/非循环时间推进，并以 t=0 与 `--no-animation` 逐字节一致、动画差异与稳定性脚本为验收；M3-02 在 `mr_gltf` 新增 skin 导入/调色板/LBS 顶点与法线/逐关节包围盒/回退链路（`testSkinning`，夹具 `skinning_sampling.glb`），以蒙皮 A/B 像素差异、六份静态基线逐字节一致、Debug 验证层与 1080p 4× 性能对照为验收；M3-03 在 `mr_gltf` 新增 morph 目标/权重导入、三类属性布局、非法 accessor 丢弃与 CPU 相对增量形状参考（`testMorph`，夹具 `morph_sampling.glb`）和 showcase 的逐时刻权重切片与归一化（`testMorphShowcase`，夹具 `morph_showcase.glb`）；M3-04 新增第 4 个测试目标 `mr_loader`（`tests/test_loader.cpp`，10 项：FIFO 顺序与载荷、解码前取消、解码中取消的结果丢弃、未知/已收集 id 的取消、失败传播、worker 内异常转失败、真实资产与同步 `loadGltf` 逐字段等值、并发入队不丢任务、`stop()` 等完当前解码后拒绝新请求、析构停止空闲 worker）。它不开窗口、不建 device，因此不需要 GPU；M3-05 未新增 CPU 单测，验收以 `--mip-probe` 六用例、23 用例像素矩阵与性能/稳定性脚本为准 |
 | D3D12 + DXIL | 通过（Windows 开发者模式加载未签名 DXIL）；GPU GTX 1650，驱动 32.0.16.2101 |
 | 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
 | glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
@@ -259,11 +280,13 @@ out\build\x64-release\bin\mr.exe --model assets\models\morph_showcase.glb --benc
 | 节点动画（M3-01） | 通过；`--no-animation`、`--animation NAME\|INDEX`（缺失 clip 退出码 1 并列出可用项）、`--animation-time`、`--animation-speed 0–10`、`--animation-paused`、`--no-animation-loop` 均生效；Space/Left/Right/R/L 经注入按键验证。`animation_showcase.glb`（1090 顶点 / 7 primitive / 6 材质 / 2 灯；`showcase` 6 s、`idle` 3 s）两个 clip 在 t=0 与 `--no-animation` 逐字节一致；t=0.75/1.5 相对 t=0 差 84,834/96,695 px，t=6 整周期与静态一致，loop 下 t=7 等于 t=1、非循环 t=6 等于 t=7。`animation_sampling.glb` 覆盖 STEP/LINEAR/CUBICSPLINE、四元数最短路径、父子世界矩阵、首尾钳制与异常通道跳过。六份 720p Release 基线逐字节一致；Debug `--gpu-debug` 120 帧 0 验证错误；resize/最小化/全屏脚本 9 次尺寸变化、0 验证错误、动画推进到 4.29 s；对比图 `docs/images/m3-01-animation.png` |
 | GPU 蒙皮（M3-02） | 通过；`skinning_showcase.glb`（899 顶点 / 5 primitive / 2 skin / 8 调色板矩阵 / 6 通道 / 3 s clip）与 `skinning_sampling.glb`（3 skin / 5 primitive / 15 顶点）覆盖 IBM、UINT8 JOINTS、归一化 WEIGHTS、非法 joint/全零权重/额外 JOINTS_1、越界与缺属性回退。`skinning_sampling` 逐值核对调色板、绑定姿态与摆姿后的 LBS 位置/法线、逐关节包围盒；`--no-skinning` 生效且标记仍随关节。六份 720p Release 基线逐字节一致；t=0 与 `--no-animation`/`--no-skinning` t=0 零差异，t=1.5 弯曲姿态差 14,839 px（`--no-skinning` 对照 14,398 px，单通道最大 197）；重复截图逐字节一致，`--no-instancing --no-oit --no-shadows --msaa 1` 组合正常。Debug `--gpu-debug` 120 帧 0 验证错误；resize/最小化/全屏 9 次尺寸变化、0 验证错误、退出码 0。1080p 4× 蒙皮/关闭的 CPU 中位数 1.41/1.28 ms、GPU 提交跨度 1.15/1.11 ms、墙钟 2.65/2.47 ms；对比图 `docs/images/m3-02-skinning.png` |
 | 变形目标（M3-03） | 通过；`morph_showcase.glb`（2410 顶点 / 9 primitive / 8 材质 / 2 灯 / 6 个 morph 几何块 / 15 目标 / 13264 delta float4 = 212,224 B / 8 通道 3 s clip）与 `morph_sampling.glb` 覆盖 POSITION、POSITION+NORMAL、POSITION+NORMAL+TANGENT 三种布局、相对增量与绝对/越界/畸形 accessor 目标丢弃、mesh 多 primitive 共享目标、权重范围（`morphWeightBase/Count`）与归一化。统计打印 `Morph: GPU additive | 6 geometry block(s) | 15 target(s) | 6 morph draw(s) | 13264 delta float4 (0.20 MiB) | 12 state float4 per frame`，被丢弃目标只 warning 一次并保留权重槽（增量为 0，权重不再有影响）。t=0 与 `--no-morph`、`--no-animation` 逐字节一致，三开关组合 `--no-morph --no-skinning --no-animation` 与 `--no-morph` 一致；t=1.5 相对 t=0 差 6,602 px（0.72%，单通道最大 178），t=2.25 差 21,523 px（2.34%，最大 182），`--no-morph` 对照仅变 1,439 px（关节旋转），morph 净贡献 21,329 px 且完全局限在变形网格区域（x∈[522,804]、y∈[368,533]），区域内无纯黑/纯白像素，重复截图逐字节一致。六份 720p Release MSAA4 基线与 `out/shader-baseline-m3-03` 的 23 个既有 DXIL 逐字节一致，4 个既有 SPIR-V（`scene`/`scene_skin`/`shadow`/`shadow_skin` 的 vert）只差调试名/装饰顺序与一处提前的 `OpLoad`。管线惰性创建对照：静态 6 scene + 1 shadow、`skinning_showcase` 12 + 2、含 morph 18 + 3、`--no-morph` 退回 12 + 2 且不分配 morph 缓冲。Debug `--gpu-debug` 120 帧 0 验证错误；resize/最大化/最小化/F11/Space/Right 稳定性脚本 9 次尺寸变化、退出码 0、0 验证错误。1080p 4× 的 `--no-morph`/单目标/多目标混合三档（同会话连续 3×600 帧）CPU 中位数逐轮 0.79–0.98 ms、GPU 提交跨度中位数 1.11–1.48 ms（预算 4.0 ms）、墙钟 2.03–2.48 ms，三档的 draws/shadow/batches/instances 均为 10/8/8/9；逐档范围见架构 §10.4，本轮 CPU 比 M3-02 那轮低 0.4–0.6 ms，绝对值只在同会话内比较；对比图 `docs/images/m3-03-morph.png` |
+| 异步加载与运行期替换（M3-04） | 通过；`asset::AssetLoader`（`src/asset/loader.{h,cpp}`，进 `mr_core`）单条懒启动 worker + 六态状态机，`gpu::Device` 新增分块非阻塞上传 API，渲染器单槽五相位 + `--load-budget`/`--load-slice` 双预算 + latest-wins 取代 + 一帧内换入 + CPU 副本释放。`load_stress.glb`（9.13 MB / 205,380 顶点 / 1,181,958 索引 / 93 个 mip 级 / 145.98 MiB / 97 作业）实测：解码 250–450 ms 期间 231–270 FPS 持续出帧，上传窗口 121–147 帧，最重单帧提交 16.00 MiB、上传帧 CPU max ≤29.5 ms，去掉预算的对照为 87.31 MiB / 318–359 ms 单帧；swap 17.92–22.53 ms 且 `frame fences` 恒为 0.00 ms；换入后 280 帧 CPU 中位 0.99 ms、GPU 提交跨度均值 0.58 ms、墙钟 1.60 ms（623 FPS）。像素：`out/m3-04-verify.sh` 的 23 个用例异步与 `--no-async-load` **逐字节一致**，六份冻结 720p 基线与 M3-01/02/03 夹具哈希不变，`out/shader-baseline-m3-03` 的 23 个既有 DXIL 不变（本项零着色器改动）。八个资产的「GPU upload」报数在两条路径下完全相同（修复了 buffer 创建侧的重复计数，此前异步多报 23.31 MiB），6 次替换后不漂移。`out/m3-04-stability.sh` 六套件在 Debug `--gpu-debug` 下 0 验证错误、退出码符合预期（首场景坏资产 1、运行期坏资产 0 且旧场景保留），每次替换的等待销毁组恒为 0；Debug 3000 帧窗口脚本 0 错误、60.0–60.1 FPS。数字详见架构 §10.5 与清单 M3-04 快照 |
+| GPU mip（M3-05） | 通过；`render::MipGenerator` 默认接管图片 mip：`mip_filter` compute（2×2 盒式平均、法线重归一化、线性目标按 CPU 规则预量化）写 scratch，`mip_copy` 全屏三角形以显式 viewport/scissor 拷进目标 mip（绕开 `SDL_BlitGPUTexture` 在退化 mip 上的空 scissor），同步与异步路径共用。`--mip-probe` 六用例（含 1024×1、非 2 幂、法线贴图、重复生成）Release 全过（逐级 max ≤2、mean ≤0.10，重复逐字节一致），Debug 验证层 0 错误。`load_stress.glb` 上传窗口 121–147 → **11 帧**（8 视图 / 85 级 / 30.67 MiB 生成 / 92.00 MiB 暂存 / 8 作业），上传帧 CPU max 14.7–29.5 → 8.58–9.64 ms，解码 314–358 ms，换入 14.01–14.40 ms，换入后墙钟 1.62–1.68 ms；`--no-gpu-mip` 窗口 96–105 帧 / max 9.19–9.59 ms，去预算仍为 252–256 ms 单帧。23 个用例异步与 `--no-async-load` 逐字节一致；GPU 与 CPU 链 16 例相同、其余最大 mean 0.0109（`load_stress`，0 通道差 >2）。六份 720p 基线以 GPU mip 重新冻结；1080p 4× 墙钟 2.58–2.71 ms。着色器 28 入口 / 56 产物，21 个既有 DXIL 不变。`out/m3-05-stability.sh` 八场景 0 验证错误、无 `GPU mip generation failed`；CTest 4/4（Debug 与 Release）。逐值见架构 §10.6 与清单 M3-05 快照 |
 | resize/最大化/最小化/全屏/WM_CLOSE | 通过；恢复后继续渲染，退出码 0；3000 帧脚本中天空立方图与 IBL 各只生成一次，离屏目标重建 10 次；M2-05 后对默认模型与 `instance_showcase.glb` 各复测一次，M2-06 后对 `transparency_showcase.glb` 复测一次（6 次尺寸切换、目标重建 9 次），Debug 开验证层退出码 0、0 验证错误；M2-09 的 4000 帧脚本（含 4× 多采样目标）9 次重建、8 次尺寸变化，同样 0 验证错误 |
 | 帧在飞与延迟释放 | 通过；2 槽位独立 HDR/D32 + fence，600 帧连续运行与 40 次连续 resize（41 次目标重建）无验证错误 |
 | 静态 CRT | `mr.exe` 不依赖 MSVC 运行库 DLL |
 | 测试入口自洽性 | 通过；`out/test-*.bat` 现为「构建 + ctest」串联。反向验证：把 `SceneFramePS` 的布局断言临时改回旧值 176，Debug 构建退出码 2 且 `mr_core`、`mr_tests` 两个目标同时 `FAILED`，`test-debug.bat` 在进入 ctest 前退出码 1（日志中无 `Test project` 行）；改回 192（当时的实际值，加入 `oitParams` 后现为 208 B，见 §5.5）后 Debug/Release 构建退出码 0、各自 `3/3 tests passed`（两套配置的 `test_math.cpp.obj` 与 `mr_tests.exe` 均确认重新编译/链接） |
-| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（天空立方图与 IBL 的全屏 pass 一律用 `LOADOP_DONT_CARE`，早期 91 条提示已消除）。M2-06 的 OIT 通道在 cdb 下复测 6 帧：0 条 validation error，clear-value 警告仍为每帧 1 条 color + 2 条 depth-stencil（与 OIT 之前同速），两张累加目标清成全零、与资源创建默认值一致，因此不新增警告。M2-07 的 `lights_showcase` 与纯透明 `--no-oit` 各 120 帧 0 验证错误；M2-08 的 `material_extensions_showcase`、`uv_transform_extended` 各 120 帧与顶点切线资产 30 帧均 0 验证错误；M2-09 的 `pbr_showcase`、`transparency_showcase` 各 120 帧 4× 0 验证错误（仅既有负缩放 warning），resize 脚本 4000 帧 0 验证错误；M3-01 的 `animation_showcase` 120 帧动画 0 验证错误，resize/最小化/全屏脚本 9 次尺寸变化、0 验证错误 |
+| GPU 验证 | `--gpu-debug` 未见验证错误；仅剩阴影/HDR 通道的 D3D12 clear-value 性能警告（天空立方图与 IBL 的全屏 pass 一律用 `LOADOP_DONT_CARE`，早期 91 条提示已消除）。M2-06 的 OIT 通道在 cdb 下复测 6 帧：0 条 validation error，clear-value 警告仍为每帧 1 条 color + 2 条 depth-stencil（与 OIT 之前同速），两张累加目标清成全零、与资源创建默认值一致，因此不新增警告。M2-07 的 `lights_showcase` 与纯透明 `--no-oit` 各 120 帧 0 验证错误；M2-08 的 `material_extensions_showcase`、`uv_transform_extended` 各 120 帧与顶点切线资产 30 帧均 0 验证错误；M2-09 的 `pbr_showcase`、`transparency_showcase` 各 120 帧 4× 0 验证错误（仅既有负缩放 warning），resize 脚本 4000 帧 0 验证错误；M3-01 的 `animation_showcase` 120 帧动画 0 验证错误，resize/最小化/全屏脚本 9 次尺寸变化、0 验证错误；M3-02/M3-03 的蒙皮/变形场景与 M3-04 的稳定性脚本均 0 验证错误；M3-05 的 `--mip-probe`（Debug 验证层）与 `out/m3-05-stability.sh` 八场景 0 验证错误、无 `GPU mip generation failed`、每次换入的等待销毁组恒为 0 |
 | 性能基线（1280×720、隐藏、`--novsync`） | Debug 约 1.23–1.29 ms/帧，Release 约 1.21–1.31 ms/帧（2 帧在飞后 CPU 等待减少，仍受 GPU 时钟影响）；阴影 9 次额外 draw，关闭阴影差异在噪声内；导入约 40–55 ms（Debug）/6–13 ms（Release） |
 | M2-07 性能（1280×720、隐藏、3000 帧、`--novsync`、Release） | 每秒 FPS 采样均值（4–5 个样本）：`pbr_showcase` 590.3 FPS（540.6–632.5）、`lights_showcase` 653.3 FPS（577.7–680.3）、纯透明 `--no-oit` 669.9 FPS（658.7–684.0），与 M2-06 的 607–637/625–679 同量级；跨会话绝对值漂移明显，仅同会话内可比 |
 | M2-08 性能（1280×720、隐藏、3000 帧、`--novsync`、Release） | 每秒 1 个采样、共 4 个样本：`pbr_showcase` 580.7/639.0/637.4/665.2（均值 630.6 FPS），`material_extensions_showcase` 629.9/658.3/611.3/627.8（均值 631.8 FPS），与 M2-07 同量级；材质 UBO 每批次增加 160 B，未见可测回退 |
@@ -273,7 +296,7 @@ out\build\x64-release\bin\mr.exe --model assets\models\morph_showcase.glb --benc
 
 已知警告：D3D12 调试层会报告 `CLEARRENDERTARGETVIEW`/`CLEARDEPTHSTENCILVIEW` 的 clear 值与资源创建默认值不一致，这是执行警告而非验证错误，当前不影响正确性，暂登记为已知项（M2-08 及之前每 2 帧会话为 2 条 color + 4 条 depth-stencil：HDR 颜色目标与主/阴影深度目标各一次；M2-09 默认 4× 后清屏目标集合改变，条数未单独统计，警告类别不变）。新增全屏 pass 若覆盖全部纹素，使用 `LOADOP_DONT_CARE` 即可避开该警告并保留快速 clear 路径。
 
-M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评估计算着色器生成 mip。渲染循环为 2 帧在飞：每帧提交时获取 fence，复用槽位前等待该 fence；resize 旧目标按存活 fence 计数延迟释放，避免 `SDL_WaitForGPUIdle` 卡顿。性能数字受 GPU 时钟与呈现节流影响明显，测量时统一使用隐藏窗口 + `--novsync` + 固定帧数。M2-10 的 `--benchmark` 会在预热后输出单行摘要；GPU 数是提交→fence 的串行化跨度（SDL 3.4.14 无 timestamp API），跨运行取中位数、只做同会话比较。参考硬件与 1080p 4× 的 4.0 ms 预算已冻结在清单 M2-10 快照。
+M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起默认由计算着色器生成（`--no-gpu-mip` 保留 CPU 链作为对照与退路）。渲染循环为 2 帧在飞：每帧提交时获取 fence，复用槽位前等待该 fence；resize 旧目标按存活 fence 计数延迟释放，避免 `SDL_WaitForGPUIdle` 卡顿。性能数字受 GPU 时钟与呈现节流影响明显，测量时统一使用隐藏窗口 + `--novsync` + 固定帧数。M2-10 的 `--benchmark` 会在预热后输出单行摘要；GPU 数是提交→fence 的串行化跨度（SDL 3.4.14 无 timestamp API），跨运行取中位数、只做同会话比较。参考硬件与 1080p 4× 的 4.0 ms 预算已冻结在清单 M2-10 快照。
 
 ## 8. 常见问题与预防
 
@@ -341,6 +364,16 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3 再评�
 | `--no-skinning` 下柱子仍然弯曲（或蒙皮后仍是直柱） | 该开关只切换管线/调色板路径，关节动画照常播放，非蒙皮的标记节点两种路径都跟随关节 | 判据是网格形状：`--no-skinning` 用节点变换画绑定姿态；对照 `skinning_showcase.glb` 的两根柱与末端标记 |
 | 蒙皮图元位置对但包围盒/剔除异常 | 蒙皮用逐关节影响 AABB 经调色板变换后的并集，不是节点变换包围盒；网格节点自身 TRS 按规范被忽略 | 看初始化日志的 framed bounds；展示资产的取景由 7.2×7.2 m 静态地面支配（`[-3.60 0.00 -3.60]..[3.60 3.04 3.60]`），若只剩蒙皮柱则会抖动 |
 | 加载报 skinning warning 后模型静止 | 越界 skin、场景外关节、JOINTS/WEIGHTS 数量不匹配或 accessor 解码失败时按设计回退为静态网格 | 属于回退而非崩溃；检查关节是否都在选中场景内、`inverseBindMatrices` 是否为 MAT4/FLOAT 且计数等于 joint 数（缺失时按单位矩阵处理） |
+| `--load-during` 报 `Expected FRAME=MODEL` 或被忽略 | 分隔符写成 `:`；或与 `--screenshot` 同时传；或带了 `--no-async-load` | 用 `--load-during 2=assets/models/x.glb`；截图与运行期替换互斥，改用 `--frames`/`--benchmark` 观察 |
+| 调小 `--load-budget` 后加载帧仍然几十毫秒（`--no-gpu-mip` 或 M3-04 及之前） | 帧成本来自 CPU mip 过滤而不是 GPU 提交，字节预算表达不了过滤（`Upload frame N: 0.00 MiB in 25 ms` 就是这个形态） | 默认 GPU mip 路径已消除过滤帧；走 CPU 退路时同时收紧 `--load-slice`（默认 4 ms），两者正交，缺一不可 |
+| GPU mip 只生成了前几级，1×N 之后的小级别是黑的/未定义 | 误用 `SDL_BlitGPUTexture`：SDL 3.4.14 用 `width >> mip_level` 算默认 scissor，某一维为 1 后移位得 0 → 空 scissor，而 blit 只设 viewport，于是静默不写 | 用 `mip_copy` 的自定义拷贝 pass，显式 `SDL_SetGPUViewport` + `SDL_SetGPUScissor(0,0,dw,dh)`；判据是 `--mip-probe` 的非 2 幂与 1024×1 用例 |
+| GPU mip 与 CPU 链在线性贴图上差 1 LSB 且逐级放大 | D3D12 的 UNORM store 对 0.5 平局取偶，CPU `floor(v*255+0.5)` 取上；scratch 为 8 位时差异进入下一级 | 线性目标在 compute 里先量化为 `floor(v*255+0.5)/255` 再写 scratch；sRGB 目标交给 RTV 编码、不量化 |
+| compute 不能直接写 sRGB mip | D3D12 的 sRGB 格式没有 `UAV_TYPED_STORE`，`RWTexture2D` 绑 sRGB 会失败 | compute 只写 scratch（sRGB 视图用 `RGBA16F` 保精度），再由 `mip_copy` 以 RTV 写回并完成 sRGB 编码 |
+| 多次运行期替换后显存持续增长 / `GPU mip generation failed` | scratch 在提交生成命令缓冲后被提前释放，或整链作业跨帧拆分导致 fence 覆盖不全 | scratch 由 `PendingUpload.retained` 持到同一 fence 过期；每个视图一条命令缓冲、一个 fence；用 `out/m3-05-stability.sh` 的 scratch churn 套件看换入后是否有泄漏或生成失败 |
+| 异步路径报的「GPU upload」字节比 `--no-async-load` 多一整份几何 | 在 buffer **创建**时按尺寸计了一次、逐块**拷贝**时又按字节计一次；只有提交侧计数才与设备占用一致，也才能与同步路径对齐 | 计数只放在拷贝处（M3-04 已修复）；回归判据是八个资产两条路径报数完全相同、多次替换不漂移 |
+| 带预算切片时单帧提交量突破 `--load-budget` | 比预算还大的一整级（2048² 的 level 0 = 16 MiB）被塞进当帧已提交过别的东西的帧里 | 这类大块只在 `frameDidWork` 为假的帧准入，宁可让它等一个空帧；最重帧回到 16.00 MiB |
+| 运行期替换后 `GPU upload` 不回落 / 显存持续增长 | `uploadedBytes_` 与 `sceneBytes_` 的换入换出记账不闭合，或退队的纹理仍被在飞帧引用 | 先看 `Scene swap`/`Upload window` 日志，再用 Debug `--gpu-debug` 跑 `out/m3-04-stability.sh`；「等待中的销毁组」应恒为 0 |
+| 取消一个正在解码的加载后画面仍卡了一下 | 解码不可中断，取消只是丢弃结果 | 预期语义，延迟上界 = 该任务剩余解码时间；要完全避免卡顿用 `--no-async-load` 之外的旧同步路径不可行，应减少单次解码体量（KTX2/Draco 属 M3-06/07） |
 | 开启 `--camera-zoom` 后看不到预期剔除 | 该参数在自动取景之后应用；0.45 仅剔除 0–2 个，取决于宽高比 | 用 0.3（本机基准场景 visible 46 / culled 16）；参数只对 orbit 生效，fly 模式会 warning |
 | 构建极慢/依赖重装 | manifest 变更或 triplet 不一致 | 固定 triplet；使用默认二进制缓存；manifest 变更单独提交 |
 

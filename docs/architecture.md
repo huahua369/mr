@@ -2,7 +2,7 @@
 
 本文是渲染器的技术分析，回答「用什么、怎么分层、数据怎么流动、哪些约定必须先固定、风险在哪里」。具体任务与验收标准见 [实施清单](implementation-checklist.md)，构建细节见 [构建与工具链](build-and-toolchain.md)。
 
-> 状态说明（2026-10-25）：M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（方向光阴影、阴影调试、IBL、天空立方图、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归），以及 M3-01 节点动画与 M3-02 GPU 蒙皮已落地。本文同时记录已实现行为与后续目标；尚未实现的条目以清单勾选状态为准。
+> 状态说明（2026-10-26）：M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（方向光阴影、阴影调试、IBL、天空立方图、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归），以及 M3-01 节点动画、M3-02 GPU 蒙皮、M3-03 变形目标、M3-04 异步加载与 M3-05 GPU mip 已落地。本文同时记录已实现行为与后续目标；尚未实现的条目以清单勾选状态为准。
 
 ## 1. 目标
 
@@ -33,7 +33,8 @@
 | PBR 金属度-粗糙度贴图 |  | ✓ |  |  |  |
 | HDR 中间缓冲 + ACES |  | ✓ |  |  |  |
 | 方向光 + 半球环境光 |  | ✓ |  |  |  |
-| CPU mip/默认纹理/sampler 缓存 |  | ✓ |  |  |  |
+| 默认纹理/sampler 缓存 |  | ✓ |  |  |  |
+| mip 链生成（M1 CPU → M3 GPU compute） |  | ✓（CPU） |  | ✓（GPU，`--no-gpu-mip` 退回 CPU） |  |
 | alphaMask / alpha BLEND / 双面 |  | ✓ |  |  |  |
 | 方向光阴影/PCF |  |  | ✓ |  |  |
 | 实例化 |  |  | ✓ |  |  |
@@ -50,7 +51,7 @@
 | 异步加载/LOD/KTX2 |  |  |  | ✓ |  |
 | Vulkan/Linux、Metal/macOS |  |  |  |  | ✓ |
 
-M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空立方图（M2-04）、实例化合批（M2-05）、逐像素半透明（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，**M2 已收尾**。M3 的节点动画（M3-01）、GPU 蒙皮（M3-02）与变形目标（M3-03）已完成。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
+M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空立方图（M2-04）、实例化合批（M2-05）、逐像素半透明（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，**M2 已收尾**。M3 的节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）与 GPU mip 生成（M3-05）已完成。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
 
 ## 3. 技术选型分析
 
@@ -127,7 +128,7 @@ flowchart TB
 | `core` | `SDL_Log` 封装、日志级别与格式化 | 渲染、窗口、资产解析 |
 | `platform` | SDL 视频初始化、窗口、事件转发、基础路径 | GPU 设备、资源、相机 |
 | `gpu` | 设备创建/查询、buffer/texture/sampler/shader/pipeline 的 RAII 包装、上传辅助 | glTF、材质语义、通道编排 |
-| `asset` | glTF 解析与规范化、accessor/节点/材质/蒙皮/变形目标转换、动画轨道导入与采样（含 morph 权重通道）、调色板与 CPU 蒙皮/变形参考实现、图片解码、CPU `Scene` | GPU 资源、光照、绘制排序 |
+| `asset` | glTF 解析与规范化、accessor/节点/材质/蒙皮/变形目标转换、动画轨道导入与采样（含 morph 权重通道）、调色板与 CPU 蒙皮/变形参考实现、图片解码、CPU `Scene`、后台解码队列（`AssetLoader`，M3-04） | GPU 资源、光照、绘制排序、任何 SDL_GPU 调用 |
 | `render` | 相机与视锥、渲染目标、管线创建（按顶点变体惰性）、绘制列表、动画播放与姿态应用、蒙皮调色板与变形状态上传、uniform 组装、天空、色调映射、截图与统计 | 窗口创建、文件解析 |
 | `app` | 入口、CLI、SDL 事件循环、相机输入映射、退出顺序 | 资源释放细节、glTF 细节 |
 
@@ -142,7 +143,7 @@ flowchart TB
 
 ### 4.3 当前目录与后续规划
 
-2026-10-25 实际布局：
+2026-10-26 实际布局：
 
 ```text
 mr/
@@ -163,6 +164,7 @@ mr/
 │  │  ├─ animation_showcase.glb  # 节点 TRS 动画（showcase / idle）
 │  │  ├─ skinning_showcase.glb   # 双 skin 关节柱 + 非蒙皮标记
 │  │  ├─ morph_showcase.glb      # 6 个 morph 几何块 / 15 目标 + 权重动画
+│  │  ├─ load_stress.glb         # M3-04 压力资产：20.5 万顶点 + 五张大图，145.98 MiB 上传
 │  │  └─ 外部 资产/外部场景.gltf
 │  └─ textures/checker.bmp
 ├─ shaders/
@@ -180,22 +182,24 @@ mr/
 │  ├─ sky_cube.slang     # 逐面逐 mip 渲染解析天空，生成常驻立方图
 │  ├─ ibl_filter.slang   # 辐照度 / 镜面预过滤
 │  ├─ brdf_lut.slang     # GGX BRDF 拆分和积分
+│  ├─ mip_filter.slang   # 逐级 2×2 盒式平均（compute，写 scratch）
+│  ├─ mip_copy.slang     # 全屏三角形逐 texel 拷进目标 mip
 │  └─ include/{mr_shared,sky_common,ibl_common,scene_shade}.slang
 ├─ src/
 │  ├─ app/main.cpp
 │  ├─ core/log.*
 │  ├─ platform/window.*
 │  ├─ gpu/device.*、resources.h
-│  ├─ asset/gltf.*、animation.*、skinning.*、morph.*、texture.*、tinygltf_impl.cpp
-│  └─ render/renderer.*、camera.*、frustum.h、shader_types.h、instance_batch.h、oit.h、punctual_light.h
+│  ├─ asset/gltf.*、loader.*、animation.*、skinning.*、morph.*、texture.*、tinygltf_impl.cpp
+│  └─ render/renderer.*、camera.*、frustum.h、shader_types.h、instance_batch.h、oit.h、punctual_light.h、mip.*
 ├─ tests/
-│  ├─ test_math.cpp、test_gltf.cpp、test_render.cpp
+│  ├─ test_math.cpp、test_gltf.cpp、test_render.cpp、test_loader.cpp
 │  └─ fixtures/          # sparse、interleaved、坏资产、lights_punctual、animation_sampling、skinning_sampling、morph_sampling 等
 ├─ tools/generate_test_assets.py
 └─ docs/
 ```
 
-构建期生成 `scene.{vert,frag}`、`scene_morph.vert`、`scene_skin.vert`、`scene_skin_morph.vert`、`shadow.{vert,frag}`、`shadow_morph.vert`、`shadow_skin.vert`、`shadow_skin_morph.vert`、`sky.{vert,frag}`、`sky_cube.{vert,frag}`、`tonemap.{vert,frag}`、`shadowmap_debug.{vert,frag}`、`overlay_line.{vert,frag}`、`ibl_filter.{vert,frag}`、`brdf_lut.{vert,frag}` 与只有片元阶段的 `oit.frag` 共 25 个着色器产物的 DXIL/SPIR-V（50 个文件）；运行期使用 stage 后缀 `vert`/`frag`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
+构建期生成 `scene.{vert,frag}`、`scene_morph.vert`、`scene_skin.vert`、`scene_skin_morph.vert`、`shadow.{vert,frag}`、`shadow_morph.vert`、`shadow_skin.vert`、`shadow_skin_morph.vert`、`sky.{vert,frag}`、`sky_cube.{vert,frag}`、`tonemap.{vert,frag}`、`shadowmap_debug.{vert,frag}`、`overlay_line.{vert,frag}`、`ibl_filter.{vert,frag}`、`brdf_lut.{vert,frag}`、`mip_copy.{vert,frag}`、只有片元阶段的 `oit.frag` 与只有 compute 阶段的 `mip_filter.compute`，共 28 个着色器产物的 DXIL/SPIR-V（56 个文件）；运行期使用 stage 后缀 `vert`/`frag`/`compute`（不是 Slang 的 `vertex`/`fragment`）。旧模板 `sample/` 与根 `include/` 仍不参与构建，后续清理；不纳入验收。
 
 ## 5. 运行时设计
 
@@ -245,21 +249,22 @@ sequenceDiagram
 - 帧间隔使用高精度计时器并做上限钳制（例如 100 ms），避免断点/挂起后物理式跳变；失焦时可暂停更新。
 - VSync 默认开启；提供 `--novsync` 之类的诊断选项（具体 CLI 在 M0 冻结）。
 
-当前实现状态：最小化时跳过并取消命令缓冲，dt 钳制与 FPS 统计已实现；失焦释放鼠标但继续渲染。**2 帧在飞已实现**：两套 HDR RGBA16F + D32 目标和两个 command buffer（M2-09 起每帧可含一组多采样颜色/深度与 OIT 目标，resolve 结果仍是这两张 1× HDR/OIT 目标），提交时用 `SDL_SubmitGPUCommandBufferAndAcquireFence` 获取槽位 fence，复用槽位前只等待该 fence，CPU 不再每帧同步 GPU 空闲。resize 时旧目标进入延迟释放队列，按退役时仍存活的 fence 数量递减，归零后释放；截图路径等待全部 fence 后复用槽位 0 的目标，并通过独立 fence 同步回读。M1 的几何/纹理上传只发生在初始化阶段，加载完成后等待一次 GPU 空闲即可释放 staging。
+当前实现状态：最小化时跳过并取消命令缓冲，dt 钳制与 FPS 统计已实现；失焦释放鼠标但继续渲染。**2 帧在飞已实现**：两套 HDR RGBA16F + D32 目标和两个 command buffer（M2-09 起每帧可含一组多采样颜色/深度与 OIT 目标，resolve 结果仍是这两张 1× HDR/OIT 目标），提交时用 `SDL_SubmitGPUCommandBufferAndAcquireFence` 获取槽位 fence，复用槽位前只等待该 fence，CPU 不再每帧同步 GPU 空闲。resize 时旧目标进入延迟释放队列，按退役时仍存活的 fence 数量递减，归零后释放；截图路径等待全部 fence 后复用槽位 0 的目标，并通过独立 fence 同步回读。M1 的几何/纹理上传只发生在初始化阶段，加载完成后等待一次 GPU 空闲即可释放 staging；M3-04 起默认路径改为解码在 worker、上传按预算分帧、staging 由 fence 查询逐帧回收，主线程不再在加载帧上等待 GPU 空闲（见 §5.4、§5.18）。
 
 ### 5.3 GPU 资源生命周期
 
-- **RAII 封装（已实现）**：`gpu::Texture`、`gpu::Sampler`、`gpu::Shader`、`gpu::Pipeline` 等独占包装，析构即释放；resize 重建的 HDR/深度/MSAA/OIT/截图目标进入 `RetiredTargets` 队列，按在飞 fence 计数递减到 0 后释放，不阻塞主循环；关闭时仍以 `SDL_WaitForGPUIdle` 兜底。
-- **管线创建策略（已实现）**：初始化时一次性创建 4 条 scene 变体（不透明/混合 × 背面剔除/双面）+ sky + 2 条 tonemap（sRGB 输出开关）+ 阴影/天空立方图/IBL/调试等启动期管线，运行期按索引选择；尚无通用 key → pipeline 缓存（M0-18 遗留）。
+- **RAII 封装（已实现）**：`gpu::Texture`、`gpu::Sampler`、`gpu::Shader`、`gpu::Pipeline` 等独占包装，析构即释放；resize 重建的 HDR/深度/MSAA/OIT/截图目标进入 `RetiredTargets` 队列，按在飞 fence 计数递减到 0 后释放，不阻塞主循环；关闭时仍以 `SDL_WaitForGPUIdle` 兜底。M3-04 起同一条队列也接住**运行期换场景退下来的图片纹理**（替换路径只等自有 fence，绝不调用 `SDL_WaitForGPUIdle`）；buffer 因为销毁点在 `waitForAllFences` 之后、不可能与在飞帧竞争，仍直接 reset（见 §5.18）。
+- **管线创建策略（已实现）**：初始化时一次性创建 4 条 scene 变体（不透明/混合 × 背面剔除/双面）+ sky + 2 条 tonemap（sRGB 输出开关）+ 阴影/天空立方图/IBL/调试等启动期管线，运行期按索引选择；尚无通用 key → pipeline 缓存（M0-18 遗留）。管线是**变体级缓存**，跨场景槽复用、永不随槽销毁，换入只补齐缺失变体（见 §5.17）。
 - **采样器缓存（已实现）**：按过滤/wrap/各向异性去重；glTF sampler 经 remap 表映射到共享条目，另含默认 sampler。
 - **默认资源（已实现）**：1×1 sRGB 白/黑、线性白/平坦法线，按材质槽位回退，避免着色器分支。
-- **资源统计（部分实现）**：记录上传字节、draw/visible/culled、帧耗时；常驻 buffer/texture 总字节与 GPU 计时接口未实现（M0-21 遗留）。
+- **资源统计（已实现，范围有限）**：`uploadedBytes_` 只统计**场景资源实际提交到设备的字节**（顶点/索引/morph 增量按拷贝计、图片按 mip 级计）+ 每帧 storage 缓冲 + 默认纹理，`sceneBytes_` 是其中属于当前场景的部分，用于换入时精确扣除；天空立方图、IBL 与离屏目标不在这个数里。GPU 计时接口与逐 pass 数据仍未实现（M0-21 遗留）。
 
 ### 5.4 上传策略
 
-- 静态资产：在加载阶段通过 transfer buffer 一次性上传顶点/索引/纹理；上传完成 fence 后释放 staging 资源。
+- 静态资产：同步路径（`--no-async-load`、首帧前的默认模型）仍通过 transfer buffer 逐资源上传，上传完成 fence 后释放 staging 资源。默认路径（M3-04）改为**分块、非阻塞**：`PendingScene` 按 Vertices → Indices → MorphDeltas → Images → Done 五个相位推进，每帧在 `--load-budget`（GPU 字节）与 `--load-slice`（CPU 墙钟）两个预算内提交若干作业，只 acquire fence 不 wait，staging 由 `SDL_QueryGPUFence` 逐帧压缩回收（见 §5.18）。
+- CPU mip 过滤只服务回退路径（M3-04 引入，M3-05 起不再是默认）：`downsampleMip` 保留整级包装给同步路径与 `buildMipChain`，异步路径把 1..N 级按 `kFilterBandRows = 32` 行一条带切开、把时间片用尽前停在带边界。分带不改像素——每个输出纹素只读同级 4 个纹素，带间无依赖；level 0 的**拷贝**保持原子（2048² = 16 MiB），因为切开只会让单帧字节突破预算而不省时间。sRGB 解码走 256 项 LUT。默认 GPU mip 失败（管线/scratch 创建失败、格式不支持 UAV）时，该视图退回这条链并 warning（§5.19）。
 - 动态数据：优先 SDL_GPU 的 push uniform；较大的逐帧数据使用帧 uniform buffer，按设备对齐要求分区，避免每 draw 单独分配。
-- 纹理（已实现）：RGBA8 上传并处理行对齐；CPU 生成完整 mip 链——颜色图做 sRGB 感知的平均，法线图在降采样后重新归一化；每张图按材质槽需要创建 sRGB/线性两份 GPU 纹理，共用 mip 数据。M3 再评估计算着色器生成 mip。
+- 纹理（M3-05 起默认 GPU mip）：RGBA8 上传并处理行对齐；每张图按材质槽需要创建 sRGB/线性两份 GPU 纹理，共用同一份 mip 数据。只有 level 0 来自 CPU 字节（直接上传），1..N 级由 `mip_filter` compute 做 2×2 盒式过滤写入 scratch，再由 `mip_copy` 的渲染 pass 写进目标 mip——sRGB 视图借此由 RTV 完成编码（D3D12 的 sRGB 格式没有 UAV typed store），线性视图对称走同一条链；法线图在线性槽上平均后重新归一化，与 CPU 规则逐点一致。`--no-gpu-mip` 回到 M3-04 的 CPU 链（含行带切分），`--mip-probe` 逐级下载 GPU 结果与 CPU 参照对比（§5.19）。
 - 每帧 GPU 存储缓冲（M3-02/M3-03）：蒙皮调色板与 morph 状态块都在 copy pass 里经 transfer buffer 全量写入，2 帧在飞各一套、只在该槽 fence 已等待后复用；两者静止时也一样写当前快照，差分上传与增量压缩都留待后续（代价分别约为矩阵数×64 B 与 `12 float4` 量级）。`morphDeltas` 与顶点/索引同属加载期一次上传、常驻。
 - 所有拷贝/上传发生在明确的 copy pass 中，不与采样同一纹理的渲染通道冲突；HDR 目标只作为渲染目标，tonemap 采样时已结束该 pass。
 
@@ -298,7 +303,7 @@ M3 增量：
 已固化并实测的规则（M0/M1）：
 
 - 入口点命名：`VSMain`、`PSMain`（计算阶段预留 `CSMain`）；`slangc` 用 `-entry` 显式指定，按入口与阶段分别生成产物。
-- 着色器组：`scene`、`scene_morph`、`scene_skin`、`scene_skin_morph`、`oit`、`shadow`、`shadow_morph`、`shadow_skin`、`shadow_skin_morph`、`sky`、`sky_cube`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_filter`、`brdf_lut`，运行时加载 `scene.vert`、`scene_morph.vert`、`scene_skin.vert`、`scene_skin_morph.vert`、`scene.frag`、`oit.frag` 等 25 个文件；构建目录另有 `-g` Debug 产物，不进版本库。`scene_morph.slang`/`scene_skin.slang`/`scene_skin_morph.slang` 与三个 `shadow_*` 同族只做 `#define MR_MORPH 1` 与/或 `#define MR_SKINNING 1` 后包含基础源，因此四种顶点组合共用同一份顶点/片元实现，漂移面只剩预处理器分支；这六个组只有顶点阶段，片元仍用 `scene.frag`/`shadow.frag`。`oit` 只有片元阶段——它的顶点输入必须与 scene 完全一致（同一份实例流与属性表），所以管线按实例所需复用 `scene.vert`/`scene_morph.vert`/`scene_skin.vert`/`scene_skin_morph.vert`，避免两份顶点声明漂移。`shadow` 组复用 `SceneFrameVS`/`SceneMaterialPS` 与 baseColor 纹理槽，并按需读取实例流的 model 列（不读 normal 列）；`overlay_line` 复用 `SceneFrameVS` 的 `viewProjection`；`sky`、`sky_cube` 与两个 IBL 组共用同一个「顶点 ID 生成全屏三角形 + `position.y` 取反」的顶点着色器写法。场景片元的公共部分（PS 声明、GGX/阴影采样/IBL/点光衰减与 `shadeScene`）抽到 `include/scene_shade.slang`，`scene.frag` 与 `oit.frag` 各自只剩薄薄一层入口。
+- 着色器组：`scene`、`scene_morph`、`scene_skin`、`scene_skin_morph`、`oit`、`shadow`、`shadow_morph`、`shadow_skin`、`shadow_skin_morph`、`sky`、`sky_cube`、`tonemap`、`shadowmap_debug`、`overlay_line`、`ibl_filter`、`brdf_lut`、`mip_filter`（compute）、`mip_copy`（vert/frag），运行时加载 `scene.vert`、`scene_morph.vert`、`scene_skin.vert`、`scene_skin_morph.vert`、`scene.frag`、`oit.frag`、`mip_filter.compute` 等 28 个文件；构建目录另有 `-g` Debug 产物，不进版本库。`scene_morph.slang`/`scene_skin.slang`/`scene_skin_morph.slang` 与三个 `shadow_*` 同族只做 `#define MR_MORPH 1` 与/或 `#define MR_SKINNING 1` 后包含基础源，因此四种顶点组合共用同一份顶点/片元实现，漂移面只剩预处理器分支；这六个组只有顶点阶段，片元仍用 `scene.frag`/`shadow.frag`。`oit` 只有片元阶段——它的顶点输入必须与 scene 完全一致（同一份实例流与属性表），所以管线按实例所需复用 `scene.vert`/`scene_morph.vert`/`scene_skin.vert`/`scene_skin_morph.vert`，避免两份顶点声明漂移。`shadow` 组复用 `SceneFrameVS`/`SceneMaterialPS` 与 baseColor 纹理槽，并按需读取实例流的 model 列（不读 normal 列）；`overlay_line` 复用 `SceneFrameVS` 的 `viewProjection`；`sky`、`sky_cube` 与两个 IBL 组共用同一个「顶点 ID 生成全屏三角形 + `position.y` 取反」的顶点着色器写法；`mip_copy` 也用同一写法，片元按 `SV_Position` 整数坐标 `Load` scratch。场景片元的公共部分（PS 声明、GGX/阴影采样/IBL/点光衰减与 `shadeScene`）抽到 `include/scene_shade.slang`，`scene.frag` 与 `oit.frag` 各自只剩薄薄一层入口。
 - 运行时按 `SDL_GetGPUShaderFormats` 选择格式：D3D12 加载 DXIL，Vulkan 加载 SPIR-V。当前 SPIR-V 仅编译校验。
 - **DXIL 可加载性**：实测 `slangc` 产物未签名，开发者模式下 D3D12 可加载；签名与生产验证仍未完成（M4）。加载失败必须在管线创建阶段立即报错。
 - **绑定表（D3D12 space / Slang 声明 / C++ 结构）**：
@@ -326,6 +331,8 @@ M3 增量：
 | sky_cube PS | `b0, space3` | `SkyCubePSUniforms` | 96 B：面索引 + 光照/天顶/地平线/地面颜色；无纹理，直接求值解析天空 |
 | ibl_filter PS | `b0, space3` / `t0,s0 space2` | `IblFilterPSUniforms` + 天空立方图 | 32 B：面索引、粗糙度、源 mip、模式（辐照度/预过滤） |
 | brdf_lut PS | 无 | — | 积分只依赖 uv 与编译期样本数，因此既不绑定纹理也不绑定 uniform 缓冲 |
+| mip_filter CS | `t0, space0` / `u0, space1` / `b0, space2` | 源 mip + scratch + `MipFilterParams` | 32 B：目标宽高、源宽高、源 level、法线标志、线性目标标志、padding；`numthreads(8,8,1)`，不用采样器与 push 常量之外的绑定（§5.19） |
+| mip_copy VS/PS | 无 VS 资源；PS `t0, space2` + `s0, space2` | scratch 纹理 + 占位 sampler | 顶点只发 `SV_VertexID` 全屏三角形；SDL 要求采样槽与 sampler 一一对应，故声明并绑定一个不会被采样的 sampler（片元只用 `Load`） |
 
 - SPIR-V 映射：顶点 UBO set 1、像素 UBO set 3、纹理与采样器 set 2；矩阵统一 `column_major`，GLM 列主序直接上传，无转置。
 - 顶点属性：`asset::Vertex` 为 96 B。静态管线在 slot 0 声明 `TEXCOORD0..4` → location 0..4（position float3、normal float3、uv float2、tangent float4、color float4）；slot 1 的 `TEXCOORD5..12` → location 5..12 是实例速率的 model/normalMatrix 列，深度-only 的 `shadow` 顶点输入只声明 5..8。蒙皮管线在 slot 0 声明 location 0..4 加 `TEXCOORD5/6` → 5/6（JOINTS UINT4、WEIGHTS float4），slot 1 只声明 location 7 的 `skinOffset`（UINT）。M3-03 的 morph 变体只在 slot 1 追加一个 `TEXCOORD13`（UINT2 = `skinOffset` + `morphOffset`，两字段相邻）并要求 `SV_VertexID`（系统值，不占输入槽）：scene 侧属性数为静态 13 / morph 14 / 蒙皮 8 / 蒙皮 + 变形 8（此时 location 13 取代 7），shadow 侧为 7 / 8 / 6 / 6。布局不靠手写数字：属性偏移由 `offsetof(asset::Vertex, …)` 与 `offsetof(shader::SceneDrawVS, …)` 生成、`renderer.cpp` 有 `static_assert(sizeof(asset::Vertex) == 96)`；uniform 结构的大小/偏移在 `src/render/shader_types.h` 的结构定义处 `static_assert`，测试不复述这些数字。
@@ -476,20 +483,54 @@ M3 增量：
 
 坑点：storage buffer 的绑定序号是**每条管线自己的声明序号**，把「全局 slot 1/2」直接传给只有两个缓冲的 morph 管线会让它读到调色板或空描述符，因此必须逐变体紧凑重绑；`SV_VertexID` 在 SDL_GPU/D3D12 下没有输入槽，只能靠 `vertexId - vertexBase` 折回块内索引，所以增量基址与 `vertexBase` 必须以整数位存进头部（浮点转换会丢精度）；权重归一化只能在 CPU 侧做一次并让着色器读归一化结果，两边各自归一化会因求和顺序产生可见差异；保守包围盒让 `--shadow-frustum-debug` 线框在形变中途看起来"过大"，这是设计而非 bug。
 
+### 5.18 异步加载与运行期替换（M3-04，已实现）
+
+- **线程切分**：`asset::AssetLoader`（`src/asset/loader.*`）只有一条懒启动的 worker 线程，它是 `asset::loadGltf` 的唯一调用者——tinygltf 与 stb 因此天然串行，不需要 `STBI_THREAD_LOCAL`，也不必担心导入器内部按次缓存的状态；worker 绝不触碰任何 GPU API，所有 `SDL_*GPU*` 调用仍留在拥有 device 的主线程。结果用 `std::move` 交出 `asset::Scene`（`std::vector` 移动，不复制像素），主线程用 `poll()` 非阻塞收取。`stop()` 固定为「停止接受新请求 → 让在跑的解码自然结束 → join」，绝不 `detach`。静态 CRT 下 `std::thread` 直接可用，CMake 没有新增 `find_package(Threads)`。
+- **状态机与取消**：每个请求一个单调递增 id，状态 `Queued → Decoding → Ready/Failed`，外加 `Cancelled`（还在队列、解码前取消，worker 直接跳过）与 `Discarded`（已在解码、结果只能丢弃）。**解码不可中断**：tinygltf 没有可插入的检查点，杀线程会同时泄漏其分配并与 CRT/日志竞争，所以取消的语义是「结果丢弃」，延迟上界是该任务剩余解码时间——这是本项公开承认的成本，不是 bug。
+- **单槽与 latest-wins**：队列不设长度上限，但渲染侧只保留一个「待上传槽」。后到的 `Ready` 结果取代正在分帧上传的旧槽（旧槽纹理进延迟销毁队列、其余句柄与 CPU 副本立即释放，日志 `Pending slot superseded: … | N job(s), X MiB submitted`），因为「最新请求才是调用者真正要的」；FIFO 会把整条队列的上传时间串进一次会话。已激活场景不受影响，替换只发生在待上传槽内。
+- **错误传播**：`Failed{message}` 由主线程 `logError("Async load failed: …")` 后**保持当前场景不变、进程不退出**；只有首个场景失败才沿用 M1 起的退出码 1 语义。worker 内抛出的异常也被收为失败（`mr_loader` 有专门用例）。
+- **分块上传**：`PendingScene` 按 `Vertices → Indices → MorphDeltas → Images → Done` 五个相位推进，每相位带自己的游标（图片还要按 sRGB/线性两个通道分别流式，`collectImageUsage` 决定某通道是否存在，双槽图片就是两条 mip 链）。作业粒度是「一个 buffer 的一段连续区间」或「一张纹理的若干 mip 级」；区间长度按元素大小向上对齐到 16 B，预算不足一个元素时也发一个，保证任何预算下都能推进。`gpu::Device` 为这条路新增了 `createBuffer`（空缓冲）、`uploadBufferRange`、`createTextureWithMipLevels` + `uploadTextureMipLevels(firstMip, count)`、非阻塞的 `uploadComplete` 与 `releaseUpload`，`PendingUpload{fence, transferBuffer}` 成对携带 staging。旧路径（每资源一次 wait）在 `--no-async-load` 下原样保留。
+- **两个预算，缺一不可**：`--load-budget <KiB>`（默认 8192）限制一帧提交的 **GPU 字节**，`--load-slice <MS>`（默认 4）限制一帧花在与上传相关的 **CPU 墙钟**（实现为 `cpuDeadlineNs`）。实测证明只有字节预算不够：默认 8 MiB 下加载帧仍 mean 14.87 / p95 110.94 / max 214.88 ms，探针显示瓶颈帧 100 % 是 CPU mip 过滤——过滤不产生 GPU 字节，字节预算表达不了它。加上时间片后为 mean 5.6 / p95 9.1 / max ≤29.5 ms（量化见 §10.5）。
+- **对冻结设计的修订**：设计原写「单个 mip 级不跨帧切开」。实现保留 **level 0 拷贝的原子性**（2048² 就是 16 MiB，≈9–15 ms，是本项承认的最大单块），但把 1..N 级的**过滤按 32 行一条带切开**（`kFilterBandRows`，约 1.6 ms/带）。这不会改变任何像素：每个输出纹素只读同级 4 个纹素，行带之间没有依赖，因此分带与整级过滤逐位相同。配套把 sRGB 解码折成 256 项 LUT（`srgbByteToLinear`，由既有 `srgbToLinear` 生成，输入只有 256 个字节值），过滤结果与同步路径一致而每输出纹素少三次 `pow`。`downsampleMip` 保留为「整级」薄包装，同步路径与 `buildMipChain` 行为不变。
+- **提交不等待**：分块作业只 `SubmitGPUCommandBufferAndAcquireFence`、不 wait。D3D12 的队列次序保证后续 draw 读到已提交的数据，正确性不需要等待；fence 只用来判定 transfer buffer 何时可回收，`{fence, transferBuffer}` 对存在槽里逐帧用 `SDL_QueryGPUFence` 压缩回收，激活/丢弃时兜底 `releaseUpload`。
+- **换入（swap）**：某帧发现槽 `Done` 就在一帧内激活——等自有 fence（`waitForAllFences`，实测该等待恒 0.00 ms，因为分帧上传期间每帧都已回收）→ 旧图片纹理进 `RetiredTargets` 队列、旧 buffer/材质绑定 reset → `scene_` 与其派生 CPU 状态（逐图元调色板区间、morph 块区间与基址、调色板矩阵数、绕序符号、灯光/动画选择、场景 AABB）整体换入 → 按新变体集合补齐管线（管线跨槽复用，不随槽销毁）→ 重建 samplers/材质绑定/实例、调色板与 morph 缓冲 → 逐帧刷新权重与调色板。相机只在**用户尚未操作过**时重新取景，reload 同一个模型不会把视角抢回去。四行常开日志：`Scene swap`、`Upload window`、`Swap split`、`CPU copies released`。
+- **延迟销毁**：纹理可能仍被在飞的 2 帧采样，所以回收条件与 resize 目标一致——所有在飞槽的 fence 都已过期；buffer 的销毁点在 `waitForAllFences` 之后，本身已安全，故不再排队。替换路径**从不调用 `SDL_WaitForGPUIdle`**（那正是本项要消掉的停顿）。Debug `--gpu-debug` 连续替换后「等待中的销毁组」实测恒为 0。
+- **CPU 副本释放**：激活后 `releaseSceneCpuCopies()` 用 swap-with-empty 真正归还 `vertices`/`indices`/`images[i].rgba`/`morphs[i].deltas` 的容量（`clear()` 不缩容），打印释放的 MiB（`load_stress.glb` 实测 79.31 MiB）；运行期仍需读的 `primitives`/`materials`/`nodes`/`skins`/`animations`/`lights`/morph 元数据/包围盒全部保留。这兑现了 §6.3 与 §10.4 挂着的两条承诺。
+- **空场景帧**：首个槽就绪前 `renderContent` 跳过阴影/scene/OIT，只画天空 + tonemap 并正常 present，不绑定空的顶点/索引句柄。`--frames` 与 `--benchmark` 只计「场景已就绪」的帧，sky-only 帧单独统计为 `Benchmark loading frames`，所以既有截图流程与像素基线语义不变；`--load-during` 与 `--screenshot` 互斥（截图路径只渲染一帧），warning 并忽略。
+- **CLI**：`--no-async-load` 回到同步阻塞路径（A/B、回归与退路）；`--load-budget KiB`（64–100000）；`--load-slice MS`（1–500）；`--load-during <frame=path>`（可重复）在第 N 帧入队一次运行期加载，用于脚本化测量；F3 异步重载当前模型。日志链为 `Async load queued` → `Async decode ready` → 逐帧 `Upload frame N: X MiB in Y ms` → `Scene swap`/`Upload window`/`Swap split`/`CPU copies released`。
+- **验收**：23 个用例的异步与 `--no-async-load` 截图**逐字节一致**，六份冻结 720p 基线与 M3-01/02/03 夹具不变，既有 DXIL 全部不变（本项零着色器改动）。八个资产的「GPU upload」字节数在两条路径下报数完全相同，且多次替换后不漂移。`load_stress.glb` 的解码 250–450 ms、上传 145.98 MiB / 97 作业：分帧后单帧最大 29.5 ms，去掉预算的对照为 318–359 ms。Debug `--gpu-debug` 六套替换脚本 0 验证错误、退出码符合预期。数字见 §10.5 与清单 M3-04 快照。
+
+坑点：字节的「分配」与「提交」是两件事——在 `beginPendingUpload` 里按 buffer 尺寸计一次、又在逐块拷贝里按字节计一次，会让异步路径比同步多报整整一份几何（实测 23.31 MiB）；只有拷贝侧计数才与设备占用一致，也才能与同步路径对齐。`--load-budget` 无法约束 CPU 过滤，必须另有时间片。带预算切片时，「比预算还大的一整级」只能安排在**当帧还没提交过任何东西**的帧里，否则单帧字节会突破预算（早期实现把 16 MiB 的 level 0 塞进已提交 6 MiB 的帧，最重帧 23.31 MiB；改为按 `frameDidWork` 排斥后回到 16.00 MiB）。纹理句柄必须在所有在飞 fence 过期后才销毁，否则验证层会报使用已释放资源。
+
+### 5.19 GPU mip 生成（M3-05，已实现）
+
+- **模块与默认值**：`render::MipGenerator`（`src/render/mip.{h,cpp}`）在设备创建后、加载场景前初始化，持有 1 条 `mip_filter` compute 管线（sRGB 与线性共用，靠 32 B `MipFilterParams` 里的 `linearTarget` 区分末位量化）、2 条 `mip_copy` 渲染管线（目标格式 `R8G8B8A8_UNORM_SRGB` / `R8G8B8A8_UNORM` 各一条）与一张临时 sampler。默认 `gpuMip = true`；`--no-gpu-mip` 让 `initializeMipGenerator` 直接跳过，图片走 M3-04 的 CPU 链，用于逐字节参照与故障退路。天空、IBL、默认 1×1 纹理不走这条路径。
+- **每级命令结构**：对 L=1..N-1，compute pass 以最终纹理 level L-1 为 SRV（整条链可见，sRGB 由硬件解码）、scratch 为 UAV，`numthreads(8,8,1)` 覆盖 `max(1,w/2) × max(1,h/2)`，2×2 盒式平均并按 `min(2x, w-1)` 钳制源坐标；随即一个拷贝 pass 把 scratch 的 `(0,0,dw,dh)` 写进目标 mip。level 0 的 transfer 拷贝命令缓冲先提交，生成命令缓冲随后提交到同一队列，因此 compute 读 level 0 不需要 CPU 等待；一个视图一条命令缓冲、一个 fence 覆盖全部 level。scratch 尺寸是 `max(1,w/2) × max(1,h/2)`，sRGB 视图 `RGBA16F`（避免 8 位线性平均带纹）、线性视图 `RGBA8`，整条链复用同一张。
+- **为什么不是 blit**：SDL 3.4.14 的 `SDL_BlitGPUTexture` 在目标 mip 某一维为 1 时静默不写——`D3D12_BeginRenderPass` 与 Vulkan 后端都用原始移位 `texture.width/height >> mip_level` 算默认 scissor，`1 >> 8` 变 0 即空 scissor，而 blit 只设置 viewport。`mip_copy` 的拷贝 pass 自己设置 `SDL_SetGPUViewport` 与 `SDL_SetGPUScissor(0,0,dw,dh)`，全屏三角形由 `SV_VertexID` 生成、`position.y` 取反以匹配 SDL 的 +Y 向上 NDC，片元用 `Texture2D.Load(int3(pixel.xy, 0))` 逐 texel 取值（NEAREST 语义，无滤波误差）。RTV 写 sRGB 目标时由硬件编码，与 CPU 的 LUT 路径在探针阈值内一致。该 workaround 不依赖后端分支，Vulkan 同样安全。
+- **线性目标的舍入**：D3D12 的 UNORM store 对恰好 0.5 的平局取偶数，而 CPU 的 `floor(v*255+0.5)` 取上。1024×1 的锯齿用例在整链上放大成 mean 0.3748、max 1，因此线性视图在 compute 里先按 CPU 规则量化成 `floor(v*255+0.5)/255`，之后 UNORM store 就是精确的；sRGB 视图不做这一步（RTV 的编码与 CPU LUT 的差异由 ±2 阈值吸收）。
+- **同步与异步**：`--no-async-load` 的 `createGpuImageTexture` 建整链纹理 → 上传 level 0 → 生成 → 等两者 fence → 释放 staging，每个视图仍阻塞完成；异步路径的图像作业变成「整条链」原子作业：提交 level 0 后立即记录并提交生成命令缓冲，`PendingUpload` 新增 `retained` 持住 scratch 直到同一 fence 过期。`--load-budget` 按**整链字节**记账（`load_stress` 的 2048² 视图是 21.33 MiB，超过 8 MiB 预算时沿用「本帧只发这一个作业」规则），`--load-slice` 在每个视图后检查一次。两条路径共用同一生成器，23 个用例截图逐字节一致。
+- **失败回退**：计算管线/sampler/scratch 任一创建失败时，该视图 `logWarn` 并退回 `buildMipChain` 全链上传（此时 CPU 副本还在）；生成阶段失败会先等 level 0 的拷贝完成再替换纹理。初始化失败按既有语义让场景加载失败。
+- **统计**：`uploadedBytes_`/`sceneBytes_` 仍是整链驻留字节（`load_stress` = 145.98 MiB），`Upload frame N: X MiB ... | staged Z MiB` 的 X 含 GPU 生成、Z 只含暂存；换入打印 `GPU mips: V view(s), L level(s), G MiB generated from S MiB staged in J job(s)`（本资产 8 视图 / 85 级 / 30.67 / 92.00 MiB / 8 作业）。scratch 不计入 `sceneBytes_`，随 fence 释放。性能与验收数字见 §10.6、§12 第 27 条。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
 
 ```text
 .glTF/.GLB
-  → tinygltf 解析（JSON/二进制缓冲、URI 回调、图片回调）
+  → asset::AssetLoader worker 线程（默认路径，M3-04）：tinygltf 解析（JSON/二进制缓冲、URI 回调、图片回调）
+    —— 或主线程直接调用（首个模型阻塞式装载 / --no-async-load）
   → 导入器规范化（节点表/TRS/世界矩阵、网格 primitive、材质、图片、sampler、包围盒、动画通道、skin 与关节影响、morph 增量与权重切片）
   → asset::Scene（扁平顶点/索引 + 带世界/法线矩阵的 primitive + material/image/sampler + nodes/animations/skins/morphs）
-  → Renderer GPU 上传（顶点/索引、每图 sRGB/线性纹理、sampler 去重、蒙皮调色板缓冲、morph 增量缓冲）
+  → 主线程 poll() 收到 Ready → Renderer 待上传槽（单槽 latest-wins）
+  → 分块 GPU 上传（--load-budget 字节预算 + --load-slice 时间片）：顶点/索引、每图 sRGB/线性纹理、morph 增量缓冲
+  → 一帧内换入：等自有 fence → 旧纹理进延迟销毁队列 → scene_ 与派生 CPU 状态整体替换 → 补齐管线变体 → 重建 sampler/材质/实例/调色板/morph 缓冲 → 释放 CPU 副本
   → 每帧动画（可选）：采样 TRS 轨道与 morph weights → 按父先于子合成世界矩阵 → 更新图元 AABB/法线矩阵与附着灯 → 重算蒙皮调色板与 morph 状态块
   → 每帧绘制列表（视锥剔除 → 不透明/半透明排序 → 按实例键合批 → 静态/morph/skin/skin+morph 四种顶点管线段）
   → HDR 通道（多采样时 resolve 到 1×；天空背景 → 不透明 → `--no-oit` 半透明）→ OIT 累加（可选，同样 resolve）→ tonemap
 ```
+
+解码始终在 worker（除首帧与 `--no-async-load`），GPU 调用始终在主线程；两条路径产出的 `asset::Scene` 与上传字节逐字节一致（见 §5.18 与 §10.5）。
 
 ### 6.2 导入规范
 
@@ -553,7 +594,7 @@ M3 增量：
 
 - glTF 图片原点与 SDL_GPU 纹理坐标原点都在左上角，**不做 V 翻转**；用 checker/UV 网格资产验证。
 - 颜色贴图（baseColor、emissive）用 sRGB 纹理格式，数据贴图（normal、MR、AO）用线性格式；不要同时做手动 gamma 与硬件 sRGB 转换，避免双重编码。
-- CPU mip 对 sRGB 贴图先解码到线性再平均，避免暗部被压暗；法线 mip 重新归一化；M3 再评估 GPU 生成。
+- mip 1..N 默认由 `mip_filter` compute 逐级 2×2 盒式平均写入 scratch，再由 `mip_copy` 逐 texel 拷进目标 mip（RTV 完成 sRGB 编码，线性目标在 compute 侧预量化以匹配 UNORM 舍入）；法线贴图每次平均后重归一化。`--no-gpu-mip` 退回 CPU 链（sRGB 先解码到线性再平均）。
 
 **扩展策略**
 
@@ -564,9 +605,14 @@ M3 增量：
 
 ### 6.3 资产注册表与缓存
 
-当前（M1）没有按路径键控的资产注册表：一次只加载一个模型，`asset::Scene` 直接拥有 CPU 顶点、索引、图片与 sampler 描述；渲染器上传后仍保留 CPU 副本（`scene_.images` 未释放）。图片按索引共享 sRGB/线性 GPU 纹理，sampler 全局去重，重复引用不会重复上传。加载是阻塞的，日志记录场景统计、导入耗时与上传字节。
+当前（M3-04）**仍然没有按路径键控的资产注册表**——渲染侧只有一个「待上传槽」，同一时刻至多一份场景在解码、一份在分帧上传、一份在显示。已经落地的是这条路径上的两半：
 
-目标（M2/M3 需要多模型、实例与异步加载时）：key 改为「规范化路径 + 资产类型」；GPU 资源由注册表拥有，场景持有句柄；顶点/索引与图片 CPU 副本在上传完成后释放；卸载/替换走设备空闲或 fence 后的延迟销毁。异步加载之前，加载阶段允许阻塞，但必须有耗时日志。
+- **加载不再阻塞**：解码在 `asset::AssetLoader` 的 worker 线程，上传按预算分帧，换入在一帧内完成（§5.18）。首个模型与 `--no-async-load` 仍走阻塞路径，两条路径都有耗时日志。
+- **CPU 副本已释放**：换入后 `releaseSceneCpuCopies()` 用 swap-with-empty 归还 `vertices`/`indices`/`images[i].rgba`/`morphs[i].deltas` 的**容量**（`clear()` 不缩容），`load_stress.glb` 实测归还 79.31 MiB；运行期仍需读的 `primitives`/`materials`/`nodes`/`skins`/`animations`/`lights`/morph 元数据/包围盒保留（§10.5）。
+- **替换与销毁**：图片纹理进 `RetiredTargets` 队列按在飞 fence 计数回收，buffer 在 `waitForAllFences` 之后直接 reset；替换路径从不调用 `SDL_WaitForGPUIdle`。
+- 图片按索引共享 sRGB/线性 GPU 纹理、sampler 全局去重、管线是变体级缓存且跨槽复用——重复引用不会重复上传，但这些键都是**场景内**的，不是路径。
+
+尚缺（留给 M3-09/LOD 或 M4）：key 为「规范化路径 + 资产类型」的注册表、GPU 资源由注册表拥有而场景持句柄、跨场景共享同一张贴图/一份网格的引用计数与卸载。当前重复 `--load-during` 同一模型会完整再解码、再上传一份，只有 GPU 峰值占用被「先退役旧槽」挡住。
 
 ## 7. 场景、光照与剔除
 
@@ -615,7 +661,7 @@ M3 增量：
 - **透明的成本上限**：OIT 的额外开销是「透明覆盖像素 × 层数」的一次 MRT 写入加两张全屏目标的读写，与 draw 数无关；权重上界 1 让 fp16 累加不会溢出，也不需要为层数分配任何东西。产品化的 300 层全屏压力资产（`oit_layers_300.glb`）在 1080p 4× 下串行化 GPU 提交跨度中位数 49.67 ms，`--no-oit` 为 38.99 ms；实例化把 302 draw 合到 3，但覆盖层数带来的带宽成本仍在（§5.11、M2-10 快照）。这是最坏情况用例，不是默认场景成本。
 - **MSAA 的成本与上限**：片元着色次数不随采样数增加（无 per-sample shading），主要成本是多采样附件的带宽与 resolve；4× 每帧约 116 B/px，是 1× 的 4.8 倍。M2-10 串行化基准（1080p 4×、3 次重复中位数）：720p 4× 墙钟 1.44 ms、1080p 4× 2.72 ms、1440p 4× 4.98 ms；GPU 提交跨度中位数从 1080p 1× 的 0.44 ms 升至 4× 的 0.45 ms、8× 的 0.90 ms（墙钟主要由 CPU/呈现主导）。4K 1×/2×/4×/8× 的 GPU 提交跨度中位数为 3.20/4.37/4.32/4.72 ms，4K 8× 目标约 3.35 GiB。默认 4× 是画质/显存折中，8× 在 4K 下需显式选择（§5.14）。
 - **着色器变体最小化**：默认纹理代替分支；只保留 alphaMode、法线贴图等必要维度；管线 cache key 统一。
-- **纹理与带宽**：M1 已用 CPU mip；M3 评估 GPU mip/KTX2；图片单边上限 8192、每模型最多 128 张。
+- **纹理与带宽**：M1 用 CPU mip，M3-05 起默认由 GPU 计算着色器生成（`--no-gpu-mip` 保留 CPU 链）；KTX2/BC 压缩 mip 留到 M3-06；图片单边上限 8192、每模型最多 128 张。
 - **度量（已实现）**：draw/visible/culled、FPS、帧耗时、上传字节与导入耗时会周期性输出；M2-10 新增 `--benchmark`，预热后统计 CPU（`renderFrame` 全程，含槽位 fence 背压）、record（录制 + tonemap + 提交）、GPU 提交跨度（提交后等待该帧 fence，串行化）与墙钟的 mean/median/p95/max，并输出 draw 统计。SDL 3.4.14 没有 GPU timestamp/query API，因此**没有逐 pass GPU 时间**；需要逐 pass 数据用 PIX/NSight。Debug 构建默认启用验证层。
 - **参考硬件与预算（M2-10 冻结）**：Intel i7-9750H、23.9 GiB RAM、NVIDIA GTX 1650 4 GiB、驱动 32.0.16.2101、Windows 25620、D3D12/DXIL、静态 CRT。1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 **≤4.0 ms**，实测 0.45 ms；跨会话漂移约 20%，只做同会话/同硬件判定，>10% 回退需登记。
 - **M1 基线（GTX 1650，1280×720，隐藏窗口、`--novsync`）**：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，序列噪声仍大）；场景导入约 40–55 ms（Debug）与 13 ms（Release）。
@@ -677,7 +723,7 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 | 每帧状态（GPU） | `12 float4 × 16 B × 2 帧在飞` | 384 B |
 | 每帧状态（CPU 暂存 + transfer） | `12 float4 × 16 B` 两份 | 384 B |
 
-即 morph 的常驻代价是**增量的一份 CPU 副本 + 一份 GPU 副本**，M3-03 不做「上传后释放 CPU 侧增量」（异步加载与副本释放属 M3-04），也不做量化压缩。上限保护：每图元 16 个目标、全场景 2 Mi 个 float4 = 32 MiB，超限整块作废并 warning。
+即 morph 的常驻代价是**增量的一份 CPU 副本 + 一份 GPU 副本**，M3-03 不做「上传后释放 CPU 侧增量」；M3-04 已把这条兑现——换入后 `morphs[i].deltas` 与其他 CPU 副本一起归还容量（§5.18、§10.5），量化压缩仍未做。上限保护：每图元 16 个目标、全场景 2 Mi 个 float4 = 32 MiB，超限整块作废并 warning。
 
 **带宽**：顶点着色的增量读取量 = `激活目标数 × vertexCount × stride`，零权重目标被 `w > 0` 分支跳过、不产生读取。本夹具单目标满权（425 顶点 × 32 B）≈ 13.6 KB/帧，全部 15 个目标同时非零的最坏情况 = 212,224 B/帧（约 0.2 MiB/帧、@60 FPS ≈ 12 MiB/s），加上每帧 192 B 的状态上传。真实面部 morph 的典型规模（几千顶点 × 几十个目标）落在同一量级，不是带宽瓶颈；瓶颈更可能出现在顶点 ALU 与延迟上，因此零权跳过与「权重不放大」的归一化策略是首要杠杆。
 
@@ -690,6 +736,54 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 | 多目标混合（t=2.25） | 0.83–0.86 | 0.82–0.85 | 1.11–1.48 | 2.05–2.48（403–487） | 10 / 8 / 8 / 9 |
 
 三档的差值全部落在会话漂移内（本机跨会话漂移约 20%，本轮 CPU 就比 M3-02 那轮低 0.4–0.6 ms，只能同会话比较），GPU 提交跨度中位数 1.11–1.48 ms 远低于 4.0 ms 预算，且 `--benchmark` 的跨度含 `morphState` 上传。draws/shadow/batches/instances 在三档之间完全一致——morph 只切换顶点管线，不改变合批与剔除计数。
+
+### 10.5 M3-04 异步加载与运行期替换（2026-10-25）
+
+夹具 `assets/models/load_stress.glb`（9.13 MB，仓库内此前最大资产 308 KB）：205,380 顶点 / 1,181,958 索引 / 5 primitive / 5 张图（三张 2048² + 两张 1024²，其中三张同时占颜色与数据槽位 → 8 个 GPU 视图 = 5 条 2048² 链 + 3 条 1024² 链 = 93 个 mip 级）。GPU 上传 **145.98 MiB**（几何 23.31 + 纹理 122.67），97 个作业。
+
+| 量 | 默认（8 MiB / 4 ms） | 去掉预算（`--load-budget 100000 --load-slice 500`） | 同步（`--no-async-load`） |
+| --- | --- | --- | --- |
+| worker 解码 | 250–450 ms（主循环照常出帧） | 同左 | 一整条阻塞链 211.67–416.70 ms，期间 0 帧 |
+| 上传窗口 | 121–147 帧 | 2 帧 | 1 帧 |
+| 最重单帧提交 | 16.00 MiB（2048² 的 level 0，原子） | 87.31 MiB | 145.98 MiB |
+| 上传帧 CPU 成本 | mean 5.6–5.8 / median 4.8–5.0 / p95 9.1–9.3 / max **14.7–29.5 ms** | max **318.11–359.12 ms** | 全部落在导入那一帧 |
+| 加载期墙钟 | 3.68–4.33 ms（231–270 FPS） | — | 无帧可测 |
+| 换入（swap） | 17.92–22.53 ms：staging 1.2–1.7 / frame fences **0.00** / deferred release 0.00 / 派生状态 6.9–7.1 / 管线与绑定 1.5–1.9 / 记账 8.1–12.5 ms | 同左 | 无（初始化期一次性） |
+| 换入后稳态（280 帧） | CPU median 0.99 / p95 1.49 ms，GPU 提交跨度 mean 0.58 / max 2.45 ms，墙钟 1.60 ms（623 FPS） | 同左 | 同左 |
+
+三点解读：
+
+- **本项要消掉的突增量化的就是它**：单帧最重成本从 ≈355 ms 降到 ≤29.5 ms，代价是把一次阻塞摊到 121–147 帧，而这段时间主循环仍在 231–270 FPS 出帧。`frame fences` 恒为 0.00 ms 是分帧上传的直接收益——激活时队列早已排空，所以不需要 `SDL_WaitForGPUIdle`。
+- **瓶颈已从 GPU staging 移到 CPU 过滤**：121 帧里有 87 帧、147 帧里有 112 帧提交 0 MiB，只在做 mip 过滤带。这正是只有字节预算不够的原因，也是 `--load-slice` 存在的理由；`--load-slice` 单独调大不会增加 GPU 字节，单独调小 `--load-budget` 也只能约束 memcpy 那一半。
+- **换入后的稳态不是异步的功劳**，它等于同步路径的稳态（M2-10 的 4.0 ms 预算继续有效，也说明分块上传没有改变资源布局）。异步改变的是「达成这个稳态的那 2 秒里画面是否在动」。
+
+回归：23 个用例的异步与 `--no-async-load` 截图逐字节一致，六份冻结 720p 基线与 M3-01/02/03 夹具哈希不变，23 个既有 DXIL 不变（零着色器改动），八个资产的「GPU upload」报数在两条路径下完全相同且多次替换不漂移。跨会话绝对值漂移仍约 20%，以上均为同会话对照。
+
+### 10.6 M3-05 GPU mip 生成（2026-10-26）
+
+同一夹具 `load_stress.glb`，Release 隐藏窗口 1280×720 / MSAA 4× / `--novsync` / `--benchmark --frames 400`。三列分别是默认 GPU mip（三次）、`--no-gpu-mip`（默认 8 MiB / 4 ms，两次）与 `--no-gpu-mip` 再去掉预算（`--load-budget 100000 --load-slice 500`，两次）。
+
+| 量 | GPU mip（默认） | `--no-gpu-mip` | CPU 无预算对照 |
+| --- | --- | --- | --- |
+| worker 解码 | 314.43–357.55 ms | 297.60–307.41 ms | 349.04–357.25 ms |
+| 上传窗口 | **11 帧**（三次相同） | 96–105 帧 | 2 帧 |
+| 图片/上传作业 | 20 个（8 个整链生成） | 97 个 | 95 个 |
+| 最重单帧提交 | 21.33 MiB 链字节 = 16.00 MiB 暂存 + 5.33 MiB 生成 | 16.00 MiB | 87.31 MiB |
+| 上传帧成本 | mean 5.30–5.54 / median 4.18–4.76 / p95 8.58–9.64 / max **8.58–9.64 ms** | mean 4.84–4.89 / p95 7.00–7.06 / max 9.19–9.59 ms | 上传帧 252.05–263.68 ms；加载期单帧 max **253.57–255.54 ms** |
+| 加载期 sky-only 帧 | 137–167 帧，CPU mean 1.73–2.05 / p95 5.77–6.98 / max 24.24–26.07 ms，墙钟 2.08–2.35 ms（426–480 FPS） | 220–234 帧，CPU mean 3.28–3.40 / p95 7.45–7.56 / max 21.02–24.58 ms，墙钟 3.63–3.71 ms | 无（最大帧即加载帧） |
+| 换入（swap） | 14.01–14.40 ms：staging 0.42–0.50 / frame fences 0.01–0.03 / deferred 0.00 / 派生 6.66–6.94 / 管线与绑定 1.43–1.80 / 记账 5.05–5.41 | 14.43–16.39 ms | 28.37–29.22 ms |
+| 换入后稳态（280 帧） | CPU mean 0.59–0.78 / median 0.55–0.72 / p95 0.82–1.51 / max 1.19–3.82 ms；GPU 跨度 mean 0.85–1.03；墙钟 1.62–1.68 ms（595–617 FPS） | CPU mean 0.59/0.82；墙钟 1.63/1.65 ms | 同左 |
+| 着色器（新增） | `mip_filter.compute` + `mip_copy.vert`/`frag`：3 入口 / 6 产物；既有 21 个入口的 DXIL 全部不变 | — | — |
+
+解读：
+
+- **窗口从 121–147 帧降到 11 帧**：默认路径不再有「提交 0 MiB、只做 CPU 过滤」的帧，11 帧里 3 帧发几何、8 帧每帧完成一个视图的 level 0 拷贝 + 整链生成。上传帧 max 从 M3-04 的 14.7–29.5 ms 降到 8.58–9.64 ms，p95 仍在 9 ms 量级——残余成本来自 16 MiB 的 level 0 原子拷贝（§10.5 的遗留），不是过滤。
+- **整链生成的代价可忽略**：8 个视图 30.67 MiB 的 generate 与 level 0 拷贝同帧提交，`GPU mips` 日志确认 85 级全部生成；`--load-budget` 按链字节记账，21.33 MiB 的 2048² 视图按「本帧只发一个作业」准入。
+- **CPU 回退没有被本项弄慢**：`--no-gpu-mip` 的窗口 96–105 帧、max 9.19–9.59 ms，比 M3-04 的 121–147 帧 / max 14.7–29.5 ms 还低——M3-05 把图片作业改成整链粒度后，过滤带的调度开销与作业数一起下降；去掉预算后仍是 252–256 ms 的单帧，证明这条退路仍是「GPU mip 要消掉的那条链」。
+- **1080p 稳态无回退**：`benchmark_showcase.glb` 1920×1080 MSAA 4× 三次 GPU mip 的墙钟 2.58–2.71 ms（368–387 FPS），与 M2-10 冻结的 2.72 ms（368 FPS）持平；`--no-gpu-mip` 2.64 ms。GPU 提交跨度中位数 1.55–1.66 ms（M2-10 为 0.45），但墙钟相同且远低于 4.0 ms 预算，按同会话墙钟作回归判据。
+- **质量**：`--mip-probe` 六用例 max ≤2、mean ≤0.10 全过；23 个截图用例的 GPU 与 CPU 链差异最大 mean 0.0109（`load_stress`，28149 px 超零、0 个通道 >2），其余要么逐字节相同、要么只有 158–3589 个像素差 1–60 LSB。
+
+跨会话绝对值漂移仍约 20%，以上均为同会话对照。
 
 ## 11. 风险登记
 
@@ -707,7 +801,14 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 | 加权混合 OIT 是近似：异色多层、自发光高亮层的合成不等于真排序 | 中 | 中 | 覆盖度用 `ln(1-α)` 精确化，单层与等色多层两条代数性质进单测；异色多层以 `transparency_showcase.glb` 截图评估；`--no-oit` 保留逐像素对照 |
 | MSAA 显存/带宽随采样数线性增长，4K 8× 可达 3.3 GiB | 中 | 中 | 采样数启动时可配、默认 4；能力查询逐级回退；1× 不分配多采样资源；4K 1×/4×/8× 性能已测，8× 仅在显存允许时手动开启 |
 | 蒙皮调色板/GPU 顶点存储缓冲的容量与绑定错误 | 中 | 中 | 单 skin 1024 关节、全局 65536 矩阵上限并回退；2 帧在飞各一套 storage/transfer buffer；主/阴影通道都显式绑定 `t0, space0`；Debug 验证层与 `skinning_sampling.glb` 逐值测试 |
-| morph 增量的双倍常驻（CPU 副本 + GPU 副本）与顶点端读取带宽随「激活目标数 × 顶点数」增长 | 中 | 中 | 每图元 16 目标、全场景 32 MiB 增量上限并在超限时整块作废 warning；零权重目标在着色器里 `w > 0` 跳过不读；`--no-morph` 完全退回静态/蒙皮管线且不分配 morph 缓冲；量化/压缩与「上传后释放 CPU 副本」留给 M3-04/M3-10 |
+| morph 增量的顶点端读取带宽随「激活目标数 × 顶点数」增长；上传前 CPU 副本 + GPU 副本双倍常驻 | 中 | 中 | 每图元 16 目标、全场景 32 MiB 增量上限并在超限时整块作废 warning；零权重目标在着色器里 `w > 0` 跳过不读；`--no-morph` 完全退回静态/蒙皮管线且不分配 morph 缓冲；CPU 副本已由 M3-04 在换入后释放，量化/压缩仍留 M3-10 |
+| 异步加载：解码不可中断，取消只能丢结果 | 中 | 高 | tinygltf 没有检查点，杀线程会泄漏其分配并与 CRT/日志竞争；取消延迟上界 = 该任务剩余解码时间，已在 §5.18 与快照如实登记；`--no-async-load` 是退路 |
+| 分块上传的两个预算正交，任一个单独调都不能压住 spike | 中高 | 中 | 默认 GPU mip 下过滤已不在 CPU（窗口 11 帧、max 8.58–9.64 ms），两个预算主要约束 level 0 拷贝与几何；`--no-gpu-mip` 时字节预算仍约束不了 CPU 过滤（过滤不产生 GPU 字节），时间片仍必需。实测默认 8 MiB/4 ms，`--load-slice` 与 `--load-budget` 同时可配并都有极端值用例；比预算大的一整级只在当帧尚未提交任何东西时准入 |
+| 单槽 latest-wins：被取代的槽已提交字节白花，且没有优先级/可见性排序 | 中 | 中 | 队列无上限但渲染侧只保留一个待上传槽，取代时旧纹理进延迟销毁队列、其余立即释放，日志 `Pending slot superseded`；跨模型去重与流式 LOD 留 M3-09 |
+| 2048² 的 level 0 拷贝仍是 16 MiB 原子块（≈9–15 ms） | 中 | 中 | 默认 GPU mip 下它是上传窗口 11 帧里的重帧来源，实测上传帧 max 8.58–9.64 ms；保持原子是因为切开只会让单帧字节突破预算而不省时间，进一步打碎需要跨帧部分拷贝语义，登记为遗留 |
+| SDL 3.4.14 的默认 scissor 在退化 mip 上为空（`texture.height >> mip_level == 0`），`SDL_BlitGPUTexture` 静默丢写 | 高 | 已发生（探针复现） | M3-05 起 mip 写出不再用 blit，改为自带 viewport/scissor 的拷贝 pass；`--mip-probe` 的 1×1024、1024×1、257×129 用例专门覆盖退化维；升级 SDL 后必须先重跑探针再看截图。Vulkan 后端有同样的原始移位，该 workaround 同时适用 |
+| GPU mip 的 scratch/命令缓冲跨帧生命周期（scratch 必须活到生成 fence 过期，图片纹理必须等 level 0 与生成都完成才可采样或销毁） | 高 | 低 | scratch 挂在 `PendingUpload.retained` 上随同一 fence 释放，失败回退先等 level 0 拷贝；Debug `--gpu-debug` 的 `scratch-churn`（4 次 `load_stress` 替换 + 3 个小场景，16800 帧）0 验证错误、等待销毁组恒为 0、无 `GPU mip generation failed` |
+| 替换路径的资源销毁次序（在飞帧仍可能引用旧句柄） | 高 | 低 | 纹理按在飞 fence 计数进 `RetiredTargets`，buffer 在 `waitForAllFences` 之后 reset，替换从不调用 `SDL_WaitForGPUIdle`；Debug `--gpu-debug` 连续替换的等待销毁组实测恒为 0 |
 | storage buffer 按变体紧凑编号，切管线族时漏重绑会读到上一变体的缓冲 | 中高 | 低 | `bindVariantStorage` 集中三种绑定组合 + `kNoVariantBound` 哨兵；每变体 `num_storage_buffers` 由声明决定；`--gpu-debug` 与 `morph_showcase.glb`/`skinning_showcase.glb` 混合场景覆盖四种组合 |
 | tinygltf 图片链路只支持 PNG/JPEG | 中 | 高 | 首期接受；KTX2/Draco 列入 M3；不支持的资产明确报错 |
 | Windows 非 ASCII 路径/打包资产根目录 | 中 | 中 | 使用 SDL IO 读取入口文件 + 自定义 tinygltf 文件回调；统一资产根；Linux 大小写敏感测试 |
@@ -715,9 +816,9 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 
 ## 12. M0/M1/M2/M3 验证结果与遗留问题
 
-已验证（2026-10-24 起，最新 2026-10-25）：
+已验证（2026-10-24 起，最新 2026-10-26）：
 
-1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 16 组着色器（25 个 vert/frag 产物，M3-03 后含四个顶点变体族）的 DXIL + SPIR-V；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
+1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 28 个着色器入口的 DXIL + SPIR-V（共 56 份产物，M3-03 后含四个顶点变体族、M3-05 起含 `mip_filter` compute 与 `mip_copy` vert/frag）；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
 2. Windows 上 SDL_GPU 实际选择 D3D12；交换链为 `B8G8R8A8_UNORM`、SDR 合成、VSYNC。
 3. 绕序对应关系：CCW 正面 + `SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE` + 背面剔除，纹理方向与深度均正确；负缩放节点翻转索引后显示正确。
 4. GLM 列主序与 Slang `column_major` 直接匹配；各组 uniform 大小/偏移有 `static_assert`（含 `ShadowDebugPSUniforms`），渲染结果正确，无额外 padding 问题。
@@ -745,6 +846,8 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 23. 节点动画（M3-01）：新增 `animation_showcase.glb`（1090 顶点 / 5682 索引 / 7 primitive / 6 材质 / 2 灯；`showcase` 6 s / 5 通道、`idle` 3 s / 3 通道）与 `animation_sampling.glb`（STEP/LINEAR/CUBICSPLINE、层级、最短路径、matrix 节点与异常通道）。导入、采样、父先于子世界矩阵、首尾钳制、循环/非循环时间推进进入 `mr_gltf`/`mr_render`，受控夹具逐值核对 `t=0.5` 的平移 `(3,3,3)`、STEP 左键 0、Cubic Hermite x=2.5、缩放 1.75、四元数 `w=0.766044, y=-0.642788` 与子世界位置 `(3,4,3)`。`animation_showcase` 两个 clip 在 t=0 与 `--no-animation` 逐字节一致，两个动画包围盒都被静态地面/立柱支配为 `[-6,0,-6]..[6,3.04,6]`；t=0.75/1.5 相对 t=0 分别差 84,834/96,695 px，t=6 整周期与静态一致，loop 下 t=7 等于 t=1、非循环 t=6 等于 t=7。CLI 的名称/索引选择、缺失 clip/冲突/速度越界退出码、`--screenshot` 自动暂停与 Space/Left/Right/R/L 按键均验证。六份 720p Release 基线逐字节一致；Debug `--gpu-debug` 120 帧、resize/最小化/全屏脚本（9 次尺寸变化、动画推进到 4.29 s）均 0 验证错误。1080p 4× 静态/暂停/播放三组墙钟 2.02–2.46 ms、GPU 中位数 0.25–1.17 ms，差异在噪声内；M2-10 预算仍为 4.0 ms。对比图 `docs/images/m3-01-animation.png`。
 24. GPU 蒙皮（M3-02）：新增 `skinning_showcase.glb`（899 顶点 / 4458 索引 / 5 primitive / 5 材质 / 2 skin / 8 调色板矩阵 / 6 通道 / 1 clip 3 s）与 `skinning_sampling.glb`（3 skin / 5 primitive / 15 顶点）。导入器支持 `skin`/`joints`/`inverseBindMatrices`、JOINTS_0/WEIGHTS_0 的四类数值格式与 4 影响裁剪，非法 joint、全零权重、越界 skin、场景外关节、缺 IBM/属性均按设计回退并 warning；`testSkinning` 逐值核对 IBM、调色板、LBS 顶点/法线、逐关节包围盒与回退。`scene_skin.slang`/`shadow_skin.slang` 通过 `MR_SKINNING` 复用基础着色器，新增 6 条蒙皮场景管线与 1 条蒙皮阴影管线；调色板走 vertex `t0, space0` 的 storage buffer（2 帧在飞），实例载荷扩展为 144 B 并新增 `skinOffset`。展示资产在 t=0 与 `--no-animation`、`--no-skinning` t=0 逐字节一致，t=1.5 相对 t=0 差 14,839 px（1.61%，最大 197），`--no-skinning` t=1.5 与蒙皮 t=1.5 差 14,398 px（1.56%，最大 197），两根柱向外弯曲且阴影/标记正确。六份 720p Release 基线逐字节一致；重复截图一致，组合开关（`--no-instancing --no-oit --no-shadows --msaa 1`）正常。Debug `--gpu-debug` 120 帧、resize/最小化/全屏脚本 9 次尺寸变化均 0 验证错误、退出码 0；Debug/Release CTest 3/3。1080p 4× 蒙皮/关闭的墙钟中位数 2.65/2.47 ms、GPU 提交跨度中位数 1.15/1.11 ms，均低于 4.0 ms 预算。对比图 `docs/images/m3-02-skinning.png`。
 25. 变形目标（M3-03）：新增 `morph_showcase.glb`（2410 顶点 / 12810 索引 / 9 primitive / 8 材质 / 2 灯 / 1 skin / 6 个 morph 几何块 / 15 目标 / 212,224 B 增量 / `showcase` clip 3 s 8 通道）与 `morph_sampling.glb`（三档属性布局、截断、坏 accessor、绝对目标、未知属性、非有限值、法线/切线单独缺失、mesh 多 primitive 拆分与静态对照）。导入器实现相对增量打包（`stride = layout+1` 个 float4）、权重切片（`nodeMorphWeights`/`morphWeightDefaults`，被丢目标保留槽位）、16 目标与 32 MiB 上限、`weights` 动画通道采样与 CPU 参考 `applyMorph{Position,Normal,Tangent}`/保守包围盒，`testMorph`+`testMorphShowcase` 逐值核对；权重策略为先钳 `[0,1]` 再仅在总和 >1 时整片归一化。GPU 侧四个顶点变体（`scene`/`scene_morph`/`scene_skin`/`scene_skin_morph` 与 `shadow` 同族）由 `selectVertexVariants()` 惰性创建，`morphDeltas` 常驻 + `morphState` 每帧上传（2 帧在飞），实例载荷新增 `morphOffset`，morph 变体只追加一个 `TEXCOORD13`（UINT2）与 `SV_VertexID`，先 morph 后 skin。像素验收：t=0 ≡ `--no-morph` ≡ `--no-animation`，`--no-morph --no-skinning --no-animation` ≡ `--no-morph`；t=1.5 相对 t=0 变 6,602 px（0.72%，最大 178），t=2.25 变 21,523 px（2.34%，最大 182），`--no-morph` 对照仅 1,439 px（关节旋转），morph 净贡献 21,329 px 且局限在变形网格区域（x∈[522,804]、y∈[368,533]）；六份 720p Release 基线与 23 个既有 DXIL 逐字节一致，仅 4 个既有 SPIR-V（`scene`/`scene_skin`/`shadow`/`shadow_skin` 的 vert）差在调试名/装饰顺序与一处提前的 `OpLoad`。管线对照静态 6+1、蒙皮 12+2、含 morph 18+3、`--no-morph` 退回 12+2。Debug `--gpu-debug` 120 帧与 resize/最大化/最小化/F11/Space/Right 脚本（9 次尺寸变化）0 验证错误、退出码 0；Debug/Release CTest 3/3。1080p 4× 的 `--no-morph`/单目标/多目标三档墙钟 2.03–2.48 ms、GPU 提交跨度中位数 1.11–1.48 ms，差值在会话漂移内（§10.4）。对比图 `docs/images/m3-03-morph.png`。
+26. 异步加载与运行期替换（M3-04）：新增 `src/asset/loader.{h,cpp}`（`AssetLoader`，单条懒启动 worker、六态状态机、`request/cancel/poll/pending/stop`）与第 4 个测试目标 `mr_loader`（10 项，含「异步结果与同步 `loadGltf` 逐字段等值」「异常转失败」「解码中取消丢弃」「并发入队不丢」「stop 语义」）。`gpu::Device` 新增分块、非阻塞上传 API（`createBuffer`/`uploadBufferRange`/`createTextureWithMipLevels`/`uploadTextureMipLevels(firstMip,count)`/`uploadComplete`/`releaseUpload`）。渲染器单槽五相位 `Vertices → Indices → MorphDeltas → Images → Done`，`--load-budget`（字节）+ 新增 `--load-slice`（CPU 时间片）双预算、latest-wins 取代、一帧内换入、CPU 副本 swap-with-empty 释放、天空-only 空场景帧、`--no-async-load`/`--load-during <frame=path>`/F3。新夹具 `load_stress.glb`（9.13 MB，205,380 顶点 / 1,181,958 索引 / 93 个 mip 级 / 145.98 MiB / 97 作业）。量化：解码 250–450 ms 期间 231–270 FPS 持续出帧，上传窗口 121–147 帧，最重单帧 16.00 MiB / ≤29.5 ms（对照去预算后 87.31 MiB / 318–359 ms），swap 17.92–22.53 ms 且其中 frame fences 恒为 0，换入后 280 帧 CPU 中位 0.99 ms、GPU 跨度均值 0.58 ms、墙钟 1.60 ms（623 FPS）（§10.5）。像素：23 个用例的异步与 `--no-async-load` 截图**逐字节一致**，六份冻结 720p 基线与 M3-01/02/03 夹具不变，23 个既有 DXIL 不变（零着色器改动）。修复：`beginPendingUpload` 在创建 buffer 时按尺寸计一次、逐块拷贝又按字节计一次，使异步比同步多报整整一份几何（23.31 MiB）；改为只统计提交的拷贝后八个资产报数完全相同、6 次替换后不漂移。本项对冻结设计有两处实测修订并已登记：mip 的 1..N 级过滤按 32 行带切开（level 0 拷贝仍原子，分带逐位精确因为每输出纹素只读同级 4 纹素），延迟销毁只接纹理不接 buffer。Debug/Release CTest 4/4；Debug `--gpu-debug` 六套替换/突发/极端预算/错误传播脚本 0 验证错误、退出码符合预期（首场景坏资产 1、运行期坏资产 0 且旧场景保留），3000 帧窗口脚本 0 错误、60.0–60.1 FPS。
+27. GPU mip 生成（M3-05）：新增 `src/render/mip.{h,cpp}`（`MipGenerator`：1 条 `mip_filter` compute + 2 条 `mip_copy` 渲染管线 + 每作业一张 scratch）、`shaders/mip_filter.slang` 与 `shaders/mip_copy.slang`、`gpu::PendingUpload.retained` 与 `Device::downloadTextureLevel`（仅探针），图片纹理 usage 改为 `SAMPLER | COLOR_TARGET`。默认 GPU mip，`--no-gpu-mip` 回到 M3-04 CPU 链，`--mip-probe` 六用例逐级对照。实施期发现 SDL 3.4.14 的 `SDL_BlitGPUTexture` 在目标 mip 某一维为 1 时静默不写（默认 scissor 用原始移位 `1 >> level` 归零，D3D12/Vulkan 后端同病）；改为自带 viewport/scissor 的拷贝 pass（全屏三角形 + `Texture2D.Load`），探针 1×1024、1024×1、257×129 全部通过。质量：六用例 max 2/mean 0.0065、max 1/mean 0.0000、max 1/0.0764、max 1/0.0585、max 0/0.0000、max 0/0.0000，重复生成逐字节一致。像素：23 个用例 ×（GPU 异步 | GPU 同步 | CPU 回退）= 69 张截图，异步与 `--no-async-load` **23/23 逐字节一致**；GPU vs CPU 16 个用例完全一致，其余 max 1–60、mean ≤0.0109、差异 158–3589 px（`load_stress` 28149 px 但 max 2）。六份 720p 基线以 GPU mip 重新冻结（`out/m3-05-baseline`）：lights/probe 与 M3-04 逐字节一致，pbr 差 527 px max 50、transp 差 1138/1137 px max 1。性能：`load_stress` 上传窗口 121–147 → **11 帧**、上传帧 max 29.5 → **9.64 ms**，8 视图 85 级 30.67 MiB 生成 / 92.00 MiB 暂存 / 8 作业，`uploadedBytes` 仍 145.98 MiB；`--no-gpu-mip` 对照 96–105 帧、去预算后单帧 253–256 ms；1080p 4× 墙钟 2.58–2.71 ms（368–387 FPS）与 M2-10 的 2.72 ms 持平。着色器 25→28 入口 / 50→56 产物，21 个既有入口的 DXIL 逐字节不变，4 个既有 SPIR-V 仍是 M3-03 登记的差异；快照 `out/shader-baseline-m3-05`。Debug `--gpu-debug` 八套件（含 `scratch-churn` 4 次 `load_stress` 替换）0 验证错误、等待销毁组恒为 0；Debug/Release CTest 4/4。数字见 §10.6 与清单 M3-05 快照。
 
 遗留风险与未完成项：
 
@@ -762,9 +865,11 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 - MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve，也没有后处理 AA；MASK `discard` 轮廓不额外平滑，阴影贴图仍为 1×（边缘靠 PCF）；OIT 的 MSAA 合成是「权重平均 + 覆盖近似」而非解析正确；采样数启动时固定，运行期不能切换；显存随采样数线性增长，8× 4K 约 3.3 GiB；只在 D3D12 验证，Vulkan 运行路径留待 M4。
 - 节点动画：支持 TRS 与 morph `weights` 两类轨道，但没有动画混合/交叉淡入淡出、事件、时间轴 UI、倒放与固定步长采样；matrix 节点不参与 TRS 动画（可以挂 weights 通道）；`KHR_animation_pointer` 与材质/相机/灯光颜色、强度动画不在范围内；动画包围盒只采样关键帧与相邻中点（上限 256），CUBICSPLINE 过冲可能漏检；关键方向光的动画路径已实现但当前夹具未做像素级覆盖；`--shadow-frustum-debug` 停留在初始化姿态；动画改变绕序符号不自动修正。
 - GPU 蒙皮：仅线性混合蒙皮（LBS），无对偶四元数；每顶点超过 4 个影响被忽略，`JOINTS_1..n` 不读取；法线/切线用混合矩阵线性部分变换（非逐关节逆转置），强非均匀关节缩放下有偏差；蒙皮行列式符号变化不自动翻转烘焙绕序；无 CPU 蒙皮回退、调色板压缩或蒙皮实例合批优化；调色板静止时也每帧上传快照；单 skin 1024 关节、全局 65536 矩阵，超限回退绑定姿态；蒙皮网格节点自身 TRS 按 glTF 规范忽略，matrix 节点仍不参与 TRS 动画。
-- 变形目标：只实现相对（additive）morph，`mesh.extras.targetAttributes` 声明的绝对目标按属性丢弃；只有 POSITION/NORMAL/TANGENT 三类增量，UV/颜色/自定义属性与 `KHR_morph_targets_texture`（纹理式 morph）不在范围内；每图元最多 16 个目标、全场景 32 MiB 增量，超出截断或整块作废并 warning；没有目标名（当前 tinygltf 版本无 `targetAttributes`/`targetNames` 之外的元数据，只能按索引选择）、没有按权重的形态目标集（shape keys）与运行时目标增删。增量在 CPU 与 GPU 各存一份，不做量化压缩、不释放 CPU 副本（属 M3-04），也不做增量上传；包围盒是与权重无关的保守上界，最小姿态下剔除偏保守。morph 图元按 `morphed` 标志单独成批，四种顶点组合共用一份实例流但互不合批。
+- 变形目标：只实现相对（additive）morph，`mesh.extras.targetAttributes` 声明的绝对目标按属性丢弃；只有 POSITION/NORMAL/TANGENT 三类增量，UV/颜色/自定义属性与 `KHR_morph_targets_texture`（纹理式 morph）不在范围内；每图元最多 16 个目标、全场景 32 MiB 增量，超出截断或整块作废并 warning；没有目标名（当前 tinygltf 版本无 `targetAttributes`/`targetNames` 之外的元数据，只能按索引选择）、没有按权重的形态目标集（shape keys）与运行时目标增删。增量在上传后释放 CPU 副本（M3-04 已实现，换入后与几何/图片一起归还容量），但不做量化压缩（属 M3-10），也不做增量上传；包围盒是与权重无关的保守上界，最小姿态下剔除偏保守。morph 图元按 `morphed` 标志单独成批，四种顶点组合共用一份实例流但互不合批。
 - 性能度量：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 执行时间，也没有逐 pass 数据；4K 墙钟受 CPU 提交与隐藏窗口呈现影响，波动明显；基准夹具是合成场景，不能替代真实游戏负载；尚无自动 leak detection、CI 性能门禁与跨机器预算校准。
-- 没有按路径键控的资产注册表，CPU 图像数据上传后未释放；M2 引入多模型时补。
+- 没有按路径键控的资产注册表与跨模型去重：渲染侧只有一个待上传槽，同一时刻至多「一份在解码、一份在分帧上传、一份在显示」，重复加载同一模型会完整再解码、再上传一份（GPU 峰值由先退役旧槽挡住）。CPU 顶点/索引/图片/morph 增量副本已在换入后释放（M3-04，§5.18），但注册表本身仍留待 M3-09/LOD 或 M4（§6.3）。
+- 异步加载遗留：解码不可中断，取消只是丢结果，延迟上界为该任务剩余解码时间；无上传优先级与可见性驱动的作业排序，被 latest-wins 取代的槽已提交字节白花；单张 2048² 的 level 0 拷贝仍是 16 MiB 的原子块（≈9–15 ms），打碎它需要跨帧的部分拷贝语义；CPU 派生状态（skin/morph/animation 初始化）仍按设计留在主线程，构成 swap 里 6.9–7.1 ms 的主要部分；没有加载进度显示（无文字渲染，属 M3-11）。
+- GPU mip 遗留：每个视图单独分配/释放一张 scratch，未跨作业复用；一个视图的整条链在一个命令缓冲里生成，既不参与字节预算切分也不能跨帧暂停；level 0 的 16 MiB 拷贝仍是上传窗口里最重的单帧；GPU 生成失败只退回该视图的 CPU 链，不降级全局；天空/IBL/默认 1×1 纹理与 KTX2/BC 压缩 mip 不在本项范围，mip 级别可视化与 GPU LOD/流式也未做（M3-06 起）。
 - 尚未用真实 Khronos 样例做回归，showcase 为自有生成资产；M2 引入阴影/IBL 时补外部样例与许可证记录。
 - D3D12 clear-value 性能警告仍存在（执行警告，非验证错误；M2-08 及之前每 2 帧会话 2 条 color + 4 条 depth-stencil，来自 HDR 颜色目标与主/阴影深度目标；M2-09 默认 4× 后清屏目标集合改变，条数未单独统计，警告类别不变）。新增全屏 pass 若覆盖全部纹素，用 `LOADOP_DONT_CARE` 可避开。
 
@@ -773,7 +878,7 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 - **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，签名遗留）。
 - **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
 - **M2**：阴影（M2-01、M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、半透明增强（M2-06 逐像素 OIT）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，M2 收尾。
-- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）与变形目标（M3-03）已完成；异步加载、LOD、GPU mip、Bloom/FXAA、KTX2、调试可视化待做。
+- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）与 GPU mip 生成（M3-05）已完成；LOD、KTX2/Draco、Bloom/FXAA、调试可视化待做。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 
 详细任务、优先级和验收标准见 [实施清单](implementation-checklist.md)。

@@ -70,6 +70,7 @@ using Texture = UniqueResource<SDL_GPUTexture, &SDL_ReleaseGPUTexture>;
 using Sampler = UniqueResource<SDL_GPUSampler, &SDL_ReleaseGPUSampler>;
 using Shader = UniqueResource<SDL_GPUShader, &SDL_ReleaseGPUShader>;
 using GraphicsPipeline = UniqueResource<SDL_GPUGraphicsPipeline, &SDL_ReleaseGPUGraphicsPipeline>;
+using ComputePipeline = UniqueResource<SDL_GPUComputePipeline, &SDL_ReleaseGPUComputePipeline>;
 using TransferBuffer = UniqueResource<SDL_GPUTransferBuffer, &SDL_ReleaseGPUTransferBuffer>;
 using Fence = UniqueResource<SDL_GPUFence, &SDL_ReleaseGPUFence>;
 
