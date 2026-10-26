@@ -49,6 +49,13 @@ const char* textureFormatName(SDL_GPUTextureFormat format)
     }
 }
 
+std::size_t mipByteSize(const Device::TextureMipData& mip)
+{
+    return mip.byteSize != 0
+        ? mip.byteSize
+        : static_cast<std::size_t>(mip.width) * mip.height * 4;
+}
+
 }
 
 Device::~Device()
@@ -412,7 +419,7 @@ bool Device::createTextureWithRgba8Mips(
             error = "Texture mip level " + std::to_string(level) + " is empty.";
             return false;
         }
-        totalBytes += static_cast<std::size_t>(mips[level].width) * mips[level].height * 4;
+        totalBytes += mipByteSize(mips[level]);
     }
     if (totalBytes > std::numeric_limits<Uint32>::max()) {
         error = "Texture upload exceeds the maximum transfer buffer size.";
@@ -455,8 +462,7 @@ bool Device::createTextureWithRgba8Mips(
     auto* destinationBytes = static_cast<std::uint8_t*>(mapped);
     std::size_t offset = 0;
     for (Uint32 level = 0; level < mipCount; ++level) {
-        const std::size_t levelBytes =
-            static_cast<std::size_t>(mips[level].width) * mips[level].height * 4;
+        const std::size_t levelBytes = mipByteSize(mips[level]);
         std::memcpy(destinationBytes + offset, mips[level].pixels, levelBytes);
         offset += levelBytes;
     }
@@ -491,7 +497,7 @@ bool Device::createTextureWithRgba8Mips(
         destination.d = 1;
 
         SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
-        offset += static_cast<std::size_t>(mips[level].width) * mips[level].height * 4;
+        offset += mipByteSize(mips[level]);
     }
     SDL_EndGPUCopyPass(copyPass);
 
@@ -674,7 +680,7 @@ bool Device::uploadTextureMipLevels(
             error = "Texture mip level " + std::to_string(firstMip + level) + " is empty.";
             return false;
         }
-        totalBytes += static_cast<std::size_t>(mip.width) * mip.height * 4;
+        totalBytes += mipByteSize(mip);
     }
     if (totalBytes > std::numeric_limits<Uint32>::max()) {
         error = "Texture mip upload exceeds the maximum transfer buffer size.";
@@ -701,7 +707,7 @@ bool Device::uploadTextureMipLevels(
     std::size_t offset = 0;
     for (Uint32 level = 0; level < mipCount; ++level) {
         const TextureMipData& mip = mips[level];
-        const std::size_t levelBytes = static_cast<std::size_t>(mip.width) * mip.height * 4;
+        const std::size_t levelBytes = mipByteSize(mip);
         std::memcpy(destinationBytes + offset, mip.pixels, levelBytes);
         offset += levelBytes;
     }
@@ -718,7 +724,7 @@ bool Device::uploadTextureMipLevels(
     offset = 0;
     for (Uint32 level = 0; level < mipCount; ++level) {
         const TextureMipData& mip = mips[level];
-        const std::size_t levelBytes = static_cast<std::size_t>(mip.width) * mip.height * 4;
+        const std::size_t levelBytes = mipByteSize(mip);
 
         SDL_GPUTextureTransferInfo source{};
         source.transfer_buffer = transfer;

@@ -1390,6 +1390,136 @@ void testMorphShowcase()
         "the multi-target slice normalizes to unit sum before it reaches the shader");
 }
 
+bool imagePixelEquals(
+    const mr::asset::ImageData& image,
+    std::uint32_t x,
+    std::uint32_t y,
+    std::uint8_t r,
+    std::uint8_t g,
+    std::uint8_t b,
+    std::uint8_t a)
+{
+    if (image.format != mr::asset::ImageFormat::Rgba8 ||
+        x >= image.width || y >= image.height) {
+        return false;
+    }
+    const std::size_t offset = (static_cast<std::size_t>(y) * image.width + x) * 4u;
+    return offset + 3 < image.rgba.size() &&
+        image.rgba[offset] == r && image.rgba[offset + 1] == g &&
+        image.rgba[offset + 2] == b && image.rgba[offset + 3] == a;
+}
+
+void testKtx2Textures()
+{
+    const std::string fixture = std::string(MR_FIXTURE_DIR);
+
+    // UASTC -> BC7; the texture's core PNG fallback must lose to the extension.
+    mr::asset::Scene uastc;
+    std::string error;
+    check(load(fixture + "/ktx2_uastc.gltf", uastc, error), "UASTC KTX2 fixture loads");
+    check(uastc.images.size() == 2, "UASTC fixture keeps the KTX2 image and the PNG fallback");
+    check(uastc.materials.size() == 1, "UASTC fixture has one material");
+    if (uastc.images.size() != 2 || uastc.materials.size() != 1) {
+        return;
+    }
+    const mr::asset::ImageData& bc7 = uastc.images[0];
+    check(bc7.format == mr::asset::ImageFormat::Bc7, "UASTC transcodes to BC7");
+    check(bc7.width == 64 && bc7.height == 64, "UASTC keeps its base dimensions");
+    check(bc7.rgba.empty(), "BC7 images do not store RGBA8 pixels");
+    check(bc7.mips.size() == 7, "UASTC BC7 keeps the full 64x64 mip chain");
+    check(bc7.valid(), "UASTC BC7 chain sizes are consistent");
+    if (bc7.mips.size() == 7) {
+        check(bc7.mips.front().bytes.size() == 16u * 16u * 16u,
+            "BC7 level 0 stores one 16-byte block per 4x4 texel block");
+        check(bc7.mips.back().width == 1 && bc7.mips.back().height == 1 &&
+                bc7.mips.back().bytes.size() == 16,
+            "BC7 chain ends at a padded 1x1 block");
+        check(bc7.byteSize() == 5488u, "BC7 resident size matches the block chain");
+    }
+    check(uastc.images[1].format == mr::asset::ImageFormat::Rgba8 &&
+            uastc.images[1].valid(),
+        "the core PNG fallback is still decoded");
+    check(uastc.materials[0].baseColorTexture.image == 0,
+        "KHR_texture_basisu source is preferred over the core PNG");
+
+    mr::asset::Scene noKtx2;
+    check(mr::asset::loadGltf(fixture + "/ktx2_uastc.gltf", -1, noKtx2, error,
+              mr::asset::LoadOptions{ false }),
+        "UASTC KTX2 loads with KTX2 disabled");
+    if (noKtx2.images.size() == 2) {
+        const mr::asset::ImageData& rgba = noKtx2.images[0];
+        check(rgba.format == mr::asset::ImageFormat::Rgba8,
+            "--no-ktx2 transcodes UASTC to RGBA8");
+        check(rgba.width == 64 && rgba.height == 64 && rgba.mips.empty() &&
+                rgba.valid(),
+            "--no-ktx2 keeps level 0 RGBA8 and leaves the mip chain to the renderer");
+        check(noKtx2.materials[0].baseColorTexture.image == 0,
+            "--no-ktx2 still prefers the basisu source");
+    } else {
+        check(false, "--no-ktx2 fixture keeps both images");
+    }
+
+    // ETC1S -> BC7 through the linear slots.
+    mr::asset::Scene etc1s;
+    check(load(fixture + "/ktx2_etc1s.gltf", etc1s, error), "ETC1S KTX2 fixture loads");
+    check(etc1s.images.size() == 2 && etc1s.materials.size() == 1,
+        "ETC1S fixture has two images and one material");
+    if (etc1s.images.size() == 2 && etc1s.materials.size() == 1) {
+        check(etc1s.images[0].format == mr::asset::ImageFormat::Bc7 &&
+                etc1s.images[0].width == 32 && etc1s.images[0].height == 32 &&
+                etc1s.images[0].mips.size() == 6 && etc1s.images[0].valid(),
+            "ETC1S transcodes to a complete BC7 chain");
+        check(etc1s.materials[0].metallicRoughnessTexture.image == 0 &&
+                etc1s.materials[0].occlusionTexture.image == 0,
+            "the ETC1S source feeds both linear material slots");
+    }
+
+    // Native RGBA8 KTX2 is copied verbatim.
+    mr::asset::Scene rgba8;
+    check(load(fixture + "/ktx2_rgba8.gltf", rgba8, error), "RGBA8 KTX2 fixture loads");
+    check(rgba8.images.size() == 1, "RGBA8 fixture has one image");
+    if (rgba8.images.size() == 1) {
+        const mr::asset::ImageData& image = rgba8.images[0];
+        check(image.format == mr::asset::ImageFormat::Rgba8 &&
+                image.width == 16 && image.height == 16 &&
+                image.mips.empty() && image.valid(),
+            "native RGBA8 KTX2 keeps level 0 RGBA8");
+        check(imagePixelEquals(image, 0, 0, 0, 0, 128, 255) &&
+                imagePixelEquals(image, 5, 7, 85, 119, 128, 255) &&
+                imagePixelEquals(image, 15, 15, 255, 255, 128, 255),
+            "native RGBA8 KTX2 pixels are copied without conversion");
+    }
+
+    // A BasisU file without a complete mip chain falls back to RGBA8 + regen.
+    mr::asset::Scene missingMips;
+    check(load(fixture + "/ktx2_missing_mips.gltf", missingMips, error),
+        "BasisU KTX2 with a single level loads");
+    check(missingMips.images.size() == 1, "missing-mip fixture has one image");
+    if (missingMips.images.size() == 1) {
+        const mr::asset::ImageData& image = missingMips.images[0];
+        check(image.format == mr::asset::ImageFormat::Rgba8,
+            "incomplete BasisU falls back to RGBA8");
+        check(image.width == 64 && image.height == 64 && image.mips.empty() &&
+                image.valid(),
+            "incomplete BasisU keeps level 0 for mip regeneration");
+    }
+
+    // An unusable basisu source falls back to the core PNG.
+    mr::asset::Scene fallback;
+    check(load(fixture + "/ktx2_core_fallback.gltf", fallback, error),
+        "unusable KHR_texture_basisu source falls back to the core image");
+    check(fallback.images.size() == 2 && fallback.materials.size() == 1,
+        "core fallback fixture keeps both images");
+    if (fallback.images.size() == 2 && fallback.materials.size() == 1) {
+        check(!fallback.images[0].valid(), "the unsupported KTX2 source is not usable");
+        check(fallback.images[1].valid() &&
+                fallback.images[1].format == mr::asset::ImageFormat::Rgba8,
+            "the core PNG fallback decoded");
+        check(fallback.materials[0].baseColorTexture.image == 1,
+            "the material uses the core PNG when the basisu source fails");
+    }
+}
+
 void testMaterialExtensions()
 {
     mr::asset::Scene scene;
@@ -1511,6 +1641,8 @@ void testFailures()
     expectFailure("material_bad_transform_rotation.glb", "malformed texture transform rotation is rejected");
     expectFailure("material_bad_transform_texcoord.glb", "malformed texture transform texCoord is rejected");
     expectFailure("material_bad_emissive_strength.glb", "negative emissive strength is rejected");
+    expectFailure("ktx2_bad_magic.gltf", "a corrupt KTX2 container is rejected");
+    expectFailure("ktx2_unsupported.gltf", "an unsupported native KTX2 format is rejected");
     expectFailure("does_not_exist.glb", "missing file is rejected");
 }
 
@@ -1530,6 +1662,7 @@ int main()
     testSkinning();
     testMorph();
     testMorphShowcase();
+    testKtx2Textures();
     testMaterialExtensions();
     testFailures();
 

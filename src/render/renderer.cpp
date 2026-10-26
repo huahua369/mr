@@ -395,6 +395,18 @@ gpu::Sampler createCubeSampler(gpu::Device& device, std::string& error)
     return gpu::Sampler(device.handle(), handle);
 }
 
+SDL_GPUTextureFormat imageViewFormat(const asset::ImageData& image, bool srgbChannel)
+{
+    if (image.format == asset::ImageFormat::Bc7) {
+        return srgbChannel
+            ? SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM_SRGB
+            : SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM;
+    }
+    return srgbChannel
+        ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+        : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+}
+
 }
 
 // The decoded scene travels to the device through a single slot. Its cursors
@@ -522,7 +534,13 @@ bool Renderer::initialize(
 
     const auto loadStart = std::chrono::steady_clock::now();
     if (config_.asyncLoad) {
-        loader_ = std::make_unique<asset::AssetLoader>();
+        const bool ktx2 = config_.ktx2;
+        loader_ = std::make_unique<asset::AssetLoader>(
+            [ktx2](const std::string& path, int sceneIndex, asset::Scene& scene,
+                std::string& error) {
+                return asset::loadGltf(
+                    path, sceneIndex, scene, error, asset::LoadOptions{ ktx2 });
+            });
         if (loader_->request(config_.modelPath, config_.sceneIndex) == 0) {
             error = "Could not queue '" + config_.modelPath + "' for background loading.";
             shutdown();
@@ -876,7 +894,8 @@ bool Renderer::loadScene(std::string& error)
         return false;
     }
 
-    if (!asset::loadGltf(config_.modelPath, config_.sceneIndex, scene_, error)) {
+    if (!asset::loadGltf(config_.modelPath, config_.sceneIndex, scene_, error,
+            asset::LoadOptions{ config_.ktx2 })) {
         error = "Could not load '" + config_.modelPath + "': " + error;
         return false;
     }
@@ -2991,7 +3010,7 @@ bool Renderer::createImageTextures(std::string& error)
         const bool useLinear = (usage[index] & 2u) != 0;
         const bool useNormal = (usage[index] & 4u) != 0;
         const asset::ImageData& image = scene_.images[index];
-        if (image.width == 0 || image.height == 0 || image.rgba.empty()) {
+        if (!image.valid()) {
             if (useSrgb || useLinear) {
                 error = "image[" + std::to_string(index) + "] was not decoded.";
                 return false;
@@ -3001,10 +3020,50 @@ bool Renderer::createImageTextures(std::string& error)
 
         const std::string label = "image[" + std::to_string(index) + "]";
 
+        if (image.format == asset::ImageFormat::Bc7) {
+            auto createView = [&](bool srgbChannel) {
+                gpu::Texture& target = srgbChannel
+                    ? imageTextures_[index].srgb
+                    : imageTextures_[index].linear;
+                std::vector<gpu::Device::TextureMipData> views;
+                views.reserve(image.mips.size());
+                for (const asset::ImageMip& mip : image.mips) {
+                    views.push_back(gpu::Device::TextureMipData{
+                        mip.bytes.data(),
+                        mip.width,
+                        mip.height,
+                        static_cast<Uint32>(mip.bytes.size()),
+                    });
+                }
+                if (!device_->createTextureWithRgba8Mips(
+                        imageViewFormat(image, srgbChannel),
+                        SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                        views.data(),
+                        static_cast<Uint32>(views.size()),
+                        target,
+                        error)) {
+                    error = "Texture '" + label +
+                        (srgbChannel ? " srgb" : " linear") + "': " + error;
+                    return false;
+                }
+                const std::size_t bytes = image.byteSize();
+                uploadedBytes_ += bytes;
+                sceneBytes_ += bytes;
+                totalMips += image.mips.size();
+                ++createdTextures;
+                return true;
+            };
+            if (useSrgb && !createView(true)) {
+                return false;
+            }
+            if (useLinear && !createView(false)) {
+                return false;
+            }
+            continue;
+        }
+
         auto createView = [&](bool srgbChannel) {
-            const SDL_GPUTextureFormat format = srgbChannel
-                ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
-                : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            const SDL_GPUTextureFormat format = imageViewFormat(image, srgbChannel);
             const bool normalMap = !srgbChannel && useNormal;
             const std::uint32_t levels = mipLevelCount(image.width, image.height);
             gpu::Texture& target = srgbChannel
@@ -3333,8 +3392,7 @@ bool Renderer::beginPendingUpload(PendingScene& slot, std::string& error)
     slot.imageTextures.resize(scene.images.size());
     for (std::size_t index = 0; index < scene.images.size(); ++index) {
         const asset::ImageData& image = scene.images[index];
-        if (slot.imageUsage[index] != 0 &&
-            (image.width == 0 || image.height == 0 || image.rgba.empty())) {
+        if (slot.imageUsage[index] != 0 && !image.valid()) {
             error = "image[" + std::to_string(index) + "] was not decoded.";
             return false;
         }
@@ -3530,14 +3588,14 @@ bool Renderer::uploadPendingImageWindow(
             continue;
         }
 
-        const SDL_GPUTextureFormat viewFormat = srgbChannel
-            ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
-            : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        const SDL_GPUTextureFormat viewFormat = imageViewFormat(image, srgbChannel);
         gpu::Texture& texture = srgbChannel
             ? slot.imageTextures[slot.imageIndex].srgb
             : slot.imageTextures[slot.imageIndex].linear;
         if (slot.imageLevels == 0) {
-            slot.imageLevels = mipLevelCount(image.width, image.height);
+            slot.imageLevels = image.format == asset::ImageFormat::Bc7
+                ? static_cast<std::uint32_t>(image.mips.size())
+                : mipLevelCount(image.width, image.height);
         }
 
         auto finishView = [&slot](bool srgbView) {
@@ -3550,6 +3608,61 @@ bool Renderer::uploadPendingImageWindow(
                 ++slot.imageIndex;
             }
         };
+
+        if (image.format == asset::ImageFormat::Bc7) {
+            const std::uint32_t level = slot.imageLevel;
+            const asset::ImageMip& mip = image.mips[level];
+            const std::size_t levelBytes = mip.bytes.size();
+            // Levels are already filtered, so each copy is a small job and the
+            // budget is charged in compressed bytes.
+            if (progress && levelBytes > remaining) {
+                return true;
+            }
+
+            if (!texture && !device_->createTextureWithMipLevels(
+                    viewFormat,
+                    SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                    image.width,
+                    image.height,
+                    slot.imageLevels,
+                    texture,
+                    error)) {
+                error = "image[" + std::to_string(slot.imageIndex) + "] " +
+                    (srgbChannel ? "srgb" : "linear") + ": " + error;
+                return false;
+            }
+
+            const gpu::Device::TextureMipData data{
+                mip.bytes.data(),
+                mip.width,
+                mip.height,
+                static_cast<Uint32>(levelBytes),
+            };
+            gpu::PendingUpload upload;
+            if (!device_->uploadTextureMipLevels(
+                    texture, &data, level, 1u, upload, error)) {
+                error = "image[" + std::to_string(slot.imageIndex) + "] level " +
+                    std::to_string(level) + ": " + error;
+                return false;
+            }
+            slot.uploadedBytes += levelBytes;
+            slot.stagedBytes += levelBytes;
+            ++slot.jobCount;
+            slot.uploads.push_back(std::move(upload));
+            remaining = levelBytes < remaining
+                ? remaining - static_cast<Uint32>(levelBytes)
+                : 0u;
+            slot.imageLevel = level + 1u;
+            progress = true;
+
+            if (slot.imageLevel >= slot.imageLevels) {
+                finishView(srgbChannel);
+            }
+            if (SDL_GetTicksNS() >= slot.cpuDeadlineNs) {
+                return true;
+            }
+            continue;
+        }
 
         const bool normalMap = !srgbChannel && (usage & 4u) != 0;
         if (slot.imageLevel == 0 && mipGenerator_.ready() && slot.imageLevels > 1) {
@@ -3934,6 +4047,11 @@ std::size_t Renderer::releaseSceneCpuCopies()
     for (asset::ImageData& image : scene_.images) {
         released += image.rgba.size();
         std::vector<std::uint8_t>().swap(image.rgba);
+        for (asset::ImageMip& mip : image.mips) {
+            released += mip.bytes.size();
+            std::vector<std::uint8_t>().swap(mip.bytes);
+        }
+        std::vector<asset::ImageMip>().swap(image.mips);
     }
     for (asset::MorphGeometry& morph : scene_.morphs) {
         released += morph.deltas.size() * sizeof(glm::vec4);
