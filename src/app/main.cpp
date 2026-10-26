@@ -56,6 +56,10 @@ struct Options
     bool gpuMip = true;
     bool ktx2 = true;
     bool draco = true;
+    bool bloom = true;
+    float bloomThreshold = 1.0f;
+    float bloomIntensity = 0.10f;
+    bool fxaa = true;
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
     bool mipProbe = false;
@@ -106,6 +110,10 @@ void printUsage()
         "  --no-gpu-mip         filter asset mip levels on the CPU instead of the GPU\n"
         "  --no-ktx2            decode KTX2 textures to RGBA8 instead of BC7\n"
         "  --no-draco           reject KHR_draco_mesh_compression instead of decoding it\n"
+        "  --no-bloom           disable the bloom pyramid (default on)\n"
+        "  --bloom-threshold V  bloom soft-knee threshold on exposure-scaled HDR, 0-100 (default 1.0)\n"
+        "  --bloom-intensity V  bloom contribution scale in the composite, 0-10 (default 0.10)\n"
+        "  --no-fxaa            skip the FXAA pass and write the tonemap result directly\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
         "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
@@ -135,6 +143,7 @@ void printUsage()
         "  --help               show this help\n"
         "\n"
         "Keys: Esc quit (or release the mouse), F11 fullscreen, F12 screenshot, F3 reload, C camera mode.\n"
+        "Exposure: [ / ] divide/multiply by 1.1 (clamped 0.01-100).\n"
         "Animation: Space pause/resume, Left/Right seek 0.5 s, R restart, L toggle loop.\n"
         "Orbit: left-drag rotate, right/middle-drag pan, wheel zoom.\n"
         "Fly: right-drag capture the mouse, WASD move, Q/E down/up, Shift/Ctrl speed, wheel speed.\n");
@@ -312,6 +321,28 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.ktx2 = false;
         } else if (argument == "--no-draco") {
             options.draco = false;
+        } else if (argument == "--no-bloom") {
+            options.bloom = false;
+        } else if (argument == "--no-fxaa") {
+            options.fxaa = false;
+        } else if (argument == "--bloom-threshold") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --bloom-threshold");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.bloomThreshold, 0.0f, 100.0f)) {
+                mr::logError("Bloom threshold must be between 0 and 100.");
+                return false;
+            }
+        } else if (argument == "--bloom-intensity") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --bloom-intensity");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.bloomIntensity, 0.0f, 10.0f)) {
+                mr::logError("Bloom intensity must be between 0 and 10.");
+                return false;
+            }
         } else if (argument == "--mip-probe") {
             options.mipProbe = true;
         } else if (argument == "--load-budget") {
@@ -625,6 +656,10 @@ int main(int argc, char** argv)
         rendererConfig.gpuMip = options.gpuMip;
         rendererConfig.ktx2 = options.ktx2;
         rendererConfig.draco = options.draco;
+        rendererConfig.bloom = options.bloom;
+        rendererConfig.bloomThreshold = options.bloomThreshold;
+        rendererConfig.bloomIntensity = options.bloomIntensity;
+        rendererConfig.fxaa = options.fxaa;
         rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
         rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
 
@@ -756,6 +791,12 @@ int main(int argc, char** argv)
                         renderer.resetAnimation();
                     } else if (event.key.key == SDLK_L) {
                         renderer.toggleAnimationLoop();
+                    } else if (event.key.key == SDLK_LEFTBRACKET) {
+                        renderer.setExposure(std::clamp(renderer.exposure() / 1.1f, 0.01f, 100.0f));
+                        mr::logInfo("Exposure: %.3f", static_cast<double>(renderer.exposure()));
+                    } else if (event.key.key == SDLK_RIGHTBRACKET) {
+                        renderer.setExposure(std::clamp(renderer.exposure() * 1.1f, 0.01f, 100.0f));
+                        mr::logInfo("Exposure: %.3f", static_cast<double>(renderer.exposure()));
                     }
                     break;
                 case SDL_EVENT_MOUSE_MOTION:

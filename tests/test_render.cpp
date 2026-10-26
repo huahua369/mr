@@ -4,6 +4,7 @@
 #include "render/frustum.h"
 #include "render/instance_batch.h"
 #include "render/oit.h"
+#include "render/post.h"
 #include "render/punctual_light.h"
 
 #include <glm/glm.hpp>
@@ -440,6 +441,73 @@ void testAnimationTime()
         "static clips never advance");
 }
 
+void testPostPipeline()
+{
+    // Pyramid geometry: level 0 is half the source and every level below halves
+    // again, both dimensions clamping to one texel.
+    check(mr::kBloomLevelCount == 6, "the bloom pyramid has six levels");
+    check(mr::bloom::levelSize(1920, 0) == 960, "bloom level 0 is half width");
+    check(mr::bloom::levelSize(1080, 0) == 540, "bloom level 0 is half height");
+    check(mr::bloom::levelSize(1920, 5) == 30, "bloom level 5 halves five more times");
+    check(mr::bloom::levelSize(1, 0) == 1 && mr::bloom::levelSize(2, 3) == 1,
+        "bloom levels clamp to one texel");
+
+    // Soft-knee threshold: nothing below threshold - knee, a quadratic ramp in
+    // the knee and a linear tail above threshold + knee, all as a multiplier on
+    // the colour so a bright pixel keeps its hue.
+    const float threshold = 1.0f;
+    const float knee = mr::bloom::kneeFor(threshold);
+    check(std::abs(knee - 0.6f) < 1.0e-6f, "the knee is 60% of the threshold");
+    check(mr::bloom::contribution(threshold - knee, threshold, knee) == 0.0f,
+        "pixels under the knee contribute nothing");
+    check(mr::bloom::contribution(0.25f * threshold, threshold, knee) == 0.0f,
+        "dimmer pixels stay at zero contribution");
+    const float atThreshold = mr::bloom::contribution(threshold, threshold, knee);
+    check(std::abs(atThreshold - 0.15f) < 1.0e-5f,
+        "a pixel at the threshold contributes a quarter knee");
+    const float atKneeTop = mr::bloom::contribution(threshold + knee, threshold, knee);
+    check(std::abs(atKneeTop - 0.375f) < 1.0e-5f,
+        "the ramp reaches linear weight at threshold + knee");
+    const float bright = mr::bloom::contribution(3.0f, threshold, knee);
+    check(std::abs(bright - 2.0f / 3.0f) < 1.0e-5f,
+        "bright pixels keep colour minus the threshold");
+    check(mr::bloom::contribution(1.2f, threshold, knee) >
+            mr::bloom::contribution(1.1f, threshold, knee) &&
+            mr::bloom::contribution(2.0f, threshold, knee) >
+            mr::bloom::contribution(1.2f, threshold, knee),
+        "contribution grows with luminance");
+    check(mr::bloom::contribution(1.0f, 0.0f, mr::bloom::kneeFor(0.0f)) == 1.0f,
+        "a zero threshold passes the full pixel through");
+
+    // FXAA works on the sRGB-encoded image: the luma coefficients and the
+    // corner cross both come from there. A flat neighbourhood has no direction,
+    // a clean horizontal edge steps horizontally at the full span.
+    check(std::abs(mr::fxaa::luma(glm::vec3(1.0f, 0.0f, 0.0f)) - 0.299f) < 1.0e-6f,
+        "FXAA luma weights red at 0.299");
+    check(std::abs(mr::fxaa::luma(glm::vec3(0.0f, 0.0f, 1.0f)) - 0.114f) < 1.0e-6f,
+        "FXAA luma weights blue at 0.114");
+    const glm::vec2 flat = mr::fxaa::direction(0.5f, 0.5f, 0.5f, 0.5f);
+    check(flat == glm::vec2(0.0f), "a flat neighbourhood has no edge direction");
+    const glm::vec2 horizontal = mr::fxaa::direction(0.9f, 0.9f, 0.1f, 0.1f);
+    check(horizontal.y == 0.0f && std::abs(horizontal.x) == mr::kFxaaSpanMax,
+        "a horizontal edge steps horizontally at the span limit");
+    const glm::vec2 vertical = mr::fxaa::direction(0.9f, 0.1f, 0.9f, 0.1f);
+    check(vertical.x == 0.0f && std::abs(vertical.y) == mr::kFxaaSpanMax,
+        "a vertical edge steps vertically at the span limit");
+    const glm::vec2 diagonal = mr::fxaa::direction(0.9f, 0.1f, 0.1f, 0.9f);
+    check(diagonal.x == 0.0f && diagonal.y == 0.0f,
+        "a diagonal corner cross cancels out");
+    const glm::vec2 weak = mr::fxaa::direction(0.51f, 0.51f, 0.50f, 0.50f);
+    check(std::abs(weak.x) <= mr::kFxaaSpanMax && std::abs(weak.y) <= mr::kFxaaSpanMax,
+        "weak diagonals stay inside the span");
+    check(!mr::fxaa::belowThreshold(0.1f, 0.9f),
+        "a strong edge is not below the contrast threshold");
+    check(mr::fxaa::belowThreshold(0.50f, 0.51f),
+        "a flat neighbourhood is below the contrast threshold");
+    check(mr::fxaa::belowThreshold(0.0f, 0.05f),
+        "dim dark regions use the absolute contrast floor");
+}
+
 int main()
 {
     testCameraFraming();
@@ -450,6 +518,7 @@ int main()
     testTextureTransformMath();
     testPunctualLightMath();
     testAnimationTime();
+    testPostPipeline();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

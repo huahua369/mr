@@ -7,6 +7,7 @@
 #include "render/camera.h"
 #include "render/instance_batch.h"
 #include "render/mip.h"
+#include "render/post.h"
 #include "render/shader_types.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -33,6 +34,12 @@ struct RendererConfig
     bool shadowMapDebug = false;
     bool shadowFrustumDebug = false;
     bool ibl = true;
+    // Post-processing runs by default; the flags are the byte-identity escape
+    // hatch back to the M3-07 chain.
+    bool bloom = true;
+    float bloomThreshold = 1.0f;
+    float bloomIntensity = 0.10f;
+    bool fxaa = true;
     bool instancing = true;
     bool oit = true;
     bool skinning = true;
@@ -268,6 +275,13 @@ private:
         gpu::Texture oitWeights;
         gpu::Texture msaaOitAccum;
         gpu::Texture msaaOitWeights;
+        // Bloom pyramid; level 0 is half resolution and every level below it
+        // halves again. Only allocated while bloom is on.
+        gpu::Texture bloomMips[kBloomLevelCount];
+        // Linear HDR tonemap output, allocated only while FXAA is on so the
+        // anti-aliasing pass gets a sampleable source in every mode and the
+        // screenshot path reuses the exact same shader chain.
+        gpu::Texture ldrColor;
     };
 
     struct RetiredTargets
@@ -327,6 +341,7 @@ private:
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
     bool createOitPlaceholders(std::string& error);
+    bool createPostResources(std::string& error);
     bool precomputeIbl(std::string& error);
     bool runCubeFacePass(
         SDL_GPUCommandBuffer* command,
@@ -357,7 +372,8 @@ private:
         SDL_GPUTextureFormat format,
         const char* debugName,
         gpu::GraphicsPipeline& pipeline,
-        std::string& error);
+        std::string& error,
+        bool additiveBlend = false);
     bool uploadGeometry(std::string& error);
     bool createInstanceBuffers(std::string& error);
     bool createDefaultTextures(std::string& error);
@@ -463,6 +479,26 @@ private:
         SDL_GPUGraphicsPipeline* pipeline,
         bool encodeSrgb,
         const FrameResources& frame);
+    // Thresholds the tonemapped exposure-scaled HDR into the level-0 mip and
+    // rebuilds the pyramid: every level below is a 13-tap downsample of the one
+    // above, then every level is tent-upsampled additively into its parent.
+    void renderBloom(SDL_GPUCommandBuffer* command, SDL_GPUTexture* sourceColor, const FrameResources& frame);
+    // One bloom chain draw: the prefilter adds the two OIT sampler slots, the
+    // pyramid steps only sample their source level.
+    void runBloomPass(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPUTexture* source,
+        SDL_GPUTexture* target,
+        SDL_GPUGraphicsPipeline* pipeline,
+        const shader::BloomPSUniforms& uniforms,
+        bool prefilter,
+        const FrameResources& frame);
+    void renderFxaa(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPUTexture* source,
+        SDL_GPUTexture* target,
+        SDL_GPUGraphicsPipeline* pipeline,
+        bool targetSrgb);
     void renderShadowMapDebug(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* target,
@@ -513,6 +549,14 @@ private:
     gpu::Shader iblFilterFragmentShader_;
     gpu::Shader brdfLutVertexShader_;
     gpu::Shader brdfLutFragmentShader_;
+    gpu::Shader bloomPrefilterVertexShader_;
+    gpu::Shader bloomPrefilterFragmentShader_;
+    gpu::Shader bloomDownsampleVertexShader_;
+    gpu::Shader bloomDownsampleFragmentShader_;
+    gpu::Shader bloomUpsampleVertexShader_;
+    gpu::Shader bloomUpsampleFragmentShader_;
+    gpu::Shader fxaaVertexShader_;
+    gpu::Shader fxaaFragmentShader_;
 
     // Indexed by scenePipelineSlot(variant, kind) + doubleSided, and by
     // variant for the depth-only pass. Slots the scene never draws with stay
@@ -528,6 +572,12 @@ private:
     gpu::GraphicsPipeline skyCubePipeline_;
     gpu::GraphicsPipeline iblFilterPipeline_;
     gpu::GraphicsPipeline brdfLutPipeline_;
+    gpu::GraphicsPipeline bloomPrefilterPipeline_;
+    gpu::GraphicsPipeline bloomDownsamplePipeline_;
+    // Draws with ONE/ONE blending: each pyramid level is added into its parent.
+    gpu::GraphicsPipeline bloomUpsamplePipeline_;
+    gpu::GraphicsPipeline fxaaSwapchainPipeline_;
+    gpu::GraphicsPipeline fxaaScreenshotPipeline_;
 
     gpu::Buffer vertexBuffer_;
     gpu::Buffer indexBuffer_;
@@ -539,6 +589,10 @@ private:
 
     gpu::Texture shadowMap_;
     gpu::Sampler shadowSampler_;
+    // Linear clamp-to-edge sampler for the post chain: the FXAA taps step past
+    // the border at the frame edges, where repeat wrapping would sample the
+    // opposite edge instead of the edge texel.
+    gpu::Sampler postSampler_;
     glm::mat4 shadowViewProjection_{ 1.0f };
     float shadowWorldTexelSize_ = 1.0f;
     int shadowMapSize_ = 2048;
@@ -593,6 +647,9 @@ private:
     // stay populated.
     gpu::Texture oitPlaceholderAccum_;
     gpu::Texture oitPlaceholderWeights_;
+    // Bound to the bloom sampler slot while the composite is off, for the same
+    // reason the OIT placeholders exist.
+    gpu::Texture bloomPlaceholder_;
 
     std::vector<DrawItem> opaqueDraws_;
     std::vector<DrawItem> transparentDraws_;
@@ -661,6 +718,13 @@ private:
     bool msaaMemoryWarningLogged_ = false;
 
     bool msaaEnabled() const { return msaaSamples_ > 1; }
+
+    bool bloomEnabled_ = true;
+    float bloomThreshold_ = 1.0f;
+    float bloomIntensity_ = 0.10f;
+    bool fxaaEnabled_ = true;
+
+    bool postEnabled() const { return bloomEnabled_ || fxaaEnabled_; }
 
     int animationIndex_ = -1;
     std::string animationName_;

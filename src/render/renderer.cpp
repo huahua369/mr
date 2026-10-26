@@ -514,6 +514,10 @@ bool Renderer::initialize(
     shadowPcfRadius_ = std::max(config.shadowPcfRadius, 0.0f);
     instancingEnabled_ = config.instancing;
     oitEnabled_ = config.oit;
+    bloomEnabled_ = config.bloom;
+    bloomThreshold_ = std::max(config.bloomThreshold, 0.0f);
+    bloomIntensity_ = std::max(config.bloomIntensity, 0.0f);
+    fxaaEnabled_ = config.fxaa;
 
     const int requestedMsaa = std::clamp(config.msaa, 1, 8);
     int selectedMsaa = 1;
@@ -563,7 +567,8 @@ bool Renderer::initialize(
             !createShadowResources(error) ||
             !createSkyCubeResources(error) ||
             !createIblResources(error) ||
-            !createOitPlaceholders(error)) {
+            !createOitPlaceholders(error) ||
+            !createPostResources(error)) {
             shutdown();
             return false;
         }
@@ -625,7 +630,8 @@ bool Renderer::initialize(
         !createShadowResources(error) ||
         !createSkyCubeResources(error) ||
         !createIblResources(error) ||
-        !createOitPlaceholders(error)) {
+        !createOitPlaceholders(error) ||
+        !createPostResources(error)) {
         shutdown();
         return false;
     }
@@ -722,6 +728,13 @@ void Renderer::logSceneSummary(double importMs)
         msaaEnabled() ? "offscreen resolve" : "off (--msaa 1)",
         msaaSamples_,
         oitEnabled_ ? " + OIT accumulation" : "");
+    logInfo("Post: bloom %s | threshold %.2f | intensity %.2f | %u half-res pyramid levels | FXAA %s | exposure %.2f",
+        bloomEnabled_ ? "on" : "off (--no-bloom)",
+        static_cast<double>(bloomThreshold_),
+        static_cast<double>(bloomIntensity_),
+        kBloomLevelCount,
+        fxaaEnabled_ ? "on (sRGB-space luma)" : "off (--no-fxaa)",
+        static_cast<double>(exposure_));
     if (config_.shadowMapDebug) {
         logInfo("Shadow debug view: shadow map depth ramp (%dx%d, near = warm, far = blue)",
             shadowMapSize_,
@@ -757,6 +770,10 @@ void Renderer::shutdown()
         frame.oitWeights.reset();
         frame.msaaOitAccum.reset();
         frame.msaaOitWeights.reset();
+        for (gpu::Texture& bloomMip : frame.bloomMips) {
+            bloomMip.reset();
+        }
+        frame.ldrColor.reset();
         frame.fence.reset();
         frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
@@ -779,8 +796,10 @@ void Renderer::shutdown()
     screenshotTarget_.reset();
     shadowMap_.reset();
     shadowSampler_.reset();
+    postSampler_.reset();
     oitPlaceholderWeights_.reset();
     oitPlaceholderAccum_.reset();
+    bloomPlaceholder_.reset();
     releaseIblResources();
     releaseSkyCube();
     mipGenerator_ = MipGenerator{};
@@ -789,6 +808,11 @@ void Renderer::shutdown()
     tonemapSwapchainPipeline_.reset();
     shadowMapDebugScreenshotPipeline_.reset();
     shadowMapDebugSwapchainPipeline_.reset();
+    fxaaScreenshotPipeline_.reset();
+    fxaaSwapchainPipeline_.reset();
+    bloomUpsamplePipeline_.reset();
+    bloomDownsamplePipeline_.reset();
+    bloomPrefilterPipeline_.reset();
     overlayLinePipeline_.reset();
     skyPipeline_.reset();
     for (gpu::GraphicsPipeline& pipeline : scenePipelines_) {
@@ -800,6 +824,14 @@ void Renderer::shutdown()
 
     brdfLutFragmentShader_.reset();
     brdfLutVertexShader_.reset();
+    fxaaFragmentShader_.reset();
+    fxaaVertexShader_.reset();
+    bloomUpsampleFragmentShader_.reset();
+    bloomUpsampleVertexShader_.reset();
+    bloomDownsampleFragmentShader_.reset();
+    bloomDownsampleVertexShader_.reset();
+    bloomPrefilterFragmentShader_.reset();
+    bloomPrefilterVertexShader_.reset();
     iblFilterFragmentShader_.reset();
     iblFilterVertexShader_.reset();
     skyCubeFragmentShader_.reset();
@@ -869,6 +901,10 @@ void Renderer::shutdown()
     shadowPcfRadius_ = 1.0f;
     instancingEnabled_ = true;
     oitEnabled_ = true;
+    bloomEnabled_ = true;
+    bloomThreshold_ = 1.0f;
+    bloomIntensity_ = 0.10f;
+    fxaaEnabled_ = true;
     lastDrawCalls_ = 0;
     lastShadowDrawCalls_ = 0;
     lastInstances_ = 0;
@@ -1803,6 +1839,20 @@ bool Renderer::loadShaders(std::string& error)
     const std::string brdfLutVertexPath = joinPath(config_.shaderDir, "brdf_lut.vert." + extension);
     const std::string brdfLutFragmentPath =
         joinPath(config_.shaderDir, "brdf_lut.frag." + extension);
+    const std::string bloomPrefilterVertexPath =
+        joinPath(config_.shaderDir, "bloom_prefilter.vert." + extension);
+    const std::string bloomPrefilterFragmentPath =
+        joinPath(config_.shaderDir, "bloom_prefilter.frag." + extension);
+    const std::string bloomDownsampleVertexPath =
+        joinPath(config_.shaderDir, "bloom_downsample.vert." + extension);
+    const std::string bloomDownsampleFragmentPath =
+        joinPath(config_.shaderDir, "bloom_downsample.frag." + extension);
+    const std::string bloomUpsampleVertexPath =
+        joinPath(config_.shaderDir, "bloom_upsample.vert." + extension);
+    const std::string bloomUpsampleFragmentPath =
+        joinPath(config_.shaderDir, "bloom_upsample.frag." + extension);
+    const std::string fxaaVertexPath = joinPath(config_.shaderDir, "fxaa.vert." + extension);
+    const std::string fxaaFragmentPath = joinPath(config_.shaderDir, "fxaa.frag." + extension);
 
     return device_->createShader(
                skyVertexPath,
@@ -1832,7 +1882,7 @@ bool Renderer::loadShaders(std::string& error)
             tonemapFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            3,
+            4,
             1,
             tonemapFragmentShader_,
             error)
@@ -1915,6 +1965,70 @@ bool Renderer::loadShaders(std::string& error)
             0,
             0,
             brdfLutFragmentShader_,
+            error)
+        && device_->createShader(
+            bloomPrefilterVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            bloomPrefilterVertexShader_,
+            error)
+        && device_->createShader(
+            bloomPrefilterFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            3,
+            1,
+            bloomPrefilterFragmentShader_,
+            error)
+        && device_->createShader(
+            bloomDownsampleVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            bloomDownsampleVertexShader_,
+            error)
+        && device_->createShader(
+            bloomDownsampleFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            bloomDownsampleFragmentShader_,
+            error)
+        && device_->createShader(
+            bloomUpsampleVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            bloomUpsampleVertexShader_,
+            error)
+        && device_->createShader(
+            bloomUpsampleFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            bloomUpsampleFragmentShader_,
+            error)
+        && device_->createShader(
+            fxaaVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            fxaaVertexShader_,
+            error)
+        && device_->createShader(
+            fxaaFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            fxaaFragmentShader_,
             error);
 }
 
@@ -2020,12 +2134,48 @@ bool Renderer::createPipelines(std::string& error)
             "shadowmap-debug-screenshot",
             shadowMapDebugScreenshotPipeline_,
             error)
+        || !createFullscreenPipeline(
+            bloomPrefilterVertexShader_.get(),
+            bloomPrefilterFragmentShader_.get(),
+            kHdrFormat,
+            "bloom-prefilter",
+            bloomPrefilterPipeline_,
+            error)
+        || !createFullscreenPipeline(
+            bloomDownsampleVertexShader_.get(),
+            bloomDownsampleFragmentShader_.get(),
+            kHdrFormat,
+            "bloom-downsample",
+            bloomDownsamplePipeline_,
+            error)
+        || !createFullscreenPipeline(
+            bloomUpsampleVertexShader_.get(),
+            bloomUpsampleFragmentShader_.get(),
+            kHdrFormat,
+            "bloom-upsample",
+            bloomUpsamplePipeline_,
+            error,
+            true)
+        || !createFullscreenPipeline(
+            fxaaVertexShader_.get(),
+            fxaaFragmentShader_.get(),
+            device_->swapchainFormat(),
+            "fxaa-swapchain",
+            fxaaSwapchainPipeline_,
+            error)
+        || !createFullscreenPipeline(
+            fxaaVertexShader_.get(),
+            fxaaFragmentShader_.get(),
+            kScreenshotFormat,
+            "fxaa-screenshot",
+            fxaaScreenshotPipeline_,
+            error)
         || !createOverlayLinePipeline(error)) {
         return false;
     }
 
     logInfo("Pipelines created: %u scene, %u shadow, sky, 2 tonemap, 2 shadow-map debug, "
-            "overlay line",
+            "3 bloom, 2 fxaa, overlay line",
         scenePipelineCount,
         shadowPipelineCount);
     return true;
@@ -2388,10 +2538,20 @@ bool Renderer::createFullscreenPipeline(
     SDL_GPUTextureFormat format,
     const char* debugName,
     gpu::GraphicsPipeline& pipeline,
-    std::string& error)
+    std::string& error,
+    bool additiveBlend)
 {
     SDL_GPUColorTargetDescription colorTarget{};
     colorTarget.format = format;
+    if (additiveBlend) {
+        colorTarget.blend_state.enable_blend = true;
+        colorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        colorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        colorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        colorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        colorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        colorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    }
 
     SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
     targetInfo.color_target_descriptions = &colorTarget;
@@ -4496,6 +4656,65 @@ bool Renderer::createOitPlaceholders(std::string& error)
     return true;
 }
 
+bool Renderer::createPostResources(std::string& error)
+{
+    // The tonemap fragment declares the bloom sampler regardless of the mode,
+    // so the disabled path still needs a valid descriptor in that slot. Like
+    // the OIT fallbacks, the contents are never read while bloomEnabled is
+    // cleared, so no upload is needed (and createTextureWithPixels assumes
+    // 4 bytes per pixel, which would underfill a 16F level).
+    if (!bloomPlaceholder_) {
+        error.clear();
+        bloomPlaceholder_ = createTexture(
+            *device_,
+            kHdrFormat,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            1,
+            1,
+            1,
+            SDL_GPU_SAMPLECOUNT_1,
+            "bloom-fallback",
+            error);
+        if (!bloomPlaceholder_) {
+            return false;
+        }
+    }
+
+    if (!postSampler_) {
+        SDL_GPUSamplerCreateInfo info{};
+        info.min_filter = SDL_GPU_FILTER_LINEAR;
+        info.mag_filter = SDL_GPU_FILTER_LINEAR;
+        info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+        info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        info.min_lod = 0.0f;
+        // Every post target has a single level, so no mip may be selected.
+        info.max_lod = 0.0f;
+
+        SDL_PropertiesID properties = SDL_CreateProperties();
+        if (properties) {
+            SDL_SetStringProperty(
+                properties,
+                SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING,
+                "post-linear-clamp");
+            info.props = properties;
+        }
+        SDL_GPUSampler* handle = SDL_CreateGPUSampler(device_->handle(), &info);
+        if (properties) {
+            SDL_DestroyProperties(properties);
+        }
+        if (!handle) {
+            error = std::string("SDL_CreateGPUSampler failed for post-linear-clamp: ") +
+                SDL_GetError();
+            return false;
+        }
+        postSampler_ = gpu::Sampler(device_->handle(), handle);
+    }
+
+    return true;
+}
+
 void Renderer::releaseIblResources()
 {
     brdfLutPipeline_.reset();
@@ -5046,13 +5265,21 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 targetsReady = targetsReady && frame.msaaOitAccum && frame.msaaOitWeights;
             }
         }
+        if (bloomEnabled_) {
+            for (const gpu::Texture& bloomMip : frame.bloomMips) {
+                targetsReady = targetsReady && bloomMip;
+            }
+        }
+        if (fxaaEnabled_) {
+            targetsReady = targetsReady && frame.ldrColor;
+        }
     }
     if (width == targetWidth_ && height == targetHeight_ && targetsReady) {
         return true;
     }
 
     std::vector<gpu::Texture> oldTargets;
-    oldTargets.reserve(kFramesInFlight * 7 + 1);
+    oldTargets.reserve(kFramesInFlight * (7 + kBloomLevelCount + 1) + 1);
     for (FrameResources& frame : frames_) {
         oldTargets.push_back(std::move(frame.hdrColor));
         oldTargets.push_back(std::move(frame.msaaColor));
@@ -5061,6 +5288,10 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         oldTargets.push_back(std::move(frame.oitWeights));
         oldTargets.push_back(std::move(frame.msaaOitAccum));
         oldTargets.push_back(std::move(frame.msaaOitWeights));
+        for (gpu::Texture& bloomMip : frame.bloomMips) {
+            oldTargets.push_back(std::move(bloomMip));
+        }
+        oldTargets.push_back(std::move(frame.ldrColor));
     }
     oldTargets.push_back(std::move(screenshotTarget_));
     screenshotWidth_ = 0;
@@ -5176,6 +5407,43 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 "oit-weight-sum",
                 error);
             if (!frame.oitWeights) {
+                return false;
+            }
+        }
+
+        if (bloomEnabled_) {
+            for (std::uint32_t level = 0; level < kBloomLevelCount; ++level) {
+                const std::string bloomName =
+                    "bloom-mip-" + std::to_string(slot) + "-" + std::to_string(level);
+                frame.bloomMips[level] = createTexture(
+                    *device_,
+                    kHdrFormat,
+                    SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                    bloom::levelSize(targetWidth, level),
+                    bloom::levelSize(targetHeight, level),
+                    1,
+                    SDL_GPU_SAMPLECOUNT_1,
+                    bloomName.c_str(),
+                    error);
+                if (!frame.bloomMips[level]) {
+                    return false;
+                }
+            }
+        }
+
+        if (fxaaEnabled_) {
+            const std::string ldrName = "ldr-color-" + std::to_string(slot);
+            frame.ldrColor = createTexture(
+                *device_,
+                kScreenshotFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                ldrName.c_str(),
+                error);
+            if (!frame.ldrColor) {
                 return false;
             }
         }
@@ -5315,13 +5583,28 @@ bool Renderer::renderFrame(std::string& error)
             static_cast<float>(swapchainWidth) / static_cast<float>(swapchainHeight),
             !isSrgbFormat(device_->swapchainFormat()));
     } else {
+        if (bloomEnabled_) {
+            renderBloom(command, frame.hdrColor.get(), frame);
+        }
+        // FXAA samples an offscreen LDR copy of the tonemapped image, so the
+        // screenshot path runs the identical chain; without it the tonemap
+        // writes the swapchain directly, exactly as before M3-08.
+        const bool fxaaPass = fxaaEnabled_ && frame.ldrColor;
         renderTonemap(
             command,
             frame.hdrColor.get(),
-            swapchainTexture,
-            tonemapSwapchainPipeline_.get(),
-            !isSrgbFormat(device_->swapchainFormat()),
+            fxaaPass ? frame.ldrColor.get() : swapchainTexture,
+            fxaaPass ? tonemapScreenshotPipeline_.get() : tonemapSwapchainPipeline_.get(),
+            fxaaPass || !isSrgbFormat(device_->swapchainFormat()),
             frame);
+        if (fxaaPass) {
+            renderFxaa(
+                command,
+                frame.ldrColor.get(),
+                swapchainTexture,
+                fxaaSwapchainPipeline_.get(),
+                isSrgbFormat(device_->swapchainFormat()));
+        }
     }
 
     SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
@@ -5388,13 +5671,25 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
             static_cast<float>(width) / static_cast<float>(height),
             true);
     } else {
+        if (bloomEnabled_) {
+            renderBloom(command, captureFrame.hdrColor.get(), captureFrame);
+        }
+        const bool fxaaPass = fxaaEnabled_ && captureFrame.ldrColor;
         renderTonemap(
             command,
             captureFrame.hdrColor.get(),
-            screenshotTarget_.get(),
+            fxaaPass ? captureFrame.ldrColor.get() : screenshotTarget_.get(),
             tonemapScreenshotPipeline_.get(),
             true,
             captureFrame);
+        if (fxaaPass) {
+            renderFxaa(
+                command,
+                captureFrame.ldrColor.get(),
+                screenshotTarget_.get(),
+                fxaaScreenshotPipeline_.get(),
+                false);
+        }
     }
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
@@ -6040,7 +6335,7 @@ void Renderer::renderTonemap(
     SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
 
     const bool resolveOit = oitEnabled_ && frame.oitAccum && frame.oitWeights;
-    SDL_GPUTextureSamplerBinding textureBindings[3]{};
+    SDL_GPUTextureSamplerBinding textureBindings[4]{};
     textureBindings[0].texture = sourceColor;
     textureBindings[0].sampler = samplerEntries_[defaultSamplerIndex_].sampler.get();
     textureBindings[1].texture =
@@ -6049,12 +6344,180 @@ void Renderer::renderTonemap(
     textureBindings[2].texture =
         resolveOit ? frame.oitWeights.get() : oitPlaceholderWeights_.get();
     textureBindings[2].sampler = textureBindings[0].sampler;
-    SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 3);
+    const bool bloomComposite = bloomEnabled_ && frame.bloomMips[0];
+    textureBindings[3].texture =
+        bloomComposite ? frame.bloomMips[0].get() : bloomPlaceholder_.get();
+    textureBindings[3].sampler = postSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 4);
 
     shader::TonemapPSUniforms uniforms{};
     uniforms.exposure = exposure_;
     uniforms.outputSrgb = encodeSrgb ? 1u : 0u;
     uniforms.oitEnabled = resolveOit ? 1u : 0u;
+    uniforms.bloomEnabled = bloomComposite ? 1u : 0u;
+    uniforms.bloomIntensity = bloomIntensity_;
+    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
+
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(renderPass);
+    ++lastDrawCalls_;
+}
+
+void Renderer::runBloomPass(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPUTexture* source,
+    SDL_GPUTexture* target,
+    SDL_GPUGraphicsPipeline* pipeline,
+    const shader::BloomPSUniforms& uniforms,
+    bool prefilter,
+    const FrameResources& frame)
+{
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = target;
+    // The upsample pass draws onto the parent level additively, so the stored
+    // value is what matters; every pass writes the whole target.
+    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        return;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+
+    if (prefilter) {
+        // The prefilter shader declares all three sampler slots, so a disabled
+        // OIT still needs live descriptors; the uniform's .w then tells the
+        // shader to skip the resolve and keep the raw HDR colour.
+        const bool resolveOit = oitEnabled_ && frame.oitAccum && frame.oitWeights;
+        SDL_GPUTextureSamplerBinding bindings[3]{};
+        bindings[0].texture = source;
+        bindings[0].sampler = postSampler_.get();
+        bindings[1].texture = resolveOit ? frame.oitAccum.get() : oitPlaceholderAccum_.get();
+        bindings[1].sampler = postSampler_.get();
+        bindings[2].texture =
+            resolveOit ? frame.oitWeights.get() : oitPlaceholderWeights_.get();
+        bindings[2].sampler = postSampler_.get();
+        SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 3);
+    } else {
+        SDL_GPUTextureSamplerBinding binding{};
+        binding.texture = source;
+        binding.sampler = postSampler_.get();
+        SDL_BindGPUFragmentSamplers(renderPass, 0, &binding, 1);
+    }
+
+    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(renderPass);
+    ++lastDrawCalls_;
+}
+
+void Renderer::renderBloom(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPUTexture* sourceColor,
+    const FrameResources& frame)
+{
+    const bool resolveOit = oitEnabled_ && frame.oitAccum && frame.oitWeights;
+
+    shader::BloomPSUniforms uniforms{};
+    uniforms.thresholdKnee = glm::vec4(
+        bloomThreshold_,
+        bloom::kneeFor(bloomThreshold_),
+        exposure_,
+        resolveOit ? 1.0f : 0.0f);
+
+    // Level 0: half-resolution threshold of the composited 1x HDR target. The
+    // box taps sit half a source texel off the level-0 centre, which lands on
+    // the four source texel centres of the 2x2 block each level-0 texel covers.
+    uniforms.texelSize = glm::vec4(
+        1.0f / static_cast<float>(targetWidth_),
+        1.0f / static_cast<float>(targetHeight_),
+        0.0f,
+        0.0f);
+    runBloomPass(
+        command,
+        sourceColor,
+        frame.bloomMips[0].get(),
+        bloomPrefilterPipeline_.get(),
+        uniforms,
+        true,
+        frame);
+
+    for (std::uint32_t level = 1; level < kBloomLevelCount; ++level) {
+        const std::uint32_t sourceWidth = bloom::levelSize(
+            static_cast<std::uint32_t>(targetWidth_), level - 1);
+        const std::uint32_t sourceHeight = bloom::levelSize(
+            static_cast<std::uint32_t>(targetHeight_), level - 1);
+        uniforms.texelSize = glm::vec4(
+            1.0f / static_cast<float>(sourceWidth),
+            1.0f / static_cast<float>(sourceHeight),
+            0.0f,
+            0.0f);
+        runBloomPass(
+            command,
+            frame.bloomMips[level - 1].get(),
+            frame.bloomMips[level].get(),
+            bloomDownsamplePipeline_.get(),
+            uniforms,
+            false,
+            frame);
+    }
+
+    // Upsample from the smallest level back to level 0, each step tent-filtered
+    // and added onto the level below (the pipeline carries ONE/ONE blending).
+    for (std::uint32_t level = kBloomLevelCount - 1; level >= 1; --level) {
+        const std::uint32_t sourceWidth = bloom::levelSize(
+            static_cast<std::uint32_t>(targetWidth_), level);
+        const std::uint32_t sourceHeight = bloom::levelSize(
+            static_cast<std::uint32_t>(targetHeight_), level);
+        uniforms.texelSize = glm::vec4(
+            1.0f / static_cast<float>(sourceWidth),
+            1.0f / static_cast<float>(sourceHeight),
+            0.0f,
+            0.0f);
+        runBloomPass(
+            command,
+            frame.bloomMips[level].get(),
+            frame.bloomMips[level - 1].get(),
+            bloomUpsamplePipeline_.get(),
+            uniforms,
+            false,
+            frame);
+    }
+}
+
+void Renderer::renderFxaa(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPUTexture* source,
+    SDL_GPUTexture* target,
+    SDL_GPUGraphicsPipeline* pipeline,
+    bool targetSrgb)
+{
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = target;
+    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        return;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+
+    SDL_GPUTextureSamplerBinding binding{};
+    binding.texture = source;
+    binding.sampler = postSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, &binding, 1);
+
+    shader::FxaaPSUniforms uniforms{};
+    uniforms.rcpFrame = glm::vec2(
+        1.0f / static_cast<float>(targetWidth_),
+        1.0f / static_cast<float>(targetHeight_));
+    uniforms.targetSrgb = targetSrgb ? 1.0f : 0.0f;
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
 
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
