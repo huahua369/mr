@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -11,11 +12,34 @@
 
 namespace mr::asset {
 
+enum class ImageFormat : std::uint8_t
+{
+    Rgba8,
+    Bc7
+};
+
+// One level of a block-compressed image. RGBA8 images leave this empty and
+// keep their level 0 in ImageData::rgba; the renderer filters the rest.
+struct ImageMip
+{
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
 struct ImageData
 {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::vector<std::uint8_t> rgba;
+    ImageFormat format = ImageFormat::Rgba8;
+    std::vector<ImageMip> mips;
+
+    // True when level 0 is present and every stored level has the size its
+    // format and position imply. A decoded BC7 chain always reaches 1x1.
+    bool valid() const;
+    // Resident bytes of whatever this image carries (rgba or the BC7 chain).
+    std::size_t byteSize() const;
 };
 
 struct TextureRef
@@ -235,10 +259,18 @@ struct Scene
     glm::vec3 boundsMax{ 0.0f };
 };
 
+struct LoadOptions
+{
+    // False transcodes every BasisU KTX2 to RGBA8 and rebuilds the mip chain,
+    // which is the A/B and troubleshooting path (--no-ktx2).
+    bool ktx2 = true;
+};
+
 bool loadGltf(
     const std::string& path,
     int requestedScene,
     Scene& scene,
-    std::string& error);
+    std::string& error,
+    const LoadOptions& options = {});
 
 }

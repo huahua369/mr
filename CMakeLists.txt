@@ -26,6 +26,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
+find_package(ktx CONFIG REQUIRED)
 
 # tinygltf v3 has no exported CMake package; resolve its headers through vcpkg.
 find_path(MR_TINYGLTF_INCLUDE_DIR
@@ -157,6 +158,7 @@ add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
 add_library(mr_core STATIC
   src/asset/animation.cpp
   src/asset/gltf.cpp
+  src/asset/ktx2.cpp
   src/asset/loader.cpp
   src/asset/morph.cpp
   src/asset/skinning.cpp
@@ -171,10 +173,14 @@ add_library(mr_core STATIC
 )
 target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(mr_core SYSTEM PRIVATE "${MR_TINYGLTF_INCLUDE_DIR}")
-target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm)
+target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm KTX::ktx)
 
 add_executable(mr src/app/main.cpp)
 target_link_libraries(mr PRIVATE mr_core)
+
+# Offline KTX2 fixture encoder; not linked into the runtime.
+add_executable(mr_ktx2_encode tools/ktx2_encode.cpp)
+target_link_libraries(mr_ktx2_encode PRIVATE mr_build_options KTX::ktx)
 
 add_custom_target(mr_runtime_assets ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_directory

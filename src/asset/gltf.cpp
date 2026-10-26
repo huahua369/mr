@@ -1,5 +1,6 @@
 #include "asset/gltf.h"
 
+#include "asset/ktx2.h"
 #include "asset/morph.h"
 #include "asset/skinning.h"
 #include "core/log.h"
@@ -51,9 +52,37 @@ constexpr size_t kMaxPrimitives = 65'536;
 constexpr int kMaxNodeDepth = 64;
 constexpr std::size_t kMissingMaterial = std::numeric_limits<std::size_t>::max();
 
+std::size_t bc7LevelBytes(std::uint32_t width, std::uint32_t height)
+{
+    return static_cast<std::size_t>((width + 3) / 4) * ((height + 3) / 4) * 16;
+}
+
 struct FileContext
 {
     std::string root;
+};
+
+struct Ktx2ImageRecord
+{
+    ImageData image;
+    Ktx2DecodeStats stats;
+    std::string error;
+    // The vector is indexed by image id and resized up to the highest KTX2
+    // image, so a default record does not mean the image was KTX2.
+    bool attempted = false;
+};
+
+// Lives for one loadGltf call. KTX2 images are decoded on the loader thread
+// inside the tinygltf callback and parked here by image index, because
+// tinygltf's Image only has room for an RGBA8 payload.
+struct ImageDecodeContext
+{
+    bool allowKtx2 = true;
+    std::vector<Ktx2ImageRecord> ktx2;
+    std::size_t ktx2Count = 0;
+    std::size_t bc7Bytes = 0;
+    std::size_t rgbaEquivalentBytes = 0;
+    std::uint64_t transcodeNs = 0;
 };
 
 bool isAsciiAlpha(char c)
@@ -336,17 +365,93 @@ bool decodeUriCallback(const std::string& input, std::string* output, void*)
     return true;
 }
 
+bool hasKtx2Extension(const std::string& uri)
+{
+    constexpr std::string_view extension = ".ktx2";
+    if (uri.size() < extension.size()) {
+        return false;
+    }
+    const std::size_t start = uri.size() - extension.size();
+    for (std::size_t index = 0; index < extension.size(); ++index) {
+        char character = uri[start + index];
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+        if (character != extension[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool decodeImageCallback(
     tinygltf::Image* image,
     int imageIndex,
     std::string* error,
-    std::string*,
+    std::string* warn,
     int,
     int,
     const unsigned char* bytes,
     int size,
-    void*)
+    void* userData)
 {
+    // A corrupt KTX2 must still go through the container decoder so a
+    // KHR_texture_basisu source can fall back to its core PNG; the magic alone
+    // cannot identify those files.
+    const bool ktx2Image = image->mimeType == "image/ktx2" || hasKtx2Extension(image->uri) ||
+        (size > 0 && isKtx2(bytes, static_cast<std::size_t>(size)));
+    if (ktx2Image) {
+        auto* context = static_cast<ImageDecodeContext*>(userData);
+        if (!context || imageIndex < 0) {
+            if (error) {
+                *error += "KTX2 image[" + std::to_string(imageIndex) +
+                    "] has no decode context.\n";
+            }
+            return false;
+        }
+
+        if (static_cast<std::size_t>(imageIndex) >= context->ktx2.size()) {
+            context->ktx2.resize(static_cast<std::size_t>(imageIndex) + 1u);
+        }
+        Ktx2ImageRecord& record = context->ktx2[static_cast<std::size_t>(imageIndex)];
+        record.attempted = true;
+        if (!decodeKtx2(bytes, static_cast<std::size_t>(size), context->allowKtx2,
+                record.image, record.stats, record.error)) {
+            // Returning false would abort the whole model; a KHR_texture_basisu
+            // source must be able to fall back to the core PNG.
+            if (warn) {
+                *warn += "image[" + std::to_string(imageIndex) + "] '" + image->name +
+                    "': " + record.error + "\n";
+            }
+            record.image = ImageData{};
+            image->width = 0;
+            image->height = 0;
+            image->as_is = true;
+            return true;
+        }
+
+        ++context->ktx2Count;
+        context->bc7Bytes += record.stats.bc7Bytes;
+        context->rgbaEquivalentBytes += record.stats.rgbaEquivalentBytes;
+        context->transcodeNs += record.stats.elapsedNs;
+        if (record.stats.missingMips) {
+            logWarn("image[%d] '%s': KTX2 carries %u of %u mip levels; "
+                    "using RGBA8 level 0 and regenerating the chain.",
+                imageIndex,
+                image->name.c_str(),
+                record.stats.sourceLevels,
+                record.stats.requiredLevels);
+        }
+
+        image->width = static_cast<int>(record.image.width);
+        image->height = static_cast<int>(record.image.height);
+        image->component = 4;
+        image->bits = 8;
+        image->pixel_type = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
+        image->as_is = true;
+        return true;
+    }
+
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -962,6 +1067,8 @@ bool readTextureTransform(
 
 bool textureRefFromInfo(
     const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
     const tinygltf::ExtensionMap& extensions,
     int textureIndex,
     int coreTexCoord,
@@ -982,18 +1089,82 @@ bool textureRefFromInfo(
     }
 
     const tinygltf::Texture& texture = model.textures[static_cast<size_t>(textureIndex)];
-    if (texture.source < 0 || static_cast<size_t>(texture.source) >= model.images.size()) {
-        error = std::string(slot) + " texture " + std::to_string(textureIndex) +
-            " has no valid image source.";
-        return false;
+    const auto loaded = [&images](int index) {
+        return index >= 0 && static_cast<size_t>(index) < images.size() &&
+            images[static_cast<size_t>(index)].valid();
+    };
+    const auto reasonFor = [&imageErrors](int index) {
+        if (index >= 0 && static_cast<size_t>(index) < imageErrors.size() &&
+            !imageErrors[static_cast<size_t>(index)].empty()) {
+            return imageErrors[static_cast<size_t>(index)];
+        }
+        return std::string("was not loaded");
+    };
+
+    int basisuSource = -1;
+    const auto basisu = texture.extensions.find("KHR_texture_basisu");
+    if (basisu != texture.extensions.end()) {
+        const tinygltf::Value& extension = basisu->second;
+        if (!extension.IsObject() || !extension.Has("source")) {
+            error = std::string(slot) + " texture " + std::to_string(textureIndex) +
+                " KHR_texture_basisu must be an object with a source.";
+            return false;
+        }
+        const tinygltf::Value& source = extension.Get("source");
+        if (!source.IsInt() || source.GetNumberAsInt() < 0 ||
+            static_cast<size_t>(source.GetNumberAsInt()) >= model.images.size()) {
+            error = std::string(slot) + " texture " + std::to_string(textureIndex) +
+                " KHR_texture_basisu.source does not name an image.";
+            return false;
+        }
+        basisuSource = source.GetNumberAsInt();
     }
 
-    const tinygltf::Image& image = model.images[static_cast<size_t>(texture.source)];
-    if (image.width <= 0 || image.height <= 0 ||
-        image.image.size() != static_cast<size_t>(image.width) * static_cast<size_t>(image.height) * 4) {
-        error = std::string(slot) + " image " + std::to_string(texture.source) +
-            " ('" + (image.name.empty() ? image.uri : image.name) + "') was not loaded.";
-        return false;
+    int chosenSource = -1;
+    if (basisuSource >= 0) {
+        if (loaded(basisuSource)) {
+            chosenSource = basisuSource;
+        } else if (loaded(texture.source)) {
+            logWarn("%s texture %d: KHR_texture_basisu image %d %s; using core image %d.",
+                slot,
+                textureIndex,
+                basisuSource,
+                reasonFor(basisuSource).c_str(),
+                texture.source);
+            chosenSource = texture.source;
+        } else {
+            error = std::string(slot) + " texture " + std::to_string(textureIndex) +
+                " has no decoded image: KHR_texture_basisu image " +
+                std::to_string(basisuSource) + " " + reasonFor(basisuSource);
+            if (texture.source >= 0) {
+                error += "; core image " + std::to_string(texture.source) + " " +
+                    reasonFor(texture.source);
+            }
+            if (!error.empty() && error.back() != '.') {
+                error += '.';
+            }
+            return false;
+        }
+    } else {
+        if (texture.source < 0 ||
+            static_cast<size_t>(texture.source) >= model.images.size()) {
+            error = std::string(slot) + " texture " + std::to_string(textureIndex) +
+                " has no valid image source.";
+            return false;
+        }
+        if (!loaded(texture.source)) {
+            error = std::string(slot) + " image " + std::to_string(texture.source) +
+                " ('" +
+                (model.images[static_cast<size_t>(texture.source)].name.empty()
+                        ? model.images[static_cast<size_t>(texture.source)].uri
+                        : model.images[static_cast<size_t>(texture.source)].name) +
+                "') " + reasonFor(texture.source);
+            if (error.back() != '.') {
+                error += '.';
+            }
+            return false;
+        }
+        chosenSource = texture.source;
     }
 
     if (texture.sampler >= 0 && static_cast<size_t>(texture.sampler) >= model.samplers.size()) {
@@ -1014,7 +1185,7 @@ bool textureRefFromInfo(
             effectiveTexCoord);
     }
 
-    reference.image = texture.source;
+    reference.image = chosenSource;
     reference.sampler = texture.sampler;
     reference.texCoord = 0;
     return true;
@@ -1057,6 +1228,8 @@ bool readEmissiveStrength(
 
 bool convertMaterial(
     const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
     const tinygltf::Material& source,
     Material& material,
     std::string& error)
@@ -1106,19 +1279,19 @@ bool convertMaterial(
     }
 
     const auto& pbr = source.pbrMetallicRoughness;
-    if (!textureRefFromInfo(model, pbr.baseColorTexture.extensions,
+    if (!textureRefFromInfo(model, images, imageErrors, pbr.baseColorTexture.extensions,
             pbr.baseColorTexture.index, pbr.baseColorTexture.texCoord,
             source.name, "baseColorTexture", material.baseColorTexture, error) ||
-        !textureRefFromInfo(model, pbr.metallicRoughnessTexture.extensions,
+        !textureRefFromInfo(model, images, imageErrors, pbr.metallicRoughnessTexture.extensions,
             pbr.metallicRoughnessTexture.index, pbr.metallicRoughnessTexture.texCoord,
             source.name, "metallicRoughnessTexture", material.metallicRoughnessTexture, error) ||
-        !textureRefFromInfo(model, source.normalTexture.extensions,
+        !textureRefFromInfo(model, images, imageErrors, source.normalTexture.extensions,
             source.normalTexture.index, source.normalTexture.texCoord,
             source.name, "normalTexture", material.normalTexture, error) ||
-        !textureRefFromInfo(model, source.occlusionTexture.extensions,
+        !textureRefFromInfo(model, images, imageErrors, source.occlusionTexture.extensions,
             source.occlusionTexture.index, source.occlusionTexture.texCoord,
             source.name, "occlusionTexture", material.occlusionTexture, error) ||
-        !textureRefFromInfo(model, source.emissiveTexture.extensions,
+        !textureRefFromInfo(model, images, imageErrors, source.emissiveTexture.extensions,
             source.emissiveTexture.index, source.emissiveTexture.texCoord,
             source.name, "emissiveTexture", material.emissiveTexture, error)) {
         return false;
@@ -1139,7 +1312,8 @@ bool supportedRequiredExtension(const std::string& extension)
 {
     return extension == "KHR_lights_punctual" ||
         extension == "KHR_texture_transform" ||
-        extension == "KHR_materials_emissive_strength";
+        extension == "KHR_materials_emissive_strength" ||
+        extension == "KHR_texture_basisu";
 }
 
 std::string extensionHint(const std::string& extension)
@@ -1147,8 +1321,12 @@ std::string extensionHint(const std::string& extension)
     if (extension == "KHR_draco_mesh_compression") {
         return " Draco-compressed meshes are not supported; export an uncompressed glTF.";
     }
-    if (extension == "KHR_texture_basisu" || extension == "EXT_texture_webp") {
-        return " Compressed GPU textures are not supported yet; export PNG or JPEG images.";
+    if (extension == "KHR_texture_basisu") {
+        return " KTX2/BasisU needs a BC7-capable KTX2 image; re-export the texture or "
+               "run with --no-ktx2 for the RGBA8 path.";
+    }
+    if (extension == "EXT_texture_webp") {
+        return " WebP images are not supported; export PNG/JPEG or KTX2/BasisU images.";
     }
     if (extension == "EXT_meshopt_compression") {
         return " meshopt-compressed buffers are not supported; export uncompressed buffers.";
@@ -3053,7 +3231,12 @@ void loadAnimations(const tinygltf::Model& model, Scene& scene)
     }
 }
 
-bool loadImages(const tinygltf::Model& model, Scene& scene, std::string& error)
+bool loadImages(
+    const tinygltf::Model& model,
+    ImageDecodeContext& decode,
+    Scene& scene,
+    std::vector<std::string>& imageErrors,
+    std::string& error)
 {
     if (model.images.size() > kMaxImages) {
         error = "the model contains more than " + std::to_string(kMaxImages) + " images.";
@@ -3061,8 +3244,33 @@ bool loadImages(const tinygltf::Model& model, Scene& scene, std::string& error)
     }
 
     scene.images.resize(model.images.size());
+    imageErrors.assign(model.images.size(), std::string{});
     size_t totalBytes = 0;
     for (size_t i = 0; i < model.images.size(); ++i) {
+        if (i < decode.ktx2.size() && decode.ktx2[i].attempted) {
+            Ktx2ImageRecord& record = decode.ktx2[i];
+            if (!record.error.empty()) {
+                // Reasons are spliced into warnings and composed errors that
+                // supply their own terminator; a trailing period here produced
+                // "not supported.; using core image".
+                std::string reason = record.error;
+                if (reason.back() == '.') {
+                    reason.pop_back();
+                }
+                imageErrors[i] = "could not be decoded: " + reason;
+            }
+            if (record.image.valid()) {
+                ImageData& destination = scene.images[i];
+                destination = std::move(record.image);
+                totalBytes += destination.byteSize();
+                if (totalBytes > kMaxExternalBytes) {
+                    error = "the model's decoded image data exceeds the memory limit.";
+                    return false;
+                }
+            }
+            continue;
+        }
+
         const tinygltf::Image& image = model.images[i];
         if (image.width <= 0 || image.height <= 0) {
             continue;
@@ -3102,11 +3310,50 @@ bool loadSamplers(const tinygltf::Model& model, Scene& scene)
 
 }
 
+bool ImageData::valid() const
+{
+    if (width == 0 || height == 0) {
+        return false;
+    }
+    if (format == ImageFormat::Rgba8) {
+        return mips.empty() &&
+            rgba.size() == static_cast<std::size_t>(width) * height * 4;
+    }
+
+    if (mips.empty()) {
+        return false;
+    }
+    std::uint32_t mipWidth = width;
+    std::uint32_t mipHeight = height;
+    for (const ImageMip& mip : mips) {
+        if (mip.width != mipWidth || mip.height != mipHeight ||
+            mip.bytes.size() != bc7LevelBytes(mipWidth, mipHeight)) {
+            return false;
+        }
+        mipWidth = mipWidth > 1 ? mipWidth / 2 : 1;
+        mipHeight = mipHeight > 1 ? mipHeight / 2 : 1;
+    }
+    return mips.back().width == 1 && mips.back().height == 1;
+}
+
+std::size_t ImageData::byteSize() const
+{
+    if (format == ImageFormat::Rgba8) {
+        return rgba.size();
+    }
+    std::size_t bytes = 0;
+    for (const ImageMip& mip : mips) {
+        bytes += mip.bytes.size();
+    }
+    return bytes;
+}
+
 bool loadGltf(
     const std::string& path,
     int requestedScene,
     Scene& scene,
-    std::string& error)
+    std::string& error,
+    const LoadOptions& options)
 {
     scene = Scene{};
 
@@ -3162,7 +3409,9 @@ bool loadGltf(
         return false;
     }
 
-    loader.SetImageLoader(&decodeImageCallback, nullptr);
+    ImageDecodeContext decode;
+    decode.allowKtx2 = options.ktx2;
+    loader.SetImageLoader(&decodeImageCallback, &decode);
     loader.SetMaxExternalFileSize(kMaxExternalBytes);
 
     tinygltf::Model model;
@@ -3217,9 +3466,17 @@ bool loadGltf(
         }
     }
 
-    if (!loadImages(model, scene, error)) {
+    std::vector<std::string> imageErrors;
+    if (!loadImages(model, decode, scene, imageErrors, error)) {
         error = absolutePath + ": " + error;
         return false;
+    }
+    if (decode.ktx2Count > 0) {
+        logInfo("KTX2: %zu image(s) | %.2f MiB BC7 | %.2f MiB RGBA8 equivalent | %.2f ms transcode",
+            decode.ktx2Count,
+            static_cast<double>(decode.bc7Bytes) / (1024.0 * 1024.0),
+            static_cast<double>(decode.rgbaEquivalentBytes) / (1024.0 * 1024.0),
+            static_cast<double>(decode.transcodeNs) / 1.0e6);
     }
     if (!loadSamplers(model, scene)) {
         return false;
@@ -3232,7 +3489,7 @@ bool loadGltf(
     scene.materials.reserve(model.materials.size() + 1);
     for (size_t i = 0; i < model.materials.size(); ++i) {
         Material material;
-        if (!convertMaterial(model, model.materials[i], material, error)) {
+        if (!convertMaterial(model, scene.images, imageErrors, model.materials[i], material, error)) {
             error = "material[" + std::to_string(i) + "]: " + error;
             return false;
         }

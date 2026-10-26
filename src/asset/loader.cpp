@@ -9,7 +9,10 @@
 namespace mr::asset {
 
 AssetLoader::AssetLoader()
-    : AssetLoader(LoadFunction(&loadGltf))
+    : AssetLoader(LoadFunction(
+          [](const std::string& path, int sceneIndex, Scene& scene, std::string& error) {
+              return loadGltf(path, sceneIndex, scene, error);
+          }))
 {
 }
 

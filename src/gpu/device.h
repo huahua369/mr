@@ -117,6 +117,9 @@ public:
         const void* pixels = nullptr;
         Uint32 width = 0;
         Uint32 height = 0;
+        // Zero means the RGBA8 default of width * height * 4; compressed
+        // levels set their tightly packed byte count instead.
+        Uint32 byteSize = 0;
     };
 
     bool createTextureWithRgba8Mips(

@@ -51,7 +51,7 @@
 | 异步加载/LOD/KTX2 |  |  |  | ✓ |  |
 | Vulkan/Linux、Metal/macOS |  |  |  |  | ✓ |
 
-M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空立方图（M2-04）、实例化合批（M2-05）、逐像素半透明（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，**M2 已收尾**。M3 的节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）与 GPU mip 生成（M3-05）已完成。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
+M1 即「首个可用版本」，已完成（2026-10-24）；alpha BLEND 与双面材质提前到 M1 实现（物体级排序）。2 帧在飞/fence 回收已随 M1 收尾补齐。M2 方向光阴影（M2-01）、阴影调试（M2-02）、IBL（M2-03）、天空立方图（M2-04）、实例化合批（M2-05）、逐像素半透明（M2-06）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，**M2 已收尾**。M3 的节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）、GPU mip 生成（M3-05）与 KTX2/BasisU 压缩纹理（M3-06）已完成。所有 ✓ 均需通过清单中的验收项，不以「能跑」代替。
 
 ## 3. 技术选型分析
 
@@ -94,7 +94,7 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 
 - 固定使用成熟稳定的 **v2 API**（`tiny_gltf.h`）；tinygltf 3.0.0 同时提供 v3 头文件，但本方案不将其作为首期依赖，避免示例与生态不匹配。
 - tinygltf 只负责语法解析与图片回调，不负责 GPU 资源。导入器必须把 glTF 的通用表示转换为渲染器自己的规范顶点布局、材质与场景结构。
-- 图片解码使用 tinygltf 默认的 stb 回调（PNG/JPEG），满足首期需求；KTX2/BasisU、Draco 后续里程碑单独引入。
+- 图片解码使用 tinygltf 的 stb 回调（PNG/JPEG）；KTX2/BasisU 自 M3-06 起由 libktx 旁路读入与转码（见 §5.20），Draco 仍留待后续里程碑。
 - 关键处理点：accessor 的 stride/offset/normalized/sparse、节点 TRS/矩阵、primitive 的索引类型、材质纹理的色彩空间、alphaMode、doubleSided、UV 集、POSITION min/max 包围盒。
 - 安全边界：对文件大小、外部文件大小、accessor 越界、图片尺寸/通道做检查；glTF 外部 URI 相对模型文件目录解析，禁止逃逸到该目录之外。
 
@@ -103,6 +103,7 @@ SDL3 GPU 的关键约束（来自已安装的 SDL 3.4.14 头文件）：
 - vcpkg manifest 模式，固定 baseline；`shader-slang` 作为 **host** 依赖，只提供构建期 `slangc`，不进入目标链接。该 port 的动态链接限制只作用于 host 工具，与目标程序的静态 CRT 不冲突。
 - 项目当前 CMakeLists 强制静态 CRT（`MultiThreaded`），与 vcpkg 默认的 `x64-windows`（`/MD`）冲突。**结论：使用 `x64-windows-static` 三元组**，保持现有运行库策略；这也是游戏 exe 自包含发布的合理选择。
 - tinygltf 在 vcpkg 中没有导出 CMake config，需要按头文件路径接入（详见构建文档）。
+- libktx（vcpkg `ktx` 4.4.2，Apache-2.0）提供 KTX2 容器读取与 BasisU 转码器；运行期只链接读/转码入口 `KTX::ktx`，不启用 Vulkan feature，也不调用任何 OpenGL 入口；夹具编码工具 `mr_ktx2_encode` 另链接写能力，不进入运行期。
 
 ## 4. 总体架构
 
@@ -128,8 +129,8 @@ flowchart TB
 | `core` | `SDL_Log` 封装、日志级别与格式化 | 渲染、窗口、资产解析 |
 | `platform` | SDL 视频初始化、窗口、事件转发、基础路径 | GPU 设备、资源、相机 |
 | `gpu` | 设备创建/查询、buffer/texture/sampler/shader/pipeline 的 RAII 包装、上传辅助 | glTF、材质语义、通道编排 |
-| `asset` | glTF 解析与规范化、accessor/节点/材质/蒙皮/变形目标转换、动画轨道导入与采样（含 morph 权重通道）、调色板与 CPU 蒙皮/变形参考实现、图片解码、CPU `Scene`、后台解码队列（`AssetLoader`，M3-04） | GPU 资源、光照、绘制排序、任何 SDL_GPU 调用 |
-| `render` | 相机与视锥、渲染目标、管线创建（按顶点变体惰性）、绘制列表、动画播放与姿态应用、蒙皮调色板与变形状态上传、uniform 组装、天空、色调映射、截图与统计 | 窗口创建、文件解析 |
+| `asset` | glTF 解析与规范化、accessor/节点/材质/蒙皮/变形目标转换、动画轨道导入与采样（含 morph 权重通道）、调色板与 CPU 蒙皮/变形参考实现、图片解码（PNG/JPEG/`KHR_texture_basisu` KTX2 读入与 BasisU→BC7/RGBA8 转码）、CPU `Scene`、后台解码队列（`AssetLoader`，M3-04） | GPU 资源、光照、绘制排序、任何 SDL_GPU 调用 |
+| `render` | 相机与视锥、渲染目标、管线创建（按顶点变体惰性）、绘制列表、动画播放与姿态应用、蒙皮调色板与变形状态上传、RGBA8/BC7 纹理上传与 mip 生成策略、uniform 组装、天空、色调映射、截图与统计 | 窗口创建、文件解析 |
 | `app` | 入口、CLI、SDL 事件循环、相机输入映射、退出顺序 | 资源释放细节、glTF 细节 |
 
 `src/scene` 与 `src/math` 尚未拆分：当前场景数据在 `asset::Scene`，相机/视锥在 `render`，矩阵直接用 GLM。等 M2 引入灯光/实例/动画后，再按实际边界拆出独立模块，避免为目录对称提前抽象。
@@ -165,6 +166,8 @@ mr/
 │  │  ├─ skinning_showcase.glb   # 双 skin 关节柱 + 非蒙皮标记
 │  │  ├─ morph_showcase.glb      # 6 个 morph 几何块 / 15 目标 + 权重动画
 │  │  ├─ load_stress.glb         # M3-04 压力资产：20.5 万顶点 + 五张大图，145.98 MiB 上传
+│  │  ├─ ktx2_showcase.glb       # M3-06：UASTC/ETC1S/RGBA8 KTX2 + 同像素 PNG 回退
+│  │  ├─ ktx2_showcase_png.glb   # 同上，第 5 张纹理改用同像素 PNG 孪生
 │  │  └─ 外部 资产/外部场景.gltf
 │  └─ textures/checker.bmp
 ├─ shaders/
@@ -190,12 +193,14 @@ mr/
 │  ├─ core/log.*
 │  ├─ platform/window.*
 │  ├─ gpu/device.*、resources.h
-│  ├─ asset/gltf.*、loader.*、animation.*、skinning.*、morph.*、texture.*、tinygltf_impl.cpp
+│  ├─ asset/gltf.*、loader.*、animation.*、skinning.*、morph.*、ktx2.*、texture.*、tinygltf_impl.cpp
 │  └─ render/renderer.*、camera.*、frustum.h、shader_types.h、instance_batch.h、oit.h、punctual_light.h、mip.*
 ├─ tests/
 │  ├─ test_math.cpp、test_gltf.cpp、test_render.cpp、test_loader.cpp
-│  └─ fixtures/          # sparse、interleaved、坏资产、lights_punctual、animation_sampling、skinning_sampling、morph_sampling 等
+│  └─ fixtures/          # sparse、interleaved、坏资产、lights_punctual、animation_sampling、skinning_sampling、morph_sampling、ktx2_* 等
 ├─ tools/generate_test_assets.py
+├─ tools/generate_ktx2_assets.py # M3-06 夹具生成（调用 mr_ktx2_encode + 打包 GLB）
+├─ tools/ktx2_encode.cpp         # mr_ktx2_encode：RGBA8/UASTC/ETC1S KTX2 离线编码器
 └─ docs/
 ```
 
@@ -294,7 +299,8 @@ M3 增量：
 - 节点动画（M3-01，已实现）：CPU 姿态采样与节点世界矩阵更新，不新增渲染通道；蒙皮图元继续走同一实例流。
 - GPU 蒙皮（M3-02，已实现）：阴影与主/OIT 通道在绘制蒙皮图元前绑定调色板 storage buffer，使用 `scene_skin.vert`/`shadow_skin.vert` 变体；管线与通道结构不变（见 §5.16）。
 - 变形目标（M3-03，已实现）：仍是主 HDR/OIT 与阴影三条通道，只是顶点阶段按（是否蒙皮 × 是否变形）四选一，morph 变体额外绑定增量与每帧状态两个 storage buffer（见 §5.17）。没有新增 pass、没有 CPU 回退路径。
-- 待做：可选深度预通道（减少过度绘制，需实测收益）、多光源与 Forward+ 评估、GPU 剔除与 LOD、KTX2 压缩纹理。
+- KTX2/BasisU（M3-06，已实现）：纹理来源换成 libktx 转码的 BC7 压缩链或原生 RGBA8，渲染通道、管线与绑定完全不变，只改图片解码与 GPU 上传的块格式/字节数（见 §5.20）。没有新增着色器入口。
+- 待做：可选深度预通道（减少过度绘制，需实测收益）、多光源与 Forward+ 评估、GPU 剔除与 LOD、Draco（M3-07）、Bloom/FXAA（M3-08）。
 
 **渲染通道拒绝「万能 RenderGraph」**：M1/M2 用显式阶段与显式资源依赖，等通道数量与重排需求真正出现后再抽象。
 
@@ -512,25 +518,36 @@ M3 增量：
 - **失败回退**：计算管线/sampler/scratch 任一创建失败时，该视图 `logWarn` 并退回 `buildMipChain` 全链上传（此时 CPU 副本还在）；生成阶段失败会先等 level 0 的拷贝完成再替换纹理。初始化失败按既有语义让场景加载失败。
 - **统计**：`uploadedBytes_`/`sceneBytes_` 仍是整链驻留字节（`load_stress` = 145.98 MiB），`Upload frame N: X MiB ... | staged Z MiB` 的 X 含 GPU 生成、Z 只含暂存；换入打印 `GPU mips: V view(s), L level(s), G MiB generated from S MiB staged in J job(s)`（本资产 8 视图 / 85 级 / 30.67 / 92.00 MiB / 8 作业）。scratch 不计入 `sceneBytes_`，随 fence 释放。性能与验收数字见 §10.6、§12 第 27 条。
 
+### 5.20 KTX2/BasisU 与压缩纹理（M3-06，已实现）
+
+- **读入与分流**：`asset::ktx2`（`src/asset/ktx2.{h,cpp}`）用 libktx 从内存创建 `ktxTexture2`（`KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT`），只接受 2D、单层、非立方图、非数组。判定 KTX2 的条件是 12 字节魔数、`mimeType == "image/ktx2"` 或 URI 以 `.ktx2` 结尾，因此损坏的 KTX2 也会进入 KTX2 路径而不是被 stb 误判，随后按核心图片回退。解码在 `decodeImageCallback`（worker 线程）内完成，结果按图片索引放进 `ImageDecodeContext`；PNG/JPEG 仍走 stb。
+- **格式与转码**：`NeedsTranscoding()` 的 BasisU（UASTC/ETC1S）用 `ktxTexture2_TranscodeBasis(KTX_TTF_BC7_RGBA, 0)` 转 BC7；原生 `VK_FORMAT_BC7_*_BLOCK` 直接取块；原生 `VK_FORMAT_R8G8B8A8_{UNORM,SRGB}` 只取 level 0 填 `rgba`。其它原生格式（BC1/BC3/BC5/ASTC/ETC2 等）报出格式名并失败，不做隐式降级。BasisU 转码后的级数不足 `floor(log2(max(w,h)))+1` 时，改转 `KTX_TTF_RGBA32` 只取 level 0 并 warning，交给 M3-05 的链重新生成；`--no-ktx2` 对所有可转码 KTX2 走这条 RGBA32 退路。原生 BC7 在 `--no-ktx2` 下没有解码器，缺级原生 BC7 也无法重过滤，两者都明确报错。
+- **数据模型**：`asset::ImageData` 增加 `format`（`Rgba8`/`Bc7`）、完整 `mips` 与 `valid()`/`byteSize()`。BC7 的 `rgba` 为空、`mips` 保存 `ceil(w/4)·ceil(h/4)·16` 的块；RGBA8 仍只填 `rgba`。颜色空间不取自 KTX2 的标记，而由材质槽位决定：baseColor/emissive 建 sRGB 视图，normal/MR/AO 建线性视图；同一张 KTX2 同时被两类槽位引用时，两份视图各上传一份 BC7 块（SDL 3.4.14 没有 texture view API），但仍只有 RGBA8 单份的一半。
+- **glTF 源选择**：`KHR_texture_basisu` 进入支持列表；`textureRefFromInfo` 优先取扩展的 `source`，该图片不可用（损坏、不支持格式或原生 BC7 遇 `--no-ktx2`）时回退核心 `texture.source` 并 warning，两者都不可用才报错。`extensionsRequired` 含 `KHR_texture_basisu` 但文件里没有可用源时仍按 required 语义失败。日志 `KTX2: N image(s) | B MiB BC7 | R MiB RGBA8 equivalent | T ms transcode` 汇总本次加载的实际转码量。
+- **GPU 上传**：BC7 使用 `SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM_SRGB` / `SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM`，usage 只有 `SAMPLER`，级数完全来自容器，不走 `mip_filter`、也不走 CPU 过滤。`gpu::Device::TextureMipData` 增加 `byteSize`（0 表示旧的 `w·h·4`），`uploadTextureMipLevels` 用它计算拷贝字节与偏移，`pixels_per_row` 仍传 texel 宽度（SDL 按块宽自行换算行距）。同步路径一次上传整链；异步路径每个 mip 级是一个作业、按压缩字节扣 `--load-budget`，`--load-slice` 在每级之后检查。
+- **回退与开关**：`--no-ktx2`（默认关）强制可转码 KTX2 转 RGBA8，仍优先使用 `KHR_texture_basisu` 的源，然后走 M3-05 的生成链；用于画质 A/B、排障与不支持 BC7 的环境。缺级、坏容器、不支持格式与核心回退都只影响该图片对应的纹理，不使整个资产失败（首场景失败时仍按既有语义退出码 1）。天空/IBL/默认 1×1 纹理不走 KTX2 路径。
+- **统计与成本**：`uploadedBytes_`/`sceneBytes_` 按压缩后的实际驻留字节计（BC7 双视图按两份计），`Scene swap: ... | N upload job(s), X MiB on the device` 与 `Upload window` 直接反映压缩链的作业数与窗口。KTX2 夹具 5 张图换入 30 个作业 / 0.71 MiB 驻留，`--no-ktx2` 12 个作业 / 0.75 MiB；Release 截图会话的 swap 为 1.71–2.67 ms（Debug 稳定性/替换脚本 1.33–3.62 ms）。首次 libktx/BasisU 转码有一次初始化成本：Release 25.1–37.0 ms、Debug 107–131 ms，同进程第二次降到 0.91 ms（Debug 2.0–3.4 ms），之后每个夹具的 5 张图约 1–3 ms。没有新增着色器入口。
+- **验收**：KTX2 与同像素 PNG 孪生场景逐字节一致、异步与 `--no-async-load` 逐字节一致；KTX2 与 `--no-ktx2` 的量化差异最大 51 / mean 0.0056 / 5191 px（0.563%）；六份 720p 基线与 28 入口/56 产物不变；Debug `--gpu-debug` 九套件 0 验证错误。性能与逐值见 §10.7、§12 第 28 条。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
 
 ```text
 .glTF/.GLB
-  → asset::AssetLoader worker 线程（默认路径，M3-04）：tinygltf 解析（JSON/二进制缓冲、URI 回调、图片回调）
+  → asset::AssetLoader worker 线程（默认路径，M3-04）：tinygltf 解析（JSON/二进制缓冲、URI 回调、图片回调；KTX2 在图片回调内用 libktx 读入/转码）
     —— 或主线程直接调用（首个模型阻塞式装载 / --no-async-load）
   → 导入器规范化（节点表/TRS/世界矩阵、网格 primitive、材质、图片、sampler、包围盒、动画通道、skin 与关节影响、morph 增量与权重切片）
   → asset::Scene（扁平顶点/索引 + 带世界/法线矩阵的 primitive + material/image/sampler + nodes/animations/skins/morphs）
   → 主线程 poll() 收到 Ready → Renderer 待上传槽（单槽 latest-wins）
-  → 分块 GPU 上传（--load-budget 字节预算 + --load-slice 时间片）：顶点/索引、每图 sRGB/线性纹理、morph 增量缓冲
+  → 分块 GPU 上传（--load-budget 字节预算 + --load-slice 时间片）：顶点/索引、每图 sRGB/线性纹理（KTX2 按压缩链逐级直传，其余图片生成 mip）、morph 增量缓冲
   → 一帧内换入：等自有 fence → 旧纹理进延迟销毁队列 → scene_ 与派生 CPU 状态整体替换 → 补齐管线变体 → 重建 sampler/材质/实例/调色板/morph 缓冲 → 释放 CPU 副本
   → 每帧动画（可选）：采样 TRS 轨道与 morph weights → 按父先于子合成世界矩阵 → 更新图元 AABB/法线矩阵与附着灯 → 重算蒙皮调色板与 morph 状态块
   → 每帧绘制列表（视锥剔除 → 不透明/半透明排序 → 按实例键合批 → 静态/morph/skin/skin+morph 四种顶点管线段）
   → HDR 通道（多采样时 resolve 到 1×；天空背景 → 不透明 → `--no-oit` 半透明）→ OIT 累加（可选，同样 resolve）→ tonemap
 ```
 
-解码始终在 worker（除首帧与 `--no-async-load`），GPU 调用始终在主线程；两条路径产出的 `asset::Scene` 与上传字节逐字节一致（见 §5.18 与 §10.5）。
+解码始终在 worker（除首帧与 `--no-async-load`），GPU 调用始终在主线程；两条路径产出的 `asset::Scene` 与上传字节逐字节一致（见 §5.18 与 §10.5）。KTX2 的 BasisU 转码也在同一 worker 内完成（§5.20），因此首次 libktx 初始化不会落到渲染线程。
 
 ### 6.2 导入规范
 
@@ -570,6 +587,13 @@ M3 增量：
 - `mesh.weights` 缺省补零，长度不足时按声明目标数补；每个节点得到 `nodeMorphWeights` 切片，多 primitive 的 mesh 各图元的窗口依次落在同一节点切片内。`weights` 动画通道按 STEP/LINEAR/CUBICSPLINE 采样进 `AnimationPose::weights` 的同一切片。
 - 权重策略：单个权重钳到 `[0,1]`（负数与非有限记 0），只有**总和 > 1** 时才整片除以总和；先 morph 后 skin；包围盒用与权重无关的保守上界。`--no-morph` 关闭整条路径用于 A/B 与回归。
 
+**KTX2 与 BasisU（M3-06）**
+
+- 识别 KTX2 的三种入口：12 字节魔数、`mimeType == "image/ktx2"`、URI 以 `.ktx2` 结尾；三者任一命中就走 libktx，解码失败再按核心图片源回退。`KHR_texture_basisu.source` 优先，核心 `texture.source` 作为兼容回退；`--no-ktx2` 仍优先 basisu 源（转 RGBA8），不会自动改用核心 PNG。
+- 只接受 2D、单层、非立方图、非数组；BasisU（UASTC/ETC1S）转 BC7，原生 RGBA8 取 level 0，原生 BC7 直传（要求完整链）；其它原生格式报出格式名。BasisU 缺级时转 RGBA8 level 0 并 warning，mip 由 M3-05 生成；原生 BC7 缺级或遇 `--no-ktx2` 无法降级，只能靠核心源兜底。
+- 压缩纹理的 sRGB/线性视图按材质槽位建立；完整链直接上传、不重新过滤；同一图被两类槽位引用时两份视图各存一份块。KTX2 自带的 sRGB 标记不参与用途判断。
+- 生产建议：baseColor/emissive 用 sRGB KTX2，normal/MR/AO 用线性 KTX2；导出时带上完整 mip 链，否则会退回 level 0 + 运行时生成；同时保留核心 PNG/JPEG 源，可覆盖坏文件、不支持格式与原生 BC7 的降级路径。
+
 **灯光（M2-07）**
 
 - 顶层 `extensions.KHR_lights_punctual.lights[]` 为定义，节点 `extensions.KHR_lights_punctual.light` 为实例；每个引用节点按世界矩阵生成实例（位置 = 平移列，方向 = 世界 `-Z`）。spot 角度导入即转余弦并夹开退化区间，缺省值见 §5.12。
@@ -594,14 +618,14 @@ M3 增量：
 
 - glTF 图片原点与 SDL_GPU 纹理坐标原点都在左上角，**不做 V 翻转**；用 checker/UV 网格资产验证。
 - 颜色贴图（baseColor、emissive）用 sRGB 纹理格式，数据贴图（normal、MR、AO）用线性格式；不要同时做手动 gamma 与硬件 sRGB 转换，避免双重编码。
-- mip 1..N 默认由 `mip_filter` compute 逐级 2×2 盒式平均写入 scratch，再由 `mip_copy` 逐 texel 拷进目标 mip（RTV 完成 sRGB 编码，线性目标在 compute 侧预量化以匹配 UNORM 舍入）；法线贴图每次平均后重归一化。`--no-gpu-mip` 退回 CPU 链（sRGB 先解码到线性再平均）。
+- mip 1..N 默认由 `mip_filter` compute 逐级 2×2 盒式平均写入 scratch，再由 `mip_copy` 逐 texel 拷进目标 mip（RTV 完成 sRGB 编码，线性目标在 compute 侧预量化以匹配 UNORM 舍入）；法线贴图每次平均后重归一化。`--no-gpu-mip` 退回 CPU 链（sRGB 先解码到线性再平均）。KTX2 的完整 BC7 链直接来自容器、不经过该生成器；缺级与 `--no-ktx2` 时只有 level 0 进入生成器（M3-06）。
 
 **扩展策略**
 
 - `extensionsRequired` 中出现不支持的扩展：加载失败并输出扩展名，不做静默降级。
 - `extensionsUsed` 中不支持的扩展：警告后忽略。
-- 已支持：`KHR_lights_punctual`（M2-07，见 §5.12）、`KHR_texture_transform` 与 `KHR_materials_emissive_strength`（M2-08，见 §5.13）、核心 glTF 节点 TRS 动画（M3-01，见 §5.15）、核心 glTF 蒙皮（M3-02，见 §5.16）与核心 glTF 变形目标 + `weights` 动画（M3-03，见 §5.17，非扩展）。`KHR_animation_pointer`、`JOINTS_1..n` 与声明为绝对的 morph 属性当前跳过并 warning。计划：M3 支持 `KHR_mesh_quantization`、`KHR_draco_mesh_compression`、`KHR_texture_basisu` 及常见材质扩展。
-- 首期明确不支持 Draco、KTX2、basisu、GPU instancing 扩展；遇到时给出可执行的错误信息。
+- 已支持：`KHR_lights_punctual`（M2-07，见 §5.12）、`KHR_texture_transform` 与 `KHR_materials_emissive_strength`（M2-08，见 §5.13）、`KHR_texture_basisu`（M3-06，见 §5.20）、核心 glTF 节点 TRS 动画（M3-01，见 §5.15）、核心 glTF 蒙皮（M3-02，见 §5.16）与核心 glTF 变形目标 + `weights` 动画（M3-03，见 §5.17，非扩展）。`KHR_animation_pointer`、`JOINTS_1..n` 与声明为绝对的 morph 属性当前跳过并 warning。计划：M3 支持 `KHR_mesh_quantization`、`KHR_draco_mesh_compression` 及常见材质扩展。
+- 明确不支持 Draco 与上述列表未覆盖的扩展；必需扩展缺失或 KTX2 无可用源时给出可执行的错误信息。
 
 ### 6.3 资产注册表与缓存
 
@@ -661,7 +685,7 @@ M3 增量：
 - **透明的成本上限**：OIT 的额外开销是「透明覆盖像素 × 层数」的一次 MRT 写入加两张全屏目标的读写，与 draw 数无关；权重上界 1 让 fp16 累加不会溢出，也不需要为层数分配任何东西。产品化的 300 层全屏压力资产（`oit_layers_300.glb`）在 1080p 4× 下串行化 GPU 提交跨度中位数 49.67 ms，`--no-oit` 为 38.99 ms；实例化把 302 draw 合到 3，但覆盖层数带来的带宽成本仍在（§5.11、M2-10 快照）。这是最坏情况用例，不是默认场景成本。
 - **MSAA 的成本与上限**：片元着色次数不随采样数增加（无 per-sample shading），主要成本是多采样附件的带宽与 resolve；4× 每帧约 116 B/px，是 1× 的 4.8 倍。M2-10 串行化基准（1080p 4×、3 次重复中位数）：720p 4× 墙钟 1.44 ms、1080p 4× 2.72 ms、1440p 4× 4.98 ms；GPU 提交跨度中位数从 1080p 1× 的 0.44 ms 升至 4× 的 0.45 ms、8× 的 0.90 ms（墙钟主要由 CPU/呈现主导）。4K 1×/2×/4×/8× 的 GPU 提交跨度中位数为 3.20/4.37/4.32/4.72 ms，4K 8× 目标约 3.35 GiB。默认 4× 是画质/显存折中，8× 在 4K 下需显式选择（§5.14）。
 - **着色器变体最小化**：默认纹理代替分支；只保留 alphaMode、法线贴图等必要维度；管线 cache key 统一。
-- **纹理与带宽**：M1 用 CPU mip，M3-05 起默认由 GPU 计算着色器生成（`--no-gpu-mip` 保留 CPU 链）；KTX2/BC 压缩 mip 留到 M3-06；图片单边上限 8192、每模型最多 128 张。
+- **纹理与带宽**：M1 用 CPU mip，M3-05 起默认由 GPU 计算着色器生成（`--no-gpu-mip` 保留 CPU 链）；M3-06 起 KTX2 的完整 BC7 链直接来自容器、绕过生成器，`--no-ktx2` 与缺级 KTX2 仍走生成链；图片单边上限 8192、每模型最多 128 张。
 - **度量（已实现）**：draw/visible/culled、FPS、帧耗时、上传字节与导入耗时会周期性输出；M2-10 新增 `--benchmark`，预热后统计 CPU（`renderFrame` 全程，含槽位 fence 背压）、record（录制 + tonemap + 提交）、GPU 提交跨度（提交后等待该帧 fence，串行化）与墙钟的 mean/median/p95/max，并输出 draw 统计。SDL 3.4.14 没有 GPU timestamp/query API，因此**没有逐 pass GPU 时间**；需要逐 pass 数据用 PIX/NSight。Debug 构建默认启用验证层。
 - **参考硬件与预算（M2-10 冻结）**：Intel i7-9750H、23.9 GiB RAM、NVIDIA GTX 1650 4 GiB、驱动 32.0.16.2101、Windows 25620、D3D12/DXIL、静态 CRT。1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 **≤4.0 ms**，实测 0.45 ms；跨会话漂移约 20%，只做同会话/同硬件判定，>10% 回退需登记。
 - **M1 基线（GTX 1650，1280×720，隐藏窗口、`--novsync`）**：Debug 约 1.10–1.20 ms/帧，Release 约 0.96–1.40 ms/帧（2 帧在飞后 CPU 等待减少，序列噪声仍大）；场景导入约 40–55 ms（Debug）与 13 ms（Release）。
@@ -785,6 +809,34 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 
 跨会话绝对值漂移仍约 20%，以上均为同会话对照。
 
+### 10.7 M3-06 KTX2/BasisU（2026-10-26）
+
+夹具 `ktx2_showcase.glb`（287.4 KiB；6,129 顶点 / 34,566 索引 / 6 primitive / 6 材质 / 10 张图 = 5 张 KTX2 + 5 张同像素 PNG 回退 / 5 个纹理）与只差第 4 个纹理源（RGBA8 KTX2 → PNG）的 `ktx2_showcase_png.glb`。五张 KTX2：albedo 64² UASTC sRGB 7 级 5,840 B、normal 64² UASTC 线性 7 级 5,840 B、ORM 32² ETC1S 线性 6 级 808 B、emissive 32² ETC1S sRGB 6 级 639 B、twin 16² 原生 RGBA8 5 级 1,712 B。夹具规模小，压缩收益以「格式正确、路径分流、字节记账」为主，不代表生产资产的驻留节省。
+
+Release、1280×720、隐藏窗口、`--novsync`、`--screenshot`：
+
+| 量 | KTX2（默认 BC7） | `--no-ktx2`（RGBA8 回退） |
+| --- | --- | --- |
+| worker 解码 | 43.00 ms（其中转码 36.99 ms） | 32.04 ms（含首次 libktx 初始化 25.05 ms） |
+| 驻留纹理字节 | 0.01 MiB BC7（0.05 MiB RGBA8 等效） | 0.05 MiB RGBA8 |
+| 上传作业 / 窗口 | 30 个 / 6 帧（最重单帧 0.70 MiB） | 12 个 / 4 帧（0.73 MiB） |
+| 场景换入总驻留 | 0.71 MiB，swap 1.71–2.67 ms | 0.75 MiB，swap 2.44 ms |
+| mip 生成 | 仅 twin 的 1 视图 4 级（0.00 MiB）；4 张 BC7 整链随容器直传 | 5 视图 26 级（0.01 MiB） |
+
+**性能**（Release、1920×1080、MSAA 4×、隐藏、`--novsync`、480 帧 + 120 预热，同会话交替跑 3 轮）：
+
+| 场景 / 模式 | 墙钟 ms（FPS） | GPU 提交跨度中位数 ms |
+| --- | --- | --- |
+| `benchmark_showcase`（回归对照） | 2.61–2.77（361–383） | 1.32–1.48 |
+| `ktx2_showcase` KTX2 | 2.68–2.76（362–373） | 0.80–1.41 |
+| `ktx2_showcase` `--no-ktx2` | 2.63–2.83（353–381） | 1.30–1.42 |
+
+KTX2 与 RGBA8 的两组区间完全重叠，压缩上传没有可测回退；`benchmark_showcase` 与 M3-05 的 2.58–2.71 ms 持平，仍远低于 4.0 ms 预算。顺序执行的 A/B 曾出现 KTX2 2.65–2.75 ms vs `--no-ktx2` 1.99–2.26 ms 的整段漂移（与预热后 GPU 时钟状态一致），因此只采用交替会话的数字。首次 libktx/BasisU 转码是进程级初始化成本：Release 25.1–37.0 ms、Debug 107–131 ms，同进程第二次降到 0.91 ms（Debug 2.0–3.4 ms）。
+
+**像素与回归**：KTX2 与 PNG 孪生场景、异步与 `--no-async-load` 均**逐字节一致**；KTX2 与 `--no-ktx2` 差 max 51 / mean 0.0056 / 5,191 px（0.563%），其中 1,380 个通道差 >2、28 个 >8，差异集中在法线/ORM 的 BC7 量化边缘。六份 720p Release 基线与 M3-05 快照逐字节一致；着色器仍为 28 入口 / 56 产物，与 `out/shader-baseline-m3-05` 的 56 份产物全部逐字节一致；Debug/Release CTest 4/4。Debug `--gpu-debug` 九套件（异步/同步/`--no-ktx2`/`--no-gpu-mip` 组合、7 次替换、突发、6 次 KTX2 换入、坏资产首场景与运行期、不支持格式）0 验证错误，每次换入的等待销毁组恒为 0，首场景坏资产与不支持格式按预期退出码 1。
+
+跨会话绝对值漂移仍约 20%，以上均为同会话对照。
+
 ## 11. 风险登记
 
 | 风险 | 影响 | 概率 | 缓解 |
@@ -810,7 +862,10 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 | GPU mip 的 scratch/命令缓冲跨帧生命周期（scratch 必须活到生成 fence 过期，图片纹理必须等 level 0 与生成都完成才可采样或销毁） | 高 | 低 | scratch 挂在 `PendingUpload.retained` 上随同一 fence 释放，失败回退先等 level 0 拷贝；Debug `--gpu-debug` 的 `scratch-churn`（4 次 `load_stress` 替换 + 3 个小场景，16800 帧）0 验证错误、等待销毁组恒为 0、无 `GPU mip generation failed` |
 | 替换路径的资源销毁次序（在飞帧仍可能引用旧句柄） | 高 | 低 | 纹理按在飞 fence 计数进 `RetiredTargets`，buffer 在 `waitForAllFences` 之后 reset，替换从不调用 `SDL_WaitForGPUIdle`；Debug `--gpu-debug` 连续替换的等待销毁组实测恒为 0 |
 | storage buffer 按变体紧凑编号，切管线族时漏重绑会读到上一变体的缓冲 | 中高 | 低 | `bindVariantStorage` 集中三种绑定组合 + `kNoVariantBound` 哨兵；每变体 `num_storage_buffers` 由声明决定；`--gpu-debug` 与 `morph_showcase.glb`/`skinning_showcase.glb` 混合场景覆盖四种组合 |
-| tinygltf 图片链路只支持 PNG/JPEG | 中 | 高 | 首期接受；KTX2/Draco 列入 M3；不支持的资产明确报错 |
+| KTX2 首次转码含 libktx/BasisU 进程级初始化，Release 25.1–37.0 ms、Debug 107–131 ms | 中 | 已测 | 转码放在 worker（§5.20），只有首帧同步路径与 `--no-async-load` 会阻塞主线程；同进程第二次降到 0.91 ms（Debug 2.0–3.4 ms）；生产资产可预转码或接受首屏一次成本 |
+| 压缩纹理只面向 BC7：原生 BC7 在 `--no-ktx2` 下无法解码，缺级原生 BC7 也无法重过滤；BC1/BC3/BC5/ASTC/ETC2 原生格式不支持 | 中 | 中 | 明确报出格式名；`--no-ktx2` 只对可转码 BasisU 生效；资产规范要求同时保留核心 PNG/JPEG 源作为回退。BC5 法线 Z 重建、运行期格式选择登记为后续优化 |
+| 同一 KTX2 同时用于 sRGB 与线性槽时各上传一份块（SDL 3.4 无 texture view API），驻留字节按双份计 | 低 | 中 | 8 bpp 双份仍为 RGBA8 单份的一半；`sceneBytes_` 如实计两份；规范建议避免跨用途复用同图 |
+| KTX2 只接受 2D、单层、非立方图、非数组容器；无压缩纹理的 GPU mip 生成、流式与运行期编码 | 中 | 高 | 导入时明确报错；完整链必须由导出器生成，缺级退回 RGBA8 + 生成链；立方图/数组/流式与 Draco 一起留待后续里程碑 |
 | Windows 非 ASCII 路径/打包资产根目录 | 中 | 中 | 使用 SDL IO 读取入口文件 + 自定义 tinygltf 文件回调；统一资产根；Linux 大小写敏感测试 |
 | 无 GPU 的低配/远程环境 | 低 | 中 | 设备创建失败给出诊断；暂不承诺软件光栅/WARP 路径 |
 
@@ -848,6 +903,7 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 25. 变形目标（M3-03）：新增 `morph_showcase.glb`（2410 顶点 / 12810 索引 / 9 primitive / 8 材质 / 2 灯 / 1 skin / 6 个 morph 几何块 / 15 目标 / 212,224 B 增量 / `showcase` clip 3 s 8 通道）与 `morph_sampling.glb`（三档属性布局、截断、坏 accessor、绝对目标、未知属性、非有限值、法线/切线单独缺失、mesh 多 primitive 拆分与静态对照）。导入器实现相对增量打包（`stride = layout+1` 个 float4）、权重切片（`nodeMorphWeights`/`morphWeightDefaults`，被丢目标保留槽位）、16 目标与 32 MiB 上限、`weights` 动画通道采样与 CPU 参考 `applyMorph{Position,Normal,Tangent}`/保守包围盒，`testMorph`+`testMorphShowcase` 逐值核对；权重策略为先钳 `[0,1]` 再仅在总和 >1 时整片归一化。GPU 侧四个顶点变体（`scene`/`scene_morph`/`scene_skin`/`scene_skin_morph` 与 `shadow` 同族）由 `selectVertexVariants()` 惰性创建，`morphDeltas` 常驻 + `morphState` 每帧上传（2 帧在飞），实例载荷新增 `morphOffset`，morph 变体只追加一个 `TEXCOORD13`（UINT2）与 `SV_VertexID`，先 morph 后 skin。像素验收：t=0 ≡ `--no-morph` ≡ `--no-animation`，`--no-morph --no-skinning --no-animation` ≡ `--no-morph`；t=1.5 相对 t=0 变 6,602 px（0.72%，最大 178），t=2.25 变 21,523 px（2.34%，最大 182），`--no-morph` 对照仅 1,439 px（关节旋转），morph 净贡献 21,329 px 且局限在变形网格区域（x∈[522,804]、y∈[368,533]）；六份 720p Release 基线与 23 个既有 DXIL 逐字节一致，仅 4 个既有 SPIR-V（`scene`/`scene_skin`/`shadow`/`shadow_skin` 的 vert）差在调试名/装饰顺序与一处提前的 `OpLoad`。管线对照静态 6+1、蒙皮 12+2、含 morph 18+3、`--no-morph` 退回 12+2。Debug `--gpu-debug` 120 帧与 resize/最大化/最小化/F11/Space/Right 脚本（9 次尺寸变化）0 验证错误、退出码 0；Debug/Release CTest 3/3。1080p 4× 的 `--no-morph`/单目标/多目标三档墙钟 2.03–2.48 ms、GPU 提交跨度中位数 1.11–1.48 ms，差值在会话漂移内（§10.4）。对比图 `docs/images/m3-03-morph.png`。
 26. 异步加载与运行期替换（M3-04）：新增 `src/asset/loader.{h,cpp}`（`AssetLoader`，单条懒启动 worker、六态状态机、`request/cancel/poll/pending/stop`）与第 4 个测试目标 `mr_loader`（10 项，含「异步结果与同步 `loadGltf` 逐字段等值」「异常转失败」「解码中取消丢弃」「并发入队不丢」「stop 语义」）。`gpu::Device` 新增分块、非阻塞上传 API（`createBuffer`/`uploadBufferRange`/`createTextureWithMipLevels`/`uploadTextureMipLevels(firstMip,count)`/`uploadComplete`/`releaseUpload`）。渲染器单槽五相位 `Vertices → Indices → MorphDeltas → Images → Done`，`--load-budget`（字节）+ 新增 `--load-slice`（CPU 时间片）双预算、latest-wins 取代、一帧内换入、CPU 副本 swap-with-empty 释放、天空-only 空场景帧、`--no-async-load`/`--load-during <frame=path>`/F3。新夹具 `load_stress.glb`（9.13 MB，205,380 顶点 / 1,181,958 索引 / 93 个 mip 级 / 145.98 MiB / 97 作业）。量化：解码 250–450 ms 期间 231–270 FPS 持续出帧，上传窗口 121–147 帧，最重单帧 16.00 MiB / ≤29.5 ms（对照去预算后 87.31 MiB / 318–359 ms），swap 17.92–22.53 ms 且其中 frame fences 恒为 0，换入后 280 帧 CPU 中位 0.99 ms、GPU 跨度均值 0.58 ms、墙钟 1.60 ms（623 FPS）（§10.5）。像素：23 个用例的异步与 `--no-async-load` 截图**逐字节一致**，六份冻结 720p 基线与 M3-01/02/03 夹具不变，23 个既有 DXIL 不变（零着色器改动）。修复：`beginPendingUpload` 在创建 buffer 时按尺寸计一次、逐块拷贝又按字节计一次，使异步比同步多报整整一份几何（23.31 MiB）；改为只统计提交的拷贝后八个资产报数完全相同、6 次替换后不漂移。本项对冻结设计有两处实测修订并已登记：mip 的 1..N 级过滤按 32 行带切开（level 0 拷贝仍原子，分带逐位精确因为每输出纹素只读同级 4 纹素），延迟销毁只接纹理不接 buffer。Debug/Release CTest 4/4；Debug `--gpu-debug` 六套替换/突发/极端预算/错误传播脚本 0 验证错误、退出码符合预期（首场景坏资产 1、运行期坏资产 0 且旧场景保留），3000 帧窗口脚本 0 错误、60.0–60.1 FPS。
 27. GPU mip 生成（M3-05）：新增 `src/render/mip.{h,cpp}`（`MipGenerator`：1 条 `mip_filter` compute + 2 条 `mip_copy` 渲染管线 + 每作业一张 scratch）、`shaders/mip_filter.slang` 与 `shaders/mip_copy.slang`、`gpu::PendingUpload.retained` 与 `Device::downloadTextureLevel`（仅探针），图片纹理 usage 改为 `SAMPLER | COLOR_TARGET`。默认 GPU mip，`--no-gpu-mip` 回到 M3-04 CPU 链，`--mip-probe` 六用例逐级对照。实施期发现 SDL 3.4.14 的 `SDL_BlitGPUTexture` 在目标 mip 某一维为 1 时静默不写（默认 scissor 用原始移位 `1 >> level` 归零，D3D12/Vulkan 后端同病）；改为自带 viewport/scissor 的拷贝 pass（全屏三角形 + `Texture2D.Load`），探针 1×1024、1024×1、257×129 全部通过。质量：六用例 max 2/mean 0.0065、max 1/mean 0.0000、max 1/0.0764、max 1/0.0585、max 0/0.0000、max 0/0.0000，重复生成逐字节一致。像素：23 个用例 ×（GPU 异步 | GPU 同步 | CPU 回退）= 69 张截图，异步与 `--no-async-load` **23/23 逐字节一致**；GPU vs CPU 16 个用例完全一致，其余 max 1–60、mean ≤0.0109、差异 158–3589 px（`load_stress` 28149 px 但 max 2）。六份 720p 基线以 GPU mip 重新冻结（`out/m3-05-baseline`）：lights/probe 与 M3-04 逐字节一致，pbr 差 527 px max 50、transp 差 1138/1137 px max 1。性能：`load_stress` 上传窗口 121–147 → **11 帧**、上传帧 max 29.5 → **9.64 ms**，8 视图 85 级 30.67 MiB 生成 / 92.00 MiB 暂存 / 8 作业，`uploadedBytes` 仍 145.98 MiB；`--no-gpu-mip` 对照 96–105 帧、去预算后单帧 253–256 ms；1080p 4× 墙钟 2.58–2.71 ms（368–387 FPS）与 M2-10 的 2.72 ms 持平。着色器 25→28 入口 / 50→56 产物，21 个既有入口的 DXIL 逐字节不变，4 个既有 SPIR-V 仍是 M3-03 登记的差异；快照 `out/shader-baseline-m3-05`。Debug `--gpu-debug` 八套件（含 `scratch-churn` 4 次 `load_stress` 替换）0 验证错误、等待销毁组恒为 0；Debug/Release CTest 4/4。数字见 §10.6 与清单 M3-05 快照。
+28. KTX2/BasisU 与压缩纹理（M3-06）：新增 `src/asset/ktx2.{h,cpp}`（libktx 4.4.2，内存创建 `ktxTexture2`，BasisU→BC7、原生 BC7、原生 RGBA8，其余格式报错）、`tools/ktx2_encode.cpp`（`mr_ktx2_encode` 离线编码器）与 `tools/generate_ktx2_assets.py`；`ImageData` 增加 `format`/`mips`/`valid()`/`byteSize()`，BC7 整链直传、`TextureMipData::byteSize` 支持压缩块，异步路径逐级作业并按压缩字节记账。`KHR_texture_basisu` 进入支持列表，扩展 `source` 优先、核心 `texture.source` 回退并 warning；`--no-ktx2` 强制可转码 KTX2 走 RGBA32 level 0 + 生成链，原生 BC7 与缺级原生 BC7 明确报错。夹具 `ktx2_showcase.glb`（6,129 顶点 / 6 primitive / 6 材质 / 10 图 = 5 KTX2 + 5 PNG / 5 纹理；64² UASTC 5,840 B×2、32² ETC1S 808/639 B、16² RGBA8 1,712 B）与只差 twin 源的 `ktx2_showcase_png.glb`；`tests/fixtures/ktx2_*` 覆盖 UASTC/ETC1S/RGBA8/缺级/坏 magic/不支持格式。像素：KTX2 ≡ PNG 孪生、异步 ≡ `--no-async-load` **逐字节一致**；KTX2 vs `--no-ktx2` max 51 / mean 0.0056 / 5,191 px（0.563%），1,380 通道 >2、28 >8。回归：六份 720p 基线与 56/56 着色器产物不变，28 入口/56 产物，Debug/Release CTest 4/4；Debug `--gpu-debug` 九套件 0 验证错误、等待销毁组恒为 0。上传：KTX2 30 作业 / 0.71 MiB / 6 帧窗口（0.70 MiB 最重帧），`--no-ktx2` 12 作业 / 0.75 MiB / 4 帧（0.73 MiB），swap 1.71–2.67 vs 2.44 ms；首次转码 Release 25.1–37.0 ms、Debug 107–131 ms，同进程第二次 0.91 ms（Debug 2.0–3.4 ms）。性能（1080p 4× 交替 3 轮）：KTX2 2.68–2.76 ms vs `--no-ktx2` 2.63–2.83 ms，区间重叠；同会话 `benchmark_showcase` 2.61–2.77 ms，与 M3-05 持平（§10.7）。对比图 `docs/images/m3-06-ktx2.png`。顺带修复 `src/asset/gltf.cpp` 一处错误信息重复句号。
 
 遗留风险与未完成项：
 
@@ -869,7 +925,8 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 - 性能度量：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 执行时间，也没有逐 pass 数据；4K 墙钟受 CPU 提交与隐藏窗口呈现影响，波动明显；基准夹具是合成场景，不能替代真实游戏负载；尚无自动 leak detection、CI 性能门禁与跨机器预算校准。
 - 没有按路径键控的资产注册表与跨模型去重：渲染侧只有一个待上传槽，同一时刻至多「一份在解码、一份在分帧上传、一份在显示」，重复加载同一模型会完整再解码、再上传一份（GPU 峰值由先退役旧槽挡住）。CPU 顶点/索引/图片/morph 增量副本已在换入后释放（M3-04，§5.18），但注册表本身仍留待 M3-09/LOD 或 M4（§6.3）。
 - 异步加载遗留：解码不可中断，取消只是丢结果，延迟上界为该任务剩余解码时间；无上传优先级与可见性驱动的作业排序，被 latest-wins 取代的槽已提交字节白花；单张 2048² 的 level 0 拷贝仍是 16 MiB 的原子块（≈9–15 ms），打碎它需要跨帧的部分拷贝语义；CPU 派生状态（skin/morph/animation 初始化）仍按设计留在主线程，构成 swap 里 6.9–7.1 ms 的主要部分；没有加载进度显示（无文字渲染，属 M3-11）。
-- GPU mip 遗留：每个视图单独分配/释放一张 scratch，未跨作业复用；一个视图的整条链在一个命令缓冲里生成，既不参与字节预算切分也不能跨帧暂停；level 0 的 16 MiB 拷贝仍是上传窗口里最重的单帧；GPU 生成失败只退回该视图的 CPU 链，不降级全局；天空/IBL/默认 1×1 纹理与 KTX2/BC 压缩 mip 不在本项范围，mip 级别可视化与 GPU LOD/流式也未做（M3-06 起）。
+- GPU mip 遗留：每个视图单独分配/释放一张 scratch，未跨作业复用；一个视图的整条链在一个命令缓冲里生成，既不参与字节预算切分也不能跨帧暂停；level 0 的 16 MiB 拷贝仍是上传窗口里最重的单帧；GPU 生成失败只退回该视图的 CPU 链，不降级全局；天空/IBL/默认 1×1 纹理不走该生成器，KTX2 完整 BC7 链自 M3-06 起直接来自容器、缺级与 `--no-ktx2` 仍回落到它；mip 级别可视化与 GPU LOD/流式仍未做。
+- KTX2/BasisU：只接受 2D、单层、非立方图、非数组容器；转码目标固定 BC7，无 BC5 法线 Z 重建、无 BC6/ASTC/ETC2 运行期格式选择；原生 BC7 在 `--no-ktx2` 下无法解码，缺级原生 BC7 也无法重过滤，两者明确报错；同一图被 sRGB 与线性槽引用时各上传一份块；无纹理数组/立方图 KTX2、无压缩纹理的 GPU mip 生成、无流式与运行期编码；首次 libktx/BasisU 初始化 25.1–37.0 ms（Debug 107–131 ms）不可消除，只能靠 worker/预热摊掉；`KHR_texture_basisu` 的核心回退要求资产同时带 PNG/JPEG 源。夹具为自有合成资产，真实 Khronos KTX2 样例仍未纳入回归。
 - 尚未用真实 Khronos 样例做回归，showcase 为自有生成资产；M2 引入阴影/IBL 时补外部样例与许可证记录。
 - D3D12 clear-value 性能警告仍存在（执行警告，非验证错误；M2-08 及之前每 2 帧会话 2 条 color + 4 条 depth-stencil，来自 HDR 颜色目标与主/阴影深度目标；M2-09 默认 4× 后清屏目标集合改变，条数未单独统计，警告类别不变）。新增全屏 pass 若覆盖全部纹素，用 `LOADOP_DONT_CARE` 可避开。
 
@@ -878,7 +935,7 @@ Release、隐藏窗口、`--novsync`、1080p 4×，`skinning_showcase.glb` 固�
 - **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，签名遗留）。
 - **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
 - **M2**：阴影（M2-01、M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、半透明增强（M2-06 逐像素 OIT）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，M2 收尾。
-- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）与 GPU mip 生成（M3-05）已完成；LOD、KTX2/Draco、Bloom/FXAA、调试可视化待做。
+- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）、GPU mip 生成（M3-05）与 KTX2/BasisU 压缩纹理（M3-06）已完成；Draco、Bloom/FXAA、LOD/剔除增强、大场景基准与调试可视化待做。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 
 详细任务、优先级和验收标准见 [实施清单](implementation-checklist.md)。
