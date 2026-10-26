@@ -807,6 +807,28 @@ bash out/m3-07-stability.sh   # Debug --gpu-debug 的八套件
 | 文档与资产规范 | 支持矩阵、README、架构 §3.5/§5.21/§6/§10.8/§11/§12、构建文档与本节已同步；资产建议：优先无损 Draco（量化位宽 0）以保持与未压缩孪生像素一致，导出时必须保留 indices，不要与 morph targets、sparse accessor 或 `KHR_mesh_quantization` 组合，并保留未压缩孪生用于 A/B |
 | 本项遗留 | 解码延迟与内存峰值不可中断（300 万点级生产资产未压测）；只承诺三角形集合 + 属性值等价，不承诺索引流逐元素相同；只支持 TRIANGLES/带 indices/无 morph；point cloud、线框、条带、meshopt、`KHR_mesh_quantization` 组合与运行期编码未实现；有损量化误差不由渲染器补偿；夹具为合成资产，真实 Khronos Draco 样例未纳入回归 |
 
+### M3-08 后处理设计（2026-10-26，实施前冻结）
+
+目标：在 tonemap 之前接入 Bloom（阈值 + 13-tap 降采样链 + 9-tap tent 升采样链），在 tonemap 之后接入 FXAA，把曝光提升为可运行期调整的参数；线性 HDR → 曝光 → bloom 合成 → ACES → sRGB 编码 → FXAA 的链路与截图路径保持正确且确定性可复现。着色器继续用 Slang，不引入 UI 依赖，不新增第三方库。
+
+现状基线：`renderContent`（天空 + 不透明 + OIT 累加，多采样 resolve 到 1× `hdrColor`）之后，`tonemap.slang` 读 `hdrColor` 并在片元内联 resolve OIT，再 `acesFilm(hdr * exposure)`、按目标格式手动 sRGB 编码，直接写交换链或截图目标（`kScreenshotFormat = R8G8B8A8_UNORM`，`encodeSrgb = true`）；`--exposure`（默认 1.1，0.01–100）只有启动设置；最亮的像素来源是天空太阳盘、`KHR_materials_emissive_strength` 自发光与金属高光。1080p 4× 的 benchmark 目前约 1.95–1.99 ms（预算 4.0 ms）。
+
+| 决策点 | 结论 |
+| --- | --- |
+| 管道顺序 | `renderContent → bloom 链（半分辨率金字塔）→ tonemap（曝光 → bloom 合成 → ACES → sRGB 编码）→ FXAA → 交换链/截图目标`。Bloom 在 tonemap 之前、作用于线性 HDR；FXAA 在 tonemap 之后、作用于 sRGB 编码的 LDR。两个开关互不依赖：`--no-bloom` 只跳过 bloom 链；`--no-fxaa` 时 tonemap 像今天一样直接写目标；两者都关必须逐字节等于 M3-07 输出。`--shadow-map-debug` 绕过整条后处理（调试视图不做 bloom/FXAA） |
+| 阈值语义 | 阈值作用于**曝光之后**的值（`c = hdr * exposure`），因此以「屏幕上的白」为单位、与 `--exposure`/`--light-scale` 无关。亮度取 `L = dot(c, (0.2126, 0.7152, 0.0722))`；软膝为二次 ramp（`knee = 0.6 × threshold`）：`soft = clamp(L - threshold + knee, 0, 2knee)`、`contribution = c · max(soft²/(4knee), L - threshold)/max(L, 1e-6)`；不做显式 firefly clamp（13-tap 已足够；太阳盘等极亮源的强度由 `--bloom-intensity` 校准） |
+| Bloom 金字塔 | 固定 6 级 `RGBA16F`：level 0 为 1× HDR 目标的半分辨率（`max(1, w>>1) × max(1, h>>1)`），其后每级减半（`max(1, w>>(1+i))`）。prefilter（半分辨率，4 个 ±0.5 **源** texel 的 box tap + 软膝；`texelSize` 传入 1/1× 源尺寸，四个 tap 正好合成精确 2×2 box。实施修正：冻结稿写的「目标 texel」与实现不符，以本条为准）→ 5 次 13-tap 降采样（9 个外圈 tap@2 texel + 4 个内圈对角 tap@1 texel 权重 ×2，`(outerAvg + 2·innerAvg)/3`）→ 5 次 9-tap tent 升采样（中心 4/边 2/角 1，`ONE/ONE` 加性混合**原地**写回上一级：`bloom[i-1] += tent(bloom[i])`），最终 `bloom[0]` 即合成源。全链无 jitter、无时间累积，截图确定性可复现 |
+| OIT 与 bloom | 透明几何只写 OIT 累加目标，bloom 必须看到与 tonemap 相同的合成画面：把 tonemap 里内联的 OIT resolve 抽成 `shaders/include/oit_resolve.slang` 的纯函数，`tonemap.slang` 与 bloom prefilter 共用（prefilter 的 4 个 tap 各自 resolve；OIT 关或占位时是 no-op）。M2-06 的单层/多层代数性质与全部像素结果不变 |
+| 合成位置 | bloom 合并不新增全屏 pass，折进 tonemap：`ACES((hdr + bloomIntensity · bloomTex) · exposure)`——合成发生在曝光与 ACES 之间。`TonemapPSUniforms` 增加 `bloomEnabled`/`bloomIntensity`，片元采样槽 +1；bloom 关闭时绑 1×1 黑占位贴图（与 OIT 占位同套路，保证绑定合法），`bloomEnabled = 0` 走与今天逐位相同的分支 |
+| FXAA | 自写紧凑 FXAA（3×3 亮度邻域 + 方向性混合，固定一档，不做质量预设与子像素混合）：亮度取 sRGB 编码值上的 `dot(rgb, (0.299, 0.587, 0.114))`；边缘阈值 1/6（最小阈值 1/12）、方向缩减 `max(corners·1/32, 1/128)`、方向跨度上限 8、沿方向 4-tap 平均并按亮度回退到 2-tap 结果。输入是 tonemap 写出的 LDR 离屏目标（与截图目标同格式 `R8G8B8A8_UNORM`，tonemap 输出端手动 sRGB 编码），输出交换链/截图目标；目标格式为 sRGB 时片元先反编码（`srgbToLinear`）再写，与 tonemap 的 `isSrgbFormat` 约定一致（本机 D3D12 交换链与截图目标都是 UNORM，因此永远是「tonemap 手动编码、FXAA 直传」） |
+| LDR 离屏目标 | 仅 FXAA 开启时分配，每帧槽一张 1× `R8G8B8A8_UNORM`（`COLOR_TARGET｜SAMPLER`）。FXAA 开启时必须经过该离屏，保证屏幕与截图走同一条着色器路径（截图路径复用 `frames_[0]` 的目标） |
+| 曝光控制 | `--exposure` 语义不变（作用于 tonemap，现在同时决定 bloom 阈值输入）；新增运行期 `[`/`]` 键按 ÷/×1.1 调整（clamp 0.01–100）并打日志；启动日志新增 `Post: bloom on/off (level 数, threshold, intensity), FXAA on/off, exposure X`。`Renderer::setExposure` 继续供脚本使用 |
+| CLI | `--no-bloom`、`--no-fxaa`（两者默认开）、`--bloom-threshold V`（默认 1.0，0–100）、`--bloom-intensity V`（默认 0.10，0–10）；knee 系数、金字塔级数、采样模式为编译期常量（少而稳的旋钮，与 M2-01 只暴露 bias/offset/PCF 同思路）。实施快照若经实测调整默认档位，一并记录。`--msaa`/OIT/IBL/光照等既有开关与后处理正交 |
+| 着色器与产物 | 新增 `shaders/bloom_prefilter.slang`、`bloom_downsample.slang`、`bloom_upsample.slang` 与 `shaders/fxaa.slang`（各含 VSMain + PSMain；每入口一份独立文件，因为构建规则的产物名不携带 entry 名），8 个入口 / 16 份产物（DXIL+SPIR-V），总入口 28→36、产物 56→72。既有 56 份中**只允许** `tonemap.frag`（新增 uniform 字段、bloom 采样与合成）变化，其字节变化需记录；`tonemap.vert` 与其余 54 份必须以 M3-05 基线逐字节对照不变；OIT resolve 抽函数后 `oit.slang` 不受影响 |
+| 目标生命周期 | bloom 金字塔与 LDR 目标走 `ensureTargets` 的创建/重建路径与 `retireTargets` 延迟销毁；后处理开关启动时固定，不在运行期改变。显存（每帧槽，6 级金字塔 + LDR）：720p ≈ 2.5 + 3.5 MiB，1080p ≈ 5.5 + 7.9 MiB，4K ≈ 22 + 31.6 MiB；bloom 链为线性 `RGBA16F`，LDR 目标存 sRGB 编码值 |
+| 统计与验收 | FPS 行的 draw 数包含后处理全屏 pass（两开时 +12：bloom 11 + FXAA 1），benchmark 的 draws 基线随之更新并记录。判据：`--no-bloom --no-fxaa` 与 M3-07 六份冻结基线及 `out/m3-08-verify.sh` 的用例矩阵**逐字节一致**；后处理开启时同一命令重复截图逐字节一致（确定性）；bloom 开关差异量化（记录 max/mean/差异数，集中在太阳盘/自发光/高光周围）；FXAA 开关差异量化（集中在几何边缘）；FXAA(1×) vs MSAA 4× 的画质对照截图（含 FXAA+4× 组合）；异步与 `--no-async-load` 逐字节一致；1080p 4× 同会话 A/B（关/仅 bloom/仅 FXAA/全开）性能矩阵，4.0 ms 预算继续成立；Debug `--gpu-debug` 0 验证错误，resize/最小化/全屏脚本退出码 0；`mr_render` 增加 bloom 软膝权重、金字塔尺寸与 FXAA 亮度/方向的 CPU 参考函数测试 |
+| 范围外 | 时间性抗锯齿（TAA）、SMAA/CMAA、bloom 的时间抖动与 lens dirt、自动曝光/直方图/眼适应、tonemap 之后的二次辉光、色差/暗角/景深/运动模糊等其余后处理、后处理效果的运行期热开关（启动时固定，只有曝光可运行期调）、全屏文字 HUD（无文字渲染，属 M3-11）、GPU 硬件 sRGB 交换链适配（M4） |
+
 ## M4 跨平台、发布与硬化
 
 - [ ] `P3` **M4-01 Vulkan 运行验证**：为目标 SDL3 启用 Vulkan 能力；加载 SPIR-V；Windows 上显式选择 Vulkan 驱动验证；修复资源布局差异。

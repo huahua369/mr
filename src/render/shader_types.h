@@ -90,6 +90,23 @@ struct TonemapPSUniforms
     float exposure;
     std::uint32_t outputSrgb;
     std::uint32_t oitEnabled;
+    std::uint32_t bloomEnabled;
+    float bloomIntensity;
+    float padding[3];
+};
+
+// Shared by the three bloom passes; z of thresholdKnee carries the exposure so
+// the prefilter thresholds display-referred values.
+struct BloomPSUniforms
+{
+    glm::vec4 thresholdKnee;
+    glm::vec4 texelSize;
+};
+
+struct FxaaPSUniforms
+{
+    glm::vec2 rcpFrame;
+    float targetSrgb;
     float padding;
 };
 
@@ -124,6 +141,8 @@ static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
 static_assert(std::is_trivially_copyable_v<SceneLightsPS>);
 static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
 static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
+static_assert(std::is_trivially_copyable_v<BloomPSUniforms>);
+static_assert(std::is_trivially_copyable_v<FxaaPSUniforms>);
 static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
 static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
 static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
@@ -147,7 +166,11 @@ static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);
 static_assert(sizeof(SkyPSUniforms) == 64);
-static_assert(sizeof(TonemapPSUniforms) == 16);
+static_assert(sizeof(TonemapPSUniforms) == 32);
+static_assert(offsetof(TonemapPSUniforms, bloomEnabled) == 12);
+static_assert(offsetof(TonemapPSUniforms, bloomIntensity) == 16);
+static_assert(sizeof(BloomPSUniforms) == 32);
+static_assert(sizeof(FxaaPSUniforms) == 16);
 static_assert(sizeof(ShadowDebugPSUniforms) == 16);
 static_assert(sizeof(SkyCubePSUniforms) == 96);
 static_assert(sizeof(IblFilterPSUniforms) == 32);

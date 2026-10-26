@@ -82,6 +82,23 @@ struct TonemapPSUniforms
     float exposure;
     uint outputSrgb;
     uint oitEnabled;
+    uint bloomEnabled;
+    float bloomIntensity;
+    float3 padding;
+};
+
+// Shared by the three bloom passes. thresholdKnee.z carries the exposure so
+// the prefilter thresholds display-referred values without a second uniform.
+struct BloomPSUniforms
+{
+    float4 thresholdKnee; // x: threshold, y: knee, z: exposure, w: oitEnabled
+    float4 texelSize;     // xy: 1 / source texture size
+};
+
+struct FxaaPSUniforms
+{
+    float2 rcpFrame;   // 1 / target size
+    float targetSrgb;  // 1 when the target format is sRGB (write linear back)
     float padding;
 };
 

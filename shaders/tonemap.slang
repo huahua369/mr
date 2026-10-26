@@ -1,4 +1,5 @@
 #include "mr_shared.slang"
+#include "oit_resolve.slang"
 
 [[vk::binding(0, 3)]]
 ConstantBuffer<TonemapPSUniforms> tonemapUniforms : register(b0, space3);
@@ -20,6 +21,12 @@ Texture2D<float4> oitWeightsTexture : register(t2, space2);
 
 [[vk::binding(5, 2)]]
 SamplerState oitWeightsSampler : register(s2, space2);
+
+[[vk::binding(6, 2)]]
+Texture2D<float4> bloomTexture : register(t3, space2);
+
+[[vk::binding(7, 2)]]
+SamplerState bloomSampler : register(s3, space2);
 
 struct VSOutput
 {
@@ -67,22 +74,23 @@ float4 PSMain(VSOutput input) : SV_Target
     if (tonemapUniforms.oitEnabled != 0)
     {
         // Resolve the weighted-blended accumulation straight onto the opaque
-        // background. The colour is a weight-averaged premultiplied value, while
-        // the coverage comes from the summed ln(1 - alpha), which reproduces the
-        // sorted-blending revealage exactly. Scaling the averaged colour by
-        // coverage / alphaEst keeps a single layer identical to SRC_ALPHA
-        // blending; see shaders/oit.slang.
+        // background; see shaders/include/oit_resolve.slang.
         float4 accum = oitAccumTexture.Sample(oitAccumSampler, input.uv);
         float2 sums = oitWeightsTexture.Sample(oitWeightsSampler, input.uv).xy;
-        float weightSum = max(sums.x, 1.0e-6);
-        float3 premul = accum.rgb / weightSum;
-        float alphaEst = max(accum.a / weightSum, 1.0e-6);
-        float revealage = exp(max(sums.y, -30.0));
-        float coverage = 1.0 - revealage;
-        hdr = premul * (coverage / alphaEst) + hdr * revealage;
+        hdr = resolveOitAccum(accum, sums, hdr);
     }
 
-    float3 mapped = acesFilm(hdr * tonemapUniforms.exposure);
+    float3 exposed = hdr * tonemapUniforms.exposure;
+
+    if (tonemapUniforms.bloomEnabled != 0)
+    {
+        // The pyramid is already thresholded and exposure-scaled, so the
+        // composite is a plain additive term before the tone curve.
+        exposed += tonemapUniforms.bloomIntensity *
+            bloomTexture.Sample(bloomSampler, input.uv).rgb;
+    }
+
+    float3 mapped = acesFilm(exposed);
 
     if (tonemapUniforms.outputSrgb != 0)
     {
