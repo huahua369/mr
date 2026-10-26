@@ -4,7 +4,9 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mr::gpu {
 
@@ -13,6 +15,20 @@ struct DeviceConfig
     bool debug = false;
     bool vsync = true;
     const char* driver = nullptr;
+};
+
+// One upload submitted without waiting. The staging buffer must outlive the
+// copy, so it travels with the fence that signals completion; Device owns the
+// release through releaseUpload(). `retained` keeps an auxiliary texture (the
+// mip generation scratch) alive until the same fence passes.
+struct PendingUpload
+{
+    TransferBuffer transfer;
+    Fence fence;
+    Uint32 bytes = 0;
+    Texture retained;
+
+    explicit operator bool() const { return static_cast<bool>(fence); }
 };
 
 class Device
@@ -49,11 +65,42 @@ public:
         std::string& error,
         Uint32 numStorageBuffers = 0) const;
 
+    // Compute pipelines embed their bytecode instead of referencing a shader
+    // object, so the create call takes the file directly.
+    bool createComputePipeline(
+        const std::string& path,
+        const char* entrypoint,
+        Uint32 numSamplers,
+        Uint32 numUniformBuffers,
+        Uint32 numReadwriteStorageTextures,
+        Uint32 threadcountX,
+        Uint32 threadcountY,
+        Uint32 threadcountZ,
+        ComputePipeline& pipeline,
+        std::string& error) const;
+
     bool createBufferWithData(
         SDL_GPUBufferUsageFlags usage,
         const void* data,
         Uint32 size,
         Buffer& buffer,
+        std::string& error) const;
+
+    // Creates an empty buffer whose contents arrive through uploadBufferRange.
+    bool createBuffer(
+        SDL_GPUBufferUsageFlags usage,
+        Uint32 size,
+        Buffer& buffer,
+        std::string& error) const;
+
+    // Copies one byte range and submits without waiting. `upload` is replaced
+    // with the new staging handle and fence.
+    bool uploadBufferRange(
+        const Buffer& buffer,
+        Uint32 destinationOffset,
+        const void* data,
+        Uint32 size,
+        PendingUpload& upload,
         std::string& error) const;
 
     bool createTextureWithPixels(
@@ -78,6 +125,43 @@ public:
         const TextureMipData* mips,
         Uint32 mipCount,
         Texture& texture,
+        std::string& error) const;
+
+    // Creates an empty texture with the whole mip chain; levels are filled by
+    // uploadTextureMipLevels, so a large texture can cross several frames.
+    bool createTextureWithMipLevels(
+        SDL_GPUTextureFormat format,
+        SDL_GPUTextureUsageFlags usage,
+        Uint32 width,
+        Uint32 height,
+        Uint32 mipCount,
+        Texture& texture,
+        std::string& error) const;
+
+    // Uploads `mipCount` consecutive levels into the texture starting at
+    // destination level `firstMip`; `mips` is that window, not the whole chain.
+    bool uploadTextureMipLevels(
+        const Texture& texture,
+        const TextureMipData* mips,
+        Uint32 firstMip,
+        Uint32 mipCount,
+        PendingUpload& upload,
+        std::string& error) const;
+
+    // Non-blocking: true once the copy no longer needs its staging buffer.
+    bool uploadComplete(const PendingUpload& upload) const;
+
+    // Waits if the copy is still in flight, then releases staging buffer+fence.
+    bool releaseUpload(PendingUpload& upload, std::string& error) const;
+
+    // Copies one mip level back to the CPU and blocks until it is readable.
+    // Used by --mip-probe; not on any frame path.
+    bool downloadTextureLevel(
+        const Texture& texture,
+        Uint32 mipLevel,
+        Uint32 width,
+        Uint32 height,
+        std::vector<std::uint8_t>& pixels,
         std::string& error) const;
 
 private:

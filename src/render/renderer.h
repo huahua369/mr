@@ -1,10 +1,12 @@
 #pragma once
 
 #include "asset/gltf.h"
+#include "asset/loader.h"
 #include "gpu/device.h"
 #include "gpu/resources.h"
 #include "render/camera.h"
 #include "render/instance_batch.h"
+#include "render/mip.h"
 #include "render/shader_types.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -12,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,12 +50,24 @@ struct RendererConfig
     float animationSpeed = 1.0f;
     bool animationPaused = false;
     bool animationLoop = true;
+    // Decodes on a worker thread and uploads the result in per-frame chunks.
+    // Turning this off restores the original one-shot blocking load.
+    bool asyncLoad = true;
+    // Asset mip levels are filtered on the GPU by default; false restores the
+    // CPU chain of M3-04, which is also the per-view fallback.
+    bool gpuMip = true;
+    std::uint32_t loadBudgetKib = 8192;
+    // Wall clock one frame may spend preparing uploads, which is what bounds the
+    // mip filtering that no byte budget can cover.
+    std::uint32_t loadTimeSliceMs = 4;
 };
 
 class Renderer
 {
 public:
-    Renderer() = default;
+    // Both are defined in renderer.cpp because they destroy the upload slot's
+    // unique_ptr and PendingScene is only complete there.
+    Renderer();
     ~Renderer();
 
     Renderer(const Renderer&) = delete;
@@ -68,6 +83,20 @@ public:
     bool renderFrame(std::string& error);
     bool waitForLastFrame(std::string& error);
     bool captureScreenshot(const std::string& path, std::string& error);
+
+    // Queues a background decode of another model. The result is uploaded in
+    // budget-sized chunks and adopted whole by a later frame; a newer request
+    // replaces one still in the upload slot. False means the loader is gone.
+    bool requestModelLoad(const std::string& path, int sceneIndex);
+    // False until the first scene has been adopted; frames before that render
+    // the sky only.
+    bool sceneReady() const { return sceneReady_; }
+    // True when a load or a swap left the renderer with nothing drawable,
+    // which the application still treats as fatal.
+    bool loadFailed() const { return loadFailed_; }
+    // A swap re-frames the camera only while the view is still the automatic
+    // one, so reloading the same model cannot steal the user's viewpoint.
+    void markCameraUserAdjusted() { cameraUserAdjusted_ = true; }
 
     Camera& camera() { return camera_; }
     const Camera& camera() const { return camera_; }
@@ -241,10 +270,20 @@ private:
         std::size_t pendingFences = 0;
     };
 
+    // A decoded scene plus the GPU objects and cursor that carry it to the
+    // device one budget-sized step at a time. Defined in renderer.cpp because
+    // its cursor only needs the upload code.
+    struct PendingScene;
+
     bool loadScene(std::string& error);
     void selectVertexVariants();
     bool loadShaders(std::string& error);
+    bool ensureSceneShaders(std::string& error);
     bool createPipelines(std::string& error);
+    bool ensureVariantPipelines(
+        std::string& error,
+        std::uint32_t* createdScene = nullptr,
+        std::uint32_t* createdShadow = nullptr);
     bool createScenePipeline(
         const char* debugName,
         bool blend,
@@ -256,6 +295,9 @@ private:
     bool createSkyPipeline(std::string& error);
     bool createSkyCubeResources(std::string& error);
     bool generateSkyCube(std::string& error);
+    // Refilters the sky cubemap and the IBL when a swapped-in scene names a
+    // different key light than the one they were built from.
+    bool refreshEnvironment(std::string& error);
     bool createShadowPipeline(
         const char* debugName,
         VertexVariant variant,
@@ -266,9 +308,11 @@ private:
     void refreshSkinPalettes();
     bool createSkinPaletteBuffers(std::string& error);
     bool uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResources& frame);
-    void initializeMorph();
+    void initializeMorph(bool deltasAlreadyOnDevice = false);
     void refreshMorphWeights();
     bool createMorphBuffers(std::string& error);
+    bool createMorphStateBuffers(std::string& error);
+    bool uploadMorphDeltas(std::string& error);
     bool uploadMorphData(SDL_GPUCommandBuffer* command, FrameResources& frame);
     bool primitiveMorphed(std::size_t primitiveIndex) const;
     VertexVariant primitiveVariant(std::size_t primitiveIndex) const;
@@ -312,8 +356,51 @@ private:
     bool createInstanceBuffers(std::string& error);
     bool createDefaultTextures(std::string& error);
     bool createSamplers(std::string& error);
+    bool initializeMipGenerator(std::string& error);
     bool createImageTextures(std::string& error);
+    // Creates one view with a GPU-filled mip chain: the texture owns the whole
+    // chain, level 0 is staged and the remaining levels become `generation`.
+    // Failure leaves no texture behind, so the caller can fall back to the CPU.
+    bool createGpuImageTexture(
+        const asset::ImageData& image,
+        SDL_GPUTextureFormat format,
+        bool normalMap,
+        std::uint32_t levels,
+        gpu::Texture& texture,
+        gpu::PendingUpload& levelZero,
+        gpu::PendingUpload& generation,
+        std::string& error) const;
     bool createMaterialBindings(std::string& error);
+    // Which GPU views each image of `scene` needs; the worker's scene is
+    // scanned before it becomes scene_, so the source is a parameter.
+    static void collectImageUsage(
+        const asset::Scene& scene,
+        std::vector<std::uint8_t>& flags);
+
+    // Async loading. poll/queue work happens on the frame path only, so every
+    // GPU call stays on the thread that owns the device.
+    void pumpAsyncLoad();
+    bool adoptLoadResult(asset::LoadResult& result, std::string& error);
+    bool beginPendingUpload(PendingScene& slot, std::string& error);
+    bool advancePendingUpload(std::uint32_t budgetBytes, std::string& error);
+    bool uploadPendingChunk(
+        gpu::Buffer& buffer,
+        std::uint32_t destinationBase,
+        std::uint32_t& cursor,
+        std::uint32_t totalBytes,
+        std::uint32_t elementBytes,
+        std::uint32_t budgetBytes,
+        const void* source,
+        std::string& error);
+    bool uploadPendingImageWindow(
+        std::uint32_t budgetBytes,
+        bool frameDidWork,
+        std::string& error);
+    bool drainPendingUploads(PendingScene& slot, std::string& error);
+    void discardPendingSlot();
+    bool activatePending(std::string& error);
+    std::size_t releaseSceneCpuCopies();
+    void logSceneSummary(double importMs);
     bool ensureTargets(int width, int height, std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
     bool waitForFence(gpu::Fence& fence, std::string& error);
@@ -322,6 +409,8 @@ private:
     void releaseRetiredTargets();
 
     std::size_t ensureSampler(const asset::SamplerDesc& description, std::string& error);
+    std::uint32_t loadBudgetBytes() const;
+    std::uint64_t loadTimeSliceNs() const;
     SDL_GPUTexture* resolveTexture(
         const asset::TextureRef& reference,
         bool srgbSlot,
@@ -383,6 +472,18 @@ private:
     std::string modelName_;
     float exposure_ = 1.0f;
     std::size_t uploadedBytes_ = 0;
+    // Part of uploadedBytes_ owned by the adopted scene, so a swap can drop it
+    // instead of letting the live total grow with every reload.
+    std::size_t sceneBytes_ = 0;
+
+    // The worker decodes while frames keep presenting; the slot is the single
+    // scene on its way to the device, so a second Ready result replaces it
+    // instead of queueing a second upload.
+    std::unique_ptr<asset::AssetLoader> loader_;
+    std::unique_ptr<PendingScene> pending_;
+    bool sceneReady_ = false;
+    bool loadFailed_ = false;
+    bool cameraUserAdjusted_ = false;
 
     // Indexed by VertexVariant. An entry stays empty when the scene needs no
     // such combination, which is how a static asset keeps loading and building
@@ -463,11 +564,19 @@ private:
     bool skyCubeEnabled_ = false;
     bool iblEnabled_ = false;
     float iblPrefilterMaxMip_ = 0.0f;
+    // The key light the sky cubemap and the filtered IBL were built from. Only
+    // a loaded scene names it, so this is what a swap compares against.
+    glm::vec3 environmentLightDirection_{ 0.0f };
+    glm::vec3 environmentLightColor_{ 0.0f };
+    float environmentLightIntensity_ = 0.0f;
 
     std::vector<SamplerEntry> samplerEntries_;
     std::size_t defaultSamplerIndex_ = 0;
     std::vector<std::size_t> samplerRemap_;
     std::vector<ImageTextures> imageTextures_;
+    // Shared by the blocking and the amortised image paths. An empty generator
+    // means --no-gpu-mip, which keeps the M3-04 CPU chain.
+    MipGenerator mipGenerator_;
     std::vector<MaterialBinding> materialBindings_;
 
     gpu::Texture defaultWhiteSrgb_;
@@ -534,6 +643,10 @@ private:
     std::vector<glm::vec4> morphDeltaScratch_;
     std::vector<glm::vec4> morphStateScratch_;
     std::vector<std::uint32_t> morphDeltaBases_;
+    // Delta float4s of the adopted scene. The amortised path uploads straight
+    // from the imported geometry and keeps no scratch, so this is what the
+    // summary line reports.
+    std::uint32_t morphDeltaFloat4Count_ = 0;
     std::uint32_t morphStateFloat4Count_ = 0;
     std::uint32_t morphDrawCount_ = 0;
     std::uint32_t morphTargetTotal_ = 0;

@@ -787,6 +787,50 @@ def make_material_checker() -> bytes:
     return buffer.getvalue()
 
 
+def make_stress_image(size: int, kind: str) -> bytes:
+    """Deterministic texture at the sizes the async-load fixture needs.
+
+    Decode time and mip volume scale with pixel count, so the stress asset
+    carries real 2048px/1024px images. The pattern stays smooth to keep the
+    PNG on disk from dwarfing the geometry it travels with.
+    """
+    palette = {
+        "albedo": ((198, 126, 70), (86, 138, 152), (216, 198, 148), (104, 116, 132)),
+        "orm": ((212, 96, 40), (228, 162, 220), (204, 132, 20), (240, 74, 190)),
+        "normal": ((128, 128, 236), (142, 116, 226), (112, 140, 240), (134, 124, 232)),
+    }[kind]
+
+    block = max(4, size // 8)
+    coarse = Image.new("RGB", (block, block))
+    draw = ImageDraw.Draw(coarse)
+    cell = max(1, block // 4)
+    for ty in range(4):
+        for tx in range(4):
+            draw.rectangle(
+                (tx * cell, ty * cell, (tx + 1) * cell - 1, (ty + 1) * cell - 1),
+                fill=palette[(tx * 3 + ty * 5) % len(palette)],
+            )
+    image = coarse.resize((size, size), Image.BICUBIC)
+
+    draw = ImageDraw.Draw(image)
+    step = max(8, size // 24)
+    for index, offset in enumerate(range(0, size, step)):
+        draw.line((offset, 0, offset, size), fill=palette[index % len(palette)], width=3)
+        draw.line((0, offset, size, offset), fill=palette[(index + 2) % len(palette)], width=3)
+    radius = step // 3
+    for row, ry in enumerate(range(2 * step, size, step * 3)):
+        for column, rx in enumerate(range(2 * step, size, step * 3)):
+            draw.ellipse(
+                (rx - radius, ry - radius, rx + radius, ry + radius),
+                fill=palette[(row + column) % len(palette)],
+            )
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
 def transform_uvs(uvs, transform: dict):
     """Bake KHR_texture_transform into UVs for the equivalence assets."""
     offset = transform.get("offset", [0.0, 0.0])
@@ -2752,6 +2796,162 @@ def build_oit_layers_stress() -> None:
     write_glb(document, bytes(builder.binary), MODEL_DIR / "oit_layers_300.glb")
 
 
+def build_load_stress() -> None:
+    """M3-04 fixture: ~200k vertices plus five large images, which together
+    exceed 100 MiB of GPU uploads and a decode long enough to span frames.
+    Several images fill both a colour and a data slot; that is legal glTF and
+    is what makes the renderer build two views and upload two mip chains per
+    image. The look is incidental, the byte counts are the point."""
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+
+    def stress_texture(size: int, kind: str, name: str) -> int:
+        return builder.add_texture(builder.add_image(make_stress_image(size, kind), name), repeat)
+
+    albedo_large = stress_texture(2048, "albedo", "Stress albedo 2048")
+    orm_large = stress_texture(2048, "orm", "Stress ORM 2048")
+    normal_large = stress_texture(2048, "normal", "Stress normal 2048")
+    albedo_small = stress_texture(1024, "albedo", "Stress albedo 1024")
+    orm_small = stress_texture(1024, "orm", "Stress ORM 1024")
+
+    field_materials = [
+        builder.add_material(
+            {
+                "name": "Stress field A",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": albedo_large},
+                    "metallicRoughnessTexture": {"index": orm_large},
+                    "metallicFactor": 1.0,
+                    "roughnessFactor": 1.0,
+                },
+                "normalTexture": {"index": normal_large},
+                "occlusionTexture": {"index": orm_large, "strength": 1.0},
+            }
+        ),
+        builder.add_material(
+            {
+                "name": "Stress field B",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": albedo_large},
+                    "metallicRoughnessTexture": {"index": albedo_large},
+                    "metallicFactor": 1.0,
+                    "roughnessFactor": 1.0,
+                },
+                "occlusionTexture": {"index": orm_large, "strength": 1.0},
+            }
+        ),
+        builder.add_material(
+            {
+                "name": "Stress field C",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": normal_large},
+                    "metallicRoughnessTexture": {"index": orm_small},
+                    "metallicFactor": 1.0,
+                    "roughnessFactor": 1.0,
+                },
+                "normalTexture": {"index": normal_large},
+            }
+        ),
+        builder.add_material(
+            {
+                "name": "Stress field D",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": albedo_small},
+                    "metallicFactor": 0.2,
+                    "roughnessFactor": 0.6,
+                },
+                "occlusionTexture": {"index": albedo_small, "strength": 1.0},
+            }
+        ),
+    ]
+    ground_material = builder.add_material(
+        {
+            "name": "Stress ground",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": albedo_large},
+                "metallicRoughnessTexture": {"index": orm_small},
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+
+    sphere = uv_sphere(0.72, 64, 48)
+    crate = box(0.42)
+    columns = 8
+    units_per_mesh = 16
+    spacing = 3.4
+
+    field_meshes = []
+    for field in range(len(field_materials)):
+        parts = []
+        for unit in range(field * units_per_mesh, (field + 1) * units_per_mesh):
+            x = (unit % columns - (columns - 1) * 0.5) * spacing
+            z = (unit // columns - (columns - 1) * 0.5) * spacing
+            parts.append(translate_geometry(sphere, (x, 0.75, z)))
+            parts.append(translate_geometry(crate, (x, 1.89, z)))
+        positions, normals, uvs, indices = join_geometries(parts)
+        field_meshes.append(
+            builder.add_mesh(
+                f"Stress field {field}",
+                positions,
+                normals,
+                uvs,
+                indices,
+                field_materials[field],
+            )
+        )
+
+    positions, normals, uvs, indices = ground_plane(26.0, 13.0)
+    ground_mesh = builder.add_mesh("Stress ground", positions, normals, uvs, indices, ground_material)
+
+    roots = [builder.add_node("Ground node", mesh=ground_mesh)]
+    roots.extend(
+        builder.add_node(f"Stress field node {field}", mesh=mesh)
+        for field, mesh in enumerate(field_meshes)
+    )
+    sun_node = builder.add_node("Stress sun node")
+    warm_node = builder.add_node("Stress warm node")
+    cool_node = builder.add_node("Stress cool node")
+    roots.extend((sun_node, warm_node, cool_node))
+
+    add_punctual_lights(
+        builder,
+        [
+            {
+                "name": "Stress sun",
+                "type": "directional",
+                "color": [1.0, 0.97, 0.92],
+                "intensity": 1.5,
+            },
+            {
+                "name": "Stress warm",
+                "type": "point",
+                "color": [1.0, 0.6, 0.3],
+                "intensity": 45.0,
+                "range": 16.0,
+            },
+            {
+                "name": "Stress cool",
+                "type": "point",
+                "color": [0.35, 0.55, 1.0],
+                "intensity": 45.0,
+                "range": 16.0,
+            },
+        ],
+        [
+            (0, sun_node, None, (-0.35, -0.85, 0.4)),
+            (1, warm_node, (-8.0, 2.4, 8.0), None),
+            (2, cool_node, (8.0, 2.4, -8.0), None),
+        ],
+    )
+
+    document = builder.document(roots, "mr load stress asset generator")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "load_stress.glb")
+
+
 def build_light_probe() -> None:
     builder = GltfBuilder()
     pad = builder.add_material(
@@ -4311,6 +4511,7 @@ def main() -> None:
     build_light_probe()
     build_benchmark_showcase()
     build_oit_layers_stress()
+    build_load_stress()
     build_material_extensions_showcase()
     build_uv_transform_equivalence()
     build_material_extension_fixtures()
