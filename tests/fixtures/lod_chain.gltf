@@ -1,0 +1,54 @@
+{
+  "asset": { "version": "2.0", "generator": "mr LOD chain fixture" },
+  "scene": 0,
+  "scenes": [ { "nodes": [ 0, 3, 5 ] } ],
+  "extensionsUsed": [ "MSFT_lod" ],
+  "extensionsRequired": [ "MSFT_lod" ],
+  "nodes": [
+    {
+      "name": "Chain A",
+      "mesh": 0,
+      "children": [ 9 ],
+      "extensions": { "MSFT_lod": { "ids": [ 1, 2 ] } },
+      "extras": { "MSFT_screencoverage": [ 0.6, 0.25, 0.05 ] }
+    },
+    { "name": "A level 1", "mesh": 0, "translation": [ 4, 0, 0 ] },
+    { "name": "A level 2", "mesh": 0, "translation": [ 8, 0, 0 ], "children": [ 8 ] },
+    { "name": "B", "mesh": 0, "translation": [ 0, 0, -6 ],
+      "extensions": { "MSFT_lod": { "ids": [ 4 ] } },
+      "extras": { "MSFT_ScreenCoverage": [ 0.3, 0.02 ] } },
+    { "name": "B level 1", "mesh": 0, "translation": [ 0, 0, -9 ] },
+    { "name": "C", "mesh": 0, "translation": [ 0, 0, -20 ],
+      "extensions": { "MSFT_lod": { "ids": [ 6, 7 ] } } },
+    { "name": "C level 1", "mesh": 0, "translation": [ 0, 0, -24 ] },
+    { "name": "C level 2", "mesh": 0, "translation": [ 0, 0, -28 ] },
+    { "name": "A level 2 child", "mesh": 0, "translation": [ 0, 2, 0 ] },
+    { "name": "Chain D nested in A", "mesh": 0, "translation": [ 0, 0, 3 ],
+      "extensions": { "MSFT_lod": { "ids": [ 10 ] } } },
+    { "name": "D level 1", "mesh": 0, "translation": [ 0, 0, 6 ] }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        { "attributes": { "POSITION": 0 }, "indices": 1 }
+      ]
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+      "min": [ -1.0, 0.0, 0.0 ], "max": [ 1.0, 1.0, 0.0 ]
+    },
+    { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+  ],
+  "buffers": [
+    {
+      "byteLength": 42,
+      "uri": "data:application/octet-stream;base64,AACAvwAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIA"
+    }
+  ]
+}

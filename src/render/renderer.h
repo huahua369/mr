@@ -6,6 +6,7 @@
 #include "gpu/resources.h"
 #include "render/camera.h"
 #include "render/instance_batch.h"
+#include "render/lod.h"
 #include "render/mip.h"
 #include "render/post.h"
 #include "render/shader_types.h"
@@ -69,6 +70,15 @@ struct RendererConfig
     // KHR_draco_mesh_compression is decoded by default; false rejects any
     // Draco primitive with an actionable error.
     bool draco = true;
+    // MSFT_lod chains pick a level from their screen coverage by default.
+    // False pins every chain to level 0, which is the byte-identity twin of an
+    // asset with the extension stripped.
+    bool lod = true;
+    // Highest level allowed to be chosen; also the cull floor, so 0 keeps the
+    // end-of-chain drop testable on its own.
+    int lodMaxLevel = static_cast<int>(lod::kMaxLevels) - 1;
+    // Wireframe overlay of the level each chain currently draws.
+    bool lodDebug = false;
     std::uint32_t loadBudgetKib = 8192;
     // Wall clock one frame may spend preparing uploads, which is what bounds the
     // mip filtering that no byte budget can cover.
@@ -126,7 +136,35 @@ public:
     std::uint32_t lastBatches() const { return lastBatches_; }
     std::uint32_t lastCulledPrimitives() const { return lastCulledPrimitives_; }
     std::uint32_t lastVisiblePrimitives() const { return lastVisiblePrimitives_; }
+    // Shadow casters the last buildDrawList accepted, before batching. The
+    // --cull-probe compares against this and not lastShadowInstances(), which
+    // only the shadow pass itself fills and therefore lags a probe pose behind.
+    std::uint32_t lastShadowCasters() const { return lastShadowCasters_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
+
+    bool lodEnabled() const { return lodEnabled_; }
+    std::uint32_t lodMaxLevel() const { return lodMaxLevel_; }
+    std::size_t lodChainCount() const { return scene_.lodChains.size(); }
+    std::size_t lodLevelCount() const { return lodLevelTotal_; }
+    // Level a chain drew in the last buildDrawList, or -1 when it was dropped.
+    int lodChoice(std::size_t chain) const
+    {
+        return chain < lodChoice_.size() ? lodChoice_[chain] : -1;
+    }
+    std::uint32_t lastLodCulledPrimitives() const { return lastLodCulledPrimitives_; }
+    std::uint32_t lastLodPrimitives(std::size_t level) const
+    {
+        return level < lodChoiceLevels_.size() ? lodChoiceLevels_[level] : 0u;
+    }
+    std::uint64_t lastTrianglesDrawn() const { return lastTrianglesDrawn_; }
+    std::uint64_t lastTrianglesAtLod0() const { return lastTrianglesAtLod0_; }
+
+    bool shadowsEnabled() const { return shadowsEnabled_; }
+    const glm::mat4& shadowViewProjection() const { return shadowViewProjection_; }
+    // --cull-probe support: rebuild the draw list for one explicit view without
+    // presenting anything, and expose the spheres its evaluator has to agree with.
+    void buildProbeDrawList(const glm::mat4& viewProjection);
+    const std::vector<lod::Sphere>& lodSpheres() const { return lodSpheres_; }
 
     bool hasAnimation() const { return animationIndex_ >= 0; }
     int animationIndex() const { return animationIndex_; }
@@ -246,6 +284,12 @@ private:
 
     static constexpr std::uint32_t kNoMorphBlock = 0xffffffffu;
 
+    // An AABB has 12 edges and the overlay pipeline is a line list, so a box is
+    // 24 vertices. The cap bounds both the scratch and the per-slot buffer no
+    // matter how many chains an asset declares.
+    static constexpr std::uint32_t kLodOverlayMaxBoxes = 512u;
+    static constexpr std::uint32_t kLodOverlayBoxVertices = 24u;
+
     static constexpr std::size_t kFramesInFlight = 2;
 
     struct FrameResources
@@ -269,6 +313,10 @@ private:
         // palette. Only allocated when a morph pipeline is used.
         gpu::Buffer morphStateBuffer;
         gpu::TransferBuffer morphStateTransfer;
+        // --lod-debug wireframes of the level each chain draws. Rewritten every
+        // frame like the instance stream, only allocated while the overlay is on.
+        gpu::Buffer lodOverlayBuffer;
+        gpu::TransferBuffer lodOverlayTransfer;
         // Weighted-blended OIT accumulation, allocated only while OIT is on.
         // The msaa* variants are resolve sources when MSAA is enabled.
         gpu::Texture oitAccum;
@@ -337,6 +385,16 @@ private:
     bool primitiveMorphed(std::size_t primitiveIndex) const;
     VertexVariant primitiveVariant(std::size_t primitiveIndex) const;
     void recomputeSceneBounds();
+    void initializeLod();
+    // Screen coverage of each chain from its level-0 world AABBs, then the
+    // stateless level pick. Runs once per draw list, never per primitive.
+    void updateLodChoices(const glm::vec3& cameraPosition);
+    // --lod-debug wireframes: one AABB per chain, the level the current choice
+    // draws (level 0 in dark red when the chain is culled). Rebuilt with the
+    // choices, uploaded into the frame slot whose fence just passed.
+    void buildLodOverlay();
+    bool createLodOverlayBuffers(std::string& error);
+    bool uploadLodOverlayData(SDL_GPUCommandBuffer* command, FrameResources& frame);
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
@@ -450,6 +508,10 @@ private:
     void buildDrawList(const glm::mat4& viewProjection);
     bool uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
     void renderContent(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    // True only while the frame's accumulation targets hold this frame's
+    // transparency; they are per-slot and only cleared by the pass that fills
+    // them, so a frame that skips the pass must not resolve the old content.
+    bool oitComposited(const FrameResources& frame) const;
     void renderOitPass(
         SDL_GPUCommandBuffer* command,
         FrameResources& frame,
@@ -757,8 +819,39 @@ private:
     std::uint32_t lastBatches_ = 0;
     std::uint32_t lastCulledPrimitives_ = 0;
     std::uint32_t lastVisiblePrimitives_ = 0;
+    std::uint32_t lastShadowCasters_ = 0;
     bool lastFrameSkipped_ = false;
+    bool oitFrameRecorded_ = false;
     double lastRecordMs_ = 0.0;
+
+    bool lodEnabled_ = true;
+    std::uint32_t lodMaxLevel_ = static_cast<std::uint32_t>(lod::kMaxLevels) - 1u;
+    // One entry per chain: the level the last buildDrawList chose, -1 when the
+    // chain fell below its cull floor.
+    std::vector<std::int8_t> lodChoice_;
+    // Level-0 primitive indices per chain, the set the bounding sphere of the
+    // chain is rebuilt from every frame.
+    std::vector<std::vector<std::uint32_t>> lodChainLevel0_;
+    // Level-0 world sphere per chain, rebuilt with the choices. The probe hands
+    // these to the GPU evaluator, so both sides measure one sphere.
+    std::vector<lod::Sphere> lodSpheres_;
+    std::size_t lodLevelTotal_ = 0;
+    // World AABB of the level each chain draws this frame, kept from the choice
+    // pass so --lod-debug needs no second sweep over the primitives.
+    struct LodOverlayBox
+    {
+        glm::vec3 boundsMin;
+        glm::vec3 boundsMax;
+        int level = 0;
+        bool valid = false;
+    };
+    std::vector<LodOverlayBox> lodOverlayBoxes_;
+    std::vector<OverlayVertex> lodOverlayScratch_;
+    std::uint32_t lodOverlayVertexCount_ = 0;
+    std::uint32_t lastLodCulledPrimitives_ = 0;
+    std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};
+    std::uint64_t lastTrianglesDrawn_ = 0;
+    std::uint64_t lastTrianglesAtLod0_ = 0;
 };
 
 }

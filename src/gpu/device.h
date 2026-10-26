@@ -66,13 +66,17 @@ public:
         Uint32 numStorageBuffers = 0) const;
 
     // Compute pipelines embed their bytecode instead of referencing a shader
-    // object, so the create call takes the file directly.
+    // object, so the create call takes the file directly. SDL matches bindings
+    // by count, so every storage resource the stage declares has to be spelled
+    // out here.
     bool createComputePipeline(
         const std::string& path,
         const char* entrypoint,
         Uint32 numSamplers,
         Uint32 numUniformBuffers,
         Uint32 numReadwriteStorageTextures,
+        Uint32 numReadonlyStorageBuffers,
+        Uint32 numReadwriteStorageBuffers,
         Uint32 threadcountX,
         Uint32 threadcountY,
         Uint32 threadcountZ,
@@ -165,6 +169,15 @@ public:
         Uint32 width,
         Uint32 height,
         std::vector<std::uint8_t>& pixels,
+        std::string& error) const;
+
+    // Copies one byte range of a buffer back to the CPU and blocks until it is
+    // readable. Used by --cull-probe; not on any frame path.
+    bool downloadBufferRange(
+        const Buffer& buffer,
+        Uint32 offset,
+        Uint32 size,
+        std::vector<std::uint8_t>& bytes,
         std::string& error) const;
 
 private:

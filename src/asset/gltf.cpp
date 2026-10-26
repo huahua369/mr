@@ -1316,7 +1316,8 @@ bool supportedRequiredExtension(const std::string& extension)
         extension == "KHR_texture_transform" ||
         extension == "KHR_materials_emissive_strength" ||
         extension == "KHR_texture_basisu" ||
-        extension == "KHR_draco_mesh_compression";
+        extension == "KHR_draco_mesh_compression" ||
+        extension == "MSFT_lod";
 }
 
 std::string extensionHint(const std::string& extension)
@@ -3089,6 +3090,318 @@ bool traverseNode(
     return true;
 }
 
+// A mesh whose primitives declare or store morph targets. Chains that contain
+// one are voided: LOD selection composes with skinning and morphing only once
+// the per-level palettes and weight slices exist, which is a later item.
+bool meshUsesMorphs(const MorphAnalysis& morphs, int meshIndex)
+{
+    if (meshIndex < 0 || static_cast<std::size_t>(meshIndex) >= morphs.size()) {
+        return false;
+    }
+    const MeshMorphInfo& mesh = morphs[static_cast<std::size_t>(meshIndex)];
+    if (mesh.weightTotal > 0) {
+        return true;
+    }
+    for (const PrimitiveMorphInfo& primitive : mesh.primitives) {
+        if (primitive.declaredTargets > 0 || primitive.storedTargets > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Walks one candidate LOD member and requires the whole subtree to be free:
+// unreachable, unclaimed by another level of the same chain, not itself a chain
+// root, and neither skinned nor morphed. Rejecting rather than guessing keeps
+// `--lod-debug` and the coverage maths honest for assets from other tools.
+bool collectLodMemberSubtree(
+    const tinygltf::Model& model,
+    const MorphAnalysis& morphs,
+    int nodeIndex,
+    int depth,
+    const std::vector<std::uint8_t>& nodeState,
+    std::vector<std::uint8_t>& claimed,
+    std::string& reason)
+{
+    if (nodeIndex < 0 || static_cast<std::size_t>(nodeIndex) >= model.nodes.size()) {
+        reason = "node " + std::to_string(nodeIndex) + " does not exist";
+        return false;
+    }
+    if (depth > kMaxNodeDepth) {
+        reason = "subtree exceeds the maximum node depth";
+        return false;
+    }
+    const std::size_t index = static_cast<std::size_t>(nodeIndex);
+    const tinygltf::Node& node = model.nodes[index];
+    if (nodeState[index] != 0) {
+        reason = "node[" + std::to_string(nodeIndex) + "] '" + node.name +
+            "' is already reachable in the scene";
+        return false;
+    }
+    if (claimed[index] != 0) {
+        reason = "node[" + std::to_string(nodeIndex) + "] '" + node.name +
+            "' is claimed by more than one level of this chain";
+        return false;
+    }
+    claimed[index] = 1;
+    if (!node.lods.empty()) {
+        reason = "node[" + std::to_string(nodeIndex) + "] '" + node.name +
+            "' declares its own MSFT_lod chain";
+        return false;
+    }
+    if (node.skin >= 0) {
+        reason = "node[" + std::to_string(nodeIndex) + "] '" + node.name +
+            "' is skinned; LOD chains cannot contain skinning";
+        return false;
+    }
+    if (meshUsesMorphs(morphs, node.mesh)) {
+        reason = "node[" + std::to_string(nodeIndex) + "] '" + node.name +
+            "' uses morph targets; LOD chains cannot contain morphing";
+        return false;
+    }
+    if (node.light >= 0) {
+        logWarn("MSFT_lod: light on node[%d] '%s' is ignored; only chain roots light the scene.",
+            nodeIndex,
+            node.name.c_str());
+    }
+    for (const int child : node.children) {
+        if (!collectLodMemberSubtree(model, morphs, child, depth + 1, nodeState, claimed, reason)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// extras.MSFT_screencoverage on a chain root, matched without case because the
+// vendor prose and the extension's own example capitalise the key differently.
+// Without the key the documented default ladder applies. A malformed or
+// non-finite ladder voids the chain instead of silently reinterpreting it.
+bool readLodCoverage(
+    const tinygltf::Value& extras,
+    std::size_t declaredLevels,
+    std::vector<float>& coverage,
+    std::string& reason)
+{
+    const tinygltf::Value* declared = nullptr;
+    if (extras.IsObject()) {
+        if (extras.Has("MSFT_screencoverage")) {
+            declared = &extras.Get("MSFT_screencoverage");
+        } else {
+            for (const std::string& key : extras.Keys()) {
+                if (asciiLower(key) == "msft_screencoverage") {
+                    declared = &extras.Get(key);
+                    break;
+                }
+            }
+        }
+    }
+    if (declared == nullptr) {
+        coverage.assign(declaredLevels, 0.0f);
+        for (std::size_t level = 0; level < declaredLevels; ++level) {
+            coverage[level] = kLodDefaultCoverage[
+                level < kLodMaxLevels ? level : kLodMaxLevels - 1];
+        }
+        return true;
+    }
+    if (!declared->IsArray() || declared->ArrayLen() != declaredLevels) {
+        reason = "extras.MSFT_screencoverage must hold " + std::to_string(declaredLevels) +
+            " number(s), one per level";
+        return false;
+    }
+    coverage.assign(declaredLevels, 0.0f);
+    for (std::size_t level = 0; level < declaredLevels; ++level) {
+        const tinygltf::Value& value = declared->Get(level);
+        if (!value.IsNumber()) {
+            reason = "extras.MSFT_screencoverage[" + std::to_string(level) + "] is not a number";
+            return false;
+        }
+        const double number = value.GetNumberAsDouble();
+        if (!std::isfinite(number) || number < 0.0 || number > 1.0) {
+            reason = "extras.MSFT_screencoverage[" + std::to_string(level) +
+                "] must be a finite bound within [0, 1]";
+            return false;
+        }
+        coverage[level] = static_cast<float>(number);
+    }
+    return true;
+}
+
+struct LodChainPlan
+{
+    // One node per level, most detailed first. Entry 0 is the root that carries
+    // the extension; the rest were unreachable before this chain claimed them.
+    std::vector<int> levelNodes;
+    std::vector<float> coverage;
+};
+
+bool planLodChain(
+    const tinygltf::Model& model,
+    const MorphAnalysis& morphs,
+    std::size_t root,
+    const std::vector<std::uint8_t>& nodeState,
+    std::vector<std::uint8_t>& claimed,
+    LodChainPlan& plan,
+    std::string& reason)
+{
+    const tinygltf::Node& node = model.nodes[root];
+    const std::size_t declaredLevels = node.lods.size() + 1;
+    if (!readLodCoverage(node.extras, declaredLevels, plan.coverage, reason)) {
+        return false;
+    }
+    if (declaredLevels > kLodMaxLevels) {
+        logWarn("MSFT_lod: chain on node[%zu] '%s' declares %zu level(s); capped at %zu.",
+            root,
+            node.name.c_str(),
+            declaredLevels,
+            kLodMaxLevels);
+    }
+    const std::size_t levels = declaredLevels < kLodMaxLevels ? declaredLevels : kLodMaxLevels;
+    plan.coverage.resize(levels);
+    plan.levelNodes.assign(levels, -1);
+    plan.levelNodes[0] = static_cast<int>(root);
+
+    for (std::size_t level = 1; level < levels; ++level) {
+        const int member = node.lods[level - 1];
+        if (!collectLodMemberSubtree(model, morphs, member, 0, nodeState, claimed, reason)) {
+            return false;
+        }
+        plan.levelNodes[level] = member;
+    }
+    return true;
+}
+
+// Resolves the node-level MSFT_lod chains of the selected scene. Members become
+// children of their chain root, so the per-frame pose pass composes their world
+// matrices exactly like any other node in the subtree, and the geometry comes
+// through the same appendPrimitive path as level 0.
+bool loadLodChains(
+    tinygltf::Model& model,
+    const MorphAnalysis& morphs,
+    std::size_t& morphDeltaFloat4s,
+    GeometryCache& geometry,
+    DracoLoadContext& draco,
+    Scene& scene,
+    std::size_t& fallbackMaterialIndex,
+    std::vector<std::uint8_t>& nodeState,
+    std::string& error)
+{
+    for (const tinygltf::Material& material : model.materials) {
+        if (!material.lods.empty()) {
+            logWarn("MSFT_lod: material-level LOD on '%s' is not supported; ignoring it.",
+                material.name.c_str());
+            break;
+        }
+    }
+
+    std::vector<std::uint8_t> claimed(model.nodes.size(), 0);
+    std::vector<LodChainPlan> plans;
+    std::size_t voided = 0;
+    for (std::size_t root = 0; root < model.nodes.size(); ++root) {
+        const tinygltf::Node& node = model.nodes[root];
+        if (node.lods.empty() || nodeState[root] != 2) {
+            // Only a node the selected scene draws can anchor a chain.
+            continue;
+        }
+        LodChainPlan plan;
+        std::string reason;
+        if (!planLodChain(model, morphs, root, nodeState, claimed, plan, reason)) {
+            ++voided;
+            logWarn("MSFT_lod: chain on node[%zu] '%s' voided (%s); drawing level 0 only.",
+                root,
+                node.name.c_str(),
+                reason.c_str());
+            for (std::uint8_t& mark : claimed) {
+                mark = 0;
+            }
+            continue;
+        }
+        // Commit the chain before the next one is validated: claiming these
+        // members is what makes them unavailable to a second chain.
+        const glm::mat4& rootWorld = scene.nodes[root].worldTransform;
+        for (std::size_t level = 1; level < plan.levelNodes.size(); ++level) {
+            if (!traverseNode(
+                    model,
+                    plan.levelNodes[level],
+                    static_cast<int>(root),
+                    rootWorld,
+                    0,
+                    nodeState,
+                    morphs,
+                    morphDeltaFloat4s,
+                    geometry,
+                    draco,
+                    scene,
+                    fallbackMaterialIndex,
+                    error)) {
+                error = "MSFT_lod: level " + std::to_string(level) + " of the chain on node[" +
+                    std::to_string(root) + "]: " + error;
+                return false;
+            }
+        }
+        for (std::uint8_t& mark : claimed) {
+            mark = 0;
+        }
+        plans.push_back(std::move(plan));
+    }
+
+    if (plans.empty()) {
+        if (voided != 0) {
+            logWarn("MSFT_lod: %zu chain(s) voided; scene has no LOD.", voided);
+        }
+        return true;
+    }
+
+    std::vector<std::int32_t> chainOf(model.nodes.size(), -1);
+    std::vector<std::uint8_t> levelOf(model.nodes.size(), 0);
+    scene.lodChains.clear();
+    scene.lodChains.reserve(plans.size());
+    std::size_t totalLevels = 0;
+    for (const LodChainPlan& plan : plans) {
+        LodChain chain;
+        chain.root = plan.levelNodes[0];
+        chain.levels.resize(plan.levelNodes.size());
+        for (std::size_t level = 0; level < plan.levelNodes.size(); ++level) {
+            chain.levels[level].coverage = plan.coverage[level];
+            chainOf[static_cast<std::size_t>(plan.levelNodes[level])] =
+                static_cast<std::int32_t>(scene.lodChains.size());
+            levelOf[static_cast<std::size_t>(plan.levelNodes[level])] =
+                static_cast<std::uint8_t>(level);
+        }
+        totalLevels += chain.levels.size();
+        scene.lodChains.push_back(std::move(chain));
+    }
+
+    // Nearest tagged ancestor wins, so a chain nested inside another chain's
+    // level-0 subtree keeps selecting for itself.
+    std::size_t tagged = 0;
+    for (Primitive& primitive : scene.primitives) {
+        int node = primitive.node;
+        while (node >= 0 &&
+            static_cast<std::size_t>(node) < chainOf.size() &&
+            chainOf[static_cast<std::size_t>(node)] < 0) {
+            node = scene.nodes[static_cast<std::size_t>(node)].parent;
+        }
+        if (node < 0 || static_cast<std::size_t>(node) >= chainOf.size()) {
+            continue;
+        }
+        const std::int32_t chain = chainOf[static_cast<std::size_t>(node)];
+        const std::uint8_t level = levelOf[static_cast<std::size_t>(node)];
+        primitive.lod = chain;
+        primitive.lodLevel = level;
+        LodLevel& entry = scene.lodChains[static_cast<std::size_t>(chain)].levels[level];
+        entry.primitives += 1;
+        entry.triangles += primitive.indexCount / 3;
+        ++tagged;
+    }
+
+    logInfo("MSFT_lod: %zu chain(s), %zu level(s) | %zu primitive(s) tagged | %zu chain(s) voided",
+        scene.lodChains.size(),
+        totalLevels,
+        tagged,
+        voided);
+    return true;
+}
+
 void finalizeSkinning(Scene& scene)
 {
     if (scene.skins.empty()) {
@@ -3137,11 +3450,14 @@ void finalizeSkinning(Scene& scene)
         const std::vector<glm::mat4>* palette = jointsInScene
             ? paletteFor(primitive.skin)
             : nullptr;
-        glm::vec3 skinnedMin;
-        glm::vec3 skinnedMax;
-        const bool boundsOk =
-            palette != nullptr &&
-            computeSkinnedBounds(primitive, *palette, skinnedMin, skinnedMax);
+        // Initialised because the compiler cannot see that the bounds helper
+        // writes both outputs on every path that returns true.
+        glm::vec3 skinnedMin{ 0.0f };
+        glm::vec3 skinnedMax{ 0.0f };
+        bool boundsOk = false;
+        if (palette != nullptr) {
+            boundsOk = computeSkinnedBounds(primitive, *palette, skinnedMin, skinnedMax);
+        }
         if (!boundsOk) {
             logWarn("primitive on node[%d] cannot be skinned (%s); rendering unskinned.",
                 primitive.node,
@@ -3879,6 +4195,19 @@ bool loadGltf(
             static_cast<double>(draco.decodeNs) / 1.0e6);
     }
     scene.dracoPrimitives = draco.primitives;
+    if (!loadLodChains(
+            model,
+            morphs,
+            morphDeltaFloat4s,
+            geometry,
+            draco,
+            scene,
+            fallbackMaterialIndex,
+            nodeState,
+            error)) {
+        error = absolutePath + ": " + error;
+        return false;
+    }
     finalizeSkinning(scene);
     logMorphStats(scene, morphDeltaFloat4s);
     loadAnimations(model, scene);

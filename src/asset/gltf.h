@@ -182,6 +182,38 @@ struct MorphWeightRange
     bool valid() const { return count > 0; }
 };
 
+// LOD chains are capped at four levels: the vendor documentation guarantees
+// three, the fourth is headroom for the default coverage ladder below.
+inline constexpr std::size_t kLodMaxLevels = 4;
+// Screen-coverage bounds used when a chain root carries no
+// extras.MSFT_screencoverage. Entry i is the lower bound that keeps level i
+// selected, so the last entry of a chain is the level below which nothing is
+// drawn: {0.5, 0.2, 0.01, 0.0} means LOD0 above half the viewport height, LOD1
+// down to 0.2, LOD2 down to 0.01 and no draw at all below that.
+inline constexpr float kLodDefaultCoverage[kLodMaxLevels] = { 0.5f, 0.2f, 0.01f, 0.0f };
+
+// One level of a resolved chain: the coverage bound it is chosen for and what
+// drawing it costs.
+struct LodLevel
+{
+    float coverage = 0.0f;
+    std::uint32_t primitives = 0;
+    std::uint32_t triangles = 0;
+};
+
+// A node-level MSFT_lod chain. Level 0 is the root that carries the extension,
+// so `levels` is ordered by decreasing quality and always starts at the root.
+struct LodChain
+{
+    int root = -1;
+    std::vector<LodLevel> levels;
+
+    std::uint32_t triangles(std::size_t level) const
+    {
+        return level < levels.size() ? levels[level].triangles : 0u;
+    }
+};
+
 struct Primitive
 {
     std::uint32_t firstIndex = 0;
@@ -221,6 +253,12 @@ struct Primitive
     bool mirrored = false;
     bool doubleSided = false;
     AlphaMode alphaMode = AlphaMode::Opaque;
+
+    // Index into Scene::lodChains, -1 for geometry outside an MSFT_lod chain.
+    // `lodLevel` is the position inside that chain, inherited down the member
+    // subtree, so 0 marks the highest quality the author put in the scene.
+    int lod = -1;
+    std::uint8_t lodLevel = 0;
 };
 
 struct SamplerDesc
@@ -254,6 +292,10 @@ struct Scene
     // keep an empty entry. The flat defaults come from mesh.weights.
     std::vector<MorphWeightRange> nodeMorphWeights;
     std::vector<float> morphWeightDefaults;
+    // Node-level MSFT_lod chains resolved from the selected scene. Members are
+    // re-parented under their chain root, so their world matrices come from the
+    // same per-frame pose pass as level 0.
+    std::vector<LodChain> lodChains;
     // Primitives whose geometry was decoded from KHR_draco_mesh_compression.
     // Nodes sharing a compressed mesh add to the draw count, not this one.
     std::size_t dracoPrimitives = 0;

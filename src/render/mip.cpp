@@ -268,6 +268,8 @@ bool MipGenerator::initialize(
             1u,
             1u,
             1u,
+            0u,
+            0u,
             8u,
             8u,
             1u,
