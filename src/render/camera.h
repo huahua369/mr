@@ -14,6 +14,11 @@ enum class CameraMode
     Fly
 };
 
+// Vertical field of view the viewer always uses. The LOD screen-coverage metric
+// reads the same value, so a chain cannot select one level for the projection it
+// draws with and another for the constant it was written against.
+inline constexpr float kCameraFovYDegrees = 60.0f;
+
 class Camera
 {
 public:

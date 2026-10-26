@@ -15,7 +15,7 @@
 namespace mr {
 namespace {
 
-constexpr float kFovYDegrees = 60.0f;
+constexpr float kFovYDegrees = kCameraFovYDegrees;
 constexpr float kMouseSensitivity = 0.004f;
 constexpr float kMaxPitch = glm::radians(89.0f);
 

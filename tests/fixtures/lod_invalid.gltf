@@ -1,0 +1,80 @@
+{
+  "asset": { "version": "2.0", "generator": "mr MSFT_lod validation fixture" },
+  "scene": 0,
+  "scenes": [ { "nodes": [ 0, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20 ] } ],
+  "extensionsUsed": [ "MSFT_lod" ],
+  "nodes": [
+    { "name": "Out of range ids", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 1, 99 ] } } },
+    { "name": "Unreferenced level", "mesh": 0 },
+    { "name": "Target already reachable", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 3 ] } } },
+    { "name": "Reachable level", "mesh": 0 },
+    { "name": "Target is a chain root", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 5 ] } } },
+    { "name": "Nested chain", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 21 ] } } },
+    { "name": "Target is skinned", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 7 ] } } },
+    { "name": "Skinned level", "mesh": 0, "skin": 0 },
+    { "name": "Target morphs", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 9 ] } } },
+    { "name": "Morphing level", "mesh": 1 },
+    { "name": "Repeated id", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 11, 11 ] } } },
+    { "name": "Shared level", "mesh": 0 },
+    { "name": "Coverage too short", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 13 ] } },
+      "extras": { "MSFT_screencoverage": [ 0.5 ] } },
+    { "name": "Level for short coverage", "mesh": 0 },
+    { "name": "Coverage not a number", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 15 ] } },
+      "extras": { "MSFT_screencoverage": [ "x", 0.2 ] } },
+    { "name": "Level for bad coverage", "mesh": 0 },
+    { "name": "Coverage out of range", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 17 ] } },
+      "extras": { "MSFT_screencoverage": [ 0.5, 2.0 ] } },
+    { "name": "Level for wide coverage", "mesh": 0 },
+    { "name": "Only valid chain", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 19 ] } } },
+    { "name": "Claimed level", "mesh": 0, "translation": [ 3, 0, 0 ] },
+    { "name": "Chain after the claim", "mesh": 0,
+      "extensions": { "MSFT_lod": { "ids": [ 19 ] } } },
+    { "name": "Unreachable nested level", "mesh": 0 }
+  ],
+  "meshes": [
+    { "primitives": [ { "attributes": { "POSITION": 0 }, "indices": 1 } ] },
+    {
+      "primitives": [
+        {
+          "attributes": { "POSITION": 0 },
+          "indices": 1,
+          "targets": [ { "POSITION": 2 } ]
+        }
+      ],
+      "weights": [ 0.0 ]
+    }
+  ],
+  "skins": [ { "joints": [ 3 ] } ],
+  "accessors": [
+    {
+      "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+      "min": [ -1.0, 0.0, 0.0 ], "max": [ 1.0, 1.0, 0.0 ]
+    },
+    { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+    {
+      "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+      "min": [ -1.0, 0.0, 0.0 ], "max": [ 1.0, 1.0, 0.0 ]
+    }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+  ],
+  "buffers": [
+    {
+      "byteLength": 42,
+      "uri": "data:application/octet-stream;base64,AACAvwAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIA"
+    }
+  ]
+}

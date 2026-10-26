@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -1729,6 +1730,204 @@ void testDraco()
         "--no-draco failure names the flag and the fix");
 }
 
+std::size_t taggedPrimitives(const mr::asset::Scene& scene)
+{
+    std::size_t tagged = 0;
+    for (const mr::asset::Primitive& primitive : scene.primitives) {
+        if (primitive.lod >= 0) {
+            ++tagged;
+        }
+    }
+    return tagged;
+}
+
+bool levelsMatch(const mr::asset::LodChain& chain, std::initializer_list<float> coverage)
+{
+    if (chain.levels.size() != coverage.size()) {
+        return false;
+    }
+    std::size_t level = 0;
+    for (float threshold : coverage) {
+        if (!nearly(chain.levels[level].coverage, threshold)) {
+            return false;
+        }
+        ++level;
+    }
+    return true;
+}
+
+bool orderMatch(const std::vector<int>& order, std::initializer_list<int> expected)
+{
+    if (order.size() != expected.size()) {
+        return false;
+    }
+    std::size_t index = 0;
+    for (int node : expected) {
+        if (order[index++] != node) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void testLodChains()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/lod_chain.gltf", scene, error),
+        "a scene required to have MSFT_lod loads");
+
+    // One chain per reachable chain root, in ascending node order.
+    check(scene.lodChains.size() == 4, "every chain root becomes one chain");
+    if (scene.lodChains.size() != 4) {
+        return;
+    }
+    check(scene.lodChains[0].root == 0 && scene.lodChains[1].root == 3 &&
+            scene.lodChains[2].root == 5 && scene.lodChains[3].root == 9,
+        "chains keep their root node index");
+    check(scene.lodChains[0].levels.size() == 3 && scene.lodChains[1].levels.size() == 2 &&
+            scene.lodChains[2].levels.size() == 3 && scene.lodChains[3].levels.size() == 2,
+        "levels are the root plus every declared member");
+
+    // Declared thresholds, the case-insensitive key spelling, and the default ladder.
+    check(levelsMatch(scene.lodChains[0], { 0.6f, 0.25f, 0.05f }),
+        "extras.MSFT_screencoverage is imported per level");
+    check(levelsMatch(scene.lodChains[1], { 0.3f, 0.02f }),
+        "the coverage key is matched without case");
+    check(levelsMatch(scene.lodChains[2], { 0.5f, 0.2f, 0.01f }),
+        "a chain without extras gets the documented default thresholds");
+    check(levelsMatch(scene.lodChains[3], { 0.5f, 0.2f }),
+        "a nested chain gets the default ladder for its own level count");
+
+    // Members are re-parented under the chain root so the pose pass composes them.
+    check(scene.nodes[1].parent == 0 && scene.nodes[2].parent == 0 &&
+            scene.nodes[4].parent == 3 && scene.nodes[7].parent == 5 &&
+            scene.nodes[9].parent == 0 && scene.nodes[10].parent == 9,
+        "LOD members become children of their chain root");
+    check(scene.nodes[1].inScene && scene.nodes[2].inScene && scene.nodes[8].inScene &&
+            scene.nodes[4].inScene && scene.nodes[6].inScene && scene.nodes[7].inScene &&
+            scene.nodes[10].inScene,
+        "LOD members and their subtrees join the scene");
+    check(scene.nodeOrder.size() == inSceneNodeCount(scene) &&
+            parentOrderIsTopological(scene),
+        "the LOD pass keeps the traversal order well formed");
+    check(orderMatch(scene.nodeOrder, { 0, 9, 3, 5, 1, 2, 8, 4, 6, 7, 10 }),
+        "scene nodes come first, then members in chain order");
+
+    // World transforms of a member and of a member's own child.
+    check(vecNearly(scene.nodes[1].worldTransform[3], glm::vec3(4.0f, 0.0f, 0.0f)),
+        "a member keeps its own translation under the root");
+    check(vecNearly(scene.nodes[8].worldTransform[3], glm::vec3(8.0f, 2.0f, 0.0f)),
+        "a member subtree composes with the member transform");
+    check(vecNearly(scene.nodes[10].worldTransform[3], glm::vec3(0.0f, 0.0f, 9.0f)),
+        "a nested chain's member inherits its own root");
+
+    // Tagging follows the nearest tagged ancestor, so a nested chain keeps its
+    // own level even while sitting inside another chain's level-0 subtree.
+    check(scene.primitives.size() == 11 && taggedPrimitives(scene) == 11,
+        "every primitive of a fully chained scene is tagged");
+    const mr::asset::Primitive* nested = primitiveFor(scene, "Chain D nested in A");
+    const mr::asset::Primitive* nestedLevel = primitiveFor(scene, "D level 1");
+    const mr::asset::Primitive* inherited = primitiveFor(scene, "A level 2 child");
+    const mr::asset::Primitive* deep = primitiveFor(scene, "C level 2");
+    check(nested != nullptr && nestedLevel != nullptr && inherited != nullptr && deep != nullptr,
+        "the chained fixture keeps all four roots");
+    if (nested != nullptr && nestedLevel != nullptr && inherited != nullptr && deep != nullptr) {
+        check(nested->lod == 3 && nested->lodLevel == 0,
+            "a chain root nested in another chain tags its own chain");
+        check(nestedLevel->lod == 3 && nestedLevel->lodLevel == 1,
+            "the nested member selects for its own chain");
+        check(inherited->lod == 0 && inherited->lodLevel == 2,
+            "an untagged child inherits the level of its nearest tagged ancestor");
+        check(deep->lod == 2 && deep->lodLevel == 2,
+            "level tags match the chain and level of the owning node");
+    }
+
+    // Per-level statistics feed the draw-count reporting.
+    check(scene.lodChains[0].levels[0].primitives == 1 &&
+            scene.lodChains[0].levels[1].primitives == 1 &&
+            scene.lodChains[0].levels[2].primitives == 2,
+        "a member's inherited primitive counts toward its level");
+    check(scene.lodChains[1].levels[0].primitives == 1 &&
+            scene.lodChains[1].levels[1].primitives == 1 &&
+            scene.lodChains[2].levels[2].primitives == 1 &&
+            scene.lodChains[3].levels[1].primitives == 1,
+        "single-node levels hold exactly their own primitive");
+    check(scene.lodChains[0].levels[0].triangles == 1 &&
+            scene.lodChains[0].levels[2].triangles == 2 &&
+            scene.lodChains[2].levels[1].triangles == 1,
+        "level triangle counts come from indexCount / 3");
+    check(scene.lodChains[0].triangles(9) == 0u,
+        "asking a chain for a level it does not have yields no triangles");
+
+    // Members enlarge the scene AABB, which is what auto-framing sees.
+    check(scene.boundsMax.x >= 8.0f && scene.boundsMin.z <= -28.0f,
+        "scene bounds include the imported LOD levels");
+}
+
+void testLodLevelCap()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/lod_levels.gltf", scene, error),
+        "an over-declared MSFT_lod chain still loads");
+    check(mr::asset::kLodMaxLevels == 4 && mr::asset::kLodDefaultCoverage[3] == 0.0f,
+        "the level cap and the last default threshold are as designed");
+    check(scene.lodChains.size() == 2, "both five-level chains are imported");
+    if (scene.lodChains.size() != 2) {
+        return;
+    }
+    check(scene.lodChains[0].levels.size() == mr::asset::kLodMaxLevels &&
+            scene.lodChains[1].levels.size() == mr::asset::kLodMaxLevels,
+        "levels stop at the cap");
+    check(levelsMatch(scene.lodChains[0], { 0.9f, 0.5f, 0.2f, 0.05f }),
+        "declared thresholds keep their order up to the cap");
+    check(levelsMatch(scene.lodChains[1], { 0.5f, 0.2f, 0.01f, 0.0f }),
+        "the default ladder covers the capped level count");
+    check(scene.nodeOrder.size() == 8 &&
+            orderMatch(scene.nodeOrder, { 0, 5, 1, 2, 3, 6, 7, 8 }),
+        "the level past the cap is never traversed");
+    check(!scene.nodes[4].inScene && !scene.nodes[9].inScene,
+        "nodes beyond the cap stay out of the scene");
+    check(scene.primitives.size() == 8 && taggedPrimitives(scene) == 8,
+        "only the capped levels contribute primitives");
+}
+
+void testLodValidation()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    // Every rejected condition voids one chain and must never fail the load: an
+    // asset from another tool still draws its level 0.
+    check(load(std::string(MR_FIXTURE_DIR) + "/lod_invalid.gltf", scene, error),
+        "malformed LOD chains void themselves instead of failing the asset");
+    check(scene.lodChains.size() == 1, "only the well-formed chain survives");
+    if (scene.lodChains.size() != 1) {
+        return;
+    }
+    check(scene.lodChains[0].root == 18 && scene.lodChains[0].levels.size() == 2 &&
+            levelsMatch(scene.lodChains[0], { 0.5f, 0.2f }),
+        "the surviving chain is the one with a valid member and default thresholds");
+
+    check(scene.nodes[19].inScene && scene.nodes[19].parent == 18 &&
+            vecNearly(scene.nodes[19].worldTransform[3], glm::vec3(3.0f, 0.0f, 0.0f)),
+        "a valid member is re-parented and keeps its transform");
+    check(!scene.nodes[1].inScene && !scene.nodes[5].inScene && !scene.nodes[7].inScene &&
+            !scene.nodes[9].inScene && !scene.nodes[11].inScene &&
+            !scene.nodes[13].inScene && !scene.nodes[15].inScene &&
+            !scene.nodes[17].inScene && !scene.nodes[21].inScene,
+        "no voided chain inserts a node");
+    check(scene.primitives.size() == 13 && taggedPrimitives(scene) == 2,
+        "voided chains draw as ordinary level-0 geometry");
+
+    const mr::asset::Primitive* untagged = primitiveFor(scene, "Out of range ids");
+    const mr::asset::Primitive* claimed = primitiveFor(scene, "Claimed level");
+    check(untagged != nullptr && untagged->lod == -1 && untagged->lodLevel == 0,
+        "a primitive of a voided chain carries no LOD tag");
+    check(claimed != nullptr && claimed->lod == 0 && claimed->lodLevel == 1,
+        "the one valid member is tagged");
+}
+
 void testFailures()
 {
     expectFailure("triangles_strip.gltf", "triangle strips are rejected");
@@ -1772,6 +1971,9 @@ int main()
     testKtx2Textures();
     testMaterialExtensions();
     testDraco();
+    testLodChains();
+    testLodLevelCap();
+    testLodValidation();
     testFailures();
 
     if (failures != 0) {

@@ -149,6 +149,7 @@ mr_add_shader_variant(brdf_lut fragment PSMain)
 mr_add_shader_variant(mip_filter compute CSMain)
 mr_add_shader_variant(mip_copy vertex VSMain)
 mr_add_shader_variant(mip_copy fragment FSMain)
+mr_add_shader_variant(cull compute CSMain)
 mr_add_shader_variant(bloom_prefilter vertex VSMain)
 mr_add_shader_variant(bloom_prefilter fragment PSMain)
 mr_add_shader_variant(bloom_downsample vertex VSMain)
@@ -178,6 +179,7 @@ add_library(mr_core STATIC
   src/gpu/device.cpp
   src/platform/window.cpp
   src/render/camera.cpp
+  src/render/cull.cpp
   src/render/mip.cpp
   src/render/renderer.cpp
 )

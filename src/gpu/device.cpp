@@ -265,6 +265,8 @@ bool Device::createComputePipeline(
     Uint32 numSamplers,
     Uint32 numUniformBuffers,
     Uint32 numReadwriteStorageTextures,
+    Uint32 numReadonlyStorageBuffers,
+    Uint32 numReadwriteStorageBuffers,
     Uint32 threadcountX,
     Uint32 threadcountY,
     Uint32 threadcountZ,
@@ -291,6 +293,8 @@ bool Device::createComputePipeline(
     createInfo.num_samplers = numSamplers;
     createInfo.num_uniform_buffers = numUniformBuffers;
     createInfo.num_readwrite_storage_textures = numReadwriteStorageTextures;
+    createInfo.num_readonly_storage_buffers = numReadonlyStorageBuffers;
+    createInfo.num_readwrite_storage_buffers = numReadwriteStorageBuffers;
     createInfo.threadcount_x = threadcountX;
     createInfo.threadcount_y = threadcountY;
     createInfo.threadcount_z = threadcountZ;
@@ -865,6 +869,78 @@ bool Device::downloadTextureLevel(
     }
     pixels.resize(bytes);
     std::memcpy(pixels.data(), mapped, bytes);
+    SDL_UnmapGPUTransferBuffer(device_, transfer);
+    SDL_ReleaseGPUTransferBuffer(device_, transfer);
+    return true;
+}
+
+// Blocking buffer readback for --cull-probe; mirrors downloadTextureLevel's
+// transfer + fence + map + release sequence.
+bool Device::downloadBufferRange(
+    const Buffer& buffer,
+    Uint32 offset,
+    Uint32 size,
+    std::vector<std::uint8_t>& bytes,
+    std::string& error) const
+{
+    if (!device_) {
+        error = "Cannot download without a GPU device.";
+        return false;
+    }
+    if (!buffer.get() || size == 0) {
+        error = "Buffer download needs an existing buffer and a byte count.";
+        return false;
+    }
+
+    SDL_GPUTransferBufferCreateInfo transferInfo{};
+    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    transferInfo.size = size;
+    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+    if (!transfer) {
+        error = lastError("SDL_CreateGPUTransferBuffer failed");
+        return false;
+    }
+
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+    if (!command) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        error = lastError("SDL_AcquireGPUCommandBuffer failed");
+        return false;
+    }
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    SDL_GPUBufferRegion source{};
+    source.buffer = buffer.get();
+    source.offset = offset;
+    source.size = size;
+    SDL_GPUTransferBufferLocation destination{};
+    destination.transfer_buffer = transfer;
+    destination.offset = 0;
+    SDL_DownloadFromGPUBuffer(copyPass, &source, &destination);
+    SDL_EndGPUCopyPass(copyPass);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!fence) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+        return false;
+    }
+    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+    SDL_ReleaseGPUFence(device_, fence);
+    if (!waited) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        error = lastError("SDL_WaitForGPUFences failed");
+        return false;
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+    if (!mapped) {
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        error = lastError("SDL_MapGPUTransferBuffer failed");
+        return false;
+    }
+    bytes.resize(size);
+    std::memcpy(bytes.data(), mapped, size);
     SDL_UnmapGPUTransferBuffer(device_, transfer);
     SDL_ReleaseGPUTransferBuffer(device_, transfer);
     return true;

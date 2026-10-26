@@ -3,6 +3,7 @@
 #include "render/camera.h"
 #include "render/frustum.h"
 #include "render/instance_batch.h"
+#include "render/lod.h"
 #include "render/oit.h"
 #include "render/post.h"
 #include "render/punctual_light.h"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -508,6 +510,92 @@ void testPostPipeline()
         "dim dark regions use the absolute contrast floor");
 }
 
+void testLodSelection()
+{
+    // The default ladder is the vendor extension's documented one, and the last
+    // entry is a real floor: a chain at coverage 0 still selects level 3 because
+    // 0.0 >= 0.0, while an asset that declares only three levels stops drawing.
+    check(mr::lod::kMaxLevels == 4, "four LOD levels are supported");
+    check(mr::lod::kDefaultCoverage[0] == 0.5f && mr::lod::kDefaultCoverage[1] == 0.2f &&
+        mr::lod::kDefaultCoverage[2] == 0.01f && mr::lod::kDefaultCoverage[3] == 0.0f,
+        "the default coverage ladder matches MSFT_lod");
+
+    const mr::lod::Sphere box = mr::lod::sphereFromBounds(
+        glm::vec3(-1.0f, -2.0f, -3.0f),
+        glm::vec3(1.0f, 2.0f, 3.0f));
+    check(box.center == glm::vec3(0.0f), "the chain sphere sits at the box centre");
+    check(std::abs(box.radius - 0.5f * std::sqrt(56.0f)) < 1.0e-6f,
+        "the chain sphere reaches the box corners");
+    const mr::lod::Sphere point = mr::lod::sphereFromBounds(
+        glm::vec3(1.0f),
+        glm::vec3(1.0f));
+    check(point.center == glm::vec3(1.0f) && point.radius == 0.0f,
+        "a degenerate box has a zero radius");
+
+    // Half of a 60 degree vertical field of view is the tangent the projection
+    // uses, so the metric cannot disagree with the camera that draws the chain.
+    const float tanHalf = mr::lod::tanHalfFovY();
+    check(std::abs(tanHalf - std::tan(glm::radians(30.0f))) < 1.0e-7f,
+        "the coverage tangent is half of the camera's vertical fov");
+    check(std::abs(mr::lod::tanHalfFov(60.0f) - tanHalf) < 1.0e-9f,
+        "the tangent helper agrees with the shared camera constant");
+
+    const mr::lod::Sphere sphere{ glm::vec3(0.0f, 0.0f, -10.0f), 1.0f };
+    const float atTen = mr::lod::screenCoverage(sphere, glm::vec3(0.0f), tanHalf);
+    check(std::abs(atTen - 1.0f / (10.0f * tanHalf)) < 1.0e-6f,
+        "coverage is the projected radius over the viewport half-height");
+    check(std::abs(mr::lod::screenCoverage(sphere, glm::vec3(0.0f, 0.0f, -5.0f), tanHalf) -
+            2.0f * atTen) < 1.0e-6f,
+        "halving the distance doubles the coverage");
+    check(mr::lod::screenCoverage(sphere, sphere.center, tanHalf) ==
+            std::numeric_limits<float>::max(),
+        "a camera inside the chain keeps the finest level");
+    const mr::lod::Sphere zero{ glm::vec3(0.0f, 0.0f, -4.0f), 0.0f };
+    check(mr::lod::screenCoverage(zero, glm::vec3(0.0f), tanHalf) == 0.0f,
+        "a zero-radius chain covers nothing");
+    check(mr::lod::screenCoverage(sphere, glm::vec3(0.0f), 0.0f) ==
+            std::numeric_limits<float>::max(),
+        "a degenerate tangent never divides by zero");
+
+    const float* ladder = mr::lod::kDefaultCoverage;
+    check(mr::lod::selectLevel(1.0f, ladder, 3, 3) == 0, "full coverage keeps level 0");
+    check(mr::lod::selectLevel(0.5f, ladder, 3, 3) == 0, "exactly on a bound keeps the finer level");
+    check(mr::lod::selectLevel(0.4999f, ladder, 3, 3) == 1, "just under a bound steps down");
+    check(mr::lod::selectLevel(0.2f, ladder, 3, 3) == 1, "the second bound selects level 1");
+    check(mr::lod::selectLevel(0.1f, ladder, 3, 3) == 2, "the third band selects level 2");
+    check(mr::lod::selectLevel(0.01f, ladder, 3, 3) == 2, "level 2 holds down to its bound");
+    check(mr::lod::selectLevel(0.009f, ladder, 3, 3) == -1,
+        "below the last bound the chain is not drawn at all");
+    check(mr::lod::selectLevel(0.0f, ladder, 4, 3) == 3,
+        "a four level ladder with a zero floor always draws something");
+    check(mr::lod::selectLevel(0.009f, ladder, 4, 3) == 3,
+        "the fourth level catches what three levels would cull");
+
+    // --lod-max-level clamps the candidates and moves the cull floor to the
+    // level it stops at, which is what separates level choice from end culling.
+    check(mr::lod::selectLevel(0.05f, ladder, 4, 0) == -1,
+        "level 0 only still culls a chain under the first bound");
+    check(mr::lod::selectLevel(0.5f, ladder, 4, 0) == 0, "level 0 only draws when it qualifies");
+    check(mr::lod::selectLevel(0.05f, ladder, 4, 1) == -1,
+        "the floor follows the clamped top level");
+    check(mr::lod::selectLevel(0.25f, ladder, 4, 1) == 1, "a clamped chain still picks level 1");
+    check(mr::lod::selectLevel(0.009f, ladder, 2, 3) == -1,
+        "a shorter ladder than the clamp ends at its own floor");
+    check(mr::lod::selectLevel(0.5f, ladder, 0, 3) == 0,
+        "an empty ladder falls back to level 0");
+
+    // Non-monotonic bounds stay deterministic: the first match wins, so a level
+    // whose bound is above the previous one is simply never chosen.
+    const float inverted[] = { 0.5f, 0.7f, 0.01f };
+    check(mr::lod::selectLevel(0.6f, inverted, 3, 3) == 0, "the first matching bound wins");
+    check(mr::lod::selectLevel(0.4f, inverted, 3, 3) == 2, "later bounds still qualify on their own");
+    check(mr::lod::selectLevel(0.005f, inverted, 3, 3) == -1, "the last bound is the floor");
+
+    const float zeroed[] = { 0.0f };
+    check(mr::lod::selectLevel(0.0f, zeroed, 1, 3) == 0,
+        "a single zero bound never culls the chain");
+}
+
 int main()
 {
     testCameraFraming();
@@ -519,6 +607,7 @@ int main()
     testPunctualLightMath();
     testAnimationTime();
     testPostPipeline();
+    testLodSelection();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

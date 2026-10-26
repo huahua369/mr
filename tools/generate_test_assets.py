@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import math
 import struct
@@ -212,6 +213,8 @@ class GltfBuilder:
         matrix: list[float] | None = None,
         skin: int | None = None,
         children: list[int] | None = None,
+        extras: dict | None = None,
+        extensions: dict | None = None,
     ) -> int:
         node: dict = {"name": name}
         if mesh is not None:
@@ -228,6 +231,10 @@ class GltfBuilder:
             node["matrix"] = list(matrix)
         if children:
             node["children"] = children
+        if extras is not None:
+            node["extras"] = extras
+        if extensions is not None:
+            node["extensions"] = extensions
         self.nodes.append(node)
         return len(self.nodes) - 1
 
@@ -518,6 +525,22 @@ def ground_plane(size: float, tiles: float):
     ]
     normals = [(0.0, 1.0, 0.0)] * 4
     uvs = [(0.0, 0.0), (0.0, tiles), (tiles, tiles), (tiles, 0.0)]
+    indices = [0, 1, 2, 0, 2, 3]
+    return positions, normals, uvs, indices
+
+
+def ground_rect(min_x: float, max_x: float, min_z: float, max_z: float, tile_size: float = 2.0):
+    """Axis-aligned ground quad whose UVs keep ground_plane's texel density."""
+    positions = [
+        (min_x, 0.0, min_z),
+        (min_x, 0.0, max_z),
+        (max_x, 0.0, max_z),
+        (max_x, 0.0, min_z),
+    ]
+    tiles_u = (max_x - min_x) / tile_size
+    tiles_v = (max_z - min_z) / tile_size
+    normals = [(0.0, 1.0, 0.0)] * 4
+    uvs = [(0.0, 0.0), (0.0, tiles_v), (tiles_u, tiles_v), (tiles_u, 0.0)]
     indices = [0, 1, 2, 0, 2, 3]
     return positions, normals, uvs, indices
 
@@ -2767,6 +2790,274 @@ def build_benchmark_showcase() -> None:
     write_glb(document, bytes(builder.binary), MODEL_DIR / "benchmark_showcase.glb")
 
 
+LOD_CHAIN_COUNT = 12
+LOD_CHAIN_RADIUS = 0.9
+LOD_CHAIN_FIRST_Z = -1.9
+LOD_CHAIN_SPACING = 2.0
+LOD_LEVEL_TESSELLATION = ((48, 24), (24, 12), (12, 6))
+LOD_DEFAULT_COVERAGE_CHAIN = 4
+# Authored bounds for every chain except LOD_DEFAULT_COVERAGE_CHAIN, which falls
+# back to asset::kLodDefaultCoverage. lod::sphereFromBounds reaches the corners of
+# the level-0 AABB, so the twelve chains span coverage 0.171 down to 0.085 at the
+# auto-framed orbit distance; these three bounds cut that band into three chains
+# at LOD0, two at LOD1, four at LOD2 and three dropped, which is the distribution
+# out/m3-09-verify.sh asserts zoom by zoom.
+LOD_SHOWCASE_COVERAGE = (0.147, 0.12, 0.0985)
+
+
+def lod_chain_position(index: int) -> tuple[float, float, float]:
+    return (0.0, LOD_CHAIN_RADIUS, LOD_CHAIN_FIRST_Z - LOD_CHAIN_SPACING * index)
+
+
+def add_lod_chain(
+    builder: GltfBuilder,
+    name: str,
+    position: tuple[float, float, float],
+    meshes: list[int],
+    coverage: tuple[float, ...] | None,
+) -> int:
+    """Add one chain root plus its level nodes, all at the same position.
+
+    The levels are co-located on purpose: the scene bounds, and with them the
+    auto-framed camera, then cannot depend on how many levels an asset declares,
+    which is what lets the LOD0 twin render byte-identically to --no-lod. Returns
+    the root node index, which is the only id an animation channel can target.
+    """
+    first = len(builder.nodes)
+    root = builder.add_node(
+        f"{name} LOD0",
+        mesh=meshes[0],
+        translation=position,
+        extras=None if coverage is None else {"MSFT_screencoverage": list(coverage)},
+        extensions={"MSFT_lod": {"ids": list(range(first + 1, first + len(meshes)))}},
+    )
+    for level, mesh in enumerate(meshes[1:], start=1):
+        builder.add_node(f"{name} LOD{level}", mesh=mesh)
+    return root
+
+
+def build_lod_showcase() -> None:
+    """M3-09 asset: twelve node-level MSFT_lod chains receding along -Z.
+
+    Chain 0 masks, chain 1 blends, chain 2 is double sided, chain 3 turns under a
+    node animation, chain 4 carries no extras.MSFT_screencoverage and so uses the
+    built-in ladder, and chains 5-11 share one opaque material. Every chain holds
+    the same sphere at (48, 24), (24, 12) and (12, 6) segments, so choosing a level
+    costs 2304, 576 or 144 triangles.
+    """
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    albedo = builder.add_texture(builder.add_image(make_albedo(), "lod albedo"), repeat)
+    mask = builder.add_texture(builder.add_image(make_alpha(), "lod mask"), repeat)
+    ground = builder.add_texture(builder.add_image(make_ground_albedo(), "lod ground"), repeat)
+
+    def sphere_material(
+        name: str,
+        *,
+        texture: int | None = None,
+        color: tuple[float, float, float, float] = (0.82, 0.82, 0.82, 1.0),
+        roughness: float = 0.55,
+        metallic: float = 0.05,
+        alpha_mode: str | None = None,
+        alpha_cutoff: float | None = None,
+        double_sided: bool = False,
+    ) -> int:
+        pbr: dict = {
+            "baseColorFactor": list(color),
+            "metallicFactor": metallic,
+            "roughnessFactor": roughness,
+        }
+        if texture is not None:
+            pbr["baseColorTexture"] = {"index": texture}
+        entry: dict = {"name": name, "pbrMetallicRoughness": pbr}
+        if alpha_mode is not None:
+            entry["alphaMode"] = alpha_mode
+        if alpha_cutoff is not None:
+            entry["alphaCutoff"] = alpha_cutoff
+        if double_sided:
+            entry["doubleSided"] = True
+        return builder.add_material(entry)
+
+    masked = sphere_material(
+        "Lod masked sphere",
+        texture=mask,
+        color=(0.96, 0.9, 0.82, 1.0),
+        alpha_mode="MASK",
+        alpha_cutoff=0.5,
+    )
+    blended = sphere_material(
+        "Lod blended sphere",
+        color=(0.22, 0.48, 0.92, 0.38),
+        roughness=0.2,
+        alpha_mode="BLEND",
+        double_sided=True,
+    )
+    two_sided = sphere_material(
+        "Lod double sided sphere", color=(0.86, 0.32, 0.24, 1.0), double_sided=True
+    )
+    turning = sphere_material(
+        "Lod turning sphere", texture=albedo, color=(0.9, 0.88, 0.82, 1.0)
+    )
+    defaulted = sphere_material(
+        "Lod default coverage sphere", color=(0.95, 0.72, 0.2, 1.0), roughness=0.35
+    )
+    opaque = sphere_material("Lod opaque sphere", texture=albedo, color=(0.8, 0.84, 0.88, 1.0))
+    ground_material = sphere_material(
+        "Lod ground", texture=ground, color=(0.9, 0.9, 0.9, 1.0), roughness=0.85, metallic=0.0
+    )
+
+    chain_materials = [masked, blended, two_sided, turning, defaulted] + [opaque] * 7
+    sphere_levels = [
+        uv_sphere(LOD_CHAIN_RADIUS, segments=segments, rings=rings)
+        for segments, rings in LOD_LEVEL_TESSELLATION
+    ]
+
+    def level_meshes(label: str, material: int) -> list[int]:
+        return [
+            builder.add_mesh(f"{label} LOD{level}", *geometry, material)
+            for level, geometry in enumerate(sphere_levels)
+        ]
+
+    ground_geometry = ground_rect(-3.0, 3.0, -25.5, 0.5)
+    ground_mesh = builder.add_mesh("Lod ground", *ground_geometry, ground_material)
+    roots: list[int] = [builder.add_node("Ground", mesh=ground_mesh)]
+
+    chain_roots: list[int] = []
+    for index in range(LOD_CHAIN_COUNT):
+        label = f"Chain {index}"
+        meshes = level_meshes(label, chain_materials[index])
+        coverage = None if index == LOD_DEFAULT_COVERAGE_CHAIN else LOD_SHOWCASE_COVERAGE
+        root = add_lod_chain(builder, label, lod_chain_position(index), meshes, coverage)
+        chain_roots.append(root)
+        roots.append(root)
+
+    def rotation_y(degrees: float) -> tuple[float, float, float, float]:
+        half = math.radians(degrees) * 0.5
+        return (0.0, math.sin(half), 0.0, math.cos(half))
+
+    builder.add_animation(
+        "lod turntable",
+        [
+            {
+                "node": chain_roots[3],
+                "path": "rotation",
+                "times": [0.0, 1.5, 3.0, 4.5, 6.0],
+                "values": [rotation_y(angle) for angle in (0.0, 90.0, 180.0, 270.0, 360.0)],
+            }
+        ],
+    )
+
+    document = builder.document(roots, "mr MSFT_lod showcase")
+    document["extensionsUsed"] = ["MSFT_lod"]
+    document["extensionsRequired"] = ["MSFT_lod"]
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "lod_showcase.glb")
+
+    # LOD0 twin: the same nodes, meshes and clip with MSFT_lod removed entirely.
+    # The level nodes stay in the array, unreferenced, so every node index and
+    # animation channel keeps its number; nothing reaches them and the viewer has
+    # no chains to select for, which is the state --no-lod reproduces byte for byte.
+    twin = copy.deepcopy(document)
+    twin["asset"]["generator"] = "mr MSFT_lod showcase (LOD0 twin)"
+    for node in twin["nodes"]:
+        node.pop("extensions", None)
+        node.pop("extras", None)
+    twin.pop("extensionsUsed", None)
+    twin.pop("extensionsRequired", None)
+    write_glb(twin, bytes(builder.binary), MODEL_DIR / "lod_showcase_lod0.glb")
+
+
+def build_lod_invalid_fixture() -> None:
+    """M3-09 fixture: every MSFT_lod shape the loader must void, as a GLB.
+
+    tests/fixtures/lod_invalid.gltf drives the same rejection rules through
+    mr_asset_tests; this file exists so the viewer can prove a voided chain still
+    draws its level 0, the scene loads, and the two chains that survive (the control
+    and the one capped at asset::kLodMaxLevels) keep selecting by coverage. The
+    morph-target case stays in the .gltf: it needs a delta accessor, which these
+    builders do not produce.
+    """
+    builder = GltfBuilder()
+    material = builder.add_material(
+        {
+            "name": "Invalid chain sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.8, 0.75, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.6,
+            },
+        }
+    )
+    meshes = [
+        builder.add_mesh(f"Invalid LOD{level}", *uv_sphere(0.55, segments=s, rings=r), material)
+        for level, (s, r) in enumerate(((24, 12), (12, 6), (8, 4)))
+    ]
+
+    def root_position(index: int) -> tuple[float, float, float]:
+        return (0.0, 0.55, -1.2 - 1.6 * index)
+
+    def level_node(name: str, mesh: int) -> int:
+        # No translation: a claimed member is re-parented onto its chain root, so
+        # the identity transform is what co-locates the two.
+        return builder.add_node(name, mesh=mesh)
+
+    def chain_root(name: str, slot: int, ids: list[int], coverage=None) -> int:
+        return builder.add_node(
+            name,
+            mesh=meshes[0],
+            translation=root_position(slot),
+            extras=None if coverage is None else {"MSFT_screencoverage": list(coverage)},
+            extensions={"MSFT_lod": {"ids": ids}},
+        )
+
+    control_level_1 = level_node("Control level 1", meshes[1])
+    control_level_2 = level_node("Control level 2", meshes[2])
+    unreachable_level = level_node("Unreachable level", meshes[1])
+    nested_level = level_node("Nested level", meshes[1])
+    nested_root = builder.add_node(
+        "Chain root outside the scene",
+        mesh=meshes[0],
+        translation=root_position(3),
+        extensions={"MSFT_lod": {"ids": [nested_level]}},
+    )
+    repeated_level = level_node("Repeated level", meshes[1])
+    short_level = level_node("Short coverage level", meshes[1])
+    bad_number_level = level_node("Bad coverage level", meshes[1])
+    wide_level = level_node("Out of range coverage level", meshes[1])
+    capped_levels = [
+        level_node(f"Capped level {level}", meshes[min(level, 2)]) for level in range(1, 6)
+    ]
+
+    # A scene root that also appears as another chain's level: already reachable,
+    # so the chain that claims it is voided. It doubles as the skin's joint.
+    reachable = builder.add_node(
+        "Scene root and claimed level",
+        mesh=meshes[0],
+        translation=(1.4, 0.55, root_position(2)[2]),
+    )
+    skin = builder.add_skin(joints=[reachable])
+    skinned_level = builder.add_node("Skinned level", mesh=meshes[1], skin=skin)
+
+    control_root = chain_root(
+        "Valid control chain", 0, [control_level_1, control_level_2], (0.4, 0.15, 0.05)
+    )
+    roots = [
+        control_root,
+        chain_root("Ids out of range", 1, [unreachable_level, 404]),
+        chain_root("Level already reachable", 2, [reachable]),
+        chain_root("Target is a chain root", 3, [nested_root]),
+        chain_root("Repeated id", 4, [repeated_level, repeated_level]),
+        chain_root("Coverage too short", 5, [short_level], (0.5,)),
+        chain_root("Coverage not a number", 6, [bad_number_level], ("x", 0.2)),
+        chain_root("Coverage out of range", 7, [wide_level], (0.5, 2.0)),
+        chain_root("Six declared levels", 8, capped_levels),
+        chain_root("Level is skinned", 9, [skinned_level]),
+        reachable,
+    ]
+    document = builder.document(roots, "mr MSFT_lod rejection fixture")
+    document["extensionsUsed"] = ["MSFT_lod"]
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "lod_invalid.glb")
+
+
 def build_oit_layers_stress() -> None:
     """300 overlapping alpha panes: fp16 accumulation and coverage stress."""
     builder = GltfBuilder()
@@ -4510,6 +4801,8 @@ def main() -> None:
     build_morph_showcase()
     build_light_probe()
     build_benchmark_showcase()
+    build_lod_showcase()
+    build_lod_invalid_fixture()
     build_oit_layers_stress()
     build_load_stress()
     build_material_extensions_showcase()

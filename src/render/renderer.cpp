@@ -603,6 +603,7 @@ bool Renderer::initialize(
         shutdown();
         return false;
     }
+    initializeLod();
     refreshMorphWeights();
     prepareLights();
 
@@ -620,6 +621,7 @@ bool Renderer::initialize(
         !createPipelines(error) ||
         !uploadGeometry(error) ||
         !createInstanceBuffers(error) ||
+        !createLodOverlayBuffers(error) ||
         !createSkinPaletteBuffers(error) ||
         !createMorphBuffers(error) ||
         !createDefaultTextures(error) ||
@@ -735,6 +737,12 @@ void Renderer::logSceneSummary(double importMs)
         kBloomLevelCount,
         fxaaEnabled_ ? "on (sRGB-space luma)" : "off (--no-fxaa)",
         static_cast<double>(exposure_));
+    logInfo("LOD: %s | %zu chain(s), %zu level(s) | max level %u%s",
+        lodEnabled_ ? "on" : "off (--no-lod)",
+        scene_.lodChains.size(),
+        lodLevelTotal_,
+        lodMaxLevel_,
+        scene_.lodChains.empty() ? "" : ", thresholds from MSFT_lod extras");
     if (config_.shadowMapDebug) {
         logInfo("Shadow debug view: shadow map depth ramp (%dx%d, near = warm, far = blue)",
             shadowMapSize_,
@@ -781,6 +789,8 @@ void Renderer::shutdown()
         frame.skinPaletteTransfer.reset();
         frame.morphStateBuffer.reset();
         frame.morphStateTransfer.reset();
+        frame.lodOverlayBuffer.reset();
+        frame.lodOverlayTransfer.reset();
     }
     frameSlot_ = 0;
 
@@ -867,6 +877,9 @@ void Renderer::shutdown()
     shadowBatches_.clear();
     instanceScratch_.clear();
     instanceCapacity_ = 0;
+    lodOverlayScratch_.clear();
+    lodOverlayBoxes_.clear();
+    lodOverlayVertexCount_ = 0;
     skinningEnabled_ = true;
     skinPaletteRanges_.clear();
     primitivePaletteOffsets_.clear();
@@ -913,6 +926,14 @@ void Renderer::shutdown()
     lastCulledPrimitives_ = 0;
     lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
+    lastLodCulledPrimitives_ = 0;
+    lastTrianglesDrawn_ = 0;
+    lastTrianglesAtLod0_ = 0;
+    lodChoiceLevels_.fill(0u);
+    lodChoice_.clear();
+    lodChainLevel0_.clear();
+    lodSpheres_.clear();
+    lodLevelTotal_ = 0;
     animationIndex_ = -1;
     animationName_.clear();
     animationTime_ = 0.0f;
@@ -963,6 +984,173 @@ void Renderer::recomputeSceneBounds()
         scene_.boundsMin = glm::min(scene_.boundsMin, scene_.primitives[index].boundsMin);
         scene_.boundsMax = glm::max(scene_.boundsMax, scene_.primitives[index].boundsMax);
     }
+}
+
+void Renderer::initializeLod()
+{
+    lodEnabled_ = config_.lod;
+    lodMaxLevel_ = static_cast<std::uint32_t>(
+        std::clamp(config_.lodMaxLevel, 0, static_cast<int>(lod::kMaxLevels) - 1));
+
+    lodChoice_.assign(scene_.lodChains.size(), 0);
+    lodChainLevel0_.assign(scene_.lodChains.size(), {});
+    lodSpheres_.assign(scene_.lodChains.size(), lod::Sphere{});
+    lodLevelTotal_ = 0;
+    for (const asset::LodChain& chain : scene_.lodChains) {
+        lodLevelTotal_ += chain.levels.size();
+    }
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        const asset::Primitive& primitive = scene_.primitives[index];
+        if (primitive.lod < 0 || primitive.lodLevel != 0 ||
+            static_cast<std::size_t>(primitive.lod) >= lodChainLevel0_.size()) {
+            continue;
+        }
+        lodChainLevel0_[static_cast<std::size_t>(primitive.lod)].push_back(
+            static_cast<std::uint32_t>(index));
+    }
+
+    lastLodCulledPrimitives_ = 0;
+    lastTrianglesDrawn_ = 0;
+    lastTrianglesAtLod0_ = 0;
+    lodChoiceLevels_.fill(0u);
+    lodOverlayScratch_.clear();
+    lodOverlayBoxes_.clear();
+    lodOverlayVertexCount_ = 0;
+}
+
+void Renderer::updateLodChoices(const glm::vec3& cameraPosition)
+{
+    const float tanHalfAngle = lod::tanHalfFovY();
+    for (std::size_t chain = 0; chain < scene_.lodChains.size(); ++chain) {
+        const asset::LodChain& source = scene_.lodChains[chain];
+        const std::vector<std::uint32_t>& level0 = lodChainLevel0_[chain];
+
+        lod::Sphere sphere;
+        if (!level0.empty()) {
+            glm::vec3 boundsMin(std::numeric_limits<float>::max());
+            glm::vec3 boundsMax(-std::numeric_limits<float>::max());
+            for (const std::uint32_t index : level0) {
+                const asset::Primitive& primitive = scene_.primitives[index];
+                boundsMin = glm::min(boundsMin, primitive.boundsMin);
+                boundsMax = glm::max(boundsMax, primitive.boundsMax);
+            }
+            sphere = lod::sphereFromBounds(boundsMin, boundsMax);
+        }
+        lodSpheres_[chain] = sphere;
+
+        // --no-lod pins every chain to its first level and never drops one, which
+        // is what makes the flag byte-identical to an asset without MSFT_lod.
+        if (!lodEnabled_ || level0.empty() || source.levels.empty()) {
+            lodChoice_[chain] = 0;
+            continue;
+        }
+
+        // selectLevel walks a contiguous bound per level, while LodLevel also
+        // carries its draw cost. Copied out here, the stride cannot leak into the
+        // comparison.
+        const std::uint32_t levelCount = static_cast<std::uint32_t>(
+            std::min<std::size_t>(source.levels.size(), lod::kMaxLevels));
+        float thresholds[lod::kMaxLevels]{};
+        for (std::uint32_t level = 0; level < levelCount; ++level) {
+            thresholds[level] = source.levels[level].coverage;
+        }
+
+        const float coverage =
+            lod::screenCoverage(sphere, cameraPosition, tanHalfAngle);
+        lodChoice_[chain] = static_cast<std::int8_t>(lod::selectLevel(
+            coverage,
+            thresholds,
+            levelCount,
+            lodMaxLevel_));
+    }
+    buildLodOverlay();
+}
+
+void Renderer::buildLodOverlay()
+{
+    lodOverlayScratch_.clear();
+    lodOverlayVertexCount_ = 0;
+    if (!config_.lodDebug || lodChoice_.empty()) {
+        return;
+    }
+
+    lodOverlayBoxes_.assign(lodChoice_.size(), LodOverlayBox{});
+    for (std::size_t chain = 0; chain < lodOverlayBoxes_.size(); ++chain) {
+        lodOverlayBoxes_[chain].level = lodChoice_[chain];
+    }
+
+    // One pass over the primitives: whatever the current choice draws joins its
+    // chain's union, so a box is exactly the geometry of this frame. A culled
+    // chain keeps its level-0 union, the set the coverage was measured from.
+    for (const asset::Primitive& primitive : scene_.primitives) {
+        if (primitive.lod < 0 ||
+            static_cast<std::size_t>(primitive.lod) >= lodOverlayBoxes_.size()) {
+            continue;
+        }
+        LodOverlayBox& box = lodOverlayBoxes_[static_cast<std::size_t>(primitive.lod)];
+        const int wanted = box.level < 0 ? 0 : box.level;
+        if (static_cast<int>(primitive.lodLevel) != wanted) {
+            continue;
+        }
+        if (!box.valid) {
+            box.boundsMin = primitive.boundsMin;
+            box.boundsMax = primitive.boundsMax;
+            box.valid = true;
+        } else {
+            box.boundsMin = glm::min(box.boundsMin, primitive.boundsMin);
+            box.boundsMax = glm::max(box.boundsMax, primitive.boundsMax);
+        }
+    }
+
+    constexpr int edges[12][2] = {
+        { 0, 1 }, { 2, 3 }, { 4, 5 }, { 6, 7 },
+        { 0, 2 }, { 1, 3 }, { 4, 6 }, { 5, 7 },
+        { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+    };
+    // Over 1.0 because the lines land in the HDR buffer before tonemap, the same
+    // reason the shadow overlay pushes its channels up.
+    const glm::vec4 levelColors[lod::kMaxLevels] = {
+        glm::vec4(0.15f, 1.5f, 0.3f, 0.85f),
+        glm::vec4(1.5f, 1.35f, 0.15f, 0.85f),
+        glm::vec4(0.2f, 1.2f, 1.8f, 0.85f),
+        glm::vec4(1.5f, 0.35f, 1.4f, 0.85f),
+    };
+    const glm::vec4 culledColor(0.7f, 0.08f, 0.06f, 0.8f);
+
+    std::size_t emitted = 0;
+    for (const LodOverlayBox& box : lodOverlayBoxes_) {
+        if (!box.valid || emitted >= kLodOverlayMaxBoxes) {
+            continue;
+        }
+        ++emitted;
+        const std::size_t colorIndex =
+            box.level < 0 ? lod::kMaxLevels
+            : static_cast<std::size_t>(box.level) < lod::kMaxLevels
+                ? static_cast<std::size_t>(box.level)
+                : lod::kMaxLevels - 1;
+        const glm::vec4 color =
+            colorIndex == lod::kMaxLevels ? culledColor : levelColors[colorIndex];
+        for (const auto& edge : edges) {
+            for (const int corner : edge) {
+                const glm::vec3 position(
+                    (corner & 1) ? box.boundsMax.x : box.boundsMin.x,
+                    (corner & 2) ? box.boundsMax.y : box.boundsMin.y,
+                    (corner & 4) ? box.boundsMax.z : box.boundsMin.z);
+                lodOverlayScratch_.push_back(
+                    OverlayVertex{ glm::vec4(position, 1.0f), color });
+            }
+        }
+    }
+
+    lodOverlayVertexCount_ = static_cast<std::uint32_t>(lodOverlayScratch_.size());
+}
+
+void Renderer::buildProbeDrawList(const glm::mat4& viewProjection)
+{
+    // The probe changes the view without presenting, so it has to refresh the
+    // one matrix the frame path would have derived from the same scene bounds.
+    updateShadowMatrix(false);
+    buildDrawList(viewProjection);
 }
 
 bool Renderer::initializeSkinning(std::string& error)
@@ -4076,6 +4264,8 @@ bool Renderer::activatePending(std::string& error)
         frame.skinPaletteTransfer.reset();
         frame.morphStateBuffer.reset();
         frame.morphStateTransfer.reset();
+        frame.lodOverlayBuffer.reset();
+        frame.lodOverlayTransfer.reset();
     }
     uploadedBytes_ -= std::min(uploadedBytes_, sceneBytes_);
     sceneBytes_ = 0;
@@ -4113,6 +4303,7 @@ bool Renderer::activatePending(std::string& error)
     if (!initializeAnimation(error)) {
         return false;
     }
+    initializeLod();
     refreshMorphWeights();
     prepareLights();
     if (!refreshEnvironment(error)) {
@@ -4139,6 +4330,7 @@ bool Renderer::activatePending(std::string& error)
     if (!ensureSceneShaders(error) ||
         !ensureVariantPipelines(error) ||
         !createInstanceBuffers(error) ||
+        !createLodOverlayBuffers(error) ||
         !createSkinPaletteBuffers(error) ||
         !createMorphBuffers(error) ||
         !createSamplers(error) ||
@@ -5154,6 +5346,84 @@ bool Renderer::uploadShadowDebugLines(std::string& error)
     return true;
 }
 
+bool Renderer::createLodOverlayBuffers(std::string& error)
+{
+    if (!config_.lodDebug || scene_.lodChains.empty()) {
+        return true;
+    }
+
+    const Uint32 byteSize = static_cast<Uint32>(
+        kLodOverlayMaxBoxes * kLodOverlayBoxVertices * sizeof(OverlayVertex));
+    for (FrameResources& frame : frames_) {
+        SDL_GPUBufferCreateInfo bufferInfo{};
+        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+        bufferInfo.size = byteSize;
+        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+        if (!buffer) {
+            error = std::string("SDL_CreateGPUBuffer failed for the LOD overlay: ") +
+                SDL_GetError();
+            return false;
+        }
+        frame.lodOverlayBuffer = gpu::Buffer(device_->handle(), buffer);
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = byteSize;
+        SDL_GPUTransferBuffer* transfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!transfer) {
+            error = std::string(
+                "SDL_CreateGPUTransferBuffer failed for the LOD overlay: ") + SDL_GetError();
+            return false;
+        }
+        frame.lodOverlayTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+    }
+
+    lodOverlayScratch_.reserve(kLodOverlayMaxBoxes * kLodOverlayBoxVertices);
+    uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
+    sceneBytes_ += byteSize * static_cast<Uint32>(frames_.size());
+    return true;
+}
+
+// The overlay follows the level choices, so it is repacked every frame; the
+// slot's own transfer buffer is safe to overwrite because its fence passed.
+bool Renderer::uploadLodOverlayData(SDL_GPUCommandBuffer* command, FrameResources& frame)
+{
+    if (!frame.lodOverlayBuffer || lodOverlayScratch_.empty()) {
+        return true;
+    }
+
+    const Uint32 byteSize =
+        static_cast<Uint32>(lodOverlayScratch_.size() * sizeof(OverlayVertex));
+    void* mapped = SDL_MapGPUTransferBuffer(
+        device_->handle(),
+        frame.lodOverlayTransfer.get(),
+        false);
+    if (!mapped) {
+        logError("SDL_MapGPUTransferBuffer failed for the LOD overlay: %s", SDL_GetError());
+        return false;
+    }
+    std::memcpy(mapped, lodOverlayScratch_.data(), byteSize);
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.lodOverlayTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        logError("SDL_BeginGPUCopyPass failed for the LOD overlay: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTransferBufferLocation source{};
+    source.transfer_buffer = frame.lodOverlayTransfer.get();
+    source.offset = 0;
+    SDL_GPUBufferRegion destination{};
+    destination.buffer = frame.lodOverlayBuffer.get();
+    destination.offset = 0;
+    destination.size = byteSize;
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    return true;
+}
+
 SDL_GPUTexture* Renderer::resolveTexture(
     const asset::TextureRef& reference,
     bool srgbSlot,
@@ -5525,6 +5795,10 @@ bool Renderer::renderFrame(std::string& error)
     lastCulledPrimitives_ = 0;
     lastVisiblePrimitives_ = 0;
     lastFrameSkipped_ = false;
+    lastLodCulledPrimitives_ = 0;
+    lastTrianglesDrawn_ = 0;
+    lastTrianglesAtLod0_ = 0;
+    lodChoiceLevels_.fill(0u);
     lastRecordMs_ = 0.0;
 
     // Collects finished decodes, spends the frame's upload budget and adopts a
@@ -5767,12 +6041,17 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
     transparentDraws_.clear();
     shadowDraws_.clear();
     lastCulledPrimitives_ = 0;
+    lastLodCulledPrimitives_ = 0;
+    lastTrianglesDrawn_ = 0;
+    lastTrianglesAtLod0_ = 0;
+    lodChoiceLevels_.fill(0u);
 
     Frustum frustum;
     frustum.fromViewProjection(viewProjection);
     Frustum lightFrustum;
     lightFrustum.fromViewProjection(shadowViewProjection_);
     const glm::vec3 cameraPosition = camera_.position();
+    updateLodChoices(cameraPosition);
 
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         const asset::Primitive& primitive = scene_.primitives[index];
@@ -5782,9 +6061,16 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
             static_cast<std::uint32_t>(index),
             glm::dot(offset, offset),
         };
+        // A tagged primitive is drawn only while its chain picks its level; an
+        // untagged one always passes, so scenes without chains take no new
+        // branch here at all.
+        const bool lodSkipped = primitive.lod >= 0 &&
+            static_cast<std::size_t>(primitive.lod) < lodChoice_.size() &&
+            primitive.lodLevel != lodChoice_[static_cast<std::size_t>(primitive.lod)];
 
         if (shadowsEnabled_ &&
             primitive.alphaMode != asset::AlphaMode::Blend &&
+            !lodSkipped &&
             lightFrustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
             shadowDraws_.push_back(item);
         }
@@ -5792,6 +6078,19 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
         if (!frustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
             ++lastCulledPrimitives_;
             continue;
+        }
+
+        const std::uint64_t triangles = primitive.indexCount / 3;
+        if (primitive.lod < 0 || primitive.lodLevel == 0) {
+            lastTrianglesAtLod0_ += triangles;
+        }
+        if (lodSkipped) {
+            ++lastLodCulledPrimitives_;
+            continue;
+        }
+        lastTrianglesDrawn_ += triangles;
+        if (primitive.lod >= 0 && primitive.lodLevel < lodChoiceLevels_.size()) {
+            lodChoiceLevels_[primitive.lodLevel] += 1;
         }
 
         if (primitive.alphaMode == asset::AlphaMode::Blend) {
@@ -5841,6 +6140,7 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
 
     lastVisiblePrimitives_ =
         static_cast<std::uint32_t>(opaqueDraws_.size() + transparentDraws_.size());
+    lastShadowCasters_ = static_cast<std::uint32_t>(shadowDraws_.size());
 
     // Three regions share one instance buffer: opaque, then transparent, then
     // shadow casters. Without OIT, blended draws never merge because their
@@ -5945,6 +6245,7 @@ void Renderer::bindVariantStorage(
 
 void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& frame)
 {
+    oitFrameRecorded_ = false;
     if (targetWidth_ <= 0 || targetHeight_ <= 0 || !frame.hdrColor || !frame.depth) {
         return;
     }
@@ -5973,7 +6274,8 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         buildDrawList(viewProjection);
         if (!uploadInstanceData(command, frame) ||
             !uploadSkinPaletteData(command, frame) ||
-            !uploadMorphData(command, frame)) {
+            !uploadMorphData(command, frame) ||
+            !uploadLodOverlayData(command, frame)) {
             return;
         }
         renderShadowPass(command, frame);
@@ -6074,13 +6376,33 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
             SDL_DrawGPUPrimitives(renderPass, overlayLineVertexCount_, 1, 0, 0);
             ++lastDrawCalls_;
         }
+
+        // The LOD boxes use the same line pipeline and uniform layout as the
+        // shadow overlay, so the debug view costs no extra shader variant.
+        if (config_.lodDebug && lodOverlayVertexCount_ > 0 && frame.lodOverlayBuffer) {
+            SDL_BindGPUGraphicsPipeline(renderPass, overlayLinePipeline_.get());
+            SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+            SDL_GPUBufferBinding lodBinding{};
+            lodBinding.buffer = frame.lodOverlayBuffer.get();
+            lodBinding.offset = 0;
+            SDL_BindGPUVertexBuffers(renderPass, 0, &lodBinding, 1);
+            SDL_DrawGPUPrimitives(renderPass, lodOverlayVertexCount_, 1, 0, 0);
+            ++lastDrawCalls_;
+        }
     }
 
     SDL_EndGPURenderPass(renderPass);
 
     if (hasScene && oitEnabled_ && !transparentBatches_.empty()) {
+        oitFrameRecorded_ = true;
         renderOitPass(command, frame, frameVS, framePS);
     }
+}
+
+bool Renderer::oitComposited(const FrameResources& frame) const
+{
+    return oitFrameRecorded_ && oitEnabled_ && frame.oitAccum && frame.oitWeights;
 }
 
 void Renderer::bindSceneResources(
@@ -6334,7 +6656,7 @@ void Renderer::renderTonemap(
 
     SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
 
-    const bool resolveOit = oitEnabled_ && frame.oitAccum && frame.oitWeights;
+    const bool resolveOit = oitComposited(frame);
     SDL_GPUTextureSamplerBinding textureBindings[4]{};
     textureBindings[0].texture = sourceColor;
     textureBindings[0].sampler = samplerEntries_[defaultSamplerIndex_].sampler.get();
@@ -6391,7 +6713,7 @@ void Renderer::runBloomPass(
         // The prefilter shader declares all three sampler slots, so a disabled
         // OIT still needs live descriptors; the uniform's .w then tells the
         // shader to skip the resolve and keep the raw HDR colour.
-        const bool resolveOit = oitEnabled_ && frame.oitAccum && frame.oitWeights;
+        const bool resolveOit = oitComposited(frame);
         SDL_GPUTextureSamplerBinding bindings[3]{};
         bindings[0].texture = source;
         bindings[0].sampler = postSampler_.get();
@@ -6419,7 +6741,7 @@ void Renderer::renderBloom(
     SDL_GPUTexture* sourceColor,
     const FrameResources& frame)
 {
-    const bool resolveOit = oitEnabled_ && frame.oitAccum && frame.oitWeights;
+    const bool resolveOit = oitComposited(frame);
 
     shader::BloomPSUniforms uniforms{};
     uniforms.thresholdKnee = glm::vec4(

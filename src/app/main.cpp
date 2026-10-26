@@ -1,6 +1,7 @@
 #include "core/log.h"
 #include "gpu/device.h"
 #include "platform/window.h"
+#include "render/cull.h"
 #include "render/mip.h"
 #include "render/renderer.h"
 
@@ -60,6 +61,10 @@ struct Options
     float bloomThreshold = 1.0f;
     float bloomIntensity = 0.10f;
     bool fxaa = true;
+    bool lod = true;
+    int lodMaxLevel = 3;
+    bool lodDebug = false;
+    bool cullProbe = false;
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
     bool mipProbe = false;
@@ -114,6 +119,10 @@ void printUsage()
         "  --bloom-threshold V  bloom soft-knee threshold on exposure-scaled HDR, 0-100 (default 1.0)\n"
         "  --bloom-intensity V  bloom contribution scale in the composite, 0-10 (default 0.10)\n"
         "  --no-fxaa            skip the FXAA pass and write the tonemap result directly\n"
+        "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
+        "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
+        "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
+        "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
         "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
@@ -325,6 +334,25 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.bloom = false;
         } else if (argument == "--no-fxaa") {
             options.fxaa = false;
+        } else if (argument == "--no-lod") {
+            options.lod = false;
+        } else if (argument == "--lod-max-level") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --lod-max-level");
+                return false;
+            }
+            if (!parseInteger(argv[++index], options.lodMaxLevel, 0)) {
+                mr::logError("LOD max level must be an integer.");
+                return false;
+            }
+            if (options.lodMaxLevel > 3) {
+                mr::logError("LOD max level must be 0-3; the level cap is 4.");
+                return false;
+            }
+        } else if (argument == "--lod-debug") {
+            options.lodDebug = true;
+        } else if (argument == "--cull-probe") {
+            options.cullProbe = true;
         } else if (argument == "--bloom-threshold") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for --bloom-threshold");
@@ -660,6 +688,9 @@ int main(int argc, char** argv)
         rendererConfig.bloomThreshold = options.bloomThreshold;
         rendererConfig.bloomIntensity = options.bloomIntensity;
         rendererConfig.fxaa = options.fxaa;
+        rendererConfig.lod = options.lod;
+        rendererConfig.lodMaxLevel = options.lodMaxLevel;
+        rendererConfig.lodDebug = options.lodDebug;
         rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
         rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
 
@@ -719,6 +750,7 @@ int main(int argc, char** argv)
 
         bool running = true;
         bool screenshotRequested = options.screenshotPath.has_value();
+        bool cullProbeRequested = options.cullProbe;
         std::string pendingScreenshot = options.screenshotPath.value_or(std::string{});
         int renderedFrames = 0;
         int presentedFrames = 0;
@@ -860,6 +892,7 @@ int main(int argc, char** argv)
             const std::uint64_t frameStartTicks = SDL_GetTicksNS();
             const std::uint64_t cpuStartTicks = frameStartTicks;
             const bool captureFrame = screenshotRequested && renderer.sceneReady();
+            const bool probeFrame = cullProbeRequested && renderer.sceneReady();
             if (captureFrame) {
                 if (!renderer.captureScreenshot(pendingScreenshot, error)) {
                     mr::logError("Screenshot failed: %s", error.c_str());
@@ -870,6 +903,18 @@ int main(int argc, char** argv)
                 if (options.screenshotPath) {
                     running = false;
                 }
+            } else if (probeFrame) {
+                // The probe walks its own fixed poses, so it needs a scene and
+                // nothing else; it replaces the frame it would have drawn.
+                cullProbeRequested = false;
+                const std::string cullShader = mr::joinPath(
+                    shaderDir,
+                    "cull.compute." + std::string(device.shaderExtension()));
+                if (!mr::cull::runCullProbe(device, renderer, cullShader, error)) {
+                    mr::logError("Cull probe failed: %s", error.c_str());
+                    exitCode = 1;
+                }
+                running = false;
             } else if (!renderer.renderFrame(error)) {
                 mr::logError("Frame failed: %s", error.c_str());
                 exitCode = 1;
@@ -947,6 +992,23 @@ int main(int argc, char** argv)
                         renderer.animationSpeed());
                     frameNotes += animationNote;
                 }
+                // Only scenes with chains extend the line, so every log parser
+                // written before M3-09 keeps matching the FPS line byte for byte.
+                if (renderer.lodChainCount() != 0) {
+                    char lodNote[192];
+                    std::snprintf(
+                        lodNote,
+                        sizeof(lodNote),
+                        " | lod %u/%u/%u/%u cull %u | tris %zu of %zu",
+                        renderer.lastLodPrimitives(0),
+                        renderer.lastLodPrimitives(1),
+                        renderer.lastLodPrimitives(2),
+                        renderer.lastLodPrimitives(3),
+                        renderer.lastLodCulledPrimitives(),
+                        static_cast<std::size_t>(renderer.lastTrianglesDrawn()),
+                        static_cast<std::size_t>(renderer.lastTrianglesAtLod0()));
+                    frameNotes += lodNote;
+                }
                 mr::logInfo(
                     "FPS %.1f | draws %u | instances %u | batches %u | shadow draws %u | shadow instances %u | visible %u | culled %u | camera %s | frame %.2f ms%s",
                     fps,
@@ -993,13 +1055,30 @@ int main(int argc, char** argv)
                 const TimingSummary gpu = summarizeTiming(benchmarkGpuMs);
                 const TimingSummary wall = summarizeTiming(benchmarkWallMs);
                 const double fps = wall.mean > 0.0 ? 1000.0 / wall.mean : 0.0;
+                std::string lodNote;
+                if (renderer.lodChainCount() != 0) {
+                    char suffix[192];
+                    std::snprintf(
+                        suffix,
+                        sizeof(suffix),
+                        " | chains %zu | lod %u/%u/%u/%u | lod culled %u | tris %zu of %zu",
+                        renderer.lodChainCount(),
+                        renderer.lastLodPrimitives(0),
+                        renderer.lastLodPrimitives(1),
+                        renderer.lastLodPrimitives(2),
+                        renderer.lastLodPrimitives(3),
+                        renderer.lastLodCulledPrimitives(),
+                        static_cast<std::size_t>(renderer.lastTrianglesDrawn()),
+                        static_cast<std::size_t>(renderer.lastTrianglesAtLod0()));
+                    lodNote = suffix;
+                }
                 mr::logInfo(
                     "Benchmark: frames %zu (warmup %d) | model %s | %dx%d | MSAA %dx | "
                     "CPU mean %.2f median %.2f p95 %.2f max %.2f ms | "
                     "record mean %.2f median %.2f p95 %.2f max %.2f ms | "
                     "GPU submit-span mean %.2f median %.2f p95 %.2f max %.2f ms | "
                     "wall mean %.2f ms (%.1f FPS) | draws %u | shadow draws %u | batches %u | "
-                    "instances %u | shadow instances %u | visible %u | culled %u",
+                    "instances %u | shadow instances %u | visible %u | culled %u%s",
                     benchmarkCpuMs.size(),
                     benchmarkWarmup,
                     renderer.modelName().c_str(),
@@ -1026,7 +1105,8 @@ int main(int argc, char** argv)
                     renderer.lastInstances(),
                     renderer.lastShadowInstances(),
                     renderer.lastVisiblePrimitives(),
-                    renderer.lastCulledPrimitives());
+                    renderer.lastCulledPrimitives(),
+                    lodNote.c_str());
             }
             if (!benchmarkLoadingWallMs.empty()) {
                 const TimingSummary cpu = summarizeTiming(benchmarkLoadingCpuMs);
