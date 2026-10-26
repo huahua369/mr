@@ -1,6 +1,6 @@
 # 实施清单
 
-本清单是编码阶段的唯一进度入口。**截至 2026-10-26 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影 M2-01、阴影调试 M2-02、IBL M2-03、天空盒 M2-04、实例化 M2-05、逐像素半透明合成 M2-06、点光/聚光 M2-07、材质扩展 M2-08、MSAA 离屏解析 M2-09、性能回归 M2-10），以及 M3 的 M3-01 节点动画、M3-02 GPU 蒙皮、M3-03 变形目标、M3-04 异步加载与 M3-05 GPU mip**。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
+本清单是编码阶段的唯一进度入口。**截至 2026-10-26 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影 M2-01、阴影调试 M2-02、IBL M2-03、天空盒 M2-04、实例化 M2-05、逐像素半透明合成 M2-06、点光/聚光 M2-07、材质扩展 M2-08、MSAA 离屏解析 M2-09、性能回归 M2-10），以及 M3 的 M3-01 节点动画、M3-02 GPU 蒙皮、M3-03 变形目标、M3-04 异步加载、M3-05 GPU mip、M3-06 KTX2/BasisU 压缩纹理、M3-07 Draco 几何压缩与 M3-08 后处理（Bloom + FXAA + 运行期曝光）**。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、管线缓存、Debug 断言与 10 分钟长稳仍留在后续里程碑。
 
 - 优先级：`P0` 阻断 M0；`P1` 达到 M1（MVP）；`P2` 游戏核心；`P3` 规模化与跨平台。
 - 每个阶段末尾有独立验收标准；阶段验收通过才进入下一阶段的主线开发。
@@ -420,7 +420,7 @@ mr.exe --model assets/models/benchmark_showcase.glb --benchmark --hidden --novsy
 - [x] `P3` **M3-05 GPU mip**：计算着色器生成 mip 链；替代 CPU mip；验证质量/性能。（已完成：`mip_filter` compute + `mip_copy` 拷贝 pass 生成 1..N 级，默认路径即 GPU mip、`--no-gpu-mip` 回到 M3-04 的 CPU 链；`--mip-probe` 六用例全过（max ≤2、mean ≤0.10），`load_stress` 上传窗口从 121–147 帧降到 11 帧、上传帧 max 从 14.7–29.5 ms 降到 8.58–9.64 ms，异步与 `--no-async-load` 的 23 个用例截图逐字节一致；六份 720p 基线以 GPU mip 重新冻结；新增 3 个着色器入口/6 份产物；详见本节末「M3-05 GPU mip 验收快照」）
 - [x] `P3` **M3-06 KTX2/BasisU 与压缩纹理**：装载/转码路径；与 sRGB 规则一致；资产规范更新。（已完成：libktx 4.4.2 读入与 UASTC/ETC1S→BC7、原生 BC7 直传、原生 RGBA8 level 0、缺级/`--no-ktx2` 退回 RGBA8 + mip 链、`KHR_texture_basisu` 源选择与核心回退、完整 BC7 链直传、按材质槽位建 sRGB/线性双视图；`ktx2_showcase.glb` 的 KTX2 与 PNG 孪生、异步与 `--no-async-load` 截图逐字节一致，KTX2 vs `--no-ktx2` max 51/mean 0.0056/5191 px，六份 720p 基线与 56/56 着色器产物不变，Debug 九套件 0 验证错误；上传 30 作业/0.71 MiB、首次转码 25.1–37.0 ms、1080p 4× 无回退，见架构 §5.20 与 §10.7；详见本节末「M3-06 KTX2/BasisU 验收快照」）
 - [x] `P3` **M3-07 Draco**：评估并接入（新增依赖需单独评审）；不支持的压缩资产保持明确报错。（已完成：vcpkg `draco` 1.5.7#1 依赖评审通过，运行时只链接解码器；自有 `src/asset/draco.{h,cpp}` 按 uniqueId 解出三角形网格并注入合成 accessor，覆盖无损位置/法线/UV/索引、同 mesh 多节点只解一次、坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝与 `--no-draco`；`draco_showcase.glb` 与未压缩孪生、异步与 `--no-async-load` 的 720p 截图逐字节一致，六份基线与 56/56 着色器产物不变，Debug 八套件 0 验证错误；压缩 612,100 vs 824,408 B（小 25.8%），导入 31.34 ms（解码 13.52 ms）vs raw 9.30 ms，1080p 4× 1.94 vs 2.02 ms，见架构 §5.21 与 §10.8；详见本节末「M3-07 Draco 验收快照」）
-- [ ] `P3` **M3-08 后处理**：Bloom（阈值/降采样/升采样）、FXAA；曝光控制；HDR 链路保持正确。
+- [x] `P3` **M3-08 后处理**：Bloom（阈值/降采样/升采样）、FXAA；曝光控制；HDR 链路保持正确。（`shaders/bloom_{prefilter,downsample,upsample}.slang` + `shaders/fxaa.slang` + `shaders/include/oit_resolve.slang` 与 `src/render/post.h` 的 CPU 参考（`mr_render` 逐值钉住金字塔尺寸、软膝贡献、FXAA 亮度/方向/早退阈值）；合成折进 tonemap，FXAA 只在全开时分配 LDR 离屏；`--no-bloom`/`--no-fxaa`/`--bloom-threshold`/`--bloom-intensity` 与 `[`/`]` 运行期曝光。`--no-bloom --no-fxaa` 与六份冻结 720p 基线及 23 用例矩阵的 M3-07 状态逐字节一致，后处理开启时异步/同步与重复截图逐字节一致，1080p 4× 四路 A/B 全低于 4.0 ms 预算且 draws +11/+1/+12，Debug `--gpu-debug` 0 验证错误。见本节 M3-08 快照与架构 §5.22/§10.9）
 - [ ] `P3` **M3-09 LOD/剔除增强**：多级 LOD、屏幕误差切换、GPU 剔除评估；统计与可视化。
 - [ ] `P3` **M3-10 大场景基准**：引入可公开使用的规模场景；明确目标硬件与预算；记录回归基线。
 - [ ] `P3` **M3-11 调试可视化（可选）**：AABB/视锥/法线/材质模式；若引入 UI 依赖（如 ImGui）需单独立项，不默认加入核心依赖。
@@ -829,6 +829,35 @@ bash out/m3-07-stability.sh   # Debug --gpu-debug 的八套件
 | 统计与验收 | FPS 行的 draw 数包含后处理全屏 pass（两开时 +12：bloom 11 + FXAA 1），benchmark 的 draws 基线随之更新并记录。判据：`--no-bloom --no-fxaa` 与 M3-07 六份冻结基线及 `out/m3-08-verify.sh` 的用例矩阵**逐字节一致**；后处理开启时同一命令重复截图逐字节一致（确定性）；bloom 开关差异量化（记录 max/mean/差异数，集中在太阳盘/自发光/高光周围）；FXAA 开关差异量化（集中在几何边缘）；FXAA(1×) vs MSAA 4× 的画质对照截图（含 FXAA+4× 组合）；异步与 `--no-async-load` 逐字节一致；1080p 4× 同会话 A/B（关/仅 bloom/仅 FXAA/全开）性能矩阵，4.0 ms 预算继续成立；Debug `--gpu-debug` 0 验证错误，resize/最小化/全屏脚本退出码 0；`mr_render` 增加 bloom 软膝权重、金字塔尺寸与 FXAA 亮度/方向的 CPU 参考函数测试 |
 | 范围外 | 时间性抗锯齿（TAA）、SMAA/CMAA、bloom 的时间抖动与 lens dirt、自动曝光/直方图/眼适应、tonemap 之后的二次辉光、色差/暗角/景深/运动模糊等其余后处理、后处理效果的运行期热开关（启动时固定，只有曝光可运行期调）、全屏文字 HUD（无文字渲染，属 M3-11）、GPU 硬件 sRGB 交换链适配（M4） |
 
+### M3-08 后处理验收快照（2026-10-26）
+
+验证入口（Git-Bash、仓库根目录）：
+
+```bash
+bash out/m3-08-verify.sh      # 23 用例 ×（默认 | --no-async-load | --no-bloom --no-fxaa）+ 确定性 + FXAA/MSAA 画质对 + 着色器产物对照
+bash out/m3-08-postdiff.sh    # 单独 bloom / 单独 FXAA 的隔离差异量化（4 个代表用例）
+bash out/m3-08-perf.sh        # 1080p 4× 四路 A/B ×3 次 + draws 断言 + 4.0 ms 预算检查
+bash out/m3-08-stability.sh   # Debug --gpu-debug 七套件 + 7 次替换 + 窗口脚本
+```
+
+| 项 | 结果 |
+| --- | --- |
+| 链路与顺序 | `renderContent → bloom（6 级半分辨率 `RGBA16F`）→ tonemap（曝光 → bloom 合成 → ACES → sRGB）→ FXAA → 交换链/截图`。合成折进 tonemap，不新增全屏 pass；`--shadow-map-debug` 绕过整条后处理。两个开关互不依赖且各自逐字节回退 |
+| Bloom | `bloom_prefilter`（半分辨率 4 个 ±0.5 **源** texel 的 box tap + 软膝二次 ramp，`knee = 0.6 × threshold`，阈值作用于曝光后的显示参考值）→ 5 次 13-tap `bloom_downsample` → 5 次 9-tap tent `bloom_upsample`（`ONE/ONE` 原地累加回上一级）。全链无 jitter、无时间累积；`texelSize` 一律传**源**尺寸倒数（实施修正：冻结稿的 prefilter 行写「目标 texel」与实现不符，已在设计表就地更正） |
+| OIT 一致性 | tonemap 内联的 OIT resolve 抽成 `shaders/include/oit_resolve.slang` 纯函数，`tonemap.slang` 与 `bloom_prefilter.slang` 共用；prefilter 四个 tap 各自 resolve，`thresholdKnee.w = 0` 时后两个槽绑占位但不采样。M2-06 的单层/多层代数性质与 `--no-oit` 回退像素结果不变（23 用例矩阵含 `pbr-nooit`/`transp-nooit`，逐字节等于 M3-07） |
+| FXAA | 一档自写实现：sRGB 编码亮度 `dot(rgb, (0.299, 0.587, 0.114))`、相对阈值 1/6 与最小 1/12、方向缩减 `max(corners/32, 1/128)`、跨度上限 8 texel、4-tap 平均按亮度回退 2-tap。输入是 tonemap 写出的 LDR 离屏（`R8G8B8A8_UNORM`，仅开启时分配），屏幕与截图共用同一条链；目标为 sRGB 格式时先 `srgbToLinear` 再写 |
+| CPU 参考 | `src/render/post.h` 集中 `kBloomLevelCount = 6`、`kBloomKneeScale = 0.6`、FXAA 三阈值与 `bloom::levelSize/kneeFor/contribution`、`fxaa::luma/direction/belowThreshold`；`mr_render` 逐值钉住（金字塔尺寸含 1×1 与极端小窗钳制、软膝贡献、方向与阈值早退），与 `render/oit.h` 同一套路 |
+| CLI 与运行期 | `--no-bloom`、`--no-fxaa`（默认都开）、`--bloom-threshold V`（默认 1.0，0–100）、`--bloom-intensity V`（默认 0.10，0–10）；越界值在参数解析阶段失败。`[`/`]` 运行期按 ÷/×1.1 调曝光（clamp 0.01–100）并打日志；启动/换入日志一行 `Post: bloom … | threshold … | intensity … | 6 half-res pyramid levels | FXAA … | exposure …`。开关本身启动时固定 |
+| 着色器与产物 | 28→36 入口 / 56→72 产物（新增 4 个 `.slang`，每个含 VSMain+PSMain；构建目录另有 2 对从不加载的 `ibl_env.*` 残留，共 76 份）。既有 56 份中 **54/56 与 `out/shader-baseline-m3-05` 逐字节一致**，只有 `tonemap.frag` 的 DXIL（`8fd0af39b32c42a31da74a169341dfc1`→`bec6125736dc7f5b80b7ce6ec139fccc`）与 SPIR-V（`90b4566d6cefde6c889281252978b08f`→`341be974e430853809e4fb5f2ab44055`）变化，符合冻结稿的「只允许 tonemap.frag 变」。快照 `out/m3-08-shader-md5.txt`。管线日志新增 `3 bloom, 2 fxaa`，恒创建 |
+| uniform 布局 | `TonemapPSUniforms` 16→32 B（新增 `bloomEnabled`/`bloomIntensity`，采样槽 `t3/s3`）；`BloomPSUniforms` 32 B（`thresholdKnee`、`texelSize`，三 pass 共用）；`FxaaPSUniforms` 16 B。`shader_types.h` 定义处 `static_assert`，无第二份期望值 |
+| 像素验收 | `out/m3-08-verify.sh` 退出码 0：`--no-bloom --no-fxaa` 的 23 用例与 M3-07 状态**逐字节一致**（23/23）、六份冻结 720p 基线**逐字节一致**（6/6）；后处理开启时 23 用例异步与 `--no-async-load` **逐字节一致**（23/23）；4 例重复截图逐字节一致（确定性）。隔离量化：bloom pbr max 107 / mean 0.4045 / 27.59% px、lights 218 / 0.4156 / 31.55%、matext 11 / 0.0786 / 17.30%（仅 7 通道 >8）、transp 22 / 0.0884 / 19.49%（仅 26 通道 >8）；FXAA pbr max 143 / 3.16% px 但 30,668 通道 >8、lights 0.51%、matext 1.21%、transp 3.12%。合并 23 用例 max 81–229 / mean 0.1331–0.6863 / 18.2–44.4%。画质对照：`--msaa 4` 全开 vs `--msaa 1` 全开 max 101 / mean 0.0400 / 1.02%，`--msaa 1` 仅 FXAA vs 全关 3.14%（bloom 主导面积、FXAA 主导边缘）；对比图 `docs/images/m3-08-post.png` |
+| 性能 | 1080p 4×、隐藏、`--novsync`、480 帧 + 120 预热、四路 A/B ×3：GPU 提交跨度中位数 关 0.67–1.34 / 仅 bloom 1.12–1.43 / 仅 FXAA 0.87–1.41 / 全开 1.63–1.74 ms，墙钟均值 2.66–3.23 ms，**12 次运行全部 ≤4.0 ms 预算**；draws 12/23/13/24 与 +11/+1/+12 的 pass 数精确吻合。档位差与同档 3 次运行的漂移同量级，因此不单独归因 bloom/FXAA 的确定毫秒数（§10.9） |
+| 显存 | 每帧槽 bloom 金字塔 720p 2.34 / 1080p 5.27 MiB，FXAA 的 LDR 目标 720p 3.52 / 1080p 7.91 MiB（2 帧在飞翻倍）；只在实际开启时分配，走 `ensureTargets`/`retireTargets`。`--no-bloom --no-fxaa` 仅多一张 1×1 `RGBA16F` 占位 |
+| 稳定性 | `out/m3-08-stability.sh` 退出码 0：Debug `--gpu-debug` 七套件（两开/仅 bloom/仅 FXAA/全关/`--shadow-map-debug`/透明/`--no-async-load`）与 7 次连续替换全部 0 验证错误、等待销毁组恒为 0，`Post: bloom` 行按套件各出现一次（替换脚本 7 次）；窗口 resize/最大化/最小化/F11 全屏/`WM_CLOSE` 脚本（后处理默认开、Debug 3000 帧）退出码 0、0 验证错误、10 次目标重建。Debug/Release CTest 4/4。Release exe 5,218,304 B（4.98 MiB，静态 CRT） |
+| 实施期修复 | bloom 的 1×1 `RGBA16F` 占位最初用 `createTextureWithPixels` 上传，触发 `Failed to close command list!! 0x80070057`（`E_INVALIDARG`）——根因是 `gpu::mipByteSize` 对未知格式回退按 4 B/px 计算，16F 需要 8 B/px，填充长度只有实际的一半。改为 `createTexture` 不上传（与 OIT 占位同套路：`bloomEnabled = 0` 时内容永不读取），既修错误也少一次无意义上传。脚本侧两处：`md5` 对照必须按 basename 键控；Windows 批处理的 `%ERRORLEVEL%` 重定向留下 `\r`，读取退出码需 `tr -d '\r\n'` |
+| 文档同步 | 架构新增 §5.22（后处理）与 §10.9（性能与像素快照）、§12 第 30 条；§3/§4.2/§4.3/§5.5/§5.6/§6.1/§9/§10/§11/§13 同步；README 新增 M3-08 画廊节与 `docs/images/m3-08-post.png`（`out/m3-08-gallery.py` 从四张 smoke 截图合成 2×2 开关对照 + 齿轮/自发光与透明卡片的 2× 放大）、「M3-08 后处理（已完成）」能力节、CLI 四行与 `[`/`]` 按键、验证现状与已知限制；docs/README 的状态行/能力节/着色器普查/里程碑行、构建文档的 36 入口/72 产物普查、验证脚本清单、CTest 说明与里程碑状态行同步；遗留项登记在架构 §12 后处理条目与本节 |
+| 本项遗留 | 无 firefly clamp（极亮单 texel 高光可能闪成星点，靠阈值/曝光压制）；无 lens dirt、无时间抖动/累积；升采样原地改写金字塔，中间级不可在同帧复用；FXAA 只有一档，MASK 镂空边缘与 1× 自相交透明边缘仍闪烁，会软化细纹理；无自动曝光/直方图/眼适应；后处理开关启动时固定，运行期热切换与逐效果 UI 不在本项；`--shadow-map-debug` 有意绕过整条后处理，调试视图看不到 bloom/FXAA 影响；TAA/SMAA、色差/暗角/景深/运动模糊、HUD 文字属后续 |
+
 ## M4 跨平台、发布与硬化
 
 - [ ] `P3` **M4-01 Vulkan 运行验证**：为目标 SDL3 启用 Vulkan 能力；加载 SPIR-V；Windows 上显式选择 Vulkan 驱动验证；修复资源布局差异。
@@ -866,6 +895,7 @@ bash out/m3-07-stability.sh   # Debug --gpu-debug 的八套件
 - [x] `P3` 异步加载与同步路径的像素等价。（M3-04 的 `out/m3-04-verify.sh`：23 个用例各截「异步」与 `--no-async-load` 两张并逐字节比对，23/23 一致；其中 `load_stress.glb` 用 145.98 MiB 上传 / 97 个作业真正跨越了分帧窗口。同时对照六份冻结 720p 基线与 M3-01/02/03 夹具截图，均逐字节不变。M3-07 再次验证 Draco 资产的异步与 `--no-async-load` 截图逐字节一致，见 `out/m3-07-verify.sh`）
 - [x] `P3` mip 链质量与异步/同步一致。（M3-05：`--mip-probe` 六用例逐级对照 CPU `buildMipChain`，max ≤2、mean ≤0.10，重复生成逐字节一致；23 用例的 GPU mip 异步与 `--no-async-load` 截图逐字节一致。GPU 与 CPU 链的差异 16 例为零、其余均值最大 0.0109，六份 720p 基线以 GPU mip 重新冻结）
 - [ ] `P3` 动画模型与规模场景截图/性能数据。（部分完成：M3-01 动画、M3-02 蒙皮与 M3-03 变形目标均有截图画廊与 1080p 4× 性能对照，见 `docs/images/m3-01-animation.png`、`docs/images/m3-02-skinning.png`、`docs/images/m3-03-morph.png` 与架构 §10.2–§10.4；M3-04 的压力资产只有加载/替换的量化数据（架构 §10.5），1080p 4× 规模场景渲染预算留待 M3-10）
+- [x] `P2` 后处理画质与回归（M3-08）。（`--no-bloom --no-fxaa` 与六份冻结 720p 基线及 23 用例矩阵的 M3-07 状态逐字节一致（23/23 + 6/6），后处理开启时 23 用例异步与 `--no-async-load`、4 例重复截图均逐字节一致；隔离量化 bloom 与 FXAA 各自的 max/mean/差异像素（bloom pbr 107/0.4045/27.59%，FXAA pbr 3.16% 像素但 30,668 通道 >8），FXAA(1×) vs MSAA 4× 画质对照 1.02%；`out/m3-08-verify.sh`、`out/m3-08-postdiff.sh`、`out/m3-08-perf.sh`、`out/m3-08-stability.sh` 退出码 0，数字见架构 §10.9 与本节快照。软膝权重、金字塔尺寸与 FXAA 亮度/方向由 `mr_render` 的 `testPostPipeline` 逐值钉住）
 
 ### 每次合并前门禁
 
