@@ -29,6 +29,29 @@ find_package(glm CONFIG REQUIRED)
 find_package(ktx CONFIG REQUIRED)
 find_package(draco CONFIG REQUIRED)
 
+# Offline DXIL products are checked by the DirectX validator at build time.
+if(WIN32)
+  # Host packages do not live on the target triplet's package path.
+  file(TO_CMAKE_PATH "$ENV{VCPKG_ROOT}" MR_VCPKG_ROOT_CMAKE)
+  find_package(directx-dxc CONFIG REQUIRED
+    HINTS
+      "${VCPKG_INSTALLED_DIR}/x64-windows/share/directx-dxc"
+      "${MR_VCPKG_ROOT_CMAKE}/installed/x64-windows/share/directx-dxc"
+  )
+  # vcpkg's directx-dxc config misspells IMPORTED_LOCATION_RELEASE on
+  # Microsoft::DXIL; both configurations name the same file, so read DEBUG.
+  get_target_property(MR_DXIL_DLL Microsoft::DXIL IMPORTED_LOCATION_DEBUG)
+  if(NOT MR_DXIL_DLL OR MR_DXIL_DLL MATCHES "-NOTFOUND$")
+    get_target_property(MR_DXIL_DLL Microsoft::DXIL IMPORTED_LOCATION_RELEASE)
+  endif()
+  if(NOT MR_DXIL_DLL OR MR_DXIL_DLL MATCHES "-NOTFOUND$")
+    message(FATAL_ERROR "dxil.dll was not exposed by directx-dxc's Microsoft::DXIL target.")
+  endif()
+  get_target_property(
+    MR_DXC_INCLUDE_DIR Microsoft::DirectXShaderCompiler INTERFACE_INCLUDE_DIRECTORIES)
+  message(STATUS "mr: dxil.dll = ${MR_DXIL_DLL}")
+endif()
+
 # tinygltf v3 has no exported CMake package; resolve its headers through vcpkg.
 find_path(MR_TINYGLTF_INCLUDE_DIR
   NAMES tiny_gltf.h
@@ -63,6 +86,12 @@ if(MSVC)
   target_compile_options(mr_build_options INTERFACE /W4 /permissive- /utf-8)
 endif()
 
+if(WIN32)
+  add_executable(mr_dxil_validate tools/dxil_validate.cpp)
+  target_link_libraries(mr_dxil_validate PRIVATE mr_build_options)
+  target_include_directories(mr_dxil_validate PRIVATE "${MR_DXC_INCLUDE_DIR}")
+endif()
+
 # ---------------------------------------------------------------------------
 # Offline shader compilation
 # ---------------------------------------------------------------------------
@@ -71,6 +100,7 @@ set(MR_SHADER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(MR_SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
 set(MR_SHADER_INCLUDE_DIR "${MR_SHADER_SOURCE_DIR}/include")
 set(MR_SHADER_OUTPUTS)
+set(MR_SHADER_DXIL_OUTPUTS)
 
 set(MR_SHADER_DEBUG_FLAGS)
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -117,8 +147,12 @@ function(mr_add_shader_variant shader_name stage entry)
       VERBATIM
     )
     list(APPEND MR_SHADER_OUTPUTS "${output}")
+    if(target_format STREQUAL "dxil")
+      list(APPEND MR_SHADER_DXIL_OUTPUTS "${output}")
+    endif()
   endforeach()
   set(MR_SHADER_OUTPUTS ${MR_SHADER_OUTPUTS} PARENT_SCOPE)
+  set(MR_SHADER_DXIL_OUTPUTS ${MR_SHADER_DXIL_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
 mr_add_shader_variant(scene vertex VSMain)
@@ -159,7 +193,24 @@ mr_add_shader_variant(bloom_upsample fragment PSMain)
 mr_add_shader_variant(fxaa vertex VSMain)
 mr_add_shader_variant(fxaa fragment PSMain)
 
-add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
+if(WIN32)
+  list(LENGTH MR_SHADER_DXIL_OUTPUTS MR_DXIL_COUNT)
+  set(MR_DXIL_STAMP "${MR_SHADER_OUTPUT_DIR}/dxil-validated.stamp")
+  add_custom_command(
+    OUTPUT "${MR_DXIL_STAMP}"
+    COMMAND "$<TARGET_FILE:mr_dxil_validate>"
+      --dxil "${MR_DXIL_DLL}"
+      --selftest
+      ${MR_SHADER_DXIL_OUTPUTS}
+    COMMAND "${CMAKE_COMMAND}" -E touch "${MR_DXIL_STAMP}"
+    DEPENDS mr_dxil_validate ${MR_SHADER_DXIL_OUTPUTS}
+    COMMENT "Validating ${MR_DXIL_COUNT} DXIL container(s)"
+    VERBATIM
+  )
+  add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS} "${MR_DXIL_STAMP}")
+else()
+  add_custom_target(mr_shaders ALL DEPENDS ${MR_SHADER_OUTPUTS})
+endif()
 
 # ---------------------------------------------------------------------------
 # Targets
@@ -177,6 +228,8 @@ add_library(mr_core STATIC
   src/asset/tinygltf_impl.cpp
   src/core/log.cpp
   src/gpu/device.cpp
+  src/gpu/ledger.cpp
+  src/gpu/upload_probe.cpp
   src/platform/window.cpp
   src/render/camera.cpp
   src/render/cull.cpp
@@ -216,7 +269,7 @@ add_dependencies(mr mr_runtime_assets)
 enable_testing()
 
 add_executable(mr_tests tests/test_math.cpp)
-target_link_libraries(mr_tests PRIVATE mr_build_options glm::glm)
+target_link_libraries(mr_tests PRIVATE mr_core glm::glm)
 target_include_directories(mr_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME mr_math COMMAND mr_tests)
 

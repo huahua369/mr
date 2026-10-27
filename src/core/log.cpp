@@ -3,6 +3,7 @@
 #include <SDL3/SDL_log.h>
 
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 
 namespace mr {
@@ -46,6 +47,27 @@ void fatal(const char* format, ...)
     logMessage(SDL_LOG_PRIORITY_CRITICAL, format, args);
     va_end(args);
     std::exit(EXIT_FAILURE);
+}
+
+void assertionFailed(
+    const char* expression,
+    const char* file,
+    int line,
+    const char* format,
+    ...)
+{
+    if (format) {
+        char message[512];
+        std::va_list args;
+        va_start(args, format);
+        std::vsnprintf(message, sizeof(message), format, args);
+        va_end(args);
+        logError("Assertion failed: %s at %s:%d | %s", expression, file, line, message);
+    } else {
+        logError("Assertion failed: %s at %s:%d", expression, file, line);
+    }
+    std::fflush(stdout);
+    std::abort();
 }
 
 }

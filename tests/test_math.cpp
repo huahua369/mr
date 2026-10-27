@@ -1,5 +1,6 @@
 // Including the header compiles its `static_assert` layout checks into this
 // test translation unit as well.
+#include "core/log.h"
 #include "render/shader_types.h"
 
 #include <glm/glm.hpp>
@@ -7,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 namespace {
 
@@ -114,8 +116,15 @@ void testFrontFaceWinding()
 
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string_view(argv[1]) == "--assert-fail") {
+        // Debug aborts here; Release compiles the assert out and exits 0.
+        MR_ASSERT_MSG(false, "assert-fail self-check");
+        std::printf("assertions off: MR_ASSERT_MSG was not evaluated\n");
+        return 0;
+    }
+
     testPerspectiveDepthRange();
     testLookAtRH();
     testColumnMajorLayout();

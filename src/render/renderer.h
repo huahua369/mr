@@ -3,9 +3,11 @@
 #include "asset/gltf.h"
 #include "asset/loader.h"
 #include "gpu/device.h"
+#include "gpu/pipeline_cache.h"
 #include "gpu/resources.h"
 #include "render/camera.h"
 #include "render/debug_view.h"
+#include "render/gpu_timing.h"
 #include "render/instance_batch.h"
 #include "render/lod.h"
 #include "render/mip.h"
@@ -83,6 +85,9 @@ struct RendererConfig
     // Startup-only debug visualization. Line views stack with the other
     // overlays; normals/material replace lighting and bypass post-processing.
     DebugView debugView = DebugView::None;
+    // Per-pass CPU samples behind --pass-timings; the summary prints at
+    // shutdown and no other frame path changes.
+    bool passTimings = false;
     std::uint32_t loadBudgetKib = 8192;
     // Wall clock one frame may spend preparing uploads, which is what bounds the
     // mip filtering that no byte budget can cover.
@@ -386,7 +391,7 @@ private:
         bool doubleSided,
         bool oitTargets,
         VertexVariant variant,
-        gpu::GraphicsPipeline& pipeline,
+        SDL_GPUGraphicsPipeline*& pipeline,
         std::string& error);
     bool createSkyPipeline(std::string& error);
     bool createSkyCubeResources(std::string& error);
@@ -397,7 +402,7 @@ private:
     bool createShadowPipeline(
         const char* debugName,
         VertexVariant variant,
-        gpu::GraphicsPipeline& pipeline,
+        SDL_GPUGraphicsPipeline*& pipeline,
         std::string& error);
     bool initializeSkinning(std::string& error);
     void resetPoseToBind();
@@ -663,9 +668,11 @@ private:
 
     // Indexed by scenePipelineSlot(variant, kind) + doubleSided, and by
     // variant for the depth-only pass. Slots the scene never draws with stay
-    // empty, so a static asset builds 6 scene pipelines and 1 shadow pipeline.
-    std::array<gpu::GraphicsPipeline, kScenePipelineSlots> scenePipelines_;
-    std::array<gpu::GraphicsPipeline, kVertexVariants> shadowPipelines_;
+    // null, so a static asset builds 6 scene pipelines and 1 shadow pipeline.
+    // The pipeline cache owns the objects; these are borrowed handles.
+    std::array<SDL_GPUGraphicsPipeline*, kScenePipelineSlots> scenePipelines_{};
+    std::array<SDL_GPUGraphicsPipeline*, kVertexVariants> shadowPipelines_{};
+    gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
@@ -904,6 +911,56 @@ private:
     std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};
     std::uint64_t lastTrianglesDrawn_ = 0;
     std::uint64_t lastTrianglesAtLod0_ = 0;
+
+    // --pass-timings keeps a fixed ring per segment, so a long benchmark reports
+    // the steady state instead of a handful of first-frame spikes.
+    enum PassTimingId
+    {
+        PassTimingDrawList,
+        PassTimingShadow,
+        PassTimingScene,
+        PassTimingOit,
+        PassTimingBloom,
+        PassTimingTonemap,
+        PassTimingFxaa,
+        PassTimingShadowMapDebug,
+        kPassTimingCount
+    };
+
+    static constexpr std::size_t kPassTimingCapacity = 240;
+
+    struct PassTimingSeries
+    {
+        const char* name = nullptr;
+        std::array<double, kPassTimingCapacity> samples{};
+        std::size_t count = 0;
+        std::size_t cursor = 0;
+    };
+
+    std::array<PassTimingSeries, kPassTimingCount> passTimings_{ {
+        { "draw list" },
+        { "shadow" },
+        { "scene" },
+        { "OIT" },
+        { "bloom" },
+        { "tonemap" },
+        { "FXAA" },
+        { "shadow map debug" },
+    } };
+    std::array<double, kPassTimingCapacity> frameCpuTimings_{};
+    std::size_t frameCpuTimingCount_ = 0;
+    std::size_t frameCpuTimingCursor_ = 0;
+    bool passTimingsEnabled_ = false;
+    // Only the renderFrame path samples; the one-shot screenshot and probe
+    // passes reuse renderContent but must not pollute the frame statistics.
+    bool passTimingFrameActive_ = false;
+    bool passTimingActive() const
+    {
+        return passTimingsEnabled_ && passTimingFrameActive_;
+    }
+    void recordPassTiming(PassTimingId id, double milliseconds);
+    void recordFrameCpuTiming(double milliseconds);
+    void logPassTimings() const;
 };
 
 }

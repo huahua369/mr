@@ -1,5 +1,6 @@
 #include "asset/animation.h"
 #include "asset/texture_transform.h"
+#include "gpu/pipeline_cache.h"
 #include "render/camera.h"
 #include "render/debug_view.h"
 #include "render/frustum.h"
@@ -722,6 +723,104 @@ void testDebugView()
         "the reconstructed frustum has a non-zero depth");
 }
 
+void testPipelineCache()
+{
+    using mr::gpu::GraphicsPipelineKey;
+    using mr::gpu::GraphicsPipelineKeyHash;
+    using mr::gpu::KeyedCache;
+    using mr::gpu::PipelineKind;
+
+    const auto base = [] {
+        GraphicsPipelineKey key;
+        key.vertexShader = reinterpret_cast<SDL_GPUShader*>(0x1000);
+        key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(0x2000);
+        key.vertexLayout = 1;
+        key.kind = PipelineKind::Blend;
+        key.doubleSided = true;
+        key.colorTargetCount = 2;
+        key.colorFormats[0] = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        key.colorFormats[1] = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+        key.depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        key.depthCompare = SDL_GPU_COMPAREOP_LESS;
+        key.depthWrite = false;
+        key.depthTest = true;
+        key.sampleCount = SDL_GPU_SAMPLECOUNT_4;
+        return key;
+    };
+
+    const GraphicsPipelineKeyHash hash;
+    GraphicsPipelineKey copy = base();
+    check(copy == base(), "identical pipeline descriptions produce equal keys");
+    check(hash(copy) == hash(base()), "equal pipeline keys hash identically");
+
+    const auto differs = [&base](const GraphicsPipelineKey& changed) {
+        return !(changed == base());
+    };
+    GraphicsPipelineKey changed = base();
+    changed.vertexShader = reinterpret_cast<SDL_GPUShader*>(0x1001);
+    check(differs(changed), "a different vertex shader changes the key");
+    changed = base();
+    changed.fragmentShader = reinterpret_cast<SDL_GPUShader*>(0x2001);
+    check(differs(changed), "a different fragment shader changes the key");
+    changed = base();
+    changed.vertexLayout = 2;
+    check(differs(changed), "a different vertex layout changes the key");
+    changed = base();
+    changed.kind = PipelineKind::Oit;
+    check(differs(changed), "a different blend kind changes the key");
+    changed = base();
+    changed.doubleSided = false;
+    check(differs(changed), "a different cull mode changes the key");
+    changed = base();
+    changed.colorTargetCount = 1;
+    check(differs(changed), "a different color target count changes the key");
+    changed = base();
+    changed.colorFormats[0] = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    check(differs(changed), "a different color format changes the key");
+    changed = base();
+    changed.colorFormats[1] = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    check(differs(changed), "the second color format is part of the key");
+    changed = base();
+    changed.depthFormat = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+    check(differs(changed), "a different depth format changes the key");
+    changed = base();
+    changed.depthCompare = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+    check(differs(changed), "a different depth compare changes the key");
+    changed = base();
+    changed.depthWrite = true;
+    check(differs(changed), "a different depth write state changes the key");
+    changed = base();
+    changed.depthTest = false;
+    check(differs(changed), "a different depth test state changes the key");
+    changed = base();
+    changed.sampleCount = SDL_GPU_SAMPLECOUNT_1;
+    check(differs(changed), "a different sample count changes the key");
+
+    KeyedCache<int, int> cache;
+    int factoryCalls = 0;
+    const int& first = cache.acquire(1, [&factoryCalls] {
+        ++factoryCalls;
+        return 10;
+    });
+    const int& second = cache.acquire(1, [&factoryCalls] {
+        ++factoryCalls;
+        return 20;
+    });
+    check(&first == &second && first == 10, "a repeated key returns the cached value");
+    check(factoryCalls == 1, "a cache hit does not run the factory");
+    check(cache.misses() == 1 && cache.hits() == 1 && cache.size() == 1,
+        "the cache counts one miss and one hit");
+    const int& third = cache.acquire(2, [&factoryCalls] {
+        ++factoryCalls;
+        return 30;
+    });
+    check(third == 30 && factoryCalls == 2 && cache.size() == 2,
+        "a different key runs the factory once more");
+    cache.clear();
+    check(cache.size() == 0 && cache.hits() == 1 && cache.misses() == 2,
+        "clear drops the entries but keeps the diagnostics");
+}
+
 int main()
 {
     testCameraFraming();
@@ -736,6 +835,7 @@ int main()
     testAnimationTime();
     testPostPipeline();
     testLodSelection();
+    testPipelineCache();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

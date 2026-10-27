@@ -12,6 +12,10 @@
     {
       "name": "shader-slang",
       "host": true
+    },
+    {
+      "name": "directx-dxc",
+      "host": true
     }
   ]
 }

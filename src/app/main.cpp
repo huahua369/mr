@@ -1,5 +1,6 @@
 #include "core/log.h"
 #include "gpu/device.h"
+#include "gpu/upload_probe.h"
 #include "platform/window.h"
 #include "render/cull.h"
 #include "render/mip.h"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -69,6 +71,9 @@ struct Options
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
     bool mipProbe = false;
+    bool leakProbe = false;
+    bool uploadProbe = false;
+    bool passTimings = false;
     // Presented-frame index paired with the model to queue at that point, as
     // written by --load-during; kept in command-line order.
     std::vector<std::pair<int, std::string>> loadDuring;
@@ -130,6 +135,8 @@ void printUsage()
         "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
+        "  --leak-probe         drop one 4 KiB buffer on purpose to exercise the resource ledger, then exit\n"
+        "  --upload-probe       submit a batch of buffer/texture uploads, verify them byte-for-byte, then exit\n"
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
         "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
         "  --load-during FRAME=MODEL  queue MODEL after FRAME presented frames (repeatable)\n"
@@ -145,9 +152,10 @@ void printUsage()
         "  --height N           window height in pixels (default 720)\n"
         "  --novsync            disable vertical sync\n"
         "  --hidden             create the window hidden\n"
-        "  --frames N           render N frames, then exit\n"
+        "  --frames N           render N frames, then exit (0 = unlimited)\n"
         "  --benchmark          measure CPU/GPU frame time and draw stats (600 frames)\n"
         "  --benchmark-poses N  sweep N deterministic orbit poses in one process (default 1)\n"
+        "  --pass-timings       sample per-pass CPU time and print mean/median/max at exit\n"
         "  --heartbeat N        log a soak heartbeat every N presented frames\n"
         "  --camera-yaw DEG     override the orbit yaw applied by automatic framing\n"
         "  --camera-pitch DEG   override the orbit pitch (default -22)\n"
@@ -206,7 +214,8 @@ bool parseOptions(int argc, char** argv, Options& options)
                 return false;
             }
             int value = 0;
-            const int minimum = argument == "--scene" ? -1 : 1;
+            const int minimum = argument == "--scene" ? -1
+                : (argument == "--frames" ? 0 : 1);
             // The 10-minute soak runs longer than 100k frames at ~256 FPS; every
             // other integer option keeps the original bound.
             const int maximum = argument == "--frames" ? 10000000 : 100000;
@@ -399,6 +408,10 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
         } else if (argument == "--mip-probe") {
             options.mipProbe = true;
+        } else if (argument == "--leak-probe") {
+            options.leakProbe = true;
+        } else if (argument == "--upload-probe") {
+            options.uploadProbe = true;
         } else if (argument == "--load-budget") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for --load-budget");
@@ -496,6 +509,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.cameraOverride = true;
         } else if (argument == "--benchmark") {
             options.benchmark = true;
+        } else if (argument == "--pass-timings") {
+            options.passTimings = true;
         } else if (argument == "--screenshot") {
             if (index + 1 >= argc) {
                 mr::logError("Missing path for --screenshot");
@@ -631,6 +646,11 @@ int main(int argc, char** argv)
             SDL_MINOR_VERSION,
             SDL_MICRO_VERSION,
             SDL_GetRevision());
+#ifdef NDEBUG
+        mr::logInfo("Runtime: Release | assertions off");
+#else
+        mr::logInfo("Runtime: Debug | assertions on");
+#endif
 
         mr::Window window;
         std::string error;
@@ -688,6 +708,40 @@ int main(int argc, char** argv)
             return passed ? 0 : 1;
         }
 
+        if (options.leakProbe) {
+            // The wrapper registers with the ledger and is then abandoned on
+            // purpose, so the shutdown report must show exactly one live
+            // resource. Debug treats that as a failure; Release only warns.
+            auto leaked = std::make_unique<mr::gpu::Buffer>();
+            if (!device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, 4096, *leaked, error)) {
+                mr::logError("Leak probe failed: %s", error.c_str());
+                device.destroy();
+                SDL_Quit();
+                return 1;
+            }
+            [[maybe_unused]] mr::gpu::Buffer* neverReleased = leaked.release();
+            const int live = device.liveResourceCount();
+            mr::logInfo(
+                "Leak probe: dropped the owner of a 4 KiB buffer (%d live before shutdown).", live);
+            device.destroy();
+            SDL_Quit();
+#ifndef NDEBUG
+            return 1;
+#else
+            return 0;
+#endif
+        }
+
+        if (options.uploadProbe) {
+            const bool passed = mr::gpu::runUploadProbe(device, error);
+            if (!passed) {
+                mr::logError("Upload probe failed: %s", error.c_str());
+            }
+            device.destroy();
+            SDL_Quit();
+            return passed ? 0 : 1;
+        }
+
         mr::RendererConfig rendererConfig;
         rendererConfig.assetRoot = assetRoot;
         rendererConfig.shaderDir = shaderDir;
@@ -729,6 +783,7 @@ int main(int argc, char** argv)
         rendererConfig.lodMaxLevel = options.lodMaxLevel;
         rendererConfig.lodDebug = options.lodDebug;
         rendererConfig.debugView = options.debugView;
+        rendererConfig.passTimings = options.passTimings;
         rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
         rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
 
@@ -1449,6 +1504,22 @@ int main(int argc, char** argv)
         }
 
         renderer.camera().releaseMouse(window.handle());
+
+        // Release the scene before the device so the ledger report reflects
+        // only genuine leaks, and let Debug fail the run on any of them.
+        renderer.shutdown();
+        const int live = device.liveResourceCount();
+        if (live != 0) {
+#ifndef NDEBUG
+            mr::logError(
+                "GPU resource leak: %d live after shutdown (Debug exits with failure).", live);
+            exitCode = 1;
+#else
+            mr::logWarn(
+                "GPU resource leak: %d live after shutdown (Release keeps the exit code).", live);
+#endif
+        }
+        device.destroy();
     }
 
     SDL_Quit();
