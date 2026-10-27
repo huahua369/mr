@@ -433,6 +433,9 @@ struct Renderer::PendingScene
     // GPU bytes this slot is responsible for; they join uploadedBytes_ only if
     // the slot is adopted, so a replaced slot never leaves a phantom behind.
     std::size_t uploadedBytes = 0;
+    // Resident bytes of the textures this slot created, which is what the
+    // memory ledger counts (staging bytes above are not resident).
+    std::size_t imageBytes = 0;
     // The CPU-to-GPU half of uploadedBytes, which is what the frame budget can
     // actually throttle once mips are generated on the device.
     std::size_t stagedBytes = 0;
@@ -581,6 +584,9 @@ bool Renderer::initialize(
             return false;
         }
 
+        // The scene-owned categories are still empty here; the swap and the
+        // benchmark tail print the populated ledger.
+        logResidentMemory();
         logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
             device_->shaderFormatName());
         return true;
@@ -679,14 +685,42 @@ void Renderer::logSceneSummary(double importMs)
         static_cast<double>(uploadedBytes_) / (1024.0 * 1024.0));
     std::size_t shadowCasters = 0;
     std::size_t skinnedPrimitiveCount = 0;
+    std::size_t lod0Instances = 0;
+    std::uint64_t totalLod0Triangles = 0;
     for (const asset::Primitive& primitive : scene_.primitives) {
-        if (primitive.alphaMode != asset::AlphaMode::Blend) {
-            ++shadowCasters;
-        }
         if (primitive.skin >= 0) {
             ++skinnedPrimitiveCount;
         }
+        // Only the level a chain resolves to at LOD0 is an instance at rest;
+        // deeper levels exist in the buffers but never draw untagged. The same
+        // filter gives the asset census its instance and shadow-instance rows.
+        if (primitive.lod >= 0 && primitive.lodLevel != 0) {
+            continue;
+        }
+        ++lod0Instances;
+        if (primitive.alphaMode != asset::AlphaMode::Blend) {
+            ++shadowCasters;
+        }
+        // LOD0 upper bound: untagged primitives plus every chain at its root
+        // level. Matches the asset census and the `tris X of Y` HUD at a fully
+        // visible pose.
+        totalLod0Triangles += primitive.indexCount / 3;
     }
+    std::size_t totalLodLevels = 0;
+    for (const asset::LodChain& chain : scene_.lodChains) {
+        totalLodLevels += chain.levels.size();
+    }
+    logInfo("Scene summary: %zu nodes, %zu primitives, %zu materials, %zu images, %zu samplers, %zu instances, %zu shadow instances, %llu triangles(LOD0), %zu chains, %zu levels",
+        scene_.nodes.size(),
+        scene_.primitives.size(),
+        scene_.materials.size(),
+        scene_.images.size(),
+        scene_.samplers.size(),
+        lod0Instances,
+        shadowCasters,
+        static_cast<unsigned long long>(totalLod0Triangles),
+        scene_.lodChains.size(),
+        totalLodLevels);
     logInfo("Directional shadows: %s | %dx%d D32 | bias %.5f | normal offset %.1f texels (%.4f world) | PCF %.1f texels | %zu casters",
         shadowsEnabled_ ? "on" : "off",
         shadowMapSize_,
@@ -751,6 +785,138 @@ void Renderer::logSceneSummary(double importMs)
         logInfo("Shadow debug view: light frustum (yellow) and scene bounds (cyan), %u line vertices",
             overlayLineVertexCount_);
     }
+    logResidentMemory();
+}
+
+namespace {
+
+std::size_t mipChainTexels(Uint32 width, Uint32 height, Uint32 levels)
+{
+    std::size_t texels = 0;
+    for (Uint32 level = 0; level < levels; ++level) {
+        texels += static_cast<std::size_t>(std::max(1u, width >> level)) *
+            std::max(1u, height >> level);
+    }
+    return texels;
+}
+
+}
+
+// The ledger sums what the renderer owns at the moment it is called: scene
+// buffers as their upload sizes, textures as size x mip chain, and the
+// per-frame targets once per frames-in-flight slot. Swapchain images belong to
+// the window and staging/transfer buffers are host-side, so neither is counted.
+void Renderer::logResidentMemory() const
+{
+    constexpr std::size_t kHdrBytes = 8;       // RGBA16F
+    constexpr std::size_t kDepthBytes = 4;     // D32
+    constexpr std::size_t kOitWeightBytes = 4; // RG16F
+    constexpr std::size_t kLdrBytes = 4;       // RGBA8
+
+    const std::size_t geometry = residentGeometryBytes_;
+    const std::size_t index = residentIndexBytes_;
+    // The four 1x1 defaults (16 B total) fill image slots a scene leaves empty.
+    const std::size_t images = residentImageBytes_ + 16;
+    const std::size_t instances = static_cast<std::size_t>(instanceCapacity_) *
+        sizeof(shader::SceneDrawVS) * kFramesInFlight;
+    const std::size_t palette = frames_[0].skinPaletteBuffer
+        ? static_cast<std::size_t>(skinPaletteMatrixCount_) * sizeof(glm::mat4) * kFramesInFlight
+        : 0;
+    std::size_t morph = frames_[0].morphStateBuffer
+        ? static_cast<std::size_t>(morphStateFloat4Count_) * sizeof(glm::vec4) * kFramesInFlight
+        : 0;
+    if (morphDeltasBuffer_) {
+        morph += static_cast<std::size_t>(morphDeltaFloat4Count_) * sizeof(glm::vec4);
+    }
+    std::size_t overlays = overlayLineBuffer_
+        ? static_cast<std::size_t>(overlayLineVertexCount_) * sizeof(OverlayVertex)
+        : 0;
+    if (frames_[0].lodOverlayBuffer) {
+        overlays += static_cast<std::size_t>(kLodOverlayMaxBoxes) * kLodOverlayBoxVertices *
+            sizeof(OverlayVertex) * kFramesInFlight;
+    }
+    const std::size_t shadowMap = shadowMap_
+        ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ * kDepthBytes
+        : 0;
+    const std::size_t sky = skyCubeEnabled_
+        ? mipChainTexels(kSkyCubeSize, kSkyCubeSize, kSkyCubeMipLevels) *
+            kCubeFaceCount * kHdrBytes
+        : 0;
+    // The 1x1 fallbacks are what actually sits on the device when IBL is off.
+    const std::size_t ibl = iblEnabled_
+        ? static_cast<std::size_t>(kIrradianceCubeSize) * kIrradianceCubeSize *
+                kCubeFaceCount * kHdrBytes
+            + mipChainTexels(kPrefilterSize, kPrefilterSize, kPrefilterMipLevels) *
+                kCubeFaceCount * kHdrBytes
+            + static_cast<std::size_t>(kBrdfLutSize) * kBrdfLutSize * 4
+        : kCubeFaceCount * kHdrBytes * 2 + 4;
+
+    const std::uint32_t width = static_cast<std::uint32_t>(std::max(0, targetWidth_));
+    const std::uint32_t height = static_cast<std::uint32_t>(std::max(0, targetHeight_));
+    const std::size_t pixels = static_cast<std::size_t>(width) * height;
+    std::size_t post = bloomPlaceholder_ ? kHdrBytes : 0;
+    if (frames_[0].bloomMips[0]) {
+        for (Uint32 level = 0; level < kBloomLevelCount; ++level) {
+            post += static_cast<std::size_t>(bloom::levelSize(width, level)) *
+                bloom::levelSize(height, level) * kHdrBytes * kFramesInFlight;
+        }
+    }
+    if (frames_[0].ldrColor) {
+        post += pixels * kLdrBytes * kFramesInFlight;
+    }
+
+    std::size_t targets = 0;
+    if (frames_[0].hdrColor) {
+        const std::size_t samples =
+            static_cast<std::size_t>(msaaEnabled() ? msaaSamples_ : 1);
+        std::size_t slotBytes = pixels * kHdrBytes;
+        if (frames_[0].msaaColor) {
+            slotBytes += pixels * kHdrBytes * samples;
+        }
+        if (frames_[0].depth) {
+            slotBytes += pixels * kDepthBytes * samples;
+        }
+        if (frames_[0].oitAccum) {
+            slotBytes += pixels * kHdrBytes + pixels * kOitWeightBytes;
+        }
+        if (frames_[0].msaaOitAccum) {
+            slotBytes += (pixels * kHdrBytes + pixels * kOitWeightBytes) * samples;
+        }
+        targets += slotBytes * kFramesInFlight;
+    }
+    if (oitPlaceholderAccum_) {
+        targets += kHdrBytes;
+    }
+    if (oitPlaceholderWeights_) {
+        targets += kOitWeightBytes;
+    }
+    if (screenshotTarget_) {
+        targets += static_cast<std::size_t>(screenshotWidth_) * screenshotHeight_ * kLdrBytes;
+    }
+
+    const std::size_t total = geometry + index + images + instances + palette + morph +
+        overlays + shadowMap + sky + ibl + post + targets;
+    const auto mib = [](std::size_t bytes) {
+        return static_cast<double>(bytes) / (1024.0 * 1024.0);
+    };
+    logInfo(
+        "Resident GPU memory: %.2f MiB (geometry %.2f, index %.2f, images+mips %.2f, "
+        "instances %.2f, palette %.2f, morph %.2f, overlays %.2f, shadow map %.2f, "
+        "sky %.2f, IBL %.2f, post %.2f, targets x%zu %.2f)",
+        mib(total),
+        mib(geometry),
+        mib(index),
+        mib(images),
+        mib(instances),
+        mib(palette),
+        mib(morph),
+        mib(overlays),
+        mib(shadowMap),
+        mib(sky),
+        mib(ibl),
+        mib(post),
+        kFramesInFlight,
+        mib(targets));
 }
 
 void Renderer::shutdown()
@@ -901,6 +1067,9 @@ void Renderer::shutdown()
     exposure_ = 1.0f;
     uploadedBytes_ = 0;
     sceneBytes_ = 0;
+    residentGeometryBytes_ = 0;
+    residentIndexBytes_ = 0;
+    residentImageBytes_ = 0;
     targetWidth_ = 0;
     targetHeight_ = 0;
     screenshotWidth_ = 0;
@@ -1143,6 +1312,16 @@ void Renderer::buildLodOverlay()
     }
 
     lodOverlayVertexCount_ = static_cast<std::uint32_t>(lodOverlayScratch_.size());
+
+    if (config_.lodDebug && emitted < lodOverlayBoxes_.size() &&
+        !lodOverlayTruncationLogged_) {
+        logInfo("LOD overlay: %zu chain box(es) exceed the %u-box cap; drawing %zu, truncating %zu",
+            lodOverlayBoxes_.size(),
+            kLodOverlayMaxBoxes,
+            emitted,
+            lodOverlayBoxes_.size() - emitted);
+        lodOverlayTruncationLogged_ = true;
+    }
 }
 
 void Renderer::buildProbeDrawList(const glm::mat4& viewProjection)
@@ -2885,6 +3064,8 @@ bool Renderer::uploadGeometry(std::string& error)
 
     uploadedBytes_ += vertexBytes + indexBytes;
     sceneBytes_ += vertexBytes + indexBytes;
+    residentGeometryBytes_ = vertexBytes;
+    residentIndexBytes_ = indexBytes;
     logInfo("Geometry uploaded: %u vertex bytes, %u index bytes",
         vertexBytes,
         indexBytes);
@@ -3347,6 +3528,7 @@ bool Renderer::createImageTextures(std::string& error)
 
     imageTextures_.clear();
     imageTextures_.resize(imageCount);
+    residentImageBytes_ = 0;
     std::size_t createdTextures = 0;
     std::size_t totalMips = 0;
     std::size_t mipViews = 0;
@@ -3398,6 +3580,7 @@ bool Renderer::createImageTextures(std::string& error)
                 const std::size_t bytes = image.byteSize();
                 uploadedBytes_ += bytes;
                 sceneBytes_ += bytes;
+                residentImageBytes_ += bytes;
                 totalMips += image.mips.size();
                 ++createdTextures;
                 return true;
@@ -3444,6 +3627,7 @@ bool Renderer::createImageTextures(std::string& error)
                     }
                     uploadedBytes_ += chainBytes;
                     sceneBytes_ += chainBytes;
+                    residentImageBytes_ += chainBytes;
                     totalMips += levels;
                     ++createdTextures;
                     ++mipViews;
@@ -3471,6 +3655,7 @@ bool Renderer::createImageTextures(std::string& error)
             }
             uploadedBytes_ += mipsBytes;
             sceneBytes_ += mipsBytes;
+            residentImageBytes_ += mipsBytes;
             totalMips += mips.size();
             ++createdTextures;
             return true;
@@ -4005,6 +4190,7 @@ bool Renderer::uploadPendingImageWindow(
             progress = true;
 
             if (slot.imageLevel >= slot.imageLevels) {
+                slot.imageBytes += image.byteSize();
                 finishView(srgbChannel);
             }
             if (SDL_GetTicksNS() >= slot.cpuDeadlineNs) {
@@ -4039,6 +4225,7 @@ bool Renderer::uploadPendingImageWindow(
                     generation,
                     gpuError)) {
                 slot.uploadedBytes += chainBytes;
+                slot.imageBytes += chainBytes;
                 slot.stagedBytes += levelZeroBytes;
                 slot.mipStagedBytes += levelZeroBytes;
                 slot.generatedBytes += chainBytes - levelZeroBytes;
@@ -4174,6 +4361,7 @@ bool Renderer::uploadPendingImageWindow(
             progress = true;
 
             if (slot.imageLevel >= slot.imageLevels) {
+                slot.imageBytes += mipChainByteCount(image.width, image.height);
                 finishView(srgbChannel);
                 break;
             }
@@ -4290,6 +4478,9 @@ bool Renderer::activatePending(std::string& error)
     imageTextures_ = std::move(slot.imageTextures);
     uploadedBytes_ += slot.uploadedBytes;
     sceneBytes_ += slot.uploadedBytes;
+    residentGeometryBytes_ = slot.vertexBytes;
+    residentIndexBytes_ = slot.indexBytes;
+    residentImageBytes_ = slot.imageBytes;
 
     const std::size_t separator = scene_.path.find_last_of("/\\");
     modelName_ = separator == std::string::npos

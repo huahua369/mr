@@ -4,6 +4,9 @@
 
 #include <glm/glm.hpp>
 
+#include <cstddef>
+#include <vector>
+
 struct SDL_Window;
 
 namespace mr {
@@ -13,6 +16,20 @@ enum class CameraMode
     Orbit,
     Fly
 };
+
+// A benchmark orbit pose. The generator is a pure function of the pose count,
+// so a `--benchmark-poses N` run is byte-reproducible across processes; the
+// `mr_render` test pins the exact sequence.
+struct BenchmarkPose
+{
+    float yawDegrees = 0.0f;
+    float pitchDegrees = 0.0f;
+    float zoom = 1.0f;
+
+    bool operator==(const BenchmarkPose&) const = default;
+};
+
+std::vector<BenchmarkPose> benchmarkPoses(std::size_t count);
 
 // Vertical field of view the viewer always uses. The LOD screen-coverage metric
 // reads the same value, so a chain cannot select one level for the projection it

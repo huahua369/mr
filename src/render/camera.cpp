@@ -109,6 +109,38 @@ void Camera::setOrbitView(float yawDegrees, float pitchDegrees, float zoom)
         distance_);
 }
 
+namespace {
+// Two pose families alternate. The far overview frames the whole block from
+// above. The street pose shrinks the orbit radius to the tower ring and uses a
+// positive pitch, which puts the camera at about 2 m — ground level between the
+// towers — looking up at the plaza; most of the block then falls outside the
+// frustum and the cull ratio gate becomes measurable. Zoom alternates with the
+// family, so one sweep brackets both cost and culling.
+constexpr float kBenchmarkOverviewPitchDegrees = -32.0f;
+constexpr float kBenchmarkStreetPitchDegrees = 27.0f;
+constexpr float kBenchmarkOverviewZoom = 2.5f;
+constexpr float kBenchmarkStreetZoom = 0.25f;
+} // namespace
+
+std::vector<BenchmarkPose> benchmarkPoses(std::size_t count)
+{
+    std::vector<BenchmarkPose> poses;
+    poses.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const double yaw =
+            360.0 * static_cast<double>(index) / static_cast<double>(count);
+        const bool street = (index % 2) != 0;
+        BenchmarkPose pose;
+        pose.yawDegrees = static_cast<float>(yaw);
+        pose.pitchDegrees = street
+            ? kBenchmarkStreetPitchDegrees
+            : kBenchmarkOverviewPitchDegrees;
+        pose.zoom = street ? kBenchmarkStreetZoom : kBenchmarkOverviewZoom;
+        poses.push_back(pose);
+    }
+    return poses;
+}
+
 void Camera::handleEvent(const SDL_Event& event, SDL_Window* window)
 {
     switch (event.type) {

@@ -75,6 +75,10 @@ struct Options
     std::string assetRoot;
     std::string modelPath;
     bool benchmark = false;
+    int benchmarkPoses = 1;
+    // Soak heartbeat: every N presented frames log the retirement queue, the
+    // draw census and the resident ledger. 0 disables it.
+    int heartbeatFrames = 0;
     bool cameraOverride = false;
     float cameraYaw = 35.0f;
     float cameraPitch = -22.0f;
@@ -141,6 +145,8 @@ void printUsage()
         "  --hidden             create the window hidden\n"
         "  --frames N           render N frames, then exit\n"
         "  --benchmark          measure CPU/GPU frame time and draw stats (600 frames)\n"
+        "  --benchmark-poses N  sweep N deterministic orbit poses in one process (default 1)\n"
+        "  --heartbeat N        log a soak heartbeat every N presented frames\n"
         "  --camera-yaw DEG     override the orbit yaw applied by automatic framing\n"
         "  --camera-pitch DEG   override the orbit pitch (default -22)\n"
         "  --camera-zoom K      scale the framed orbit distance, 0.1-10 (default 1)\n"
@@ -158,11 +164,11 @@ void printUsage()
         "Fly: right-drag capture the mouse, WASD move, Q/E down/up, Shift/Ctrl speed, wheel speed.\n");
 }
 
-bool parseInteger(const char* text, int& value, int minimum = 1)
+bool parseInteger(const char* text, int& value, int minimum = 1, int maximum = 100000)
 {
     char* end = nullptr;
     const long parsed = std::strtol(text, &end, 10);
-    if (!end || *end != '\0' || parsed < minimum || parsed > 100000) {
+    if (!end || *end != '\0' || parsed < minimum || parsed > maximum) {
         return false;
     }
     value = static_cast<int>(parsed);
@@ -191,14 +197,18 @@ bool parseOptions(int argc, char** argv, Options& options)
         }
 
         if (argument == "--width" || argument == "--height" || argument == "--frames" ||
-            argument == "--scene") {
+            argument == "--scene" || argument == "--benchmark-poses" ||
+            argument == "--heartbeat") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for %.*s", static_cast<int>(argument.size()), argument.data());
                 return false;
             }
             int value = 0;
             const int minimum = argument == "--scene" ? -1 : 1;
-            if (!parseInteger(argv[++index], value, minimum)) {
+            // The 10-minute soak runs longer than 100k frames at ~256 FPS; every
+            // other integer option keeps the original bound.
+            const int maximum = argument == "--frames" ? 10000000 : 100000;
+            if (!parseInteger(argv[++index], value, minimum, maximum)) {
                 mr::logError("Invalid integer for %.*s", static_cast<int>(argument.size()), argument.data());
                 return false;
             }
@@ -208,6 +218,10 @@ bool parseOptions(int argc, char** argv, Options& options)
                 options.height = value;
             } else if (argument == "--scene") {
                 options.sceneIndex = value;
+            } else if (argument == "--benchmark-poses") {
+                options.benchmarkPoses = value;
+            } else if (argument == "--heartbeat") {
+                options.heartbeatFrames = value;
             } else {
                 options.frames = value;
             }
@@ -748,6 +762,118 @@ int main(int argc, char** argv)
                 options.msaa);
         }
 
+        // Multi-pose sweep: N deterministic orbit poses in one process. Each
+        // pose gets a fresh warmup and frames/N samples; --benchmark-poses 1 is
+        // the legacy single-pose run, byte for byte.
+        const int poseCount = benchmark ? std::max(1, options.benchmarkPoses) : 1;
+        const std::vector<mr::BenchmarkPose> poses =
+            mr::benchmarkPoses(static_cast<std::size_t>(poseCount));
+        const bool multiPose = benchmark && poseCount > 1;
+        if (multiPose && options.cameraOverride) {
+            mr::logWarn(
+                "--camera-* is ignored with --benchmark-poses > 1; the sweep sets every pose.");
+        }
+        const int perPoseFrames = multiPose ? std::max(1, options.frames / poseCount) : options.frames;
+        // The single-pose warmup rule applied to each pose's share, so a pose
+        // never spends its whole budget warming up.
+        const int poseWarmup = multiPose
+            ? (perPoseFrames > 120 ? 120 : std::max(1, perPoseFrames / 5))
+            : benchmarkWarmup;
+        int poseIndex = 0;
+        int poseWarm = 0;
+        int poseSampled = 0;
+        bool poseApplied = false;
+        bool benchmarkDone = false;
+        struct PoseSummary
+        {
+            double cpuMedian = 0.0;
+            double recordMedian = 0.0;
+            double gpuMedian = 0.0;
+            double gpuMax = 0.0;
+            double wallMedian = 0.0;
+            std::uint32_t draws = 0;
+            std::uint32_t batches = 0;
+            std::uint32_t instances = 0;
+            std::uint32_t visible = 0;
+            std::uint32_t culled = 0;
+            std::uint64_t triangles = 0;
+            std::uint64_t trianglesLod0 = 0;
+        };
+        std::vector<PoseSummary> poseSummaries;
+        const auto applyPose = [&](int index) {
+            const mr::asset::Scene& scene = renderer.scene();
+            const float aspect = static_cast<float>(renderer.targetWidth()) /
+                static_cast<float>(std::max(1, renderer.targetHeight()));
+            // Re-frame first: setOrbitView scales the current distance, so
+            // without a reset the poses would compound and stop being
+            // reproducible (same discipline as the M3-09 cull probe).
+            renderer.camera().frame(
+                scene.boundsMin, scene.boundsMax, mr::CameraMode::Orbit, aspect);
+            renderer.camera().setOrbitView(
+                poses[static_cast<std::size_t>(index)].yawDegrees,
+                poses[static_cast<std::size_t>(index)].pitchDegrees,
+                poses[static_cast<std::size_t>(index)].zoom);
+            renderer.markCameraUserAdjusted();
+            mr::logInfo("Benchmark pose %d/%d: yaw %.1f, pitch %.1f, zoom %.2f",
+                index + 1,
+                poseCount,
+                poses[static_cast<std::size_t>(index)].yawDegrees,
+                poses[static_cast<std::size_t>(index)].pitchDegrees,
+                poses[static_cast<std::size_t>(index)].zoom);
+            poseApplied = true;
+        };
+        const auto flushPose = [&](int index) {
+            if (benchmarkCpuMs.empty()) {
+                return;
+            }
+            const TimingSummary cpu = summarizeTiming(benchmarkCpuMs);
+            const TimingSummary record = summarizeTiming(benchmarkRecordMs);
+            const TimingSummary gpu = summarizeTiming(benchmarkGpuMs);
+            const TimingSummary wall = summarizeTiming(benchmarkWallMs);
+            PoseSummary summary;
+            summary.cpuMedian = cpu.median;
+            summary.recordMedian = record.median;
+            summary.gpuMedian = gpu.median;
+            summary.gpuMax = gpu.max;
+            summary.wallMedian = wall.median;
+            summary.draws = renderer.lastDrawCalls();
+            summary.batches = renderer.lastBatches();
+            summary.instances = renderer.lastInstances();
+            summary.visible = renderer.lastVisiblePrimitives();
+            summary.culled = renderer.lastCulledPrimitives();
+            summary.triangles = renderer.lastTrianglesDrawn();
+            summary.trianglesLod0 = renderer.lastTrianglesAtLod0();
+            poseSummaries.push_back(summary);
+            const std::uint32_t tested = summary.visible + summary.culled;
+            const double culledPercent = tested != 0
+                ? 100.0 * static_cast<double>(summary.culled) / static_cast<double>(tested)
+                : 0.0;
+            mr::logInfo(
+                "Benchmark pose %d/%d result: CPU median %.2f | record median %.2f | "
+                "GPU median %.2f max %.2f ms | wall median %.2f ms | draws %u | "
+                "batches %u | instances %u | visible %u | culled %u (%.1f%%) | "
+                "tris %llu of %llu",
+                index + 1,
+                poseCount,
+                cpu.median,
+                record.median,
+                gpu.median,
+                gpu.max,
+                wall.median,
+                summary.draws,
+                summary.batches,
+                summary.instances,
+                summary.visible,
+                summary.culled,
+                culledPercent,
+                static_cast<unsigned long long>(summary.triangles),
+                static_cast<unsigned long long>(summary.trianglesLod0));
+            benchmarkCpuMs.clear();
+            benchmarkRecordMs.clear();
+            benchmarkGpuMs.clear();
+            benchmarkWallMs.clear();
+        };
+
         bool running = true;
         bool screenshotRequested = options.screenshotPath.has_value();
         bool cullProbeRequested = options.cullProbe;
@@ -758,6 +884,7 @@ int main(int argc, char** argv)
         int fpsFrames = 0;
         std::uint64_t previousTicks = SDL_GetTicksNS();
         std::uint64_t fpsStartTicks = previousTicks;
+        const std::uint64_t soakStartTicks = previousTicks;
 
         while (running) {
             SDL_Event event;
@@ -869,11 +996,16 @@ int main(int argc, char** argv)
             renderer.camera().update(deltaSeconds);
             renderer.advanceAnimation(deltaSeconds);
 
-            if (applyCameraOverride && renderer.sceneReady()) {
+            if (!multiPose && applyCameraOverride && renderer.sceneReady()) {
                 renderer.camera().setOrbitView(
                     options.cameraYaw, options.cameraPitch, options.cameraZoom);
                 renderer.markCameraUserAdjusted();
                 applyCameraOverride = false;
+            }
+            // The first pose waits for the scene because it frames from the
+            // real bounds; later poses are applied the frame after the flush.
+            if (multiPose && renderer.sceneReady() && !poseApplied) {
+                applyPose(poseIndex);
             }
 
             while (loadDuringIndex < options.loadDuring.size() &&
@@ -943,7 +1075,7 @@ int main(int argc, char** argv)
             // The frames before the first scene lands only draw the sky, so they
             // count towards neither the --frames budget nor the samples.
             const bool counting = renderer.sceneReady();
-            if (counting && benchmark && !frameSkipped && renderedFrames >= benchmarkWarmup) {
+            const auto pushSample = [&]() {
                 benchmarkCpuMs.push_back(
                     static_cast<double>(cpuEndTicks - cpuStartTicks) / 1'000'000.0);
                 benchmarkRecordMs.push_back(renderer.lastRecordMilliseconds());
@@ -951,11 +1083,34 @@ int main(int argc, char** argv)
                     static_cast<double>(frameEndTicks - cpuEndTicks) / 1'000'000.0);
                 benchmarkWallMs.push_back(
                     static_cast<double>(frameEndTicks - frameStartTicks) / 1'000'000.0);
+            };
+            if (counting && benchmark && !frameSkipped) {
+                if (multiPose) {
+                    if (poseWarm < poseWarmup) {
+                        ++poseWarm;
+                    } else if (poseSampled < perPoseFrames) {
+                        pushSample();
+                        ++poseSampled;
+                    }
+                } else if (renderedFrames >= benchmarkWarmup) {
+                    pushSample();
+                }
             } else if (!counting && benchmark && !frameSkipped) {
                 benchmarkLoadingCpuMs.push_back(
                     static_cast<double>(cpuEndTicks - cpuStartTicks) / 1'000'000.0);
                 benchmarkLoadingWallMs.push_back(
                     static_cast<double>(frameEndTicks - frameStartTicks) / 1'000'000.0);
+            }
+
+            if (multiPose && poseSampled >= perPoseFrames) {
+                // The last sampled frame's counters are the pose's counters, so
+                // the summary is flushed before the next pose moves the camera.
+                flushPose(poseIndex);
+                ++poseIndex;
+                poseWarm = 0;
+                poseSampled = 0;
+                poseApplied = false;
+                benchmarkDone = poseIndex >= poseCount;
             }
 
             if (counting) {
@@ -965,6 +1120,27 @@ int main(int argc, char** argv)
                 ++presentedFrames;
             }
             ++fpsFrames;
+            if (options.heartbeatFrames > 0 && presentedFrames > 0 &&
+                presentedFrames % options.heartbeatFrames == 0) {
+                const double elapsedSeconds =
+                    static_cast<double>(nowTicks - soakStartTicks) / 1'000'000'000.0;
+                mr::logInfo(
+                    "Soak: frame %d | wall %.2f s (%.1f FPS avg) | retired groups %zu | "
+                    "draws %u | shadow draws %u | batches %u | instances %u | "
+                    "shadow instances %u | visible %u | culled %u",
+                    presentedFrames,
+                    elapsedSeconds,
+                    elapsedSeconds > 0.0 ? static_cast<double>(presentedFrames) / elapsedSeconds : 0.0,
+                    renderer.retiredTargetGroupCount(),
+                    renderer.lastDrawCalls(),
+                    renderer.lastShadowDrawCalls(),
+                    renderer.lastBatches(),
+                    renderer.lastInstances(),
+                    renderer.lastShadowInstances(),
+                    renderer.lastVisiblePrimitives(),
+                    renderer.lastCulledPrimitives());
+                renderer.logResidentMemory();
+            }
             if (renderer.lastFrameSkipped()) {
                 SDL_Delay(16);
             }
@@ -1041,13 +1217,119 @@ int main(int argc, char** argv)
                 fpsStartTicks = nowTicks;
             }
 
-            if (options.frames > 0 && renderedFrames >= options.frames) {
+            if (multiPose ? benchmarkDone
+                          : (options.frames > 0 && renderedFrames >= options.frames)) {
                 break;
             }
         }
 
         if (benchmark && exitCode == 0) {
-            if (benchmarkCpuMs.empty()) {
+            if (multiPose) {
+                if (poseSummaries.empty()) {
+                    mr::logWarn("Benchmark produced no samples (all frames were skipped).");
+                } else {
+                    std::vector<double> gpuMedians;
+                    std::vector<double> wallMedians;
+                    std::vector<double> cullFractions;
+                    std::vector<double> lodDrops;
+                    gpuMedians.reserve(poseSummaries.size());
+                    wallMedians.reserve(poseSummaries.size());
+                    cullFractions.reserve(poseSummaries.size());
+                    lodDrops.reserve(poseSummaries.size());
+                    std::size_t worstGpuIndex = 0;
+                    std::size_t worstRatioIndex = 0;
+                    double worstRatio = -1.0;
+                    double gpuMax = 0.0;
+                    for (std::size_t index = 0; index < poseSummaries.size(); ++index) {
+                        const PoseSummary& pose = poseSummaries[index];
+                        gpuMedians.push_back(pose.gpuMedian);
+                        wallMedians.push_back(pose.wallMedian);
+                        const std::uint32_t tested = pose.visible + pose.culled;
+                        const double fraction = tested != 0
+                            ? static_cast<double>(pose.culled) / static_cast<double>(tested)
+                            : 0.0;
+                        cullFractions.push_back(fraction);
+                        if (pose.gpuMedian > poseSummaries[worstGpuIndex].gpuMedian) {
+                            worstGpuIndex = index;
+                        }
+                        // Close-up street poses legitimately select LOD0 for the
+                        // near towers, so the worst drop is a lower bound, not
+                        // the frame-pose gate value. Report the median too.
+                        const double ratio = pose.trianglesLod0 != 0
+                            ? static_cast<double>(pose.triangles) /
+                                static_cast<double>(pose.trianglesLod0)
+                            : 0.0;
+                        lodDrops.push_back(1.0 - ratio);
+                        if (ratio > worstRatio) {
+                            worstRatio = ratio;
+                            worstRatioIndex = index;
+                        }
+                        gpuMax = std::max(gpuMax, pose.gpuMax);
+                    }
+                    const auto medianOf = [](std::vector<double> values) {
+                        std::sort(values.begin(), values.end());
+                        const std::size_t middle = values.size() / 2;
+                        return (values.size() % 2) != 0
+                            ? values[middle]
+                            : (values[middle - 1] + values[middle]) * 0.5;
+                    };
+                    // The overview poses frame the whole block by design, so
+                    // only the near (street) half can cull; the gate is defined
+                    // there. The zoom split identifies the two families.
+                    std::vector<double> streetCull;
+                    std::size_t worstStreetIndex = 0;
+                    bool haveStreet = false;
+                    for (std::size_t index = 0; index < poseSummaries.size(); ++index) {
+                        if (poses[index].zoom >= 1.0f) {
+                            continue;
+                        }
+                        streetCull.push_back(cullFractions[index]);
+                        if (!haveStreet || cullFractions[index] < cullFractions[worstStreetIndex]) {
+                            worstStreetIndex = index;
+                            haveStreet = true;
+                        }
+                    }
+                    const double gpuMedian = medianOf(gpuMedians);
+                    const double wallMedian = medianOf(wallMedians);
+                    const double cullMedian = streetCull.empty()
+                        ? 0.0
+                        : medianOf(streetCull) * 100.0;
+                    const double dropMedian = medianOf(lodDrops) * 100.0;
+                    const double worstWall = *std::max_element(
+                        wallMedians.begin(), wallMedians.end());
+                    const double fps = wallMedian > 0.0 ? 1000.0 / wallMedian : 0.0;
+                    const PoseSummary& worstTris = poseSummaries[worstRatioIndex];
+                    mr::logInfo(
+                        "Benchmark poses summary: %zu/%d poses, %d sample(s) each (warmup %d) | "
+                        "GPU median: median %.2f, worst %.2f ms (pose %zu/%d, yaw %.1f) | "
+                        "GPU max overall %.2f ms | wall median: median %.2f, worst %.2f ms "
+                        "(%.1f FPS) | street cull: median %.1f%%, worst %.1f%% (pose %zu/%d) | "
+                        "tris drop: median %.1f%%, worst %.1f%% (pose %zu/%d, %llu of %llu)",
+                        poseSummaries.size(),
+                        poseCount,
+                        perPoseFrames,
+                        poseWarmup,
+                        gpuMedian,
+                        poseSummaries[worstGpuIndex].gpuMedian,
+                        worstGpuIndex + 1,
+                        poseCount,
+                        poses[worstGpuIndex].yawDegrees,
+                        gpuMax,
+                        wallMedian,
+                        worstWall,
+                        fps,
+                        cullMedian,
+                        cullFractions[worstStreetIndex] * 100.0,
+                        worstStreetIndex + 1,
+                        poseCount,
+                        dropMedian,
+                        100.0 * (1.0 - worstRatio),
+                        worstRatioIndex + 1,
+                        poseCount,
+                        static_cast<unsigned long long>(worstTris.triangles),
+                        static_cast<unsigned long long>(worstTris.trianglesLod0));
+                }
+            } else if (benchmarkCpuMs.empty()) {
                 mr::logWarn("Benchmark produced no samples (all frames were skipped).");
             } else {
                 const TimingSummary cpu = summarizeTiming(benchmarkCpuMs);
@@ -1057,20 +1339,31 @@ int main(int argc, char** argv)
                 const double fps = wall.mean > 0.0 ? 1000.0 / wall.mean : 0.0;
                 std::string lodNote;
                 if (renderer.lodChainCount() != 0) {
-                    char suffix[192];
+                    char head[160];
                     std::snprintf(
-                        suffix,
-                        sizeof(suffix),
-                        " | chains %zu | lod %u/%u/%u/%u | lod culled %u | tris %zu of %zu",
+                        head,
+                        sizeof(head),
+                        " | chains %zu | lod %u/%u/%u/%u | lod culled %u",
                         renderer.lodChainCount(),
                         renderer.lastLodPrimitives(0),
                         renderer.lastLodPrimitives(1),
                         renderer.lastLodPrimitives(2),
                         renderer.lastLodPrimitives(3),
-                        renderer.lastLodCulledPrimitives(),
+                        renderer.lastLodCulledPrimitives());
+                    lodNote = head;
+                }
+                // The triangle census is always on: with chains it reports the
+                // drawn count against the LOD0 upper bound, without it the two
+                // agree, so `tris X of Y` is meaningful for every scene.
+                {
+                    char tri[128];
+                    std::snprintf(
+                        tri,
+                        sizeof(tri),
+                        " | tris %zu of %zu",
                         static_cast<std::size_t>(renderer.lastTrianglesDrawn()),
                         static_cast<std::size_t>(renderer.lastTrianglesAtLod0()));
-                    lodNote = suffix;
+                    lodNote += tri;
                 }
                 mr::logInfo(
                     "Benchmark: frames %zu (warmup %d) | model %s | %dx%d | MSAA %dx | "
@@ -1126,6 +1419,9 @@ int main(int argc, char** argv)
                     wall.p95,
                     wall.max);
             }
+            // Also printed at load/swap; repeating it here closes the benchmark
+            // with the steady-state ledger the budgets are frozen against.
+            renderer.logResidentMemory();
         }
 
         renderer.camera().releaseMouse(window.handle());
