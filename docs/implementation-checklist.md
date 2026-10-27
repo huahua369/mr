@@ -1,6 +1,6 @@
 # 实施清单
 
-本清单是编码阶段的唯一进度入口。**截至 2026-10-27 已完成 M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影 M2-01、阴影调试 M2-02、IBL M2-03、天空盒 M2-04、实例化 M2-05、逐像素半透明合成 M2-06、点光/聚光 M2-07、材质扩展 M2-08、MSAA 离屏解析 M2-09、性能回归 M2-10），以及 M3 全部十一项（M3-01 节点动画、M3-02 GPU 蒙皮、M3-03 变形目标、M3-04 异步加载、M3-05 GPU mip、M3-06 KTX2/BasisU 压缩纹理、M3-07 Draco 几何压缩、M3-08 后处理、M3-09 多级 LOD/剔除、M3-10 大场景基准/长稳、M3-11 调试可视化）**，M3 收尾。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 的 DXIL 签名、Alt-Tab 专项、重复退出重开、管线缓存与 Debug 断言仍留在后续里程碑（10 分钟长稳已由 M3-10 补齐）。
+本清单是编码阶段的唯一进度入口。**截至 2026-10-27 已完成 M0 垂直切片与 M0 收尾七项（M0-22 资源账本、M0-07 Debug 断言、M0-17 多资源上传、M0-18 按 key 管线缓存、M0-21 分段计时与 GPU 计时接口、M0-05 构建期 DXIL 验证、M0-27 Alt-Tab 与重复退出重开）、M1 静态 glTF PBR 查看器、M2 全部十项（阴影 M2-01、阴影调试 M2-02、IBL M2-03、天空盒 M2-04、实例化 M2-05、逐像素半透明合成 M2-06、点光/聚光 M2-07、材质扩展 M2-08、MSAA 离屏解析 M2-09、性能回归 M2-10），以及 M3 全部十一项（M3-01 节点动画、M3-02 GPU 蒙皮、M3-03 变形目标、M3-04 异步加载、M3-05 GPU mip、M3-06 KTX2/BasisU 压缩纹理、M3-07 Draco 几何压缩、M3-08 后处理、M3-09 多级 LOD/剔除、M3-10 大场景基准/长稳、M3-11 调试可视化）**，M0/M1/M2/M3 全部收尾。勾选项按「完成且验收通过」才可标记，部分完成项保持未勾选并标注「部分完成」及原因。M0 唯一未关闭的是 DXIL **签名**：实测当前工具链不可得（架构 §12 第 34 条），构建期改用 `dxil.dll` 验证器全量校验 + 截断容器自检结项，无开发者模式机器的运行验证留到 M4-04 发布包测试。
 
 - 优先级：`P0` 阻断 M0；`P1` 达到 M1（MVP）；`P2` 游戏核心；`P3` 规模化与跨平台。
 - 每个阶段末尾有独立验收标准；阶段验收通过才进入下一阶段的主线开发。
@@ -16,9 +16,9 @@
 - [x] `P0` **M0-02 验证依赖解析**：在 `x64-windows-static` 下解析/安装依赖；确认 sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、shader-slang host CLI（`slangc`）可用；记录二进制缓存策略。（已完成：vcpkg 使用默认用户级二进制缓存，manifest 安装到 `out/vcpkg_installed`，未配置自定义/CI 缓存；`slangc` 位于 `out/vcpkg_installed/x64-windows/tools/shader-slang/`）
 - [x] `P0` **M0-03 接入 vcpkg 与现代化 CMake**：preset 注入 toolchain、`VCPKG_TARGET_TRIPLET=x64-windows-static`；CMake 最低版本提升到 3.25；统一 C++23；去掉对 `VSINSTALLDIR`/SegmentHeap 的硬依赖或提供独立 preset。
 - [x] `P0` **M0-04 建立目标划分**：至少拆为 `mr_core` 静态库 + `mr` 可执行文件；头文件包含路径按模块隔离；开启 `/W4` 与合理警告策略；Debug/Release 均可配置。
-- [ ] `P0` **M0-05 建立着色器构建链**：Slang 源 → `slangc`（DXIL + SPIR-V 编译校验），完成 DXIL 签名/验证，产物进构建目录；构建失败即中断；运行时无着色器编译器。（部分完成：DXIL + SPIR-V 构建、产物加载与失败中断已验证；DXIL 未签名，依赖 Windows 开发者模式，签名/生产验证未完成）
+- [x] `P0` **M0-05 建立着色器构建链**：Slang 源 → `slangc`（DXIL + SPIR-V 编译校验），完成 DXIL 签名/验证，产物进构建目录；构建失败即中断；运行时无着色器编译器。（已完成到「构建期验证」：37 个 DXIL 容器由 host 工具 `tools/dxil_validate.cpp` 加载 `dxil.dll` 的 `CLSID_DxcValidator` 全量校验，`--selftest` 额外要求截断容器必须被拒绝；校验挂在 `mr_shaders` 的 `dxil-validated.stamp` 上，任一步失败即中断构建；SPIR-V 同样离线编译校验，运行时不再编译着色器。**签名不可得**已实测登记：DXC 1.9 的 `dxil.dll` flags 0，`Validate` 默认与 `InPlaceEdit` 两种 flags 都返回逐字节不变、无 `SIGN` part 的容器，无开发者模式机器的运行验证留给 M4-04，见架构 §12 第 34 条）
 - [x] `P0` **M0-06 资产根与运行时路径**：源资产目录、构建产物复制、exe 旁资产根；开发期可覆盖资产根；使用 `SDL_GetBasePath`，不依赖当前工作目录。
-- [ ] `P0` **M0-07 日志/断言/错误基元**：统一 `SDL_Log` 分类输出、致命错误处理、Debug 断言、启动时打印版本/后端/驱动/交换链信息。（部分完成：日志、`fatal` 与启动信息已实现；尚无 Debug 断言宏）
+- [x] `P0` **M0-07 日志/断言/错误基元**：统一 `SDL_Log` 分类输出、致命错误处理、Debug 断言、启动时打印版本/后端/驱动/交换链信息。（已完成：`src/core/log.h` 提供 `MR_ASSERT`/`MR_ASSERT_MSG`/`MR_VERIFY`，Debug 失败打印 `Assertion failed: <expr> at <file>:<line>`（MSG 版追加消息）后 `std::abort()`，Release 下 `MR_ASSERT*` 不求值、`MR_VERIFY` 仍求值并在失败时走 `fatal`；不使用交互式断点，脚本可按退出码判定。启动行含 `Runtime: Debug|Release | assertions on|off` 与后端/驱动/交换链信息；`mr_tests --assert-fail` 自检：Debug 非零退出并含断言文本、Release 退出 0 并打印「不求值」）
 - [x] `P0` **M0-08 测试入口**：CTest 可运行的最小测试目标（数学与字符串/路径），不引入额外第三方测试框架，或明确选型。
 - [x] `P0` **M0-09 建立约定的 Slang 共享模块**：矩阵布局、uniform 结构、纹理槽位、默认宏；与 C++ 侧常量保持一致，并有编译期断言/测试。
 
@@ -31,12 +31,12 @@
 - [x] `P0` **M0-14 交换链**：claim/释放、格式查询、呈现模式、acquire；最小化时跳过并正确取消命令缓冲；像素尺寸变化后重建离屏目标。
 - [x] `P0` **M0-15 帧循环与帧在飞**：2 帧在飞、fence 回收、dt 钳制、暂停/失焦策略、FPS 统计。（已实现：每帧独立 HDR/D32 目标与 command buffer，提交时获取槽位 fence，复用槽位前等待该 fence；dt 钳制、最小化跳过、失焦释放鼠标、FPS 统计保留）
 - [x] `P0` **M0-16 GPU 资源封装**：buffer/texture/sampler/pipeline/shader 的 RAII 封装与延迟销毁队列；调试命名（可用时）。（RAII 与调试名已实现；运行期 resize 重建的渲染目标按在飞 fence 计数延迟释放，静态资源在关闭时等待 GPU 空闲后释放）
-- [ ] `P0` **M0-17 上传路径**：transfer buffer、行对齐、纹理/缓冲上传；上传完成后按 fence 释放 staging；一次上传多个资源不越界。（部分完成：buffer/texture 上传、fence 等待与 staging 释放已验证；多资源批量上传未覆盖）
-- [ ] `P0` **M0-18 管线缓存**：shader 模块与 pipeline 按 key 缓存；key 覆盖 shader、顶点布局、光栅/深度/混合、目标格式与采样数。（部分完成：4 条 scene 变体、sky 与 2 条 tonemap 共 7 条管线只在初始化时创建；尚无按 key 的缓存系统）
+- [x] `P0` **M0-17 上传路径**：transfer buffer、行对齐、纹理/缓冲上传；上传完成后按 fence 释放 staging；一次上传多个资源不越界。（已完成：`src/gpu/upload_probe.cpp` 的 `--upload-probe` 一次性提交 32 个 buffer（含一个 96 KiB buffer 的两段非零目标偏移）与 8 张 64×64 RGBA8 四 mip 纹理（每张拆成 level 0 与 level 1–3 两个作业），共 56 个作业全部不等待即返回；随后逐个 `uploadComplete`/`releaseUpload`，用 `downloadBufferRange`/`downloadTextureLevel` 与 CPU 参考逐字节比对并断言账本回到基线。两配置都在首个等待前完成 55–56 个作业（本轮 Release 55、Debug 56，跨运行有 1 个作业的时机抖动，56 个「不等待即提交」是恒定判据），两配置回读都是 `479232 bytes matched`，Debug 0 验证错误）
+- [x] `P0` **M0-18 管线缓存**：shader 模块与 pipeline 按 key 缓存；key 覆盖 shader、顶点布局、光栅/深度/混合、目标格式与采样数。（已完成：`src/gpu/pipeline_cache.h` 提供 `GraphicsPipelineKey`（shader 身份 + 顶点布局 + 管线种类 + 双面/剔除 + 颜色目标数量与格式 + 深度格式与比较/写 + 采样数，C++23 defaulted `operator==` 与自定义 hash）和模板 `KeyedCache`（`acquire(key, factory)` 命中返回既有值并 ++hits，未命中调用工厂并 ++misses；`clear()` 释放所有权）；`createScenePipeline`（`renderer.cpp:2670`）与 `createShadowPipeline`（`:2922`）改为向缓存取，缓存是唯一所有者、`shutdown()` 在释放其它资源后 `clear()`（`:1025`），天空/全屏/叠加管线仍直接创建（范围写进架构 §13 遗留风险）。初始化打印 `Pipeline cache: 7 miss(es), 0 hit(s), 7 live`；`tests/test_render.cpp` 覆盖同键相等/哈希一致、逐字段变更不相等、第二次同键命中且工厂只调用一次、不同键不误命中）
 - [x] `P0` **M0-19 渲染目标管理**：HDR 颜色（RGBA16F）+ D32_FLOAT 深度；resize 重建；释放顺序正确。（每帧一套目标，共 2 套；resize 走延迟释放，截图目标独立）
 - [x] `P0` **M0-20 默认资源**：白/黑/平坦法线纹理与默认 sampler；供后续材质缺图使用。（1×1 sRGB 白/黑、线性白/平坦法线与默认 sampler 已实现，材质缺图按槽位回退）
-- [ ] `P0` **M0-21 调试与统计**：验证层日志零错误；资源字节数、draw call、剔除数、帧耗时统计；GPU 计时先留接口。（部分完成：draw call、可见/剔除数、上传字节、帧耗时与验证层零错误已验证；常驻资源总字节与 GPU 计时接口未实现）
-- [ ] `P0` **M0-22 干净关闭**：等待 GPU 空闲、释放资源、销毁设备/窗口；Debug 下无 SDL/GPU 资源泄漏报告。（部分完成：等待 GPU 空闲、释放与干净退出已验证；尚未启用 SDL/GPU 泄漏检测，无法出具泄漏报告）
+- [x] `P0` **M0-21 调试与统计**：验证层日志零错误；资源字节数、draw call、剔除数、帧耗时统计；GPU 计时先留接口。（已完成：常驻资源总字节由 `logResidentMemory` 的 12 类汇总给出（1280×720 初始化 248.92 → 就绪 251.10 MiB），draw call、可见/剔除数与上传字节沿用 M2-10/M3-10 计数器，Debug `--gpu-debug` 0 验证错误；`--pass-timings` 记录 8 段 CPU 计时（`draw list`/`shadow`/`scene`/`OIT`/`bloom`/`tonemap`/`FXAA`/`shadow map debug`）与帧 CPU，环形容量 240；GPU 计时只留接口：`src/render/gpu_timing.h` 的 `GpuPassTiming` + `gpuPassTimingAvailable()` 恒 false，启动打印 `GPU pass timing: unavailable (SDL_GPU has no timestamp query API; interface reserved)`，不伪造数字。默认不打印、不改像素：开与不开该开关的截图逐字节一致）
+- [x] `P0` **M0-22 干净关闭**：等待 GPU 空闲、释放资源、销毁设备/窗口；Debug 下无 SDL/GPU 资源泄漏报告。（已完成：`src/gpu/ledger.{h,cpp}` 是进程级、按 `SDL_GPUDevice*` 分桶的只读账本，八类 `ResourceKind`（buffer / texture / sampler / shader / graphics pipeline / compute pipeline / transfer buffer / fence），`gpu::UniqueResource` 构造登记、`reset()` 注销、`release()` 停止计数，移动只转移不重复计数；`Device::destroy()` 在销毁设备前打印 `GPU resource ledger: N live (…) | created C, released R, peak P`，N≠0 时 Debug 退出码 1、Release 仅 `logWarn`。实测正常运行 Release 与 Debug 均 `0 live`（本门禁 created 262 / released 262 / peak 117；`0 live` 是恒定判据，created/peak 跨运行有小幅抖动）；`--leak-probe` 故意泄漏一个 4 KiB buffer，两配置都打印 `1 live (buffer 1, …)` 且 Debug 退出 1 / Release 退出 0，证明检测器有效。口径不含 SDL 内部命令缓冲、交换链与驱动资源，见架构 §5.26）
 
 ### 约定验证（必须做，不可跳过）
 
@@ -44,7 +44,7 @@
 - [x] `P0` **M0-24 纹理与 UV 测试**：加载 sRGB checker 纹理，确认不翻转 V、无双重 gamma、mip/采样正确。（M1 已补 CPU mip 链：sRGB 感知降采样、法线重归一化；checker 与 showcase 截图确认 UV 方向、单次编码与掠射面质量）
 - [x] `P0` **M0-25 绕序测试**：双面/单面网格验证 front_face/cull_mode；确认负缩放资产的可见性与法线处理策略。（showcase 同时包含单面/双面/负缩放节点；导入器按世界矩阵 determinant 翻转镜像三角形并记录警告，截图与 `mr_gltf` 夹具验证）
 - [x] `P0` **M0-26 第一个场景**：深度测试 + 透视相机 + 纹理立方体；可截图诊断；确认交换链 sRGB/UNORM 输出正确。
-- [ ] `P0` **M0-27 稳定性测试**：连续 resize、反复最小化/恢复、Alt-Tab、全屏切换、退出重开；不崩溃、不花屏、验证层无错误。（部分完成：resize、最大化、最小化/恢复、全屏切换与 WM_CLOSE 冒烟通过；**10 分钟长稳已由 M3-10 补齐**——`out/m3-10-soak.sh` 在 `scale_block.glb` 上跑 165,000 帧（目标 165,990）/ 634.1 s，33 次心跳全部 `retired groups 0`、常驻 254.79 MiB 不动、RSS 漂移 −2.56 %、0 验证错误，Debug `--gpu-debug` 的 LOD 叠加与三次换入两臂同样 0 错误；仍缺 Alt-Tab 专项与重复退出重开）
+- [x] `P0` **M0-27 稳定性测试**：连续 resize、反复最小化/恢复、Alt-Tab、全屏切换、退出重开；不崩溃、不花屏、验证层无错误。（已完成：`out/m0-27-window.ps1` 用 EnumWindows/MoveWindow/ShowWindow/PostMessage 驱动真实窗口，20 轮焦点切换（`SetForegroundWindow` 到 WinForms 辅助窗口再切回，先做一次合成 Alt+Tab 探测并被系统接受，结果记录但不计入 20 对）——日志必须成对出现 20 次 `Window focus lost`/`gained` 且顺序正确，标题栏确认飞行模式保持、鼠标相对模式在失焦时释放且无残留捕获；`WM_CLOSE` 退出码 0 且日志以干净账本收尾；随后 Release/Debug 各 5 轮退出重开（`--hidden --frames 120`），每轮退出码 0、无残留进程、含 `Scene summary` 与 `Resident GPU memory`、账本 `0 live`。resize/最大化/最小化恢复/全屏切换与 10 分钟长稳分别由 `out/m3-08-window-stability.ps1` 与 `out/m3-10-soak.sh` 覆盖，不在本项重复）
 
 ### M0 验收标准
 
@@ -65,9 +65,30 @@
 | DXIL 签名/验证 | **未完成**；DXIL 未签名，在 Windows 开发者模式下可被 D3D12 加载；正式签名推迟到 M4 |
 | SPIR-V 编译校验 | 通过（仅编译；运行时 Vulkan 路径未适配） |
 
+本表是 2026-10-24 时点的历史快照，保留当时判定。其中两项已在后续关闭：10 分钟长稳由 M3-10 的 `out/m3-10-soak.sh` 补齐，DXIL 由 M0 收尾的构建期验证器全量校验 + 截断自检结项（**签名**仍未关闭，见下一节）。
+
 已通过的实测（M0 时点）：Debug/Release `ctest` 1/1（M1 已增至 3/3）；D3D12 + DXIL；交换链 `B8G8R8A8_UNORM`、SDR、VSYNC；GPU 为 NVIDIA GeForce GTX 1650（驱动 32.0.16.2101）；D3D12 调试层无验证错误（存在 clear-value 性能警告，见[构建与工具链](build-and-toolchain.md) §7/§8）。
 
-M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运行期目标延迟释放已在 M1 关闭；DXIL 签名路径、通用管线缓存、Debug 断言、常驻资源总字节与 10 分钟长稳仍未关闭（签名留到 M4 发布前）。
+M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运行期目标延迟释放已在 M1 关闭；通用管线缓存、Debug 断言、常驻资源总字节与 10 分钟长稳、多资源批量上传、泄漏检测与 Alt-Tab/退出重开专项已在 **2026-10-27 的 M0 收尾**全部关闭（见下节）。唯一未关闭的是 DXIL **签名**——当前工具链不可得，构建期改为验证器全量校验 + 截断容器自检结项，无开发者模式机器的运行验证留到 M4-04。
+
+### M0 收尾验收快照（2026-10-27）
+
+门禁 `out/m0-close-verify.sh` 的顺序固定为：preflight（无残留 `mr.exe`，否则 `bin\mr.exe` 被占用会让 clean 构建报 `LNK1104`）→ clean Release/Debug 构建 → 构建期 DXIL 验证 → 正常运行 → `--leak-probe` → `mr_tests --assert-fail` → `--upload-probe` → `--pass-timings` 与截图中性 → `out/m0-27-window.ps1` → 内嵌完整 `out/m3-11-verify.sh` → CTest Debug/Release。全部通过才打印 `M0 close verify: PASS`，逐项日志留在 `out/m0-close/`。
+
+| 验收标准 | 结果 |
+| --- | --- |
+| 构建期 DXIL 验证 | Release 与 Debug 的 clean 构建都打印 `Validating 37 DXIL container(s)` → `DXIL validated: 37/37 container(s)`；`--selftest` 把 7196 B 容器截到 7195 B 后必须被拒（validator `0x80AA000D: Validation failed.`）；门禁再用构建图里的 37 条产物清单单独跑一遍，同样 37/37。签名不可得的实测记录见架构 §12 第 34 条 |
+| 资源账本与干净关闭 | 正常运行 Release/Debug 均 `GPU resource ledger: 0 live (…八类全 0…) \| created 262, released 262, peak 117`；`--upload-probe` 结束后账本回到基线；`WM_CLOSE` 与 10 轮退出重开的日志都以干净账本收尾 |
+| 泄漏检测有效性 | `--leak-probe` 故意丢弃一个 4 KiB buffer 的所有者：两配置都打印 `WARNING: GPU resource ledger: 1 live (buffer 1, …) \| created 1, released 0, peak 1`，Debug 退出码 1、Release 退出码 0（只告警不改退出码），证明检测器不是空转 |
+| Debug 断言 | `mr_tests --assert-fail`：Debug 退出码 3 并打印 `ERROR: Assertion failed: false at tests/test_math.cpp:123 \| assert-fail self-check`，Release 退出码 0 并打印 `assertions off: MR_ASSERT_MSG was not evaluated`；启动行分别为 `Runtime: Debug \| assertions on` 与 `Runtime: Release \| assertions off` |
+| 多资源批量上传 | `--upload-probe`：32 个 buffer + 8 张四 mip 纹理 = 56 个作业全部「submitted without waiting」，本轮 Release 55 个、Debug 56 个在首个等待前完成，两配置都是 `479232 bytes matched`，Debug `--gpu-debug` 0 验证错误 |
+| 管线缓存 | 两个配置初始化都打印 `Pipeline cache: 7 miss(es), 0 hit(s), 7 live`；`tests/test_render.cpp` 覆盖同键相等/哈希一致、逐字段变更不相等、第二次同键命中且工厂只调用一次、不同键不误命中 |
+| 统计与 GPU 计时接口 | `Resident GPU memory` 12 类汇总（1280×720：初始化 248.92 → 就绪 251.10 MiB；Debug 640×360 为 87.20 → 89.38 MiB）；启动行 `GPU pass timing: unavailable (SDL_GPU has no timestamp query API; interface reserved)`；`--pass-timings --frames 240` 打印 `240 frame(s) sampled (ring 240)` + 8 段 mean/median/max（`draw list` 0.040/0.037/0.139、`shadow` 0.068/0.055/0.750、`scene` 0.080/0.070/0.732、`OIT` 0.044/0.038/0.223、`bloom` 0.045/0.039/0.159、`tonemap` 0.009/0.007/0.112、`FXAA` 0.004/0.004/0.026、`shadow map debug` 0 sample(s)）+ 帧 CPU 16.287/16.632/21.519 ms（vsync 60 Hz 主导，八段合计只占 0.29 ms）；开与不开该开关的截图逐字节一致 |
+| 窗口专项 | `out/m0-27-window.ps1`：合成 Alt+Tab 被系统接受（记录，不计入 20 对）、20 轮焦点切换 `startup gain + 20 lost/gained pairs, order verified`、标题栏确认飞行模式保持且失焦释放鼠标捕获、无残留捕获、`WM_CLOSE` 退出码 0、Release/Debug 各 5 轮退出重开全部 `exit code 0` 且含 `Scene summary`、`Resident GPU memory`、账本 `0 live`，末行 `M0-27 window verify: PASS` |
+| 默认零变化 | 门禁内嵌完整 `out/m3-11-verify.sh`（其内部又内嵌完整 `out/m3-10-verify.sh`）：M3-11 的四种 `--debug-view` 重复截图、异步/同步、`scale_block` 两臂与 draws/账本判据全过，M3-10 的 23 用例矩阵、六份历史 720p 基线、八份规模基线与 LOD0 孪生门全部保持逐字节一致，两条末行分别是 `M3-10 verify: PASS` 与 `M3-11 verify: PASS`。着色器普查 `baseline 78, current 78`，相对 M3-10 快照仍只有 M3-11 改动的 `scene.frag`/`oit.frag`/`tonemap.frag` 六份变化、`new -` / `removed -`（78 含 4 份 `ibl_env.*` 陈旧产物，构建图只声明 74 份，见 §5.25） |
+| CTest | Debug 4/4、Release 4/4 |
+
+本轮门禁 2026-10-27 实跑末行 `M0 close verify: PASS`（退出码 0，逐项日志在 `out/m0-close/`）。机制细节见[架构分析](architecture.md) §5.26，与冻结设计的偏离与实测证据见 §12 第 34 条，M0 行状态见 §13。
 
 ## M1 静态 glTF PBR 查看器（MVP）
 
@@ -353,7 +374,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 回归矩阵 | Debug/Release 构建 + CTest 3/3；六份 720p Release 截图（`pbr` OIT/`--no-oit`、`transparency` OIT/`--no-oit`、`lights`、`light_probe`）在 `--msaa 1` 下与 M2-08 基线、默认 4× 下与 M2-09 基线逐字节比较；`material_extensions_showcase` 默认 4× 与 M2-09 基线比较；benchmark/culling/300 层 OIT 截图；`--gpu-debug` 基准场景与 300 层各 120 帧 0 验证错误；resize/最小化/全屏 4000 帧脚本退出码 0 |
 | 性能矩阵 | benchmark 场景 720p/1080p/1440p/4K × MSAA 1/2/4/8（同会话）、1080p 下 `--no-oit`/`--no-instancing`/`--no-shadows`/`--no-ibl` 的对照；既有 `pbr`/`instance`/`transparency`/`lights` 在 1080p 的 CPU/GPU 摘要。所有数字隐藏窗口 + `--novsync`，标注会话内可比 |
 | 回退处理 | 若某个组合相对 M2-09 出现可复现的 >10% 回退或像素差异，先定位（管线/绑定/通道/目标）再修；不接受把回退写成“已知限制”除非有硬件/驱动解释。修复后重跑受影响的矩阵项 |
-| 范围外 | 不做 GPU timestamp 查询扩展（需等 SDL 新版本或绕过 SDL 用 D3D12 query）、不做自动 leak detection（仍属 M0-22）、不引入第三方基准框架、不改变默认 MSAA 级别 |
+| 范围外 | 不做 GPU timestamp 查询扩展（需等 SDL 新版本或绕过 SDL 用 D3D12 query）、不做自动 leak detection（仍属 M0-22；该项已于 2026-10-27 的 M0 收尾落地，本行为 M2-10 冻结设计的原文）、不引入第三方基准框架、不改变默认 MSAA 级别 |
 
 ### M2-10 性能与回归实施快照（2026-10-25）
 
@@ -1029,8 +1050,8 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 | 决策点 | 冻结内容 |
 | --- | --- |
 | M0-27 窗口专项 | 复用 `out/m3-08-window-stability.ps1` 的 EnumWindows/MoveWindow/ShowWindow/PostMessage 手法，新脚本 `out/m0-27-window.ps1`：① 20 轮真实焦点切换（`SetForegroundWindow` 到脚本创建的 WinForms 辅助窗口再切回 mr；先尝试一次合成 Alt+Tab `keybd_event(VK_MENU+VK_TAB)` 并记录是否被系统接受），日志必须成对出现 20 次 `Window focus lost` / `Window focus gained`，期间 `--frames 0` 持续渲染、鼠标相对模式在失焦时释放；② 关闭后 `WM_CLOSE` 等待退出码 0，日志末尾出现 `GPU resource ledger: 0 live`；③ 退出重开 10 轮（Release/Debug 各 5 轮，`--hidden --frames 120`），每轮退出码 0、无残留进程（`WaitForExit` + `Get-Process`），日志含 `Scene summary` 与 `Resident GPU memory`，不出现验证错误或 live 资源。10 分钟长稳继续由 `out/m3-10-soak.sh` 承担，不在本项重复 |
-| M0-22 泄漏账本 | 新 `src/gpu/ledger.{h,cpp}`：进程级、按 `SDL_GPUDevice*` 分桶的只读账本，`ResourceKind` 分 buffer/texture/sampler/shader/graphics pipeline/compute pipeline/transfer buffer/fence 八类。`gpu::UniqueResource` 在构造时登记、`reset()` 时注销，移动构造/赋值只转移不重复计数；直接 `SDL_ReleaseGPU*` 的临时句柄（未包装成 RAII 的错误路径）不计入，也不统计 SDL 内部的命令缓冲与交换链——口径写进架构。`Device::destroy()` 在销毁设备前打印一行 `GPU resource ledger: N live (...) | created C, released R, peak P`；`Device::liveResourceCount()` 供 main 读取。**Debug 下 N≠0 退出码 1**，Release 只 `logWarn` 不改变退出码。新增 `--leak-probe`（隐藏调试入口）：故意创建一个 4 KiB buffer 不释放，用于证明检测器有效；Debug 期望退出码 1 且日志 `1 live`，Release 期望退出码 0 且 `1 live` + warning |
-| M0-07 断言 | `src/core/log.h` 增加 `MR_ASSERT(cond)`、`MR_ASSERT_MSG(cond, fmt, ...)`、`MR_VERIFY(cond)`：Debug 下失败打印 `Assertion failed: <expr> at <file>:<line>`（MSG 版追加消息）后 `std::abort()`；Release 下 `MR_ASSERT*` 不求值，`MR_VERIFY` 仍求值并在失败时 `fatal`。启动行增加 `Runtime: Debug\|Release | assertions on\|off`。禁用交互式断点（`SDL_TriggerBreakpoint`），保证脚本可判退出码。`mr_tests` 新增 `--assert-fail` 自检：Debug 期望非零退出并含断言文本，Release 期望 0 |
+| M0-22 泄漏账本 | 新 `src/gpu/ledger.{h,cpp}`：进程级、按 `SDL_GPUDevice*` 分桶的只读账本，`ResourceKind` 分 buffer/texture/sampler/shader/graphics pipeline/compute pipeline/transfer buffer/fence 八类。`gpu::UniqueResource` 在构造时登记、`reset()` 时注销，移动构造/赋值只转移不重复计数；直接 `SDL_ReleaseGPU*` 的临时句柄（未包装成 RAII 的错误路径）不计入，也不统计 SDL 内部的命令缓冲与交换链——口径写进架构。`Device::destroy()` 在销毁设备前打印一行 `GPU resource ledger: N live (...) \| created C, released R, peak P`；`Device::liveResourceCount()` 供 main 读取。**Debug 下 N≠0 退出码 1**，Release 只 `logWarn` 不改变退出码。新增 `--leak-probe`（隐藏调试入口）：故意创建一个 4 KiB buffer 不释放，用于证明检测器有效；Debug 期望退出码 1 且日志 `1 live`，Release 期望退出码 0 且 `1 live` + warning |
+| M0-07 断言 | `src/core/log.h` 增加 `MR_ASSERT(cond)`、`MR_ASSERT_MSG(cond, fmt, ...)`、`MR_VERIFY(cond)`：Debug 下失败打印 `Assertion failed: <expr> at <file>:<line>`（MSG 版追加消息）后 `std::abort()`；Release 下 `MR_ASSERT*` 不求值，`MR_VERIFY` 仍求值并在失败时 `fatal`。启动行增加 `Runtime: Debug\|Release \| assertions on\|off`。禁用交互式断点（`SDL_TriggerBreakpoint`），保证脚本可判退出码。`mr_tests` 新增 `--assert-fail` 自检：Debug 期望非零退出并含断言文本，Release 期望 0 |
 | M0-17 多资源上传 | 新 `--upload-probe`（与 `--mip-probe` 同级的启动期探针）：一次提交 32 个 buffer（含一个 96 KiB buffer 的两段非零目标偏移 0/64 KiB）+ 8 张 64×64 RGBA8 四 mip 纹理（每张拆成 level 0 与 level 1–3 两个作业），共 56 个 `PendingUpload` 全部不等待即返回；随后逐个 `uploadComplete`/`releaseUpload`，用 `downloadBufferRange`/`downloadTextureLevel` 与 CPU 参考逐字节比对，并断言账本回到基线。判据：`Upload probe: 32 buffer(s), 8 texture(s), 56 job(s), <bytes> matched`、退出码 0；Debug `--gpu-debug --upload-probe` 0 验证错误 |
 | M0-18 管线缓存 | 新 `src/gpu/pipeline_cache.h`：纯头文件 `GraphicsPipelineKey`（C++23 `operator==` + 自定义 hash）+ 模板 `KeyedCache<Key, Value>`（`acquire(key, factory)` 命中返回既有值并 ++hits，未命中调用工厂并 ++misses；`clear()` 释放所有权；计数只读）。Key 覆盖：顶点/片元 shader 身份（SDL shader 对象地址）、顶点布局 id（4 个 `VertexVariant`）、管线种类（opaque/blend/OIT/shadow）、双面剔除、颜色目标数量与格式（HDR / OIT 权重）、深度格式与比较/写开关、采样数。`Renderer` 的 `scenePipelines_`/`shadowPipelines_` 从 `gpu::GraphicsPipeline` 值改为缓存持有的裸句柄；缓存是唯一所有者，`shutdown()` 在释放其它资源后 `clear()`。初始化打印 `Pipeline cache: 7 miss(es), 0 hit(s), 7 live`；`tests/test_render.cpp` 覆盖同键相等/哈希一致、逐字段变更不相等、`KeyedCache<int>` 第二次同键命中且工厂只调用一次、不同键不误命中 |
 | M0-21 统计接口 | Renderer 新增 8 段 CPU 计时：`draw list`（构建 + 叠加 + 上传）、`shadow`、`scene`（Begin→End，含 sky/不透明/透明/线框）、`OIT`、`bloom`、`tonemap`、`FXAA`、`shadow map debug`；只在 `--pass-timings` 时保留环形样本，退出前打印每段 mean/median/max 与总帧 CPU。新 `src/render/gpu_timing.h` 预留 GPU 计时数据类型 `GpuPassTiming` 与 `gpuPassTimingAvailable()`；SDL 3.4.14 无 timestamp query API，函数恒 false，启动打印 `GPU pass timing: unavailable (SDL_GPU has no timestamp query API; interface reserved)`，不伪造数字。默认不打印、不改变像素；`--pass-timings` 与不开该开关的截图逐字节一致 |
