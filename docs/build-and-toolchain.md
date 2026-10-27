@@ -1,6 +1,6 @@
 # 构建与工具链
 
-本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-27）。M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影、阴影调试、IBL、天空、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）与 M3 全部十一项（节点动画、GPU 蒙皮、变形目标、异步加载、GPU mip、KTX2/BasisU、Draco、后处理、多级 LOD/剔除、大场景基准与长稳、调试可视化）均已可构建运行；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
+本文记录已落地的构建方案、实际验证结果与已知坑点（2026-10-27）。M0 垂直切片、M1 静态 glTF PBR 查看器、M2 全部十项（阴影、阴影调试、IBL、天空、实例化、OIT、点光/聚光、材质扩展、MSAA 离屏解析、性能与回归）与 M3 全部十一项（节点动画、GPU 蒙皮、变形目标、异步加载、GPU mip、KTX2/BasisU、Draco、后处理、多级 LOD/剔除、大场景基准与长稳、调试可视化）均已可构建运行；M0 的七项工程基线收尾（资源账本与泄漏报告、Debug 断言、多资源上传、按 key 的管线缓存、分段计时、构建期 DXIL 验证、Alt-Tab/退出重开窗口门禁）已于 2026-10-27 由 `bash out/m0-close-verify.sh` 一次验绿（`M0 close verify: PASS`），唯一遗留是运行期 DXIL 签名（§5.3）；尚未实现的条目以[实施清单](implementation-checklist.md)为准。
 
 ## 1. 本机环境与实际状态
 
@@ -9,8 +9,8 @@
 | 平台 | Windows 10.0.26220 x64；Visual Studio 18，MSVC 14.51.36231 |
 | vcpkg | `VCPKG_ROOT=E:\sdk\vcpkg`；baseline `45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4` |
 | CMake / Ninja | 随 VS 安装；需在 VS Developer 终端中使用（`cl.exe`、`ninja` 在 PATH） |
-| 依赖版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、ktx 4.4.2、draco 1.5.7#1、shader-slang 2026.7.1#1（host） |
-| 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe` |
+| 依赖版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、ktx 4.4.2、draco 1.5.7#1、shader-slang 2026.7.1#1（host）、directx-dxc 2025.03.25#3（host，由 shader-slang 传递安装） |
+| 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe`；构建期 DXIL 校验用的 `dxil.dll` 在 `out/vcpkg_installed/x64-windows/bin/dxil.dll`（DXC 1.9） |
 | 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + 四个测试可执行文件（`mr_tests`/`mr_asset_tests`/`mr_render_tests`/`mr_loader_tests`） |
 | 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/`、`assets/`（含 `models/`）复制到 exe 旁 |
 | 实测 GPU | NVIDIA GeForce GTX 1650 4 GiB，驱动 32.0.16.2101；D3D12 后端 |
@@ -28,12 +28,14 @@
 | `ktx` | 目标依赖 | KTX2 容器读取与 BasisU→BC7/RGBA8 转码（libktx，`KTX::ktx`）；夹具编码器另用其写能力，不进入运行期 |
 | `draco` | 目标依赖 | `KHR_draco_mesh_compression` 位流解码（Google Draco，`draco::draco`）；运行期只拉取解码对象，离线编码器另用编码能力 |
 | `shader-slang` | **host 依赖** | 构建期 Slang → DXIL/SPIR-V 编译；不链接、不随程序发布 |
+| `directx-dxc` | **host 依赖**（由 shader-slang 传递安装，本项目的 `find_package` 直接取用） | 提供构建期 DXIL 校验用的 `dxil.dll` 与 `dxcapi.h`；只被 host 工具 `mr_dxil_validate` 在运行期 `LoadLibrary`，不进入 `mr.exe` |
 
 补充说明：
 
 - **baseline 固定**：所有版本由 `builtin-baseline` 决定，升级 baseline 属于单独变更，必须重跑 M0 约定测试与 M1 回归。
 - **manifest 模式**：preset 设置 `VCPKG_INSTALLED_DIR=${sourceDir}/out/vcpkg_installed`，依赖安装在项目内，不读取全局 `E:\sdk\vcpkg\installed` 的目标 triplet。早期曾因缓存中的 `SDL3_DIR` 指向全局动态包而引入 `SDL3.dll` 依赖，清理构建目录后修复；排查时先检查这一项。
 - **shader-slang 只作为工具**：不链接 `slang::slang`，运行期不携带 Slang 工具链。该 port 的动态链接限制只作用于 host 工具，与目标程序的静态 CRT 不冲突。
+- **host 包不在目标 triplet 路径上**：`directx-dxc` 与 `shader-slang` 都装在 `out/vcpkg_installed/x64-windows/`（host triplet），`find_package(directx-dxc CONFIG REQUIRED)` 必须显式 `HINTS` 到该目录，不能用 `x64-windows-static`。vcpkg 的 config 把 `Microsoft::DXIL` 的 `IMPORTED_LOCATION_RELEASE` 拼错了，因此 CMake 先读 `IMPORTED_LOCATION_DEBUG`（两者指向同一个 `dxil.dll`），读不到才回退 RELEASE，再读不到就 `FATAL_ERROR`。`mr_dxil_validate` 只取 `Microsoft::DirectXShaderCompiler` 的 `INTERFACE_INCLUDE_DIRECTORIES`（为了 `dxcapi.h`），`dxil.dll` 在运行期 `LoadLibrary` + `DxcCreateInstance(CLSID_DxcValidator)`，因此该工具对 DXC 没有链接期依赖，`mr.exe` 也不携带它。
 - **二进制缓存**：使用 vcpkg 默认的用户级二进制缓存；未配置自定义缓存或 CI 缓存。清空 `out/` 后首次构建会重新安装/解包依赖。
 - **不直接声明 stb/nlohmann-json**：由 tinygltf 传递引入；若后续写自定义图片解码器，再把 `stb` 提升为直接依赖。
 
@@ -76,6 +78,7 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 | `mr_runtime_assets` | ALL：始终把构建出的 `shaders/` 与源 `assets/` 复制到 exe 旁 |
 | `mr_ktx2_encode` | 离线 KTX2 编码工具（`tools/ktx2_encode.cpp`）：RGBA8/UASTC/ETC1S 输出 + 盒式 mip 链；只供资产生成，不随程序发布 |
 | `mr_draco_encode` | 离线 Draco 编码工具（`tools/draco_encode.cpp`）：读 float32/uint32 原始数组，按 POSITION/NORMAL/TEXCOORD_0 的 uniqueId 建网格并以量化位宽 0 输出 `.drc`；只供资产生成与排障，不随程序发布 |
+| `mr_dxil_validate` | 仅 Windows 的构建期工具（`tools/dxil_validate.cpp`）：运行期 `LoadLibrary` 指定路径的 `dxil.dll`，用 `CLSID_DxcValidator` 校验命令行给出的每个 DXIL 容器，`--selftest` 额外要求截断容器被拒绝；是 `dxil-validated.stamp` 的执行者，无链接期 DXC 依赖，不随程序发布 |
 
 四个测试目标均不依赖第三方测试框架；测试直接从源树读取 `assets/` 与 `tests/fixtures/`，不依赖 exe 旁副本。`mr_loader_tests` 只测 CPU 侧的 `asset::AssetLoader`（不经 device、不开窗口），因此它能在无 GPU 的环境下运行，也不参与任何像素基线；它注入 `MR_ASSET_DIR` 以便对真实资产做「异步结果 == 同步 `loadGltf`」的逐字段等值用例。
 
@@ -117,13 +120,23 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
   <src>/shaders/scene.slang
 ```
 
-### 5.3 DXIL 签名现状（重要）
+### 5.3 DXIL 验证与签名现状（重要）
 
-实测结论：
+构建期**验证**已落地（M0-05，2026-10-27）：
 
-- `slangc` 直接产出**未签名 DXIL**；vcpkg 的 shader-slang 2026.7.1 包内未提供 `dxil.dll` 验证/签名器。
-- 在 Windows **开发者模式**下，D3D12/DXIL 加载器接受该未签名产物；本机已成功创建管线并渲染。关闭开发者模式后的加载行为未作为发布路径验证。
-- 因此 M0-05 的“DXIL 签名/验证”仍未完成；正式发布必须在 M4 引入签名步骤（DXIL 签名工具与 CI 校验），不能把开发者模式当作发布方案。
+- `slangc` 产出的 37 个 DXIL 容器在每次构建后由 host 工具 `mr_dxil_validate`（`tools/dxil_validate.cpp`）送进 `dxil.dll` 的 `CLSID_DxcValidator`——与 D3D12 运行期加载器走的是同一个校验代码。实测两配置的干净构建都打印 `Validating 37 DXIL container(s)` → `DXIL validated: 37/37 container(s)`。
+- 工具带 `--selftest`：把首个容器截掉 1 字节后必须被拒绝，实测报 `DXIL selftest: truncated container rejected (7196 -> 7195 bytes)`、校验器以 `0x80AA000D: Validation failed.` 拒绝。缺少这一条自检就无法区分「全部通过」与「校验器根本没生效」。只截 1 字节——更深的截断会让 `dxil.dll` 读到 DXIL part 表之外而崩溃，因此每次校验调用都包在 SEH 里，进程崩溃同样算失败。
+- 校验挂在 `mr_shaders` 的 `dxil-validated.stamp` 上（见 §5.4），任何容器不合格即中断构建；`out/m0-close-verify.sh` 另从 `build.ninja` 里取 stamp 的输入表逐文件复校一次，不按目录 glob 计数（构建目录里有 4 个退役的 `ibl_env.*`，目录 glob 是 78 而登记是 74，见架构 §12 第 34 条 ③）。
+
+运行期**签名**在当前工具链不可得，实测三条证据（架构 §12 第 34 条 ①）：
+
+- 本机 `dxil.dll`（DXC 1.9，版本 1.9、flags 0）的 `IDxcValidator::Validate` 在默认与 `InPlaceEdit` 两种 flags 下都返回**逐字节不变**的容器，不写 `SIGN` part。
+- DXC 2026 的 `dxc.exe` 自己编译的产物同样没有 `SIGN` part。
+- 用 DXC 1.8 的校验器验证 Slang 1.9 生成的 DXIL 直接被 `0x80aa0009` 拒绝，即旧签名器与新编译器的容器格式不兼容。
+
+因此：
+
+- 在 Windows **开发者模式**下，D3D12/DXIL 加载器接受未签名产物；本机所有像素基线与门禁都在这一前提下取得，关闭开发者模式后的加载行为未验证，留给 M4-04 的发布包测试，不能把开发者模式当作发布方案。
 - 加载失败时 `Device::createShader` 会输出文件路径、stage/entry 与 SDL 错误，便于区分签名问题与绑定问题。
 
 SPIR-V 状态：
@@ -135,6 +148,9 @@ SPIR-V 状态：
 
 - `mr_add_shader_variant(name stage entry)` 为每个阶段/目标组合创建 `add_custom_command`，输出到 `${CMAKE_BINARY_DIR}/shaders`。
 - `DEPFILE` + `DEPENDS` 覆盖 Slang 源与 `shaders/include/*.slang`；任一着色器编译失败会中断构建，并显示源文件、stage、entry、target。
+- **DXIL 验证是构建图的一条边**（仅 WIN32）：函数把每个 `.dxil` 输出累积到 `MR_SHADER_DXIL_OUTPUTS`，随后为 `${MR_SHADER_OUTPUT_DIR}/dxil-validated.stamp` 创建 `add_custom_command`，命令为 `mr_dxil_validate --dxil ${MR_DXIL_DLL} --selftest <全部 dxil>` + `cmake -E touch`，`DEPENDS mr_dxil_validate` 与全部 DXIL 输出；`mr_shaders` 的 ALL 目标同时依赖着色器产物与该 stamp（`CMakeLists.txt:196-213`）。非 Windows 只依赖产物，不建校验目标。
+- `VALIDATING` 的评论字段打印 `Validating ${MR_DXIL_COUNT} DXIL container(s)`，计数直接来自登记条数，因此「37」是构建图的值而非脚本里的常量。
+- **注意**：`--clean-first` 不会删除退役产物，只重新登记当前的 37 个 DXIL；按目录 glob 的旧脚本会因此看到 78 份文件。M0 门禁改为读 `build.ninja` 中 stamp 行的输入表逐文件复校。
 - 运行时按 `SDL_GetGPUShaderFormats` 选择扩展名（D3D12 → `.dxil`，Vulkan → `.spv`，Metal 后续）；加载路径为 exe 旁 `shaders/`，缺文件时明确报错，不静默回退。
 - Debug 产物带 `-g`；Release 不带调试信息。
 
@@ -211,6 +227,7 @@ tools/ktx2_encode.cpp          # mr_ktx2_encode：RGBA8/UASTC/ETC1S KTX2 离线�
 tools/generate_draco_assets.py # 调用 mr_draco_encode 生成 draco_showcase/raw 与 draco_* 夹具
 tools/draco_encode.cpp         # mr_draco_encode：量化位宽 0 的离线 Draco 编码器
 tools/generate_scale_assets.py # M3-10：固定 seed 生成 scale_block / _small 及其 _lod0 孪生
+tools/dxil_validate.cpp        # mr_dxil_validate：构建期 DXIL 容器校验 + 截断自检（§5.3/§5.4）
 ```
 
 产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。
@@ -279,11 +296,22 @@ out\build\x64-release\bin\mr.exe --screenshot out\dbg-normals.bmp --debug-view n
 out\build\x64-release\bin\mr.exe --screenshot out\dbg-material.bmp --debug-view material
 out\build\x64-release\bin\mr.exe --model assets\models\scale_block.glb --frames 165000 --heartbeat 5000 --hidden --novsync --width 1280 --height 720 --msaa 4
 out\build\x64-release\bin\mr.exe --model assets\models\scale_block.glb --benchmark --heartbeat 60 --hidden --novsync --width 1920 --height 1080 --msaa 4
+out\build\x64-release\bin\mr.exe --hidden --leak-probe
+out\build\x64-debug\bin\mr.exe --hidden --leak-probe
+out\build\x64-release\bin\mr.exe --hidden --upload-probe
+out\build\x64-debug\bin\mr.exe --hidden --gpu-debug --upload-probe
+out\build\x64-release\bin\mr.exe --hidden --width 1280 --height 720 --frames 240 --pass-timings
+out\build\x64-debug\bin\mr_tests.exe --assert-fail
+out\build\x64-release\bin\mr_dxil_validate.exe --dxil out\vcpkg_installed\x64-windows\bin\dxil.dll --selftest out\build\x64-release\shaders\scene.vert.dxil out\build\x64-release\shaders\scene.frag.dxil
 ```
 
-M3 各里程碑的验收脚本（在 Git-Bash、仓库根目录下执行，画廊脚本用 `python`）把上面这些调用串成回归：
+最后一行只是 `mr_dxil_validate` 的调用形态示例：cmd 不展开通配符，真实复校要把构建登记的 37 个 `.dxil` 逐个列出（`out/m0-close-verify.sh` 从 `out/build/x64-release/build.ninja` 的 `build shaders\dxil-validated.stamp` 行读取输入表，因此文件清单来自构建图而不是目录 glob）。
+
+M0 收尾门禁与 M3 各里程碑的验收脚本（在 Git-Bash、仓库根目录下执行，画廊脚本用 `python`）把上面这些调用串成回归：
 
 ```bash
+bash out/m0-close-verify.sh   # M0 收尾门禁：干净 Release/Debug 构建（含 37/37 DXIL 校验与截断自检）→ 账本/场景摘要/管线缓存 → 泄漏探针 → Debug 断言 → 上传探针 → 分段计时 → 内嵌完整 M3-11 门禁 → M0-27 窗口脚本 → 两配置 CTest
+powershell -NoProfile -File out/m0-27-window.ps1  # 20 轮真实焦点切换（Alt-Tab 语义）+ 10 轮 Release/Debug 退出重开，独立复跑用这条
 bash out/m3-04-verify.sh      # 23 个用例各截异步与 --no-async-load 两张 + 六份冻结 720p 基线 + md5 汇总
 bash out/m3-04-stability.sh   # Debug --gpu-debug 的替换/突发/极端预算/错误传播六套件
 bash out/m3-05-verify.sh      # 23 个用例的 GPU/CPU mip 对照 + 六份基线重新冻结 + 截图 md5 汇总
@@ -313,7 +341,7 @@ bash out/m3-11-gallery.py     # 由 out/m3-11-pixel 的截图合成 docs/images/
 
 `--load-during <frame=path>` 的分隔符是 `=`（不是 `:`），`--load-budget` 单位是 KiB（CLI 接受 64–100000，运行期再 clamp 到 64–262144），`--load-slice` 单位是 ms（1–500）。`--load-during` 与 `--screenshot` 互斥、在 `--no-async-load` 下被 warning 忽略，所以截图矩阵一律用默认异步路径。**夹具不在 exe 旁**：`tests/fixtures/` 不会被复制，坏资产用例必须传绝对 Windows 路径。`--frames N` 只统计「场景已就绪」的帧，纯天空加载帧单独计为 `Benchmark loading frames`；M3-10 起 `--frames` 的上限放宽到 10,000,000（长稳需要十余万帧），其余整数选项仍限 100,000。`--benchmark-poses N` 默认 1，`N > 1` 时每位姿先复位相机再取景、各采 `frames/N` 帧，`--camera-*` 会 warning 并被忽略。`--heartbeat N` 每 N 个**已呈现**帧（含加载期天空帧）打印一行 `Soak:` 统计与常驻显存账本，与 `--frames` 的 ready-frame 计数不可直接换算。
 
-`out/configure-*.bat`、`out/build-*.bat`、`out/test-*.bat` 是同一套命令的封装（内部先 `VsDevCmd.bat` 再执行 preset）。`test-*.bat` **先构建再 ctest，构建失败即以非零码退出且不跑测试**：单独调用 `ctest` 会在上一次构建中断时继续执行残留的旧测试二进制，从而报告「全部通过」。同理，把构建输出直接管道给 `grep`/`tail` 会让 shell 只看到过滤命令的退出码，验证时必须 `> log 2>&1` 后读 `$?`。
+`out/configure-*.bat`、`out/build-*.bat`、`out/test-*.bat` 是同一套命令的封装（内部先 `VsDevCmd.bat` 再执行 preset）。`out/build-clean-release.bat` / `out/build-clean-debug.bat` 是同一命令加 `--clean-first`，M0 门禁用它证明校验不是增量残留。`--clean-first` **不会删除退役产物**，且构建前必须没有任何 `mr.exe` 在跑——残留进程会锁住 `bin\mr.exe`（`LNK1104: cannot open file 'bin\mr.exe'`）并让 M0-27 的重开预检失败，所以 `out/m0-close-verify.sh` 第一步用 `powershell (Get-Process mr).Count` 硬性拒绝（Git Bash 的 `ps` 看不到这类孤儿进程，别用它代替）。`test-*.bat` **先构建再 ctest，构建失败即以非零码退出且不跑测试**：单独调用 `ctest` 会在上一次构建中断时继续执行残留的旧测试二进制，从而报告「全部通过」。同理，把构建输出直接管道给 `grep`/`tail` 会让 shell 只看到过滤命令的退出码，验证时必须 `> log 2>&1` 后读 `$?`。
 
 实测结果（2026-10-27）：
 
@@ -324,6 +352,8 @@ bash out/m3-11-gallery.py     # 由 out/m3-11-pixel 的截图合成 docs/images/
 | Release 配置/构建 | 通过，无 MSVC 警告 |
 | CTest | Debug 4/4、Release 4/4（`mr_math`、`mr_gltf`、`mr_render`、M3-04 起另有 `mr_loader`）；M2-06 后 `mr_render` 另覆盖 OIT 合成的两条代数性质（单层 == `SRC_ALPHA`、等色 5 层 == 排序混合）、权重随距离/α 单调与界内、累加顺序无关、退化包围盒的深度尺度下界；M2-07 后 `mr_gltf` 覆盖 punctual 灯导入（类型/默认值/父节点旋转/多节点复用/坏引用），`mr_render` 覆盖重要性截断、0.5 m 重要性下限、range 不可达丢弃与方向/点/spot 衰减参考实现；M2-08 后 `mr_gltf` 覆盖 UV 变换五槽位、`texCoord` 回退、emissiveStrength 默认/乘算与五类畸形扩展，`mr_render` 覆盖 UV 矩阵/逆矩阵与切线基参考值；M2-09 只改 GPU 资源与管线状态，未新增 CPU 单测，以 `--msaa 1` 基线逐字节回归、4× 边缘像素对比与 Debug 验证层为准；M2-10 新增计时与 `--camera-*` 覆盖，同样不改变 CPU 数学，以基准矩阵、像素回归与稳定性脚本为准；M3-01 在 `mr_gltf` 新增动画导入/STEP-LINEAR-CUBICSPLINE 采样/父子世界矩阵参考值，在 `mr_render` 新增循环/非循环时间推进，并以 t=0 与 `--no-animation` 逐字节一致、动画差异与稳定性脚本为验收；M3-02 在 `mr_gltf` 新增 skin 导入/调色板/LBS 顶点与法线/逐关节包围盒/回退链路（`testSkinning`，夹具 `skinning_sampling.glb`），以蒙皮 A/B 像素差异、六份静态基线逐字节一致、Debug 验证层与 1080p 4× 性能对照为验收；M3-03 在 `mr_gltf` 新增 morph 目标/权重导入、三类属性布局、非法 accessor 丢弃与 CPU 相对增量形状参考（`testMorph`，夹具 `morph_sampling.glb`）和 showcase 的逐时刻权重切片与归一化（`testMorphShowcase`，夹具 `morph_showcase.glb`）；M3-04 新增第 4 个测试目标 `mr_loader`（`tests/test_loader.cpp`，10 项：FIFO 顺序与载荷、解码前取消、解码中取消的结果丢弃、未知/已收集 id 的取消、失败传播、worker 内异常转失败、真实资产与同步 `loadGltf` 逐字段等值、并发入队不丢任务、`stop()` 等完当前解码后拒绝新请求、析构停止空闲 worker）。它不开窗口、不建 device，因此不需要 GPU；M3-05 未新增 CPU 单测，验收以 `--mip-probe` 六用例、23 用例像素矩阵与性能/稳定性脚本为准；M3-06 在 `mr_gltf` 新增 `testKtx2Textures`（UASTC→BC7 完整链/5,488 B 块字节、ETC1S→BC7 线性槽、原生 RGBA8 逐像素、缺级回退 RGBA8 level 0、核心 PNG fallback、坏 magic 与不支持格式拒绝，另验 `--no-ktx2` 仍优先 basisu 源），并以 KTX2/PNG 孪生与异步/同步逐字节一致、四组截图与稳定性脚本为验收；M3-07 在 `mr_gltf` 新增 `testDraco`（无损解码逐三角形属性等价、bounds/布局一致、共享 mesh 只解一次、`--no-draco` 与坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝），以 Draco/raw 孪生与异步/同步逐字节一致、六份基线与 56 份着色器产物不变、稳定性脚本为验收；M3-08 在 `mr_render` 新增 `testPostPipeline`（金字塔逐级尺寸与 1 texel 钳制、软膝贡献的零段/膝内二次段/`threshold + knee` 处衔接线性段/单调性/零阈值退化，FXAA 的 sRGB 亮度权重、平坦邻域无方向、水平与垂直边缘达到跨度上限、对角十字抵消、对比阈值下界与绝对下限），CPU 参考与 GPU 共用 `src/render/post.h` 的同一组常量；M3-09 在 `mr_gltf` 新增 `testLodChains`（4 条链的根/级数、声明阈值与 `MSFT_screencoverage` 键名大小写不敏感、缺 `extras` 用默认阶梯、嵌套链取自身级数的默认阶梯、成员改挂链根并计入 `nodeOrder`（先场景节点后按链序）、成员子树世界矩阵、`lod`/`lodLevel` 标签沿最近打标祖先继承、逐级 primitive/triangle 统计与越界级返回 0、场景包围盒含导入的级别）、`testLodLevelCap`（5 级链裁到 `kLodMaxLevels == 4`、阈值保序、默认阶梯覆盖裁后级数、超级节点不入场景也不遍历）、`testLodValidation`（`lod_invalid.gltf` 的 11 条链里 10 条各因一种合格条件作废——含 `skin` 与 `morph` 两类禁制、资产仍算加载成功、只有合格链被插入与打标、被作废链的图元 `lod == -1` 按普通 LOD0 几何绘制）；在 `mr_render` 新增 `testLodSelection`（`sphereFromBounds` 的盒心/盒角半径/退化盒零半径、`tanHalfFovY` 等于 60° 竖直视场半角且与相机常量同源、覆盖率 = 投影半径比、距离减半覆盖率加倍、相机入球与退化切线返回 `FLT_MAX`、零半径链覆盖为 0、`selectLevel` 的压界留精/下界切细/末界以下整链丢弃、4 级 0 下界恒绘制、`--lod-max-level` 是把候选区间截短因而**丢弃下界自动上移**、非单调阈值首个匹配获胜）；M3-10 在 `mr_render` 新增 `testBenchmarkPoses`（8 位姿的 yaw 等分与街面/俯瞰两族交替、N=0/1/3 边界），其余为只读仪器与脚本判据，不新增 CPU 单测；M3-11 在 `mr_render` 新增 `testDebugView`（五模式名称、大小写不敏感解析、空/截断/超长/未知拒绝、`debugViewIsLines`/`debugShading`/`debugShadingCode` 编码）与 `Frustum::worldCorners`（8 角经原 viewProjection 回到 NDC 边界，线框 8 角 / 12 边 / 24 顶点计数），CTest 仍为 4/4（`mr_render` 单可执行内新增用例） |
 | D3D12 + DXIL | 通过（Windows 开发者模式加载未签名 DXIL）；GPU GTX 1650，驱动 32.0.16.2101 |
+| 构建期 DXIL 验证（M0-05） | 通过；`out/build-clean-release.bat` 与 `out/build-clean-debug.bat` 各打印 `Validating 37 DXIL container(s)` → `DXIL validated: 37/37 container(s)` + `DXIL selftest: truncated container rejected`（拒绝码 `0x80AA000D`）；门禁另从 `build.ninja` 取 37 个产物用 `mr_dxil_validate --selftest` 独立复校一次，退出码 0。签名不可得，见 §5.3 |
+| M0 收尾门禁（2026-10-27） | `bash out/m0-close-verify.sh` → `M0 close verify: PASS`，退出码 0；日志 `out/m0-close-console.log`、分项 `out/m0-close/*.log`。内含干净两配置构建、账本 `0 live`（两配置都报 created 262 / released 262 / peak 117；常驻 Release 720p 120 帧 248.92 → 251.10 MiB、Debug 640×360 87.20 → 89.38 MiB）、泄漏探针（Release 退出码 0、Debug 预期 1，两者都报 `1 live (buffer 1)`）、断言自检（Debug `mr_tests --assert-fail` 崩溃退出码 3、Release 退出码 0）、上传探针（56 作业不等待提交、479,232 字节逐字节匹配、账本回到 0）、8 段 CPU 计时 + 240 帧环形（截图开关逐字节一致）、`Pipeline cache: 7 miss(es), 0 hit(s), 7 live`、内嵌完整 `out/m3-11-verify.sh`（→ `M3-11 verify: PASS`）、`out/m0-27-window.ps1`（→ `M0-27 window verify: PASS`：20 轮焦点切换 + 10 轮退出重开）与两配置 CTest 4/4 |
 | 交换链 | `B8G8R8A8_UNORM`、SDR、VSYNC |
 | glTF 导入 | 通过；GLB/GLTF、sparse、interleaved/normalized、缺法线、负缩放、Unicode/空格路径；坏资产返回明确错误 |
 | 无头截图 | 通过；720p/1080p 下 10 个 showcase primitive 全部可见，alphaMask/BLEND/双面/自发光/负缩放正常 |
@@ -374,7 +404,12 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 | 找不到 `slangc` | host 依赖未安装或路径写死 | 完成 manifest 安装；在 `out/vcpkg_installed/*/tools/shader-slang/` 查找 |
 | Release 报 `can't deduce language for input file ''` | 空的生成器表达式被当作输入文件 | 用配置期条件追加 `-g`，不要产生空参数 |
 | 着色器改了但运行仍旧 | 运行时副本未更新 | 保持 always-run 的 `mr_runtime_assets` 复制目标，并依赖 `mr_shaders` |
-| DXIL 编译成功但 D3D12 加载失败 | 未签名/无开发者模式，或 shader model 不受支持 | 开启开发者模式做诊断；发布前接入签名；对照 SDL 错误日志 |
+| 配置期报 `dxil.dll was not exposed by directx-dxc's Microsoft::DXIL target` | host 包装在 `x64-windows` 而非目标 triplet；或 vcpkg 的 config 拼错了 `IMPORTED_LOCATION_RELEASE` | 确认 `find_package` 的 `HINTS` 指向 `out/vcpkg_installed/x64-windows/share/directx-dxc`；本项目先读 `IMPORTED_LOCATION_DEBUG` 再回退 RELEASE（同一文件），不要改成只读 RELEASE |
+| 构建报 `Validating 37 DXIL container(s)` 后失败、或 `DXIL selftest` 未通过 | 某个容器真过不了运行期同一校验器；或 `dxil.dll` 版本与 `slangc` 的 DXIL 版本不匹配（实测 DXC 1.8 校验器对 Slang 1.9 产物报 `0x80aa0009`） | 单独跑 `mr_dxil_validate --dxil <path> --selftest <files>` 定位是哪个文件；升级 baseline 时一并核对 DXC 版本；校验工具把每次调用包在 SEH 里，崩溃也算失败 |
+| 用脚本按目录数 DXIL 得到 78 而构建说 37 | `--clean-first` 不删退役产物，构建目录里留着 4 个 `ibl_env.*` | 以 `build.ninja` 中 `build shaders\dxil-validated.stamp` 行的输入表为准（`out/m0-close-verify.sh` 就是这么取清单的），不要 glob 目录计数 |
+| 传给校验器的路径全部 `cannot open file`，但文件确实存在 | 在 Windows 上用 Python `print()` 写路径清单会输出 CRLF，每行尾部带 `\r` | 写文件时显式 `newline="\n"`；用 `cat -A` 一眼能看出 `^M` |
+| `LINK : fatal error LNK1104: cannot open file 'bin\mr.exe'` | 上一次被杀死的后台 `mr.exe` 仍在运行并锁住二进制（Git Bash 的 `ps` 看不到它） | 构建前用 `powershell (Get-Process mr -ErrorAction SilentlyContinue).Count` 检查并关闭；`out/m0-close-verify.sh` 已把这一步做成拒绝启动的预检 |
+| DXIL 编译成功但 D3D12 加载失败 | 未签名且无开发者模式（本机 DXC 1.9/2026 都写不出 `SIGN` part，见 §5.3），或 shader model 不受支持 | 诊断时开启开发者模式；发布包需另找签名路径（M4-04 评估），不能把开发者模式当发布方案；对照 `Device::createShader` 打印的路径/stage/entry 与 SDL 错误 |
 | 管线创建 `E_INVALIDARG`（如 overlay 线框） | 顶点输入语义与 SDL_GPU 的 D3D12 布局不匹配 | Slang `VSInput` 使用 `TEXCOORDn` 语义并对应 SDL location；不要用 POSITION/COLOR 等自定义语义 |
 | 打开 MSAA 后管线创建或渲染通道绑定失败 | 管线的 `multisample_state.sample_count` 与颜色/深度附件的采样数不一致 | 每个顶点变体的 scene 4 条 + OIT 2 条、shadow 变体、sky、overlay line 都跟随 `sampleCount_`（M3-03 后变体数按场景惰性创建，1/2/4 个变体都会各自建一遍 scene 管线）；shadow/tonemap/shadow-map debug 固定 1×；附件由 `ensureTargets` 按同一配置创建 |
 | `--msaa 4`/`8` 启动日志显示回退到更低档 | 当前 GPU/格式不支持该采样数（如某些虚拟化或旧驱动对 `RGBA16F`/`D32_FLOAT` 的 MSAA 限制） | 启动期已用 `SDL_GPUTextureSupportsSampleCount` 逐级 8→4→2→1 回退并 warning；确认目标格式，必要时显式 `--msaa 2`；本机 GTX 1650 全档支持，未触发回退 |
@@ -463,8 +498,8 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 
 ## 9. 版本与升级策略
 
-- vcpkg baseline 升级必须单独评审：记录 sdl3 / glm / tinygltf / ktx / draco / shader-slang 版本变化，重跑 M0 约定测试与 M1 样例回归；升级 ktx/libktx 后还要重跑 `mr_gltf` 的 KTX2 用例与 `out/m3-06-verify.sh`（转码结果可能随 BasisU 版本变化）；升级 draco 后重跑 `mr_gltf` 的 `testDraco` 与 `out/m3-07-verify.sh`（解码顺序/位流兼容性可能随版本变化）。
-- `shader-slang` 仅作构建工具；CLI 或 DXIL 行为变化时更新构建集成并重新生成全部着色器。引入 DXIL 签名工具后，签名器版本也要进入版本清单。
+- vcpkg baseline 升级必须单独评审：记录 sdl3 / glm / tinygltf / ktx / draco / shader-slang / directx-dxc 版本变化，重跑 M0 约定测试与 M1 样例回归；升级 ktx/libktx 后还要重跑 `mr_gltf` 的 KTX2 用例与 `out/m3-06-verify.sh`（转码结果可能随 BasisU 版本变化）；升级 draco 后重跑 `mr_gltf` 的 `testDraco` 与 `out/m3-07-verify.sh`（解码顺序/位流兼容性可能随版本变化）。
+- `shader-slang` 与 `directx-dxc` 都只作构建工具；CLI 或 DXIL 行为变化时更新构建集成并重新生成全部着色器。**两者的版本必须一起看**：实测用更旧的 DXC 1.8 校验器去验证 Slang 1.9 生成的 DXIL 会以 `0x80aa0009` 拒绝，即校验器版本低于编译器支持的 DXIL 版本时构建会被卡住；此时要么提升 DXC，要么降低 Slang，不能靠关闭校验绕过（关掉就等于放弃「运行期同一份代码」这条保证）。签名器一旦可得（M4-04 评估），其版本同样进入版本清单。
 - 不使用系统 SDL/GLM 头文件，避免与 vcpkg 版本混用。
 - CMake 最低版本与 preset 版本保持一致；修改 presets 时同步更新本文档。
 
