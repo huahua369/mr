@@ -64,6 +64,7 @@ struct Options
     bool lod = true;
     int lodMaxLevel = 3;
     bool lodDebug = false;
+    mr::DebugView debugView = mr::DebugView::None;
     bool cullProbe = false;
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
@@ -126,6 +127,7 @@ void printUsage()
         "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
         "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
+        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
@@ -365,6 +367,16 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
         } else if (argument == "--lod-debug") {
             options.lodDebug = true;
+        } else if (argument == "--debug-view") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing mode for --debug-view");
+                return false;
+            }
+            if (!mr::parseDebugView(argv[++index], options.debugView)) {
+                mr::logError(
+                    "Debug view must be one of none, aabb, frustum, normals, material.");
+                return false;
+            }
         } else if (argument == "--cull-probe") {
             options.cullProbe = true;
         } else if (argument == "--bloom-threshold") {
@@ -542,6 +554,17 @@ bool parseOptions(int argc, char** argv, Options& options)
         options.animationPaused = true;
     }
 
+    if (options.shadowMapDebug && options.debugView != mr::DebugView::None) {
+        mr::logWarn("--debug-view %s is ignored with --shadow-map-debug.",
+            mr::debugViewName(options.debugView));
+        options.debugView = mr::DebugView::None;
+    }
+    if (options.shadowDebug && mr::debugShading(options.debugView)) {
+        mr::logWarn("--shadow-debug is ignored with --debug-view %s.",
+            mr::debugViewName(options.debugView));
+        options.shadowDebug = false;
+    }
+
     if (options.benchmark) {
         if (options.screenshotPath) {
             mr::logWarn("--benchmark is ignored with --screenshot.");
@@ -705,6 +728,7 @@ int main(int argc, char** argv)
         rendererConfig.lod = options.lod;
         rendererConfig.lodMaxLevel = options.lodMaxLevel;
         rendererConfig.lodDebug = options.lodDebug;
+        rendererConfig.debugView = options.debugView;
         rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
         rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
 

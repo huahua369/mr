@@ -322,6 +322,17 @@ float4 shadeScene(PSInput input)
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
 
+    // --debug-view normals/material: return unlit values the tonemap pass copies
+    // straight to the swapchain. Alpha-mask discard above still applies.
+    if (framePS.debugParams.x > 0.5)
+    {
+        if (framePS.debugParams.x < 1.5)
+        {
+            return float4(shadingNormal * 0.5 + 0.5, 1.0);
+        }
+        return float4(baseColor.rgb, 1.0);
+    }
+
     float3 toView = normalize(framePS.cameraPosition.xyz - input.worldPosition);
     float3 toLight = normalize(-framePS.lightDirectionIntensity.xyz);
     float3 halfVector = normalize(toView + toLight);

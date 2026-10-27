@@ -46,6 +46,9 @@ struct SceneFramePS
     glm::vec4 shadowTexel;
     glm::vec4 iblParams;
     glm::vec4 oitParams;
+    // x: 0 off, 1 normals, 2 material. Line debug views leave it zero so the
+    // scene shader takes the untouched lighting path.
+    glm::vec4 debugParams;
 };
 
 // Texture slots follow the bind order in scene_shade.slang: baseColor,
@@ -92,7 +95,8 @@ struct TonemapPSUniforms
     std::uint32_t oitEnabled;
     std::uint32_t bloomEnabled;
     float bloomIntensity;
-    float padding[3];
+    std::uint32_t debugView;
+    float padding[2];
 };
 
 // Shared by the three bloom passes; z of thresholdKnee carries the exposure so
@@ -153,12 +157,13 @@ static_assert(offsetof(SceneDrawVS, model) == 0);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
 static_assert(offsetof(SceneDrawVS, skinOffset) == 128);
 static_assert(offsetof(SceneDrawVS, morphOffset) == 132);
-static_assert(sizeof(SceneFramePS) == 208);
+static_assert(sizeof(SceneFramePS) == 224);
 static_assert(offsetof(SceneFramePS, lightViewProjection) == 80);
 static_assert(offsetof(SceneFramePS, shadowParams) == 144);
 static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(offsetof(SceneFramePS, oitParams) == 192);
+static_assert(offsetof(SceneFramePS, debugParams) == 208);
 static_assert(sizeof(SceneMaterialPS) == 224);
 static_assert(offsetof(SceneMaterialPS, uvTransformA) == 64);
 static_assert(offsetof(SceneMaterialPS, uvTransformB) == 144);
@@ -169,6 +174,7 @@ static_assert(sizeof(SkyPSUniforms) == 64);
 static_assert(sizeof(TonemapPSUniforms) == 32);
 static_assert(offsetof(TonemapPSUniforms, bloomEnabled) == 12);
 static_assert(offsetof(TonemapPSUniforms, bloomIntensity) == 16);
+static_assert(offsetof(TonemapPSUniforms, debugView) == 20);
 static_assert(sizeof(BloomPSUniforms) == 32);
 static_assert(sizeof(FxaaPSUniforms) == 16);
 static_assert(sizeof(ShadowDebugPSUniforms) == 16);

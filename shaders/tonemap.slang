@@ -80,6 +80,18 @@ float4 PSMain(VSOutput input) : SV_Target
         hdr = resolveOitAccum(accum, sums, hdr);
     }
 
+    // Normals/material are already display values: bypass exposure, bloom and
+    // the tone curve, keeping only the transfer function the target expects.
+    if (tonemapUniforms.debugView != 0)
+    {
+        float3 unlit = hdr;
+        if (tonemapUniforms.outputSrgb != 0)
+        {
+            unlit = linearToSrgb(unlit);
+        }
+        return float4(unlit, 1.0);
+    }
+
     float3 exposed = hdr * tonemapUniforms.exposure;
 
     if (tonemapUniforms.bloomEnabled != 0)

@@ -5,6 +5,7 @@
 #include "gpu/device.h"
 #include "gpu/resources.h"
 #include "render/camera.h"
+#include "render/debug_view.h"
 #include "render/instance_batch.h"
 #include "render/lod.h"
 #include "render/mip.h"
@@ -79,6 +80,9 @@ struct RendererConfig
     int lodMaxLevel = static_cast<int>(lod::kMaxLevels) - 1;
     // Wireframe overlay of the level each chain currently draws.
     bool lodDebug = false;
+    // Startup-only debug visualization. Line views stack with the other
+    // overlays; normals/material replace lighting and bypass post-processing.
+    DebugView debugView = DebugView::None;
     std::uint32_t loadBudgetKib = 8192;
     // Wall clock one frame may spend preparing uploads, which is what bounds the
     // mip filtering that no byte budget can cover.
@@ -161,6 +165,11 @@ public:
     }
     std::uint64_t lastTrianglesDrawn() const { return lastTrianglesDrawn_; }
     std::uint64_t lastTrianglesAtLod0() const { return lastTrianglesAtLod0_; }
+    DebugView debugView() const { return config_.debugView; }
+    // Boxes the last debug overlay build emitted, and whether the AABB view hit
+    // its cap. Read-only, for verification logs.
+    std::uint32_t lastDebugOverlayBoxes() const { return debugOverlayBoxesDrawn_; }
+    std::uint32_t lastDebugOverlayVertices() const { return debugOverlayVertexCount_; }
 
     // One-line ledger of every device-resident allocation this renderer owns,
     // grouped by category. Read-only: it changes neither allocation nor output.
@@ -297,6 +306,13 @@ private:
     static constexpr std::uint32_t kLodOverlayMaxBoxes = 512u;
     static constexpr std::uint32_t kLodOverlayBoxVertices = 24u;
 
+    // The AABB debug view draws one box per visible primitive, capped so the
+    // line buffer stays bounded on a 60 m block. The frustum view needs exactly
+    // two boxes: the frozen automatic camera frustum and the scene bounds.
+    static constexpr std::uint32_t kDebugOverlayMaxBoxes = 4096u;
+    static constexpr std::uint32_t kDebugFrustumBoxes = 2u;
+    static constexpr std::uint32_t kDebugOverlayBoxVertices = kDebugBoxVertices;
+
     static constexpr std::size_t kFramesInFlight = 2;
 
     struct FrameResources
@@ -324,6 +340,11 @@ private:
         // frame like the instance stream, only allocated while the overlay is on.
         gpu::Buffer lodOverlayBuffer;
         gpu::TransferBuffer lodOverlayTransfer;
+        // --debug-view aabb/frustum line list, rewritten every frame. Slots are
+        // sized by the view: 3.00 MiB for the capped AABB view, 1.5 KiB for the
+        // two-box frozen frustum.
+        gpu::Buffer debugOverlayBuffer;
+        gpu::TransferBuffer debugOverlayTransfer;
         // Weighted-blended OIT accumulation, allocated only while OIT is on.
         // The msaa* variants are resolve sources when MSAA is enabled.
         gpu::Texture oitAccum;
@@ -402,6 +423,13 @@ private:
     void buildLodOverlay();
     bool createLodOverlayBuffers(std::string& error);
     bool uploadLodOverlayData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    // Startup-only --debug-view overlays. The AABB view follows the visible
+    // draw list; the frustum view reuses the camera pose captured when the
+    // scene became ready, so orbiting away cannot move the box being inspected.
+    void captureDebugFrustum();
+    void buildDebugOverlay();
+    bool createDebugOverlayBuffers(std::string& error);
+    bool uploadDebugOverlayData(SDL_GPUCommandBuffer* command, FrameResources& frame);
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
@@ -862,6 +890,16 @@ private:
     std::vector<OverlayVertex> lodOverlayScratch_;
     std::uint32_t lodOverlayVertexCount_ = 0;
     bool lodOverlayTruncationLogged_ = false;
+    std::vector<OverlayVertex> debugOverlayScratch_;
+    std::uint32_t debugOverlayVertexCount_ = 0;
+    std::uint32_t debugOverlayBoxesDrawn_ = 0;
+    std::size_t debugOverlayBytes_ = 0;
+    bool debugOverlayTruncationLogged_ = false;
+    bool debugOverlayBuildLogged_ = false;
+    bool debugFrustumValid_ = false;
+    std::array<glm::vec3, 8> debugFrustumCorners_{};
+    glm::vec3 debugFrustumBoundsMin_{ 0.0f };
+    glm::vec3 debugFrustumBoundsMax_{ 0.0f };
     std::uint32_t lastLodCulledPrimitives_ = 0;
     std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};
     std::uint64_t lastTrianglesDrawn_ = 0;

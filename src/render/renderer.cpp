@@ -522,6 +522,19 @@ bool Renderer::initialize(
     bloomIntensity_ = std::max(config.bloomIntensity, 0.0f);
     fxaaEnabled_ = config.fxaa;
 
+    // Normals and material replace lighting with values that must not be
+    // exposure-scaled, bloomed or resolved through OIT. The bypass is logged as
+    // a consequence of --debug-view, not disguised as the --no-* flags.
+    if (debugShading(config.debugView)) {
+        logInfo("Debug view %s: OIT, Bloom and FXAA bypassed (由 --debug-view 绕过); MSAA stays enabled",
+            debugViewName(config.debugView));
+        oitEnabled_ = false;
+        bloomEnabled_ = false;
+        fxaaEnabled_ = false;
+    } else if (config.debugView != DebugView::None) {
+        logInfo("Debug view: %s (startup-only overlay)", debugViewName(config.debugView));
+    }
+
     const int requestedMsaa = std::clamp(config.msaa, 1, 8);
     int selectedMsaa = 1;
     for (int candidate = requestedMsaa; candidate >= 1; candidate /= 2) {
@@ -621,6 +634,7 @@ bool Renderer::initialize(
         ? static_cast<float>(initialWidth) / static_cast<float>(initialHeight)
         : 16.0f / 9.0f;
     camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, initialAspect);
+    captureDebugFrustum();
 
     selectVertexVariants();
     if (!loadShaders(error) ||
@@ -628,6 +642,7 @@ bool Renderer::initialize(
         !uploadGeometry(error) ||
         !createInstanceBuffers(error) ||
         !createLodOverlayBuffers(error) ||
+        !createDebugOverlayBuffers(error) ||
         !createSkinPaletteBuffers(error) ||
         !createMorphBuffers(error) ||
         !createDefaultTextures(error) ||
@@ -835,6 +850,7 @@ void Renderer::logResidentMemory() const
         overlays += static_cast<std::size_t>(kLodOverlayMaxBoxes) * kLodOverlayBoxVertices *
             sizeof(OverlayVertex) * kFramesInFlight;
     }
+    overlays += debugOverlayBytes_ * kFramesInFlight;
     const std::size_t shadowMap = shadowMap_
         ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ * kDepthBytes
         : 0;
@@ -957,6 +973,8 @@ void Renderer::shutdown()
         frame.morphStateTransfer.reset();
         frame.lodOverlayBuffer.reset();
         frame.lodOverlayTransfer.reset();
+        frame.debugOverlayBuffer.reset();
+        frame.debugOverlayTransfer.reset();
     }
     frameSlot_ = 0;
 
@@ -4454,7 +4472,13 @@ bool Renderer::activatePending(std::string& error)
         frame.morphStateTransfer.reset();
         frame.lodOverlayBuffer.reset();
         frame.lodOverlayTransfer.reset();
+        frame.debugOverlayBuffer.reset();
+        frame.debugOverlayTransfer.reset();
     }
+    debugOverlayBytes_ = 0;
+    debugOverlayBuildLogged_ = false;
+    debugOverlayTruncationLogged_ = false;
+    debugFrustumValid_ = false;
     uploadedBytes_ -= std::min(uploadedBytes_, sceneBytes_);
     sceneBytes_ = 0;
 
@@ -4513,6 +4537,7 @@ bool Renderer::activatePending(std::string& error)
     if (!cameraUserAdjusted_) {
         camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, aspect);
     }
+    captureDebugFrustum();
     const double derivedMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - swapStart).count() -
         drainMs - waitMs - retireMs;
@@ -4522,6 +4547,7 @@ bool Renderer::activatePending(std::string& error)
         !ensureVariantPipelines(error) ||
         !createInstanceBuffers(error) ||
         !createLodOverlayBuffers(error) ||
+        !createDebugOverlayBuffers(error) ||
         !createSkinPaletteBuffers(error) ||
         !createMorphBuffers(error) ||
         !createSamplers(error) ||
@@ -5615,6 +5641,221 @@ bool Renderer::uploadLodOverlayData(SDL_GPUCommandBuffer* command, FrameResource
     return true;
 }
 
+void Renderer::captureDebugFrustum()
+{
+    debugFrustumValid_ = false;
+    if (config_.debugView != DebugView::Frustum) {
+        return;
+    }
+
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSizeInPixels(window_, &width, &height);
+    const float aspect =
+        width > 0 && height > 0
+        ? static_cast<float>(width) / static_cast<float>(height)
+        : 16.0f / 9.0f;
+    const glm::mat4 viewProjection =
+        camera_.projectionMatrix(aspect) * camera_.viewMatrix();
+    debugFrustumCorners_ = Frustum::worldCorners(glm::inverse(viewProjection));
+    debugFrustumBoundsMin_ = scene_.boundsMin;
+    debugFrustumBoundsMax_ = scene_.boundsMax;
+    debugFrustumValid_ = true;
+
+    const glm::vec3 nearCenter =
+        (debugFrustumCorners_[0] + debugFrustumCorners_[1] +
+            debugFrustumCorners_[2] + debugFrustumCorners_[3]) * 0.25f;
+    const glm::vec3 farCenter =
+        (debugFrustumCorners_[4] + debugFrustumCorners_[5] +
+            debugFrustumCorners_[6] + debugFrustumCorners_[7]) * 0.25f;
+    logInfo("Frozen debug frustum: %.2f m to %.2f m from the framing camera | scene bounds (%.2f %.2f %.2f) - (%.2f %.2f %.2f)",
+        glm::distance(camera_.position(), nearCenter),
+        glm::distance(camera_.position(), farCenter),
+        debugFrustumBoundsMin_.x,
+        debugFrustumBoundsMin_.y,
+        debugFrustumBoundsMin_.z,
+        debugFrustumBoundsMax_.x,
+        debugFrustumBoundsMax_.y,
+        debugFrustumBoundsMax_.z);
+}
+
+void Renderer::buildDebugOverlay()
+{
+    debugOverlayScratch_.clear();
+    debugOverlayVertexCount_ = 0;
+    debugOverlayBoxesDrawn_ = 0;
+
+    const DebugView view = config_.debugView;
+    if (!debugViewIsLines(view)) {
+        return;
+    }
+    if (view == DebugView::Frustum && !debugFrustumValid_) {
+        return;
+    }
+
+    auto appendEdges = [this](const std::array<glm::vec3, 8>& corners, const glm::vec4& color) {
+        for (const auto& edge : kDebugBoxEdgeIndices) {
+            for (const std::uint8_t corner : edge) {
+                debugOverlayScratch_.push_back(OverlayVertex{
+                    glm::vec4(corners[corner], 1.0f), color });
+            }
+        }
+        ++debugOverlayBoxesDrawn_;
+    };
+    auto appendBox = [&appendEdges](
+        const glm::vec3& boundsMin, const glm::vec3& boundsMax, const glm::vec4& color) {
+        std::array<glm::vec3, 8> corners{};
+        for (std::uint32_t corner = 0; corner < corners.size(); ++corner) {
+            corners[corner] = glm::vec3(
+                (corner & 1u) ? boundsMax.x : boundsMin.x,
+                (corner & 2u) ? boundsMax.y : boundsMin.y,
+                (corner & 4u) ? boundsMax.z : boundsMin.z);
+        }
+        appendEdges(corners, color);
+    };
+
+    if (view == DebugView::Frustum) {
+        const glm::vec4 frustumColor(1.6f, 0.85f, 0.2f, 0.9f);
+        const glm::vec4 boundsColor(0.2f, 1.2f, 1.8f, 0.9f);
+        appendEdges(debugFrustumCorners_, frustumColor);
+        appendBox(debugFrustumBoundsMin_, debugFrustumBoundsMax_, boundsColor);
+    } else {
+        // One box per primitive the draw list accepted, colored by the level it
+        // draws. Untagged primitives have no level, so they stay neutral.
+        const glm::vec4 levelColors[lod::kMaxLevels] = {
+            glm::vec4(0.15f, 1.5f, 0.3f, 0.85f),
+            glm::vec4(1.5f, 1.35f, 0.15f, 0.85f),
+            glm::vec4(0.2f, 1.2f, 1.8f, 0.85f),
+            glm::vec4(1.5f, 0.35f, 1.4f, 0.85f),
+        };
+        const glm::vec4 untaggedColor(0.85f, 0.85f, 0.9f, 0.8f);
+        const std::size_t wanted = opaqueDraws_.size() + transparentDraws_.size();
+        const auto emit = [&](const DrawItem& item) {
+            if (debugOverlayBoxesDrawn_ >= kDebugOverlayMaxBoxes) {
+                return;
+            }
+            const asset::Primitive& primitive = scene_.primitives[item.primitive];
+            glm::vec4 color = untaggedColor;
+            if (primitive.lod >= 0) {
+                const std::size_t level = static_cast<std::size_t>(primitive.lodLevel);
+                color = level < lod::kMaxLevels
+                    ? levelColors[level]
+                    : levelColors[lod::kMaxLevels - 1];
+            }
+            appendBox(primitive.boundsMin, primitive.boundsMax, color);
+        };
+        for (const DrawItem& item : opaqueDraws_) {
+            emit(item);
+        }
+        for (const DrawItem& item : transparentDraws_) {
+            emit(item);
+        }
+        if (wanted > kDebugOverlayMaxBoxes && !debugOverlayTruncationLogged_) {
+            logInfo("Debug AABB overlay: %zu visible primitive(s) exceed the %u-box cap; drawing %u, truncating %zu",
+                wanted,
+                kDebugOverlayMaxBoxes,
+                debugOverlayBoxesDrawn_,
+                wanted - debugOverlayBoxesDrawn_);
+            debugOverlayTruncationLogged_ = true;
+        }
+    }
+
+    debugOverlayVertexCount_ = static_cast<std::uint32_t>(debugOverlayScratch_.size());
+    if (!debugOverlayBuildLogged_ && debugOverlayVertexCount_ > 0) {
+        const std::uint32_t capacity =
+            view == DebugView::Aabb ? kDebugOverlayMaxBoxes : kDebugFrustumBoxes;
+        logInfo("Debug overlay %s: %u box(es), %u line vertices (cap %u box(es))",
+            debugViewName(view),
+            debugOverlayBoxesDrawn_,
+            debugOverlayVertexCount_,
+            capacity);
+        debugOverlayBuildLogged_ = true;
+    }
+}
+
+bool Renderer::createDebugOverlayBuffers(std::string& error)
+{
+    debugOverlayBytes_ = 0;
+    const DebugView view = config_.debugView;
+    if (!debugViewIsLines(view) || scene_.primitives.empty() ||
+        (view == DebugView::Frustum && !debugFrustumValid_)) {
+        return true;
+    }
+
+    const std::uint32_t boxes =
+        view == DebugView::Aabb ? kDebugOverlayMaxBoxes : kDebugFrustumBoxes;
+    const Uint32 byteSize = static_cast<Uint32>(
+        boxes * kDebugOverlayBoxVertices * sizeof(OverlayVertex));
+    for (FrameResources& frame : frames_) {
+        SDL_GPUBufferCreateInfo bufferInfo{};
+        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+        bufferInfo.size = byteSize;
+        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+        if (!buffer) {
+            error = std::string("SDL_CreateGPUBuffer failed for the debug overlay: ") +
+                SDL_GetError();
+            return false;
+        }
+        frame.debugOverlayBuffer = gpu::Buffer(device_->handle(), buffer);
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = byteSize;
+        SDL_GPUTransferBuffer* transfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!transfer) {
+            error = std::string(
+                "SDL_CreateGPUTransferBuffer failed for the debug overlay: ") + SDL_GetError();
+            return false;
+        }
+        frame.debugOverlayTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+    }
+
+    debugOverlayScratch_.reserve(
+        static_cast<std::size_t>(boxes) * kDebugOverlayBoxVertices);
+    debugOverlayBytes_ = byteSize;
+    uploadedBytes_ += static_cast<std::size_t>(byteSize) * frames_.size();
+    sceneBytes_ += static_cast<std::size_t>(byteSize) * frames_.size();
+    return true;
+}
+
+bool Renderer::uploadDebugOverlayData(SDL_GPUCommandBuffer* command, FrameResources& frame)
+{
+    if (!frame.debugOverlayBuffer || debugOverlayScratch_.empty()) {
+        return true;
+    }
+
+    const Uint32 byteSize =
+        static_cast<Uint32>(debugOverlayScratch_.size() * sizeof(OverlayVertex));
+    void* mapped = SDL_MapGPUTransferBuffer(
+        device_->handle(),
+        frame.debugOverlayTransfer.get(),
+        false);
+    if (!mapped) {
+        logError("SDL_MapGPUTransferBuffer failed for the debug overlay: %s", SDL_GetError());
+        return false;
+    }
+    std::memcpy(mapped, debugOverlayScratch_.data(), byteSize);
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.debugOverlayTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        logError("SDL_BeginGPUCopyPass failed for the debug overlay: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTransferBufferLocation source{};
+    source.transfer_buffer = frame.debugOverlayTransfer.get();
+    source.offset = 0;
+    SDL_GPUBufferRegion destination{};
+    destination.buffer = frame.debugOverlayBuffer.get();
+    destination.offset = 0;
+    destination.size = byteSize;
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    return true;
+}
+
 SDL_GPUTexture* Renderer::resolveTexture(
     const asset::TextureRef& reference,
     bool srgbSlot,
@@ -6463,10 +6704,12 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     shader::SceneFramePS framePS{};
     if (hasScene) {
         buildDrawList(viewProjection);
+        buildDebugOverlay();
         if (!uploadInstanceData(command, frame) ||
             !uploadSkinPaletteData(command, frame) ||
             !uploadMorphData(command, frame) ||
-            !uploadLodOverlayData(command, frame)) {
+            !uploadLodOverlayData(command, frame) ||
+            !uploadDebugOverlayData(command, frame)) {
             return;
         }
         renderShadowPass(command, frame);
@@ -6503,6 +6746,11 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
             oit::depthRange(
                 glm::length(camera_.position() - sceneCenter),
                 camera_.radius()),
+            0.0f,
+            0.0f,
+            0.0f);
+        framePS.debugParams = glm::vec4(
+            static_cast<float>(debugShadingCode(config_.debugView)),
             0.0f,
             0.0f,
             0.0f);
@@ -6579,6 +6827,21 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
             lodBinding.offset = 0;
             SDL_BindGPUVertexBuffers(renderPass, 0, &lodBinding, 1);
             SDL_DrawGPUPrimitives(renderPass, lodOverlayVertexCount_, 1, 0, 0);
+            ++lastDrawCalls_;
+        }
+
+        // --debug-view aabb/frustum stack with the LOD and shadow overlays: all
+        // three are line lists sharing the overlay pipeline and uniform.
+        if (debugViewIsLines(config_.debugView) && debugOverlayVertexCount_ > 0 &&
+            frame.debugOverlayBuffer) {
+            SDL_BindGPUGraphicsPipeline(renderPass, overlayLinePipeline_.get());
+            SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+            SDL_GPUBufferBinding debugBinding{};
+            debugBinding.buffer = frame.debugOverlayBuffer.get();
+            debugBinding.offset = 0;
+            SDL_BindGPUVertexBuffers(renderPass, 0, &debugBinding, 1);
+            SDL_DrawGPUPrimitives(renderPass, debugOverlayVertexCount_, 1, 0, 0);
             ++lastDrawCalls_;
         }
     }
@@ -6869,6 +7132,7 @@ void Renderer::renderTonemap(
     uniforms.oitEnabled = resolveOit ? 1u : 0u;
     uniforms.bloomEnabled = bloomComposite ? 1u : 0u;
     uniforms.bloomIntensity = bloomIntensity_;
+    uniforms.debugView = debugShadingCode(config_.debugView);
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
 
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
