@@ -102,6 +102,37 @@ void testFrustumCulling()
         "AABB far outside the frustum is culled");
 }
 
+void testBenchmarkPoses()
+{
+    // The sweep has to be a pure function of the count: the multi-pose baseline
+    // is only reproducible if the same N produces the same yaws, pitches and
+    // zooms in the same order.
+    const std::vector<mr::BenchmarkPose> four = mr::benchmarkPoses(4);
+    check(four.size() == 4, "four poses are generated for a count of four");
+    const float yaws[4] = { 0.0f, 90.0f, 180.0f, 270.0f };
+    for (std::size_t index = 0; index < four.size(); ++index) {
+        check(std::abs(four[index].yawDegrees - yaws[index]) < 1.0e-4f,
+            "benchmark yaw is evenly spaced around the circle");
+    }
+    // Two families alternate: the far overview and the ground-level street
+    // pose. The cull-ratio gate is measured on the street half, so the exact
+    // pitch and zoom are part of the frozen baseline.
+    for (std::size_t index = 0; index < four.size(); ++index) {
+        const bool street = (index % 2) != 0;
+        check(std::abs(four[index].pitchDegrees - (street ? 27.0f : -32.0f)) < 1.0e-6f,
+            "benchmark pitch alternates overview and street");
+        check(std::abs(four[index].zoom - (street ? 0.25f : 2.5f)) < 1.0e-6f,
+            "benchmark zoom alternates with the pitch family");
+    }
+    check(mr::benchmarkPoses(4) == four, "the pose sequence is a pure function of the count");
+    check(mr::benchmarkPoses(1).size() == 1 && mr::benchmarkPoses(1)[0].yawDegrees == 0.0f,
+        "a single pose sits at yaw zero");
+    check(mr::benchmarkPoses(0).empty(), "a count of zero produces an empty sweep");
+    const std::vector<mr::BenchmarkPose> three = mr::benchmarkPoses(3);
+    check(std::abs(three[2].yawDegrees - 240.0f) < 1.0e-4f,
+        "three poses land on 0/120/240 degrees");
+}
+
 void testCameraModes()
 {
     mr::Camera camera;
@@ -600,6 +631,7 @@ int main()
 {
     testCameraFraming();
     testFrustumCulling();
+    testBenchmarkPoses();
     testCameraModes();
     testInstanceBatching();
     testOitResolve();

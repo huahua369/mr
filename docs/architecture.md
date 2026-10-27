@@ -580,6 +580,18 @@ M3 增量：
 - **CLI、统计与可视化**：`--no-lod`（默认开）、`--lod-max-level N`（0–3，默认 3，越界即 `logError` 退出）、`--cull-probe`、`--lod-debug`（`main.cpp:122–125`）；首次装载与每次换入都打（`logSceneSummary`，`renderer.cpp:740`，调用点 `:660` 与 `:4356`）`LOD: on | N chain(s), M level(s) | max level K[, thresholds from MSFT_lod extras]`，关闭时 `off (--no-lod)`。计数器 `lodChoiceLevels_[4]`（`lastLodPrimitives(level)`）、`lastLodCulledPrimitives_`、`lastTrianglesDrawn_`、`lastTrianglesAtLod0_`，链数取 `lodChainCount()`、级数取 `lodLevelCount()`，逐链选择读 `lodChoice(chain)`；`lastShadowCasters()` 为探针补。FPS 行追加 `" | lod a/b/c/d cull T | tris X of Y"`（`main.cpp:1002`）、Benchmark 行追加 `" | chains N | lod a/b/c/d | lod culled T | tris X of Y"`（`main.cpp:1064`），**两者都只在 `lodChainCount() != 0` 时**拼接，无链时行格式一字不改，既有脚本的 grep 不受影响。`--lod-debug` 复用 `overlay_line` 管线（不新增着色器、不改其 uniform），每帧按当前选择重建该级别实际几何的世界 AABB 并集线框（12 边 = 24 顶点、32 B/顶点；被丢弃的链退回级别 0 的并集并以暗红标出），L0 绿 / L1 黄 / L2 青 / L3 品红，颜色分量 >1.0 因为它们落在 tonemap 之前的 HDR 缓冲里；上限 512 框，即 512 × 24 × 32 B = **384 KiB/槽**（`createLodOverlayBuffers`，`renderer.cpp:5349`，只在 `--lod-debug` 且场景有链时分配，计入 `uploadedBytes_/sceneBytes_`）。缓冲走 `FrameResources::lodOverlayBuffer` + 配对 `lodOverlayTransfer`，遵守实例缓冲的「自己 fence 过了才重写」纪律——这是本项目第一份每帧重写的顶点缓冲。
 - **判定与范围外**：`lod_showcase.glb --no-lod` 必须与剥掉 `MSFT_lod` 的 LOD0 孪生 `lod_showcase_lod0.glb` **逐字节一致**（链导入、成员抑制与绘制的最强无歧义判据）；`--cull-probe` 在固定 20 个确定性位姿上三方对照 GPU、CPU 参考与视图绘制列表，任一不符即退出码非 0。既有 72 份着色器产物必须逐字节不变（新增 `cull.compute` 一份入口 / 两份产物，36→37 入口、72→74 产物，构建目录连 4 份从未加载的 `ibl_env.*` 残留共 76→78 文件；`out/m3-08-shader-md5.txt` 的 76 项在 `out/m3-09-shader-md5.txt` 里 0 项变化，仅多出的两项就是 cull）。M3-08 的 23 用例像素矩阵在 LOD 默认开启后仍 23/23 **逐字节一致**（无链场景不进入新分支，`oitComposited` 门控也是像素中性的）。范围外：GPU 驱动渲染（indirect draw list，需重写合批与远到近排序且与 `--no-oit` 顺序语义冲突）、每帧 GPU 剔除与遮挡查询、材质级 LOD、meshlet/dither 过渡、LOD 运行期热切换与 UI、按路径键控的 LOD 资产注册表、LOD × 蒙皮/变形、`EXT_meshopt_compression`/`KHR_mesh_quantization`、HUD 文字（M3-11）。
 
+### 5.24 大场景基准、常驻显存账本与长稳（M3-10，已实现）
+
+设计决策表见清单「M3-10 大场景基准设计」；本节记录落地的机制与代码位置，数字见 §10.11，资产普查与偏离见清单的「M3-10 资产侧实测普查与偏离」，与冻结设计的偏差登记在 §12 第 32 条。本项不新增渲染功能，代码增量只在统计、日志与基准采样侧。
+
+- **规模资产**：`tools/generate_scale_assets.py` 复用 `generate_test_assets` 的 `GltfBuilder`/`box`/`ground_rect`/`add_lod_chain`，固定 seed、整数步长、不读外部文件，一次产出四个资产：`scale_block.glb`（1,202,284 B，主档）、`scale_block_lod0.glb`（剥掉 `MSFT_lod`/`extras` 的孪生）、`scale_block_small.glb`（868,164 B，低配档）与 `scale_block_small_lod0.glb`（854,576 B）。主档普查：4,208 节点、4,203 图元、13 材质、6 图、2 sampler、3,119 实例 + 3,023 阴影实例（合计 6,142）、LOD0 820,966 三角形（全级 917,990）、542 条链 × 3 级 = 1,626 级、上传 5.86 MiB；生成脚本重跑逐字节稳定（md5 已核）。孪生门延续 M3-09：`scale_block.glb --no-lod` 与 `scale_block_lod0.glb` 的截图与计数器都**逐字节/逐字段一致**。第三方场景协议：`assets/models/external/` 为放置目录（不参与生成与基线）；`out/m3-10-verify.sh`、`out/m3-10-regress.sh`、`out/m3-10-soak.sh` 以 `MODEL=`/`POSES=`/`SIZE=`（regress 另有 `EXE`/`OUT`/`BASE`）环境变量换模型、位姿数与分辨率，任何 `.glb` 都能用同一命令口径与同一预算表测量。
+- **场景普查**：`Renderer::logSceneSummary`（`renderer.cpp:674`）在初始化（`:666`）与每次换入（`:4547`）打印一行 `Scene summary: nodes/primitives/materials/images/samplers/instances/shadow instances/triangles(LOD0)/chains/levels`，与逐帧 FPS 行分离。实例只数「静止时是实例」的图元（未打标 + 每条链的 LOD0 根，深层级别只存在于缓冲里）；阴影实例再排除 BLEND；`triangles(LOD0)` 是这些图元 `indexCount/3` 的和，与 `tris X of Y` 的 Y 同源，于是规模场景的「这场景有多大」不依赖某个机位。
+- **常驻显存账本**：`Renderer::logResidentMemory`（`renderer.cpp:809`）只读汇总 12 类，在初始化（`:589`）、换入（`:788`）、`--benchmark` 尾部（`main.cpp:1424`）与心跳（`main.cpp:1142`）打印 `Resident GPU memory: X MiB (geometry …, index …, images+mips …, instances …, palette …, morph …, overlays …, shadow map …, sky …, IBL …, post …, targets xN …)`。口径：geometry/index 取上传字节；images+mips 按尺寸×级数，另计四张 1×1 默认图共 16 B；instances = `instanceCapacity × sizeof(SceneDrawVS) × 2`；palette = 调色板矩阵数×64 B×2；morph = state float4×2 + 常驻 deltas；overlays = 静态线框缓冲 + LOD overlay `512 × 24 × 32 B × 2`；shadow map = `size² × 4`；sky = `512² × 6 × 8 mip × 8 B = 16.00 MiB`；IBL = 32²×6 + 128²×6×8 mip 的 `RGBA16F` 加 256²×4 B，关闭时按 1×1 占位计；post = bloom 各级半分辨率 `×8 B×2` + LDR `×4 B×2`；targets = HDR/depth/OIT 目标按采样数与 2 帧在飞。交换链属于窗口、staging/transfer 属主机侧，均不计。只读汇总不改任何分配时机，因此对像素与帧时间天然中性。
+- **多位姿遍历**：`--benchmark-poses N`（默认 1，`main.cpp:78/148/200`）。位姿来自纯函数 `render::benchmarkPoses(N)`（`camera.cpp:125`：yaw = `360°·i/N`，奇数位为街面 `pitch +27° / zoom 0.25`、偶数位为俯瞰 `pitch −32° / zoom 2.5`），单测 `testBenchmarkPoses`（`tests/test_render.cpp:105`）钉住序列、两族交替与 N=0/1/3 边界——基线只在纯函数下可复现。运行时每位姿先 `camera().frame()` 复位再 `setOrbitView`（同 M3-09 探针纪律，否则缩放会累积），各采 `frames/N` 帧、每档 warmup `min(120, max(1, perPoseFrames/5))`；逐位姿打印 `Benchmark pose i/N result`（CPU/record/GPU median+max/墙钟/draws/batches/instances/visible/culled/tris of LOD0），末尾汇总 GPU medians 的 median 与最差位姿、GPU max overall、墙钟 median/worst 与 FPS、街面（奇数位）cull 的 median/worst、tris drop 的 median/worst。`--camera-*` 与 `--benchmark-poses > 1` 同用时 warning 并忽略；`--benchmark-poses 1` 与旧单帧路径逐字节等价。
+- **心跳与长稳**：`--heartbeat N`（`main.cpp:1123`）每 N 个已呈现帧打印 `Soak: frame … | wall … s (… FPS avg) | retired groups … | draws … | shadow draws … | batches … | instances … | shadow instances … | visible … | culled …`，随后打账本。`out/m3-10-soak.sh` 先以 4,000 帧标定帧率，再按 `SOAK_SECONDS`（默认 660）折算帧数（`SOAK_FRAMES` 可覆盖），Release 720p 4× `--novsync` 隐藏运行；每 15 s 用 `tasklist` 采一次进程 RSS，要求 ≥600 s、≥20 次心跳、每次 `retired groups 0`、账本总数恒定、RSS 相对第三个样本 ±5 %。`--frames` 的上限因此放宽到 10,000,000（其余整数选项仍为 100,000，`main.cpp:201`）。随后 Debug `--gpu-debug` 跑 960×540/1,500 帧的 `--lod-debug` 臂与 640×360/2,000 帧的三次 `--load-during` 换入臂（要求重试队列排空、0 验证错误），最后两种配置各跑一次 CTest。
+- **规模剔除探针**：`--cull-probe` 把 `scale_block` 作为新臂（4,203 图元 / 542 链 / max level 3），沿用 M3-09 的 20 个确定性位姿；每拍仍是 GPU、CPU 参考与视图绘制列表三方对照，任一不符即退出码非 0。规模让「17,000 顶点级夹具看不到的」两类分支首次出现：贴地俯视把 4,185 个图元送进视锥外、街面把 738–959 个图元剔除，同时 LOD 丢弃在 1,002–1,614 之间。
+- **门禁与协议**：`out/m3-10-verify.sh` 冻结 23 用例矩阵、六份历史 720p 基线、四位姿 × 两分辨率的八份 M3-10 像素基线（`out/m3-10-pixel-baseline`）、异步/同步与重复截图、孪生门、`--lod-debug` 的 512 框截断与着色器 78/78；`out/m3-10-regress.sh [--freeze]` 以主档 8 位姿 × 3 轮、低配档 3 轮、13 臂开关矩阵与账本/普查/首次就绪冻结 `out/m3-10-baseline.txt`（70 键），默认模式在同会话重测并逐键比对：计数器与账本（±0.05 MiB）精确、稳态时延取 3 轮中位并允许 ±10 % 加测量地板（CPU/record 2.0 ms、GPU/墙钟/FPS 1.0 ms、单样本矩阵的 GPU max 2.0 ms），首次就绪只保留 3.0 s 上限（解码抖动本身跨会话可达 30 %）。跨会话绝对值仍漂移约 20 %，基线只承诺同机同驱动同二进制；这是 M2-10 纪律在规模场景上的延续。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
@@ -688,7 +700,7 @@ M3 增量：
 - **替换与销毁**：图片纹理进 `RetiredTargets` 队列按在飞 fence 计数回收，buffer 在 `waitForAllFences` 之后直接 reset；替换路径从不调用 `SDL_WaitForGPUIdle`。
 - 图片按索引共享 sRGB/线性 GPU 纹理、sampler 全局去重、管线是变体级缓存且跨槽复用——重复引用不会重复上传，但这些键都是**场景内**的，不是路径。
 
-尚缺（留给 M3-10 大场景基准或 M4；M3-09 明确把注册表排除在范围外，见 §5.23）：key 为「规范化路径 + 资产类型」的注册表、GPU 资源由注册表拥有而场景持句柄、跨场景共享同一张贴图/一份网格的引用计数与卸载。当前重复 `--load-during` 同一模型会完整再解码、再上传一份，只有 GPU 峰值占用被「先退役旧槽」挡住。
+尚缺（留给 M4；M3-09 与 M3-10 都明确把注册表排除在范围外，见 §5.23/§5.24）：key 为「规范化路径 + 资产类型」的注册表、GPU 资源由注册表拥有而场景持句柄、跨场景共享同一张贴图/一份网格的引用计数与卸载。当前重复 `--load-during` 同一模型会完整再解码、再上传一份，只有 GPU 峰值占用被「先退役旧槽」挡住。
 
 ## 7. 场景、光照与剔除
 
@@ -1054,6 +1066,90 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 
 **稳定性**（`out/m3-09-stability.sh`，Debug + `--gpu-debug`，`stability exit=0`）：16 个用例覆盖链选级（含 `--no-lod`、`--lod-max-level 1`、`--no-async-load`）、四份 `--lod-debug` 组合（静止 / 动画 / 全钳制 / 与 `--shadow-map-debug` 同开）、链 × MASK/BLEND/`--no-oit`、两份畸形夹具（`lod_invalid.glb` 报 8 条作废、手写 `lod_invalid.gltf` 报 11 行含 voided）、`lod_chain.gltf`，**全部退出码 0、0 验证错误**；每帧重写的线框缓冲在 1,800 帧长跑里也没有排队积压。运行期替换抖动用例现在按 200 帧间隔提 10 次请求（Debug 下 12 链夹具解码 210–290 ms，间隔再密就会被 latest-wins 合法取代），**11/11 次换入完成、每次等待销毁组恒为 0**。Release exe 5,264,896 B（5.02 MiB，静态 CRT，较 M3-08 +46,592 B）、Debug 12,200,448 B。
 
+### 10.11 M3-10 大场景基线与长稳（2026-10-27）
+
+夹具由 `tools/generate_scale_assets.py` 自产（固定 seed、整数步长、不读外部文件、重跑逐字节稳定），普查与设计目标的逐条核对见清单「M3-10 资产侧实测普查与偏离」。设计目标里 ≥800,000 LOD0 三角形实际主要来自道具链（90 棵 `uv_sphere(64,40)` 树冠 450k + 400 只货箱 206k），12 栋建筑各 3,076 三角形、占比不到 9 %；磁盘目标是 ≤25 MiB，实测只有 1.15 MiB——两项都照实登记，没有为了凑数字放大资产。
+
+| 指标 | `scale_block.glb` | `scale_block_small.glb` |
+| --- | --- | --- |
+| GLB 字节（孪生） | 1,202,284（`scale_block_lod0.glb` 1,150,532） | 868,164（`scale_block_small_lod0.glb` 854,576） |
+| 节点 / 图元 / 材质 / 图 / sampler | 4,208 / 4,203 / 13 / 6 / 2 | 1,130 / 1,125 / 13 / 6 / 2 |
+| 链 / 打标图元 | 542 / 1,626 | 144 / 432 |
+| LOD0 三角形（全级合计） | 820,966（917,990） | 259,212（—） |
+| 实例 + 阴影实例 | 3,119 + 3,023 = 6,142 | 837 + 813 = 1,650 |
+| 几何 / GPU 上传 | 16,122 顶点 / 84,258 索引 / 5.86 MiB | — |
+
+**主档 8 位姿遍历**（`out/m3-10-regress.sh` 主档臂：Release、1920×1080、MSAA 4×、隐藏窗口、`--novsync`、每臂 480 帧 = 每位姿 60 帧（warmup 12、48 样本）× 3 轮；下表 GPU/墙钟取 3 轮同位姿中位，位姿编号从 1 起、`yaw = 360°·(i−1)/8`）：
+
+| 位姿 | 族 | draws / shadow | instances | culled | tris of LOD0 上界 | GPU 中位 ms | 墙钟中位 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 俯瞰（pitch −32°, zoom 2.5） | 45 / 31 | 2,998 | 0（0.0 %） | 76,506 of 820,966 | 1.85 | 3.69 |
+| 2 | 街面（pitch +27°, zoom 0.25） | 44 / 30 | 1,368 | 2,142（61.0 %） | 296,502 of 418,558 | 6.32 | 8.49 |
+| 3 | 俯瞰 | 45 / 31 | 2,994 | 0（0.0 %） | 76,458 of 820,966 | 1.31 | 3.90 |
+| 4 | 街面 | 44 / 30 | 1,446 | 2,041（58.5 %） | 297,038 of 444,990 | 4.85 | 7.45 |
+| 5 | 俯瞰 | 45 / 31 | 2,989 | 0（0.0 %） | 76,398 of 820,966 | 1.15 | 4.13 |
+| 6 | 街面 | 44 / 30 | 1,219 | 2,247（64.8 %） | 292,768 of 468,760 | 5.07 | 7.55 |
+| 7 | 俯瞰 | 45 / 31 | 2,987 | 0（0.0 %） | 76,374 of 820,966 | 1.36 | 3.98 |
+| 8 | 街面 | 44 / 30 | 1,107 | 2,400（68.4 %） | 307,152 of 416,656 | 7.50 | 9.88 |
+
+三轮汇总行分别为 GPU median 3.28 / 3.30 / 3.19 ms（8 个位姿中位的中位）、最差位姿 7.50 / 7.33 / 7.80 ms、GPU max overall 8.29 / 8.40 / 8.77 ms、墙钟中位 6.02 / 5.90 / 6.04 ms（166.1 / 169.3 / 165.7 FPS）、墙钟最差 9.77 / 9.93 / 9.88 ms，全部落在预算内。俯瞰族把整块 60 m 街区纳入视野（`culled 0`），街面族按 yaw 依次剔掉 58.5–68.4 % 的实例；LOD 使三角形中位下降 64.1 %、最差 26.3 %（位姿 8，`307,152 of 416,656`）。低配档（720p、MSAA 2×、同 8 位姿 × 3 轮）GPU 中位 1.51 / 1.73 / 1.58 ms、墙钟 4.57 / 4.33 / 4.14 ms（218.9 / 231.2 / 241.5 FPS）。
+
+| 判据 | 预算 | 冻结基线（三轮） | 本轮 `out/m3-10-regress.sh` 重测 | 结论 |
+| --- | --- | --- | --- | --- |
+| 主档 GPU median | ≤16.7 ms | 3.28 | 3.10 | 通过 |
+| 主档最差位姿 GPU | ≤33.3 ms | 7.50 | 7.27 | 通过 |
+| 主档墙钟 median | ≤33.3 ms | 6.02 | 5.90 | 通过 |
+| 低配档 GPU median | ≤33.3 ms | 1.58 | 1.49 | 通过 |
+| 常驻显存 | ≤1,536 MiB | 524.31 | 524.31 | 通过 |
+| 首次就绪 | ≤3.0 s | 131.40 ms | 141.31 ms | 通过 |
+| 街面剔除 worst | ≥40 % | 58.50 | 58.50 | 通过 |
+| LOD 三角下降 median | ≥50 % | 64.10 | 64.10 | 通过 |
+
+门禁是 `out/m3-10-baseline.txt` 的 70 键 × 31 条条件：计数器与账本（±0.05 MiB）精确、稳态时延取 3 轮中位并允许 ±10 % 加测量地板（CPU/record 2.0 ms、GPU/墙钟/FPS 1.0 ms、单样本矩阵的 GPU max 2.0 ms），首次就绪只保留 3.0 s 上限。**本轮 31/31 条全部在容差内、计数器精确相等**；跨会话绝对值仍会漂移约 20 %，所以基线只承诺同机、同驱动、同二进制。
+
+**13 臂开关矩阵**（1080p 4×、默认位姿、480 帧、单样本；GPU/FPS 只作记录，计数器才是精确判据）：
+
+| 臂 | draws | shadow | batches | tris of LOD0 | GPU 中位 ms | FPS |
+| --- | --- | --- | --- | --- | --- | --- |
+| 默认 | 49 | 34 | 35 | 166,854 of 820,966 | 2.57 | 159.1 |
+| `--no-lod` | 45 | 30 | 31 | 820,966 of 820,966 | 4.90 | 138.5 |
+| `--lod-max-level 1` | 46 | 31 | 32 | 161,794 of 820,966 | 2.92 | 176.4 |
+| `--no-oit` | 144 | 34 | 130 | 166,854 of 820,966 | 2.40 | 183.3 |
+| `--no-instancing` | 3,133 | 3,023 | 3,119 | 166,854 of 820,966 | 2.96 | 141.6 |
+| `--no-shadows` | 49 | 0 | 35 | 166,854 of 820,966 | 2.74 | 210.9 |
+| `--no-ibl` | 49 | 34 | 35 | 166,854 of 820,966 | 3.40 | 179.4 |
+| `--no-bloom --no-fxaa` | 37 | 34 | 35 | 166,854 of 820,966 | 2.63 | 200.8 |
+| `--no-async-load` | 49 | 34 | 35 | 166,854 of 820,966 | 3.37 | 174.5 |
+| `--no-gpu-mip` | 49 | 34 | 35 | 166,854 of 820,966 | 3.42 | 174.0 |
+| `--msaa 1` | 49 | 34 | 35 | 166,854 of 820,966 | 2.45 | 226.5 |
+| `--msaa 2` | 49 | 34 | 35 | 166,854 of 820,966 | 2.92 | 185.3 |
+| `--shadow-map-size 4096` | 49 | 34 | 35 | 166,854 of 820,966 | 3.91 | 154.0 |
+
+计数器把几条代价钉死：`--no-instancing` 把 draws 从 49 推到 3,133、阴影 34→3,023、batches 35→3,119（实例数级爆炸，这是 M2-05 合批在规模下的第一手证据）；`--no-oit` 把透明段拆成逐绘制，draws 49→144、batches 35→130；`--no-bloom --no-fxaa` 少 12 个后处理 draw（49→37）；`--no-shadows` 去掉 34 个阴影 draw；`--no-lod` 的三角形从 166,854 回到 820,966（4.9×），单样本 GPU 中位 2.57→4.90 ms——这是本项目第一次在规模夹具上看到 LOD 的毫秒级收益，但单样本噪声与 20 % 跨会话漂移让它只作记录、不进门。`--lod-max-level 1` 的 161,794 三角形高于默认，因为钳制把部分本可降到 LOD2 的链留在了 LOD1。
+
+**常驻账本**（1080p 4× 冻结行，M0-21 缺口的第一次落地）：`Resident GPU memory: 524.31 MiB`——geometry 1.48、index 0.32、images+mips 1.75、instances 2.31、palette 0.00、morph 0.01、overlays 0.00、shadow map 16.00、sky 16.00、IBL 1.30、post 26.36、targets ×2 458.79。720p 下同一场景为 254.79 MiB（post 11.72、targets ×2 203.91），长稳全程 34 条稳态账本行一字不变。账本只汇总 GPU 常驻，不含交换链、staging 与驱动内部开销（§5.24）。
+
+**首次就绪**（导入 + 解码 + 上传窗口 + 换入）：冻结三轮为 85.33 ms 解码 + 13.64 ms 上传（3 帧）+ 32.43 ms 换入 = 131.40 ms；verify 的同一夹具为 100.46 + 14.14（4 帧）+ 40.01 = 154.61 ms；本轮门禁 141.31 ms，距 3.0 s 上限有一个数量级。
+
+**像素与判定门**（`out/m3-10-verify.sh`，`verify exit=0`）：
+
+| 判据 | 结果 |
+| --- | --- |
+| M3-08 的 23 用例矩阵（规模开关全部默认后） | 23/23 **逐字节一致** |
+| 六份历史 720p 冻结基线 | 6/6 **逐字节一致** |
+| 8 份 M3-10 基线（4 个代表位姿 × 720p/1080p） | 8/8 **逐字节一致** |
+| 异步 vs `--no-async-load`（4 个规模用例） | 4/4 **逐字节一致** |
+| 同命令重复截图 | 一致 |
+| 孪生门 `scale_block --no-lod` vs `scale_block_lod0.glb` | **逐字节一致**（3,686,538 B），两侧计数器均为 (45, 30, 31, 3119, 3023, 3119, 0, 820966, 820966) |
+| `--lod-debug` 的 512 框上限（542 条链） | 日志 `542 boxes -> 512 drawn, 30 dropped`，叠加像素有差异，截断不静默 |
+| `--cull-probe` 规模臂（4,203 图元 / 20 位姿） | 20/20 `matched the CPU draw list`，逐图元打包字精确相等 |
+| 着色器产物 | 78/78 对 M3-09 快照 **0 项变化**（本项未新增着色器） |
+| CTest | Debug 4/4、Release 4/4 |
+
+规模剔除探针的缓冲为 201,744 B（图元 4,203×48）+ 26,016 B（链 542×48）+ 16,844 B（头 8 字 + 4,203 结果）＝ 244,604 B；导入 64.72 ms、换入 30.10 ms、上传 5.86 MiB、8 盏 punctual 全部选中（0 丢弃）。20 个位姿里两个分支首次在规模下被走到：贴地俯视把 4,185 个图元送进视锥外，街面把 738–959 个图元剔除，同时 LOD 丢弃在 1,002–1,614 之间（§5.24）。
+
+**10 分钟长稳**（`out/m3-10-soak.sh`，Release、1280×720、MSAA 4×、隐藏窗口、`--novsync`）：先用 4,000 帧标定 251.5 FPS，折算 165,990 帧 ≈ 660 s；实际跑到最后一次心跳 **165,000 帧 / 634.10 s（260.2 FPS 均值）**，33 次心跳（≥20）、每 5,000 帧一行，每次都是 `retired groups 0`，draws 49 / shadow 34 / batches 35 / instances 3,119 / shadow instances 3,023 / visible 3,119 / culled 0。34 条稳态账本行恒为 254.79 MiB（初始化首行 248.92 MiB 且分类为零，属占位），RSS 每 15 s 采一次共 42 个样本：稳态 137.3 MiB、最小 133.7、最大 137.5、相对第三样本最差漂移 **−2.56 %**（门限 ±5 %），0 验证错误。Debug `--gpu-debug` 两臂：960×540 / 1,500 就绪帧的 `--lod-debug`（512 框线框每帧重写）0 验证错误；640×360 / 2,000 帧 + 三次 `--load-during` 换入的 4 条 `Scene swap`（首次 + 3 次替换）每条都 `0 retired group(s) waiting`、15 个上传作业 3.37–3.55 MiB、0 验证错误（心跳数包含加载期 sky-only 帧，所以 1,500 就绪帧会打到 frame 2,500）。CTest Debug/Release 4/4。这一项同时把 M0-27 的「10 分钟长稳」补齐；Alt-Tab 专项与重复退出重开仍不在覆盖内。Release exe 5,275,648 B（5.03 MiB，静态 CRT，较 M3-09 +10,752 B）、Debug 12,243,456 B。
+
 ## 11. 风险登记
 
 | 风险 | 影响 | 概率 | 缓解 |
@@ -1070,10 +1166,10 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 | 加权混合 OIT 是近似：异色多层、自发光高亮层的合成不等于真排序 | 中 | 中 | 覆盖度用 `ln(1-α)` 精确化，单层与等色多层两条代数性质进单测；异色多层以 `transparency_showcase.glb` 截图评估；`--no-oit` 保留逐像素对照 |
 | MSAA 显存/带宽随采样数线性增长，4K 8× 可达 3.3 GiB | 中 | 中 | 采样数启动时可配、默认 4；能力查询逐级回退；1× 不分配多采样资源；4K 1×/4×/8× 性能已测，8× 仅在显存允许时手动开启 |
 | 蒙皮调色板/GPU 顶点存储缓冲的容量与绑定错误 | 中 | 中 | 单 skin 1024 关节、全局 65536 矩阵上限并回退；2 帧在飞各一套 storage/transfer buffer；主/阴影通道都显式绑定 `t0, space0`；Debug 验证层与 `skinning_sampling.glb` 逐值测试 |
-| morph 增量的顶点端读取带宽随「激活目标数 × 顶点数」增长；上传前 CPU 副本 + GPU 副本双倍常驻 | 中 | 中 | 每图元 16 目标、全场景 32 MiB 增量上限并在超限时整块作废 warning；零权重目标在着色器里 `w > 0` 跳过不读；`--no-morph` 完全退回静态/蒙皮管线且不分配 morph 缓冲；CPU 副本已由 M3-04 在换入后释放，量化/压缩仍留 M3-10 |
+| morph 增量的顶点端读取带宽随「激活目标数 × 顶点数」增长；上传前 CPU 副本 + GPU 副本双倍常驻 | 中 | 中 | 每图元 16 目标、全场景 32 MiB 增量上限并在超限时整块作废 warning；零权重目标在着色器里 `w > 0` 跳过不读；`--no-morph` 完全退回静态/蒙皮管线且不分配 morph 缓冲；CPU 副本已由 M3-04 在换入后释放，量化/压缩未纳入 M3-10、留待 M4 |
 | 异步加载：解码不可中断，取消只能丢结果 | 中 | 高 | tinygltf 没有检查点，杀线程会泄漏其分配并与 CRT/日志竞争；取消延迟上界 = 该任务剩余解码时间，已在 §5.18 与快照如实登记；`--no-async-load` 是退路 |
 | 分块上传的两个预算正交，任一个单独调都不能压住 spike | 中高 | 中 | 默认 GPU mip 下过滤已不在 CPU（窗口 11 帧、max 8.58–9.64 ms），两个预算主要约束 level 0 拷贝与几何；`--no-gpu-mip` 时字节预算仍约束不了 CPU 过滤（过滤不产生 GPU 字节），时间片仍必需。实测默认 8 MiB/4 ms，`--load-slice` 与 `--load-budget` 同时可配并都有极端值用例；比预算大的一整级只在当帧尚未提交任何东西时准入 |
-| 单槽 latest-wins：被取代的槽已提交字节白花，且没有优先级/可见性排序 | 中 | 中 | 队列无上限但渲染侧只保留一个待上传槽，取代时旧纹理进延迟销毁队列、其余立即释放，日志 `Pending slot superseded`；跨模型去重与流式 LOD 留 M3-09 |
+| 单槽 latest-wins：被取代的槽已提交字节白花，且没有优先级/可见性排序 | 中 | 中 | 队列无上限但渲染侧只保留一个待上传槽，取代时旧纹理进延迟销毁队列、其余立即释放，日志 `Pending slot superseded`；跨模型去重与流式 LOD 留待 M4（M3-09/M3-10 均排除） |
 | 2048² 的 level 0 拷贝仍是 16 MiB 原子块（≈9–15 ms） | 中 | 中 | 默认 GPU mip 下它是上传窗口 11 帧里的重帧来源，实测上传帧 max 8.58–9.64 ms；保持原子是因为切开只会让单帧字节突破预算而不省时间，进一步打碎需要跨帧部分拷贝语义，登记为遗留 |
 | SDL 3.4.14 的默认 scissor 在退化 mip 上为空（`texture.height >> mip_level == 0`），`SDL_BlitGPUTexture` 静默丢写 | 高 | 已发生（探针复现） | M3-05 起 mip 写出不再用 blit，改为自带 viewport/scissor 的拷贝 pass；`--mip-probe` 的 1×1024、1024×1、257×129 用例专门覆盖退化维；升级 SDL 后必须先重跑探针再看截图。Vulkan 后端有同样的原始移位，该 workaround 同时适用 |
 | GPU mip 的 scratch/命令缓冲跨帧生命周期（scratch 必须活到生成 fence 过期，图片纹理必须等 level 0 与生成都完成才可采样或销毁） | 高 | 低 | scratch 挂在 `PendingUpload.retained` 上随同一 fence 释放，失败回退先等 level 0 拷贝；Debug `--gpu-debug` 的 `scratch-churn`（4 次 `load_stress` 替换 + 3 个小场景，16800 帧）0 验证错误、等待销毁组恒为 0、无 `GPU mip generation failed` |
@@ -1091,7 +1187,7 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 
 ## 12. M0/M1/M2/M3 验证结果与遗留问题
 
-已验证（2026-10-24 起，最新 2026-10-26）：
+已验证（2026-10-24 起，最新 2026-10-27）：
 
 1. `slangc` 的 target/profile/entry/include/depfile 参数与 CMake 集成可稳定生成 37 个着色器入口的 DXIL + SPIR-V（共 74 份产物，M3-03 后含四个顶点变体族、M3-05 起含 `mip_filter` compute 与 `mip_copy` vert/frag、M3-08 起含三张 bloom 与一张 FXAA 全屏入口、M3-09 起含第二份 compute `cull`）；DXIL 在开发者模式下被 D3D12 加载。SPIR-V 仅有编译校验。
 2. Windows 上 SDL_GPU 实际选择 D3D12；交换链为 `B8G8R8A8_UNORM`、SDR 合成、VSYNC。
@@ -1130,11 +1226,13 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 
 31. 多级 LOD 与剔除（M3-09）：glTF 侧按厂商扩展 **`MSFT_lod` 的 node 级用法**导入 LOD 链（`extensions.MSFT_lod.ids` 给后续级别、`extras.MSFT_screencoverage` 给逐级覆盖率**下界**、键名大小写不敏感、缺 `extras` 用默认阶梯 `{0.5, 0.2, 0.01, 0.0}`），`MSFT_lod` 进 `supportedRequiredExtension` 白名单，材质级 LOD 只 warning 一次；链解析插在场景遍历之后、`finalizeSkinning` 之前（`loadLodChains`，`gltf.cpp:4198`），合格后把成员改挂链根、置 `inScene`、追加到 `nodeOrder` 末尾，图元打 `lod`/`lodLevel` 标签，**任一合格条件不符整链作废并 warning 而资产仍算加载成功**（`lod_invalid.gltf` 的 11 条链里 10 条各因一种原因作废，含 skin 与 morph 两类禁制；`lod_invalid.glb` 报 8 条 + 一条 6 级链裁到 4 级）。选级是纯函数 `lod::selectLevel`（`lod.h:76`）配 `coverage = radius / (distance · tan(fovY/2))`，链球由级别 0 的世界 AABB 每帧求并（`Renderer::updateLodChoices`，`renderer.cpp:1021`），无匹配返回 −1 即整链不绘制，**不做时间迟滞**。新增 `shaders/cull.slang`（`CSMain`，64×1×1，一 primitive 一线程）把视锥/覆盖率/阴影候选复制成 compute 评估，`--cull-probe` 在 20 个确定性位姿上三方对照 GPU、CPU 参考与视图实际排队的绘制列表，逐 primitive 打包字精确相等；为此 `Device::createComputePipeline` 增 `numReadwriteStorageBuffers` 形参、新增阻塞的 `Device::downloadBufferRange`。`--lod-debug` 复用 `overlay_line` 画选中级别的世界 AABB（512 框上限、384 KiB/槽、**本项目第一份每帧重写的顶点缓冲**）。CLI：`--no-lod`、`--lod-max-level 0–3`（越界即报错退出）、`--cull-probe`、`--lod-debug`；FPS/Benchmark 行只在有链时追加 `lod a/b/c/d`、`lod culled`、`tris X of Y`。判定：`lod_showcase.glb --no-lod` 与剥掉扩展的 LOD0 孪生**逐字节一致**（3,686,538 B）、M3-08 的 23 用例矩阵 **23/23 逐字节一致**、16 用例 × 三臂 48 份截图全部退出码 0、异步与 `--no-async-load` **16/16 一致**、16 份冻结基线一致、4 例重复截图一致、探针 8 臂 × 20 位姿 0 分歧、不变式（各级绘制 + LOD 丢弃 + 视锥剔除 == 打标图元数）在 18 份日志上成立、78 份着色器产物相对 `out/m3-08-shader-md5.txt` **0 项变化**（仅多 `cull.compute` 两份）、CTest Debug/Release 4/4、Debug `--gpu-debug` 16 用例 0 验证错误且 11/11 次换入的等待销毁组恒为 0。量化：默认机位 `lod 3/2/4/0`、8,642 of 27,650 三角形（−68.7 %），`--no-lod` → LOD on 交出 draws 27→24 / shadow draws 12→9 / batches 13→10，但 1080p 4× 的 GPU 中位数三臂 1.29–1.52 ms 互相覆盖（夹具不是三角形瓶颈，省下的不是毫秒）；各档相对全 LOD0 的像素差 max 146–234 / mean 0.32–19.31 / 1.8–36.2 %。附带修掉一处被 LOD 暴露的旧缺陷：透明批次整帧为空时 tonemap/bloom 仍会合成上一机位留下的 OIT 累加图，现由 `Renderer::oitComposited(frame)` 按「本帧真的跑过 `renderOitPass`」把关，`resolveOitAccum(0,0,bg) == bg` 使这道门对既有矩阵逐字节中性；`renderShadowPass` 里同形状的「为空就跳过」需要整链投射者同时被丢才可达，登记不改。**与冻结清单的偏离**（逐条，均在 §5.23 按实现记录）：① 常量名 `asset::kLodMaxLevels`（清单写 `kMaxLodLevels`），`lod.h` 以 `lod::kMaxLevels` 别名复用；② `LodLevel` 是 `{coverage, primitives, triangles}`、`LodChain` 是 `{root, levels}`——清单里的 `firstPrimitive`/`primitiveCount`/`level0Triangles` 被「按标签过滤 + `trianglesDrawn`/`trianglesAtLod0` 计数器」取代；③ 裁级时阈值数组同步截断、统计按裁后级数计（清单说保留声明级数）；④ 探针网格的最近档用 zoom 0.40 而非 0.25——0.25 档实测所有链都选 LOD0（`lod 9/0/0/0`、`tris 20738 of 20738`），网格覆盖不到任何级别转换，0.25 仍留在像素矩阵里作记录；⑤ 探针极端位姿实测是 (33, 89, 0.1)、(200, −89, 10)、(−45, 0, 0.1)、(135, 45, 10)，不是清单写的 +60/−80/盒内/背面；⑥ 探针 8 个臂而非 4 个，且不打印「容差内样本数」——逐 primitive 打包字按精确定义比较，计数项才用 ±0.5 % 相对容差；⑦ uniform 传 **12 个平面**（相机 0–5 + 光 6–11）而非 6 个、240 B 尾补 `pad[3]`，8 个头字里用 6 个计数器；⑧ `CullPrimitive::flags` 只用位 0；⑨ `--lod-max-level` 越界从「钳制」改成报错退出；⑩ overlay 每槽是 **384 KiB** 而非清单算的 786 KiB（512 × 24 × 32 B 的算术笔误），且超 512 框静默截断、没有「只 warning 一次」；⑪ 统计字段是 `lodChoiceLevels_`/`lastLodPrimitives(level)`（图元数而非实例数），追加文本与清单示例串不同；⑫ 夹具另加手写 `lod_invalid.gltf`、`lod_chain.gltf`、`lod_levels.gltf` 三份给单测与 `--lod-max-level` 用；⑬ 像素矩阵是 9 档 zoom + 3 档 max-level + `--no-lod` + 动画 + debug + 孪生 + 畸形，比清单的「0.5/1/2/4/8 各一档」宽；⑭ 4:3 视口的分布差异（`lod 2/2/4/0`、6338）作为记录项登记，16:9 的分辨率不变性才是断言；⑮ 每拍探针先 `camera().frame()` 复位再 `setOrbitView` 并 `seekAnimation(0)`，否则缩放累积、位姿不可复现。数字见 §10.10。
 
+32. 大场景基准与长稳（M3-10）：新增 `tools/generate_scale_assets.py`（固定 seed、复用 `GltfBuilder`/`box`/`ground_rect`/`add_lod_chain`，一次产出 `scale_block.glb` 1,202,284 B、`scale_block_lod0.glb` 1,150,532 B、`scale_block_small.glb` 868,164 B、`scale_block_small_lod0.glb` 854,576 B）、`Renderer::logSceneSummary`（`renderer.cpp:674`）与 `Renderer::logResidentMemory`（`:809`，12 类只读汇总）、`render::benchmarkPoses(N)`（`camera.cpp:125`）与 `--benchmark-poses N`、`--heartbeat N`，`--frames` 上限放宽到 10,000,000（`main.cpp:201`，其余整数选项仍 100,000）。主档 4,208 节点 / 4,203 图元 / 542 链 / 1,626 打标图元 / 820,966 LOD0 三角形 / 6,142 实例（含阴影）/ 13 材质 / 6 图 / 5.86 MiB 上传。`out/m3-10-verify.sh` 的 23 用例 + 六份历史基线 + 8 份规模基线 + 异步/同步 + 孪生门（3,686,538 B 逐字节）+ 512 框截断（542→512、30 丢弃）+ 78/78 着色器全部通过；`out/m3-10-regress.sh` 的 70 键 × 31 条件本轮全部在 ±10 %（带 1.0/2.0 ms 地板）内、计数器精确（主档 GPU 中位 3.10 ms、最差位姿 7.27、墙钟 5.90、低配 1.49、常驻 524.31 MiB、首次就绪 141.31 ms、街面剔除 58.50 %、三角下降 64.10 %）；`out/m3-10-soak.sh` 按 165,990 帧目标实跑 165,000 帧 / 634.10 s / 33 次心跳，每次 `retired groups 0`、常驻 254.79 MiB 恒定、RSS 漂移 −2.56 %、0 验证错误，Debug 两臂（512 框 `--lod-debug`、三次换入）0 错误且每次换入 0 个等待销毁组，CTest 4/4。**与冻结设计的偏离**：① 规模资产改为自产以保许可与可复现，第三方场景只交付 `assets/models/external/` + `MODEL=`/`POSES=`/`SIZE=` 的接入协议；② 磁盘 1.15 MiB 远低于 25 MiB 目标，≥800k LOD0 三角形由 90 棵树冠（450k）+ 400 只货箱（206k）承担，12 栋建筑各 3,076、合计不到 9 %；③ 帧位姿的自动取景把整块街区纳入视野（`culled 0`），≥40 % 剔除判据改由 `--benchmark-poses` 的街面位姿落实（58.5–68.4 %）；④ verify 的 8 位姿 sweep 是 720p 4× / 80 帧（10 样本、warmup 2），主门禁是 1080p 4× / 480 帧 × 3 轮（60 帧/位姿、48 样本），两者不可直接比较；⑤ 13 臂是单样本，GPU/墙钟只作记录，计数器与账本才是精确判据；⑥ 首次就绪拆成 decode/upload/swap 三段，门禁只保留 3.0 s 上限；⑦ `--heartbeat` 数所有呈现帧（含加载期 sky-only），与只数就绪帧的 `--frames` 口径不同；⑧ 货箱码成 160 堆 × 2–3 层（货场 481 m² 放不下 400 只平铺），每只仍是独立链；⑨ 孪生比主档少 1,084 个图元＝542×2 个深层级节点，剥掉扩展后不可达；⑩ 规模场景只有一张方向光 shadow map（无 CSM），阴影结论只适用于 60 m 街区；⑪ morph 量化压缩与按路径键控的资产注册表仍未实现——原计划的「M3-10 大场景基准或 M4」在本项明确排除，留 M4；⑫ 长稳证据分散在 `out/m3-10-soak/` 的 `soak.log`/`rss.txt`/`dbg-scale.log`/`dbg-swap.log`/`ctest-*.log`，汇总在 `out/m3-10-soak-result.log`（`out/m3-10-soak-run.log` 被一次被取代的写入者污染，不作为证据）。数字见 §10.11。
+
 遗留风险与未完成项：
 
 - DXIL 签名与无开发者模式加载未验证，发布路径缺失。
 - SPIR-V 与 SDL Vulkan 的合并图像采样器不兼容，Vulkan 运行留到 M4。
-- 通用管线缓存、Debug 断言与 10 分钟长稳尚未完成；2 帧在飞、fence 回收与运行期目标延迟释放已补齐。
+- 通用管线缓存与 Debug 断言尚未完成；10 分钟长稳已由 M3-10 补齐（`out/m3-10-soak.sh`：165,000 帧 / 634.10 s / 33 次心跳、`retired groups 0`、常驻 254.79 MiB 恒定、RSS 漂移 −2.56 %、0 验证错误），Alt-Tab 专项与重复退出重开仍未覆盖；2 帧在飞、fence 回收与运行期目标延迟释放已补齐。
 - 缺切线仍用导数 TBN（带切线的网格在 UV 变换下使用逆变换后的切线基）；M3-08 有 Bloom 与一档 FXAA，但没有 TAA/SMAA、没有按质量的 FXAA 预设与子像素混合。
 - OIT 是加权混合近似：单层与等色多层精确，**异色多层**的颜色是权重平均而非真正的前到后合成，层数多时颜色会互相「抹平」；累加目标为 fp16，极亮自发光层堆叠理论上可损失精度（权重上界 1 已排除溢出）。不做逐三角形排序，也不处理透明物体之间的相对投射（BLEND 不写阴影）。
 - IBL 环境来自解析天空而非外部 HDR 贴图，且只在启动时预计算一次，不支持运行期切换环境；辐照度/预过滤样本数与贴图尺寸为编译期常量。
@@ -1143,14 +1241,15 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 - 点光/聚光：只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8 个、按加载时重要性截断，无 Forward+/分簇，也尚未做光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`，无纹理调制。
 - 实例化：合批按 key 首现顺序排布，会打乱不透明批次的全局前到后顺序（只影响 overdraw）；实例缓冲每帧全量重传，无脏区间/增量更新；未接间接绘制，GPU 剔除自 M3-09 起存在但只作为离线探针（见 §5.23），绘制列表仍由 CPU 决定；per-instance 颜色/材质覆盖仍留待后续。主相机视锥的部分剔除样本已由 M2-10 的 `--camera-zoom 0.3` 补齐（visible 46 / culled 16、draws 12→7、batches 10→5），阴影段也验证了剔除与重打包共存。
 - LOD 与剔除：M3-09 已实现（机制见 §5.23），遗留的是它的边界。**popping 一定存在**——选级是无状态纯函数，任何时间迟滞都会让单帧 `--screenshot` 与长运行分叉，逐字节判定纪律优先于观感。覆盖率取投影半径比例而不是像素数，因此与分辨率无关，但**每链一个包围球**且球由级别 0 的世界 AABB 求并，盒角半径恒含几何，细长链（一根杆、一条轨道）会被球半径高估到精的一级。远处轮廓阴影随级别变粗、整链被丢时该链不再投影。视锥测试仍按逐 primitive AABB，不按链合并。GPU 剔除只做**离线探针**：`cull.slang` 在固定 20 个位姿上三方复核判定本身，运行期每帧不跑、结果不驱动绘制。冻结时明确排除在外的部分：GPU 驱动渲染（剔除结果生成 indirect draw list，需要重写合批与远到近排序，且与 `--no-oit` 的顺序语义冲突）、每帧 GPU 剔除与遮挡查询、材质级 `MSFT_lod`、meshlet 与 dither 过渡、LOD 运行期热切换与逐效果 UI、按路径键控的 LOD 资产注册表（§6.3）、LOD 与蒙皮/变形的组合（链上任一级带 skin 或 morph 即整链作废）。`--lod-debug` 线框上限 512 框，超出静默截断、不 warning。另有一处同源暴露的旧缺陷已修：LOD 可以让透明批次整帧为空，而 tonemap/bloom 的 OIT resolve 原本只看累加缓冲存在与否，会合成**别的机位**留下的图像，现由 `Renderer::oitComposited(frame)` 按「本帧真的跑过 `renderOitPass`」把关；同一形状的「本帧为空就跳过、沿用上一帧结果」在 `renderShadowPass`（`renderer.cpp:6541`）里仍然存在，需要一条链的全部投射者同时被 LOD 丢掉才可能触发，当前任何门测位姿都到不了，作为潜在限制登记而不改。
+- 大场景基准与长稳（M3-10）：常驻账本只汇总 GPU 常驻，不含交换链、staging 与驱动内部开销；`--benchmark-poses` 的位姿序列是编译期纯函数、不可配置，第三方场景的预算表需按同硬件重新标定；13 臂开关矩阵是单样本，GPU/墙钟只作记录，±10 % 门禁只承诺同机、同驱动、同二进制、同会话；`scale_block` 是自产的 60 m 街区块，单张方向光 shadow map（无 CSM）的阴影质量结论只在该尺寸成立；默认自动取景把整块街区纳入视野（`culled 0`），剔除判据由街面位姿承担；长稳覆盖稳态与三次运行期换入，不含 Alt-Tab 专项与重复退出重开；`--heartbeat` 数所有呈现帧（含加载期 sky-only），与 `--frames` 的就绪帧口径不同。
 - 材质扩展：仍只支持 UV0，扩展 `texCoord` 非 0 或核心 `texCoord` 非 0 时警告并回退；非均匀缩放下切线基是近似，det <1e-8 时回退未变换帧；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内。
 - MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve，也没有后处理 AA；MASK `discard` 轮廓不额外平滑，阴影贴图仍为 1×（边缘靠 PCF）；OIT 的 MSAA 合成是「权重平均 + 覆盖近似」而非解析正确；采样数启动时固定，运行期不能切换；显存随采样数线性增长，8× 4K 约 3.3 GiB；只在 D3D12 验证，Vulkan 运行路径留待 M4。
 - 后处理：Bloom 为固定 6 级半分辨率金字塔、软膝系数 0.6 与 13/9 tap 权重都是编译期常量，只有阈值与强度可调（`--bloom-threshold`/`--bloom-intensity`）；无 firefly clamp，极亮的单 texel 高光（太阳盘）可能闪成星点，需要靠阈值或曝光压制；无 lens dirt、无时间抖动/累积，因此快速运动时辉光是逐帧独立算出的、没有残留；升采样原地累加意味着金字塔被就地改写，同一帧内不能复用中间级。FXAA 只有一档、在 sRGB 编码值上取亮度，MASK `discard` 的镂空边缘与 1× 自相交透明边缘仍会闪烁（不做 alpha-to-coverage）；FXAA 会软化细纹理与文字（当前没有文字渲染）。曝光之外没有自动曝光/直方图/眼适应，tonemap 曲线固定 ACES 近似；后处理开关启动时固定，运行期热切换（含逐效果 UI）不在 M3 范围。`--shadow-map-debug` 绕过整条后处理，因此调试视图看不到 bloom/FXAA 的影响，这是有意的。
 - 节点动画：支持 TRS 与 morph `weights` 两类轨道，但没有动画混合/交叉淡入淡出、事件、时间轴 UI、倒放与固定步长采样；matrix 节点不参与 TRS 动画（可以挂 weights 通道）；`KHR_animation_pointer` 与材质/相机/灯光颜色、强度动画不在范围内；动画包围盒只采样关键帧与相邻中点（上限 256），CUBICSPLINE 过冲可能漏检；关键方向光的动画路径已实现但当前夹具未做像素级覆盖；`--shadow-frustum-debug` 停留在初始化姿态；动画改变绕序符号不自动修正。
 - GPU 蒙皮：仅线性混合蒙皮（LBS），无对偶四元数；每顶点超过 4 个影响被忽略，`JOINTS_1..n` 不读取；法线/切线用混合矩阵线性部分变换（非逐关节逆转置），强非均匀关节缩放下有偏差；蒙皮行列式符号变化不自动翻转烘焙绕序；无 CPU 蒙皮回退、调色板压缩或蒙皮实例合批优化；调色板静止时也每帧上传快照；单 skin 1024 关节、全局 65536 矩阵，超限回退绑定姿态；蒙皮网格节点自身 TRS 按 glTF 规范忽略，matrix 节点仍不参与 TRS 动画。
-- 变形目标：只实现相对（additive）morph，`mesh.extras.targetAttributes` 声明的绝对目标按属性丢弃；只有 POSITION/NORMAL/TANGENT 三类增量，UV/颜色/自定义属性与 `KHR_morph_targets_texture`（纹理式 morph）不在范围内；每图元最多 16 个目标、全场景 32 MiB 增量，超出截断或整块作废并 warning；没有目标名（当前 tinygltf 版本无 `targetAttributes`/`targetNames` 之外的元数据，只能按索引选择）、没有按权重的形态目标集（shape keys）与运行时目标增删。增量在上传后释放 CPU 副本（M3-04 已实现，换入后与几何/图片一起归还容量），但不做量化压缩（属 M3-10），也不做增量上传；包围盒是与权重无关的保守上界，最小姿态下剔除偏保守。morph 图元按 `morphed` 标志单独成批，四种顶点组合共用一份实例流但互不合批。
+- 变形目标：只实现相对（additive）morph，`mesh.extras.targetAttributes` 声明的绝对目标按属性丢弃；只有 POSITION/NORMAL/TANGENT 三类增量，UV/颜色/自定义属性与 `KHR_morph_targets_texture`（纹理式 morph）不在范围内；每图元最多 16 个目标、全场景 32 MiB 增量，超出截断或整块作废并 warning；没有目标名（当前 tinygltf 版本无 `targetAttributes`/`targetNames` 之外的元数据，只能按索引选择）、没有按权重的形态目标集（shape keys）与运行时目标增删。增量在上传后释放 CPU 副本（M3-04 已实现，换入后与几何/图片一起归还容量），但不做量化压缩（原计划的 M3-10 未纳入，留 M4），也不做增量上传；包围盒是与权重无关的保守上界，最小姿态下剔除偏保守。morph 图元按 `morphed` 标志单独成批，四种顶点组合共用一份实例流但互不合批。
 - 性能度量：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 执行时间，也没有逐 pass 数据；4K 墙钟受 CPU 提交与隐藏窗口呈现影响，波动明显；基准夹具是合成场景，不能替代真实游戏负载；尚无自动 leak detection、CI 性能门禁与跨机器预算校准。
-- 没有按路径键控的资产注册表与跨模型去重：渲染侧只有一个待上传槽，同一时刻至多「一份在解码、一份在分帧上传、一份在显示」，重复加载同一模型会完整再解码、再上传一份（GPU 峰值由先退役旧槽挡住）。CPU 顶点/索引/图片/morph 增量副本已在换入后释放（M3-04，§5.18），但注册表本身仍留待 M3-10 大场景基准或 M4——M3-09 明确把它排除在范围外（§5.23）。
+- 没有按路径键控的资产注册表与跨模型去重：渲染侧只有一个待上传槽，同一时刻至多「一份在解码、一份在分帧上传、一份在显示」，重复加载同一模型会完整再解码、再上传一份（GPU 峰值由先退役旧槽挡住）。CPU 顶点/索引/图片/morph 增量副本已在换入后释放（M3-04，§5.18），但注册表本身仍留待 M4——M3-09 与 M3-10 都明确把它排除在范围外（§5.23/§5.24）。
 - 异步加载遗留：解码不可中断，取消只是丢结果，延迟上界为该任务剩余解码时间；无上传优先级与可见性驱动的作业排序，被 latest-wins 取代的槽已提交字节白花；单张 2048² 的 level 0 拷贝仍是 16 MiB 的原子块（≈9–15 ms），打碎它需要跨帧的部分拷贝语义；CPU 派生状态（skin/morph/animation 初始化）仍按设计留在主线程，构成 swap 里 6.9–7.1 ms 的主要部分；没有加载进度显示（无文字渲染，属 M3-11）。
 - GPU mip 遗留：每个视图单独分配/释放一张 scratch，未跨作业复用；一个视图的整条链在一个命令缓冲里生成，既不参与字节预算切分也不能跨帧暂停；level 0 的 16 MiB 拷贝仍是上传窗口里最重的单帧；GPU 生成失败只退回该视图的 CPU 链，不降级全局；天空/IBL/默认 1×1 纹理不走该生成器，KTX2 完整 BC7 链自 M3-06 起直接来自容器、缺级与 `--no-ktx2` 仍回落到它；mip 级别可视化与纹理流式仍未做（M3-09 的 LOD 选级只改几何，贴图驻留不受它影响）。
 - KTX2/BasisU：只接受 2D、单层、非立方图、非数组容器；转码目标固定 BC7，无 BC5 法线 Z 重建、无 BC6/ASTC/ETC2 运行期格式选择；原生 BC7 在 `--no-ktx2` 下无法解码，缺级原生 BC7 也无法重过滤，两者明确报错；同一图被 sRGB 与线性槽引用时各上传一份块；无纹理数组/立方图 KTX2、无压缩纹理的 GPU mip 生成、无流式与运行期编码；首次 libktx/BasisU 初始化 25.1–37.0 ms（Debug 107–131 ms）不可消除，只能靠 worker/预热摊掉；`KHR_texture_basisu` 的核心回退要求资产同时带 PNG/JPEG 源。夹具为自有合成资产，真实 Khronos KTX2 样例仍未纳入回归。
@@ -1159,10 +1258,10 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 
 ## 13. 里程碑映射
 
-- **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，签名遗留）。
+- **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，10 分钟长稳已由 M3-10 补齐，签名遗留）。
 - **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
 - **M2**：阴影（M2-01、M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、半透明增强（M2-06 逐像素 OIT）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，M2 收尾。
-- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）、GPU mip 生成（M3-05）、KTX2/BasisU 压缩纹理（M3-06）、Draco 几何压缩（M3-07）与后处理 Bloom/FXAA + 运行期曝光（M3-08）已完成；LOD/剔除增强、大场景基准与调试可视化待做。
+- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）、GPU mip 生成（M3-05）、KTX2/BasisU 压缩纹理（M3-06）、Draco 几何压缩（M3-07）、后处理 Bloom/FXAA + 运行期曝光（M3-08）、多级 LOD 与剔除（M3-09）、大场景基准与长稳（M3-10）已完成；M3-11 调试可视化待做。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 
 详细任务、优先级和验收标准见 [实施清单](implementation-checklist.md)。

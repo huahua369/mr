@@ -141,6 +141,9 @@ public:
     // only the shadow pass itself fills and therefore lags a probe pose behind.
     std::uint32_t lastShadowCasters() const { return lastShadowCasters_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
+    // Deferred-destroy groups queued but not yet released. The soak heartbeat
+    // watches this for growth; steady-state rendering queues none.
+    std::size_t retiredTargetGroupCount() const { return retiredTargets_.size(); }
 
     bool lodEnabled() const { return lodEnabled_; }
     std::uint32_t lodMaxLevel() const { return lodMaxLevel_; }
@@ -158,6 +161,10 @@ public:
     }
     std::uint64_t lastTrianglesDrawn() const { return lastTrianglesDrawn_; }
     std::uint64_t lastTrianglesAtLod0() const { return lastTrianglesAtLod0_; }
+
+    // One-line ledger of every device-resident allocation this renderer owns,
+    // grouped by category. Read-only: it changes neither allocation nor output.
+    void logResidentMemory() const;
 
     bool shadowsEnabled() const { return shadowsEnabled_; }
     const glm::mat4& shadowViewProjection() const { return shadowViewProjection_; }
@@ -579,6 +586,12 @@ private:
     // Part of uploadedBytes_ owned by the adopted scene, so a swap can drop it
     // instead of letting the live total grow with every reload.
     std::size_t sceneBytes_ = 0;
+    // Resident breakdown of the adopted scene, for logResidentMemory(). The
+    // geometry and index sizes come from the upload because a leaked CPU copy
+    // cannot be asked afterwards.
+    std::size_t residentGeometryBytes_ = 0;
+    std::size_t residentIndexBytes_ = 0;
+    std::size_t residentImageBytes_ = 0;
 
     // The worker decodes while frames keep presenting; the slot is the single
     // scene on its way to the device, so a second Ready result replaces it
@@ -848,6 +861,7 @@ private:
     std::vector<LodOverlayBox> lodOverlayBoxes_;
     std::vector<OverlayVertex> lodOverlayScratch_;
     std::uint32_t lodOverlayVertexCount_ = 0;
+    bool lodOverlayTruncationLogged_ = false;
     std::uint32_t lastLodCulledPrimitives_ = 0;
     std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};
     std::uint64_t lastTrianglesDrawn_ = 0;
