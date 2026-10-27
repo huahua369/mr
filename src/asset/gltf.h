@@ -35,6 +35,14 @@ struct ImageData
     ImageFormat format = ImageFormat::Rgba8;
     std::vector<ImageMip> mips;
 
+    // Identity of the bytes behind this image, filled by the importer: an
+    // external file (including a .ktx2 source) contributes its normalized
+    // absolute path, an embedded chunk or data URI contributes
+    // "<model path>#image/<index>". Two scenes that reference the same file
+    // therefore produce the same key, which is what lets the registry share one
+    // GPU texture between them.
+    std::string sourceKey;
+
     // True when level 0 is present and every stored level has the size its
     // format and position imply. A decoded BC7 chain always reaches 1x1.
     bool valid() const;
@@ -169,6 +177,14 @@ struct MorphGeometry
     std::uint32_t strideInFloat4() const
     {
         return static_cast<std::uint32_t>(layout) + 1u;
+    }
+
+    // Float4s this block occupies in the concatenated delta buffer. appendMorph-
+    // Geometry() sizes `deltas` from exactly these fields, and a registry
+    // snapshot empties the array, so the derived state is laid out from here.
+    std::size_t deltaCount() const
+    {
+        return static_cast<std::size_t>(vertexCount) * targetCount * strideInFloat4();
     }
 };
 

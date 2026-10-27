@@ -2,6 +2,7 @@
 
 #include "asset/gltf.h"
 #include "asset/loader.h"
+#include "asset/registry.h"
 #include "gpu/device.h"
 #include "gpu/pipeline_cache.h"
 #include "gpu/resources.h"
@@ -17,10 +18,13 @@
 #include <SDL3/SDL_gpu.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mr {
@@ -92,6 +96,16 @@ struct RendererConfig
     // Wall clock one frame may spend preparing uploads, which is what bounds the
     // mip filtering that no byte budget can cover.
     std::uint32_t loadTimeSliceMs = 4;
+    // Retains loaded scenes: metadata plus the geometry and image views that do
+    // not depend on the frame, so asking for a model twice decodes and uploads
+    // it once. False is the destroy-and-rebuild swap of M3-04.
+    bool registry = true;
+    // Entries kept besides the displayed one. 1 retains nothing across scenes,
+    // which is the same shape as --no-asset-registry without the rebuild.
+    int registryCapacity = 3;
+    // Ceiling on the device bytes the registry may keep beyond the displayed
+    // scene; over budget evicts the least recently used entries.
+    int registryGpuMib = 256;
 };
 
 class Renderer
@@ -123,6 +137,10 @@ public:
     // False until the first scene has been adopted; frames before that render
     // the sky only.
     bool sceneReady() const { return sceneReady_; }
+    // True while a decode, a chunked upload or a queued registry hit is still
+    // on its way to the display. `--capture-at` waits for this to clear so a
+    // scripted capture never shows the scene the swap is replacing.
+    bool pendingLoad() const { return pending_ != nullptr || pendingHit_.valid(); }
     // True when a load or a swap left the renderer with nothing drawable,
     // which the application still treats as fatal.
     bool loadFailed() const { return loadFailed_; }
@@ -217,14 +235,88 @@ private:
 
     struct ImageTextures
     {
-        gpu::Texture srgb;
-        gpu::Texture linear;
+        // Borrowed from the view cache, which is the only owner. Two scenes that
+        // ask for the same image view therefore bind the same handle.
+        SDL_GPUTexture* srgb = nullptr;
+        SDL_GPUTexture* linear = nullptr;
     };
 
     struct TextureSlot
     {
         SDL_GPUTexture* texture = nullptr;
         SDL_GPUSampler* sampler = nullptr;
+    };
+
+    // The device objects one retained entry owns. `AssetRegistry` keeps the
+    // metadata and the refcounts; this is the GPU half of the same entry, keyed
+    // by the registry key's id. The display members borrow from here so that an
+    // entry can outlive the swap that installed it, which is what lets a second
+    // load of the same model upload nothing at all.
+    struct RetainedScene
+    {
+        // One image's two views, named by their shared tokens. A token is empty
+        // when this image has no such view; the bytes say what it costs, because
+        // the entry has to report a retain it did not create as a borrow.
+        struct Views
+        {
+            std::string srgb;
+            std::string linear;
+            std::size_t srgbBytes = 0;
+            std::size_t linearBytes = 0;
+
+            bool empty() const { return srgb.empty() && linear.empty(); }
+            std::size_t bytes() const { return srgbBytes + linearBytes; }
+        };
+
+        gpu::Buffer vertexBuffer;
+        gpu::Buffer indexBuffer;
+        gpu::Buffer morphDeltasBuffer;
+        std::vector<Views> images;
+
+        // The counts a hit has to report: scene_ keeps no vertices once the
+        // snapshot emptied them, so the summary reads these instead.
+        std::uint32_t vertexCount = 0;
+        std::uint32_t indexCount = 0;
+        std::size_t vertexBytes = 0;
+        std::size_t indexBytes = 0;
+        std::size_t deltaBytes = 0;
+        // Sum over the *distinct* tokens, which is what the device holds; two
+        // images of one file share one texture and count once.
+        std::size_t viewBytes = 0;
+
+        std::size_t geometryTotal() const
+        {
+            return vertexBytes + indexBytes + deltaBytes;
+        }
+    };
+
+    // The cache entry an image view resolves to: either a handle already on the
+    // device, or the empty slot this caller must create into.
+    struct ViewLookup
+    {
+        SDL_GPUTexture* resident = nullptr;
+        gpu::Texture* slot = nullptr;
+    };
+
+    // Everything one swap has to report once its scene is installed. The hit
+    // path fills the upload fields with zeros, so both paths print the same
+    // shaped lines and the gates that count them cannot degrade.
+    struct SwapReport
+    {
+        double drainMs = 0.0;
+        double waitMs = 0.0;
+        double retireMs = 0.0;
+        double decodeMs = 0.0;
+        std::size_t jobs = 0;
+        std::size_t deviceBytes = 0;
+        std::size_t uploadFrames = 0;
+        std::size_t peakFrameBytes = 0;
+        std::size_t mipViews = 0;
+        std::size_t mipLevels = 0;
+        std::size_t mipStagedBytes = 0;
+        std::size_t mipGeneratedBytes = 0;
+        std::size_t mipJobs = 0;
+        bool hit = false;
     };
 
     struct MaterialBinding
@@ -365,9 +457,18 @@ private:
         gpu::Texture ldrColor;
     };
 
+    // One retirement group is everything a swap gave up: the textures and the
+    // geometry buffers it may no longer name. Both wait out the fences of the
+    // frames that were in flight at that moment, which is what lets a registry
+    // hit evict an entry without waiting for anything.
     struct RetiredTargets
     {
         std::vector<gpu::Texture> textures;
+        std::vector<gpu::Buffer> buffers;
+        // The per-frame scratch staging buffers count like the rest: the hit path
+        // replaces them without a fence wait, so their handles may still be bound
+        // by the frames in flight.
+        std::vector<gpu::TransferBuffer> transfers;
         std::size_t pendingFences = 0;
     };
 
@@ -500,7 +601,10 @@ private:
     // Async loading. poll/queue work happens on the frame path only, so every
     // GPU call stays on the thread that owns the device.
     void pumpAsyncLoad();
-    bool adoptLoadResult(asset::LoadResult& result, std::string& error);
+    bool adoptLoadResult(
+        asset::LoadResult& result,
+        asset::AssetKey key,
+        std::string& error);
     bool beginPendingUpload(PendingScene& slot, std::string& error);
     bool advancePendingUpload(std::uint32_t budgetBytes, std::string& error);
     bool uploadPendingChunk(
@@ -519,13 +623,76 @@ private:
     bool drainPendingUploads(PendingScene& slot, std::string& error);
     void discardPendingSlot();
     bool activatePending(std::string& error);
+    // Installs a retained entry with no decode and no upload. Runs on the same
+    // frame path as activatePending() because that is where an eviction is
+    // allowed to happen; what the swap gives up goes through the deferred
+    // retirement queue instead of the fence wait the miss path can afford.
+    bool activateRegistryHit(const asset::AssetKey& key, std::string& error);
+    // The registry identity of one load request; invalid when the registry is
+    // off, which is what makes every bypass step key off `valid()`.
+    asset::AssetKey makeSceneKey(const std::string& path, int sceneIndex) const;
+    // One identity per loader request, kept until the result that reports the id
+    // is polled. Every request produces exactly one result, so nothing piles up.
+    void trackRequest(std::uint64_t id, asset::AssetKey key);
+    asset::AssetKey untrackRequest(std::uint64_t id);
+    // Shared-view key of one image channel: the identity of the bytes plus
+    // everything that can change what a sampler reads out of them. With the
+    // registry off a serial takes the place of the source key, so no two views
+    // can ever collide and the bypass path keeps creating one texture per image
+    // exactly as it did before the cache existed.
+    std::string imageToken(
+        const asset::Scene& scene,
+        std::size_t image,
+        bool srgbChannel,
+        bool normalMap,
+        char mipMode);
+    ViewLookup lookupView(const std::string& token);
+    // The resident handle a token names, or null when it names nothing. Reading
+    // through a missing token is a bookkeeping bug, so it asserts.
+    SDL_GPUTexture* viewObject(const std::string& token);
+    // The entry the display members are borrowed from, created empty on first
+    // use so the synchronous path can fill it in place. `id` is the registry key
+    // of a retained scene or the serial of the bypass path's current one.
+    RetainedScene& retainedFor(const std::string& id);
+    // Points the display members and `imageTextures_` at an entry and refills the
+    // resident accounting from it.
+    void installDisplay(const std::string& id);
+    // Distinct image views of an entry with the bytes each costs, which is what
+    // the registry counts and the resident ledger reports. Two image indices of
+    // one file name one token and are charged once.
+    std::vector<asset::AssetRegistry::ViewRef> collectViews(RetainedScene& entry);
+    // Registers the entry: metadata snapshot in, geometry and views accounted,
+    // LRU stamped. The insert has to precede the eviction or a shared view could
+    // be freed while the entry that just borrowed it still names it.
+    void retainEntry(
+        const asset::AssetKey& key,
+        asset::SceneMetadata&& metadata,
+        RetainedScene& entry,
+        std::vector<asset::AssetRegistry::ViewRef>&& views);
+    // Gives one view back: with the registry on only after its last holder went
+    // away, in bypass mode immediately because nothing there can share it.
+    void dropView(const std::string& token, std::vector<gpu::Texture>& textures);
+    // Retires what the swap left without a holder: whole entries and the views
+    // whose refcount reached zero. With the registry off this is the destroy-and-
+    // rebuild swap of M3-04, which keeps every previous pixel identical.
+    void retireAfterSwap(const std::string& displayed);
+    // Derived state, per-frame buffers, pipelines and bindings for the scene and
+    // the handles that are already installed, then the swap's log lines. Shared
+    // by both swap paths because a hit must reproduce the miss path's logs and
+    // its pixel state exactly.
+    bool installSceneTail(const SwapReport& report, std::string& error);
+    void logRegistrySwap(const asset::AssetKey& key, bool hit, double metadataCopyMs);
+    void logRegistryStats();
     std::size_t releaseSceneCpuCopies();
     void logSceneSummary(double importMs);
     bool ensureTargets(int width, int height, std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
     bool waitForFence(gpu::Fence& fence, std::string& error);
     bool waitForAllFences(std::string& error);
-    void retireTargets(std::vector<gpu::Texture>&& textures);
+    void retireTargets(
+        std::vector<gpu::Texture>&& textures,
+        std::vector<gpu::Buffer>&& buffers = {},
+        std::vector<gpu::TransferBuffer>&& transfers = {});
     void releaseRetiredTargets();
 
     std::size_t ensureSampler(const asset::SamplerDesc& description, std::string& error);
@@ -616,15 +783,14 @@ private:
     std::string modelName_;
     float exposure_ = 1.0f;
     std::size_t uploadedBytes_ = 0;
-    // Part of uploadedBytes_ owned by the adopted scene, so a swap can drop it
-    // instead of letting the live total grow with every reload.
-    std::size_t sceneBytes_ = 0;
     // Resident breakdown of the adopted scene, for logResidentMemory(). The
-    // geometry and index sizes come from the upload because a leaked CPU copy
-    // cannot be asked afterwards.
+    // geometry and index sizes come from the retained entry because a hit
+    // installs handles without uploading anything.
     std::size_t residentGeometryBytes_ = 0;
     std::size_t residentIndexBytes_ = 0;
     std::size_t residentImageBytes_ = 0;
+    std::uint32_t residentVertexCount_ = 0;
+    std::uint32_t residentIndexCount_ = 0;
 
     // The worker decodes while frames keep presenting; the slot is the single
     // scene on its way to the device, so a second Ready result replaces it
@@ -634,6 +800,36 @@ private:
     bool sceneReady_ = false;
     bool loadFailed_ = false;
     bool cameraUserAdjusted_ = false;
+
+    // Retained scenes. `registry_` holds the metadata and the image-view
+    // refcounts, `retained_` the geometry buffers and view tokens of the same
+    // entries, and `viewCache_` every view at least one entry retains. All three
+    // are only touched at a swap, where the frame fences have just passed.
+    bool registryEnabled_ = false;
+    asset::AssetRegistry registry_;
+    std::unordered_map<std::string, RetainedScene> retained_;
+    std::unordered_map<std::string, gpu::Texture> viewCache_;
+    // The entry currently displayed; invalid while nothing is retained.
+    asset::AssetKey displayedKey_;
+    // `retained_` key of the displayed entry. The registry path uses the key id,
+    // the bypass path a fresh serial per swap so the entry it replaces is a
+    // different key and its views can be retired by name.
+    std::string displayedId_;
+    // A hit queued by requestModelLoad() and installed by the next pump.
+    asset::AssetKey pendingHit_;
+    // Wall clock of the request whose swap has not reported yet, cleared by that
+    // swap. A miss measures the decode plus every amortized upload frame it waits
+    // through -- what a viewer actually perceives -- so it is not the sum of the
+    // split above, which only covers the install itself.
+    std::optional<std::chrono::steady_clock::time_point> loadRequestAt_;
+    // Identity of each loader request, consumed by the result that reports it.
+    std::unordered_map<std::uint64_t, asset::AssetKey> requestKeys_;
+    // LRU clock: one tick per swap, which is the only moment usage changes.
+    std::uint64_t registryClock_ = 0;
+    // Suffix that makes every bypass view token unique while the registry is off.
+    std::uint64_t bypassViewSerial_ = 0;
+    // Serial of the bypass path's single retained entry.
+    std::uint64_t bypassEntrySerial_ = 0;
 
     // Indexed by VertexVariant. An entry stays empty when the scene needs no
     // such combination, which is how a static asset keeps loading and building
@@ -689,11 +885,13 @@ private:
     gpu::GraphicsPipeline fxaaSwapchainPipeline_;
     gpu::GraphicsPipeline fxaaScreenshotPipeline_;
 
-    gpu::Buffer vertexBuffer_;
-    gpu::Buffer indexBuffer_;
+    // Borrowed from the retained scene of the displayed entry, which owns them
+    // for as long as the registry keeps it.
+    SDL_GPUBuffer* vertexBuffer_ = nullptr;
+    SDL_GPUBuffer* indexBuffer_ = nullptr;
     // Static morph deltas, uploaded once with the geometry and read by every
     // morph pipeline. Empty when the scene has no usable targets.
-    gpu::Buffer morphDeltasBuffer_;
+    SDL_GPUBuffer* morphDeltasBuffer_ = nullptr;
     gpu::Buffer overlayLineBuffer_;
     std::uint32_t overlayLineVertexCount_ = 0;
 

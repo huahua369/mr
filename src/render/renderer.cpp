@@ -413,6 +413,19 @@ SDL_GPUTextureFormat imageViewFormat(const asset::ImageData& image, bool srgbCha
         : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 }
 
+// The bypass path keeps exactly one entry, and a fresh id per swap makes the
+// entry it replaces a different key so its views can be retired by name. The
+// prefix cannot occur in an AssetKey, which is always a path plus '|'.
+std::string bypassEntryId(std::uint64_t serial)
+{
+    return "no-registry#" + std::to_string(serial);
+}
+
+double mibOf(std::size_t bytes)
+{
+    return static_cast<double>(bytes) / (1024.0 * 1024.0);
+}
+
 }
 
 // The decoded scene travels to the device through a single slot. Its cursors
@@ -434,14 +447,25 @@ struct Renderer::PendingScene
     std::string path;
     asset::Scene scene;
     double decodeMs = 0.0;
+    // Registry identity of this decode, invalid with the registry off. The swap
+    // adopts the entry under this key, so a hit can find it again without
+    // re-statting the file -- the size and mtime that made the key are already
+    // baked into it.
+    asset::AssetKey key;
+    // `retained_` key this slot's GPU half will be adopted under: the registry key
+    // when the cache is on, a fresh serial when it is off.
+    std::string entryId;
+    // Metadata-only deep copy of `scene`, taken before anything derived from it
+    // runs. It becomes the entry's CPU half; the hit path copies it back.
+    asset::SceneMetadata metadata;
+    double metadataCopyMs = 0.0;
+    // The GPU half, moved into `retained_` once the swap succeeds.
+    RetainedScene retained;
 
     Phase phase = Phase::Vertices;
     // GPU bytes this slot is responsible for; they join uploadedBytes_ only if
     // the slot is adopted, so a replaced slot never leaves a phantom behind.
     std::size_t uploadedBytes = 0;
-    // Resident bytes of the textures this slot created, which is what the
-    // memory ledger counts (staging bytes above are not resident).
-    std::size_t imageBytes = 0;
     // The CPU-to-GPU half of uploadedBytes, which is what the frame budget can
     // actually throttle once mips are generated on the device.
     std::size_t stagedBytes = 0;
@@ -459,9 +483,6 @@ struct Renderer::PendingScene
     std::size_t uploadFrames = 0;
     std::size_t peakFrameUploadBytes = 0;
 
-    gpu::Buffer vertexBuffer;
-    gpu::Buffer indexBuffer;
-    gpu::Buffer morphDeltasBuffer;
     std::uint32_t vertexBytes = 0;
     std::uint32_t vertexCursor = 0;
     std::uint32_t indexBytes = 0;
@@ -475,7 +496,12 @@ struct Renderer::PendingScene
     std::uint32_t deltaCursor = 0;
 
     std::vector<std::uint8_t> imageUsage;
-    std::vector<ImageTextures> imageTextures;
+    // The subset of `retained.images` tokens this slot created itself; a slot
+    // dropped before the swap has to take them back out of the view cache, while
+    // a borrowed view stays with the entry that owns it. `borrowedViews` counts
+    // what the upload skipped.
+    std::vector<std::string> createdTokens;
+    std::size_t borrowedViews = 0;
     std::size_t imageIndex = 0;
     // 0 streams the sRGB view of imageIndex, 1 the linear one.
     std::uint32_t imageChannel = 0;
@@ -528,6 +554,17 @@ bool Renderer::initialize(
     bloomIntensity_ = std::max(config.bloomIntensity, 0.0f);
     fxaaEnabled_ = config.fxaa;
     passTimingsEnabled_ = config.passTimings;
+    registryEnabled_ = config.registry;
+    asset::AssetRegistry::Options registryOptions;
+    registryOptions.capacity = static_cast<std::size_t>(std::max(config.registryCapacity, 1));
+    registryOptions.gpuBudgetBytes =
+        static_cast<std::size_t>(std::max(config.registryGpuMib, 0)) * 1024u * 1024u;
+    registry_.setOptions(registryOptions);
+    if (registryEnabled_) {
+        logInfo("Asset registry: on | capacity %zu, GPU budget %u MiB",
+            registryOptions.capacity,
+            static_cast<Uint32>(std::max(config.registryGpuMib, 0)));
+    }
     logInfo("GPU pass timing: %s",
         gpuPassTimingAvailable()
             ? "available"
@@ -573,11 +610,18 @@ bool Renderer::initialize(
                 return asset::loadGltf(
                     path, sceneIndex, scene, error, asset::LoadOptions{ ktx2, draco });
             });
-        if (loader_->request(config_.modelPath, config_.sceneIndex) == 0) {
+        const std::uint64_t requestId =
+            loader_->request(config_.modelPath, config_.sceneIndex);
+        if (requestId == 0) {
             error = "Could not queue '" + config_.modelPath + "' for background loading.";
             shutdown();
             return false;
         }
+        trackRequest(requestId, makeSceneKey(config_.modelPath, config_.sceneIndex));
+        // The first scene is queued here rather than through requestModelLoad(),
+        // so its clock starts on the same line -- the first swap then reports the
+        // request-to-ready latency of the initial model like any later one.
+        loadRequestAt_ = std::chrono::steady_clock::now();
         logInfo("Async load queued: %s | budget %u MiB per frame",
             config_.modelPath.c_str(),
             static_cast<Uint32>(loadBudgetBytes() / (1024u * 1024u)));
@@ -624,6 +668,23 @@ bool Renderer::initialize(
     const double loadMs =
         std::chrono::duration<double, std::milli>(loadEnd - loadStart).count();
 
+    // The synchronous path is the one scene of the process, but it registers like
+    // the async one: the same key, the same snapshot before any derived state is
+    // written into the working copy, the same entry owning the GPU half.
+    const asset::AssetKey key = makeSceneKey(config_.modelPath, config_.sceneIndex);
+    displayedKey_ = key;
+    displayedId_ = key.valid()
+        ? key.id
+        : bypassEntryId(++bypassEntrySerial_);
+    asset::SceneMetadata metadata;
+    double metadataCopyMs = 0.0;
+    if (key.valid()) {
+        registry_.countMiss();
+        const auto snapshotStart = std::chrono::steady_clock::now();
+        metadata = asset::makeSceneMetadata(scene_, loadMs);
+        metadataCopyMs = elapsedMilliseconds(snapshotStart);
+    }
+
     if (!initializeSkinning(error)) {
         shutdown();
         return false;
@@ -659,8 +720,18 @@ bool Renderer::initialize(
         !createDefaultTextures(error) ||
         !createSamplers(error) ||
         !initializeMipGenerator(error) ||
-        !createImageTextures(error) ||
-        !createMaterialBindings(error) ||
+        !createImageTextures(error)) {
+        shutdown();
+        return false;
+    }
+
+    // The entry now names every view this scene samples, so the display handles
+    // and the resident ledger can be filled from it before the bindings resolve.
+    RetainedScene& entry = retainedFor(displayedId_);
+    std::vector<asset::AssetRegistry::ViewRef> views = collectViews(entry);
+    installDisplay(displayedId_);
+
+    if (!createMaterialBindings(error) ||
         !createShadowResources(error) ||
         !createSkyCubeResources(error) ||
         !createIblResources(error) ||
@@ -688,8 +759,12 @@ bool Renderer::initialize(
     shadowDraws_.reserve(scene_.primitives.size());
     instanceScratch_.reserve(instanceCapacity_);
 
+    retainEntry(key, std::move(metadata), entry, std::move(views));
+    retireAfterSwap(displayedId_);
+
     sceneReady_ = true;
     logSceneSummary(loadMs);
+    logRegistrySwap(key, false, metadataCopyMs);
     logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
         device_->shaderFormatName());
     return true;
@@ -699,10 +774,13 @@ bool Renderer::initialize(
 // by the frame that adopts an asynchronously uploaded scene.
 void Renderer::logSceneSummary(double importMs)
 {
-    logInfo("Scene loaded: %s | %zu vertices, %zu indices, %zu primitives, %zu materials, %zu images",
+    // The counts come from the installed entry, not the working copy: a registry
+    // hit has no vertices in `scene_` at all, and its summary has to read the
+    // same numbers as the swap that uploaded them.
+    logInfo("Scene loaded: %s | %u vertices, %u indices, %zu primitives, %zu materials, %zu images",
         scene_.path.c_str(),
-        scene_.vertices.size(),
-        scene_.indices.size(),
+        residentVertexCount_,
+        residentIndexCount_,
         scene_.primitives.size(),
         scene_.materials.size(),
         scene_.images.size());
@@ -949,6 +1027,7 @@ void Renderer::logResidentMemory() const
 void Renderer::shutdown()
 {
     logPassTimings();
+    logRegistryStats();
 
     // Joining the worker comes first: it never touches the device, and a
     // running decode cannot be interrupted, so this waits out at most one
@@ -993,6 +1072,19 @@ void Renderer::shutdown()
 
     materialBindings_.clear();
     imageTextures_.clear();
+    // The retained entries own the scene's device objects, so they are given back
+    // here rather than one swap at a time. Borrows first, then the entries that
+    // own the buffers, then the cache that owns the textures: with the fences
+    // already waited this is the last point anything can still hold.
+    vertexBuffer_ = nullptr;
+    indexBuffer_ = nullptr;
+    morphDeltasBuffer_ = nullptr;
+    retained_.clear();
+    viewCache_.clear();
+    // The metadata and the reference counts describe the handles above, so they
+    // go with them: a re-initialized renderer must not believe an old entry is
+    // still resident.
+    registry_ = asset::AssetRegistry{ registry_.options() };
     samplerRemap_.clear();
     samplerEntries_.clear();
     defaultFlatNormalLinear_.reset();
@@ -1058,9 +1150,6 @@ void Renderer::shutdown()
         shader.reset();
     }
 
-    indexBuffer_.reset();
-    vertexBuffer_.reset();
-    morphDeltasBuffer_.reset();
     overlayLineBuffer_.reset();
     overlayLineVertexCount_ = 0;
     opaqueDraws_.clear();
@@ -1094,10 +1183,18 @@ void Renderer::shutdown()
     config_ = {};
     exposure_ = 1.0f;
     uploadedBytes_ = 0;
-    sceneBytes_ = 0;
     residentGeometryBytes_ = 0;
     residentIndexBytes_ = 0;
     residentImageBytes_ = 0;
+    residentVertexCount_ = 0;
+    residentIndexCount_ = 0;
+    displayedKey_ = asset::AssetKey{};
+    displayedId_.clear();
+    pendingHit_ = asset::AssetKey{};
+    requestKeys_.clear();
+    registryClock_ = 0;
+    bypassViewSerial_ = 0;
+    bypassEntrySerial_ = 0;
     targetWidth_ = 0;
     targetHeight_ = 0;
     screenshotWidth_ = 0;
@@ -1651,7 +1748,9 @@ void Renderer::initializeMorph(bool deltasAlreadyOnDevice)
     for (std::size_t index = 0; index < scene_.morphs.size(); ++index) {
         const asset::MorphGeometry& geometry = scene_.morphs[index];
         morphDeltaBases_[index] = static_cast<std::uint32_t>(morphDeltaFloat4Count_);
-        morphDeltaFloat4Count_ += static_cast<std::uint32_t>(geometry.deltas.size());
+        // The count comes from the geometry header, not the array: a registry hit
+        // installs a snapshot whose deltas were already given back.
+        morphDeltaFloat4Count_ += static_cast<std::uint32_t>(geometry.deltaCount());
         if (deltasAlreadyOnDevice) {
             // The amortised upload streamed these blocks from the imported
             // geometry already; keeping a CPU copy would only double it.
@@ -1677,7 +1776,7 @@ void Renderer::initializeMorph(bool deltasAlreadyOnDevice)
         }
         const asset::MorphGeometry& geometry =
             scene_.morphs[static_cast<std::size_t>(primitive.morph)];
-        if (geometry.targetCount == 0 || geometry.deltas.empty() ||
+        if (geometry.targetCount == 0 || geometry.deltaCount() == 0 ||
             primitive.node < 0 ||
             static_cast<std::size_t>(primitive.node) >= scene_.nodeMorphWeights.size()) {
             ++skipped;
@@ -3213,11 +3312,14 @@ bool Renderer::uploadGeometry(std::string& error)
     const Uint32 indexBytes =
         static_cast<Uint32>(scene_.indices.size() * sizeof(std::uint32_t));
 
+    // The entry owns the buffers; the display members are installed from it by
+    // installDisplay() once the images are in place too.
+    RetainedScene& entry = retainedFor(displayedId_);
     if (!device_->createBufferWithData(
             SDL_GPU_BUFFERUSAGE_VERTEX,
             scene_.vertices.data(),
             vertexBytes,
-            vertexBuffer_,
+            entry.vertexBuffer,
             error)) {
         return false;
     }
@@ -3226,15 +3328,17 @@ bool Renderer::uploadGeometry(std::string& error)
             SDL_GPU_BUFFERUSAGE_INDEX,
             scene_.indices.data(),
             indexBytes,
-            indexBuffer_,
+            entry.indexBuffer,
             error)) {
         return false;
     }
 
+    entry.vertexCount = static_cast<std::uint32_t>(scene_.vertices.size());
+    entry.indexCount = static_cast<std::uint32_t>(scene_.indices.size());
+    entry.vertexBytes = vertexBytes;
+    entry.indexBytes = indexBytes;
+
     uploadedBytes_ += vertexBytes + indexBytes;
-    sceneBytes_ += vertexBytes + indexBytes;
-    residentGeometryBytes_ = vertexBytes;
-    residentIndexBytes_ = indexBytes;
     logInfo("Geometry uploaded: %u vertex bytes, %u index bytes",
         vertexBytes,
         indexBytes);
@@ -3274,7 +3378,6 @@ bool Renderer::createInstanceBuffers(std::string& error)
     }
 
     uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
-    sceneBytes_ += byteSize * static_cast<Uint32>(frames_.size());
     return true;
 }
 
@@ -3350,7 +3453,6 @@ bool Renderer::createSkinPaletteBuffers(std::string& error)
     }
 
     uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
-    sceneBytes_ += byteSize * static_cast<Uint32>(frames_.size());
     return true;
 }
 
@@ -3395,7 +3497,8 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
 // path and by a swap that adopted a slot without the amortised upload.
 bool Renderer::uploadMorphDeltas(std::string& error)
 {
-    if (morphDeltasBuffer_ || morphDeltaScratch_.empty()) {
+    RetainedScene& entry = retainedFor(displayedId_);
+    if (entry.morphDeltasBuffer || morphDeltaScratch_.empty()) {
         return true;
     }
 
@@ -3405,12 +3508,12 @@ bool Renderer::uploadMorphDeltas(std::string& error)
             SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
             morphDeltaScratch_.data(),
             deltaBytes,
-            morphDeltasBuffer_,
+            entry.morphDeltasBuffer,
             error)) {
         return false;
     }
+    entry.deltaBytes = deltaBytes;
     uploadedBytes_ += deltaBytes;
-    sceneBytes_ += deltaBytes;
     return true;
 }
 
@@ -3448,7 +3551,6 @@ bool Renderer::createMorphStateBuffers(std::string& error)
     }
 
     uploadedBytes_ += stateBytes * static_cast<Uint32>(frames_.size());
-    sceneBytes_ += stateBytes * static_cast<Uint32>(frames_.size());
     return true;
 }
 
@@ -3695,9 +3797,11 @@ bool Renderer::createImageTextures(std::string& error)
     std::vector<std::uint8_t> usage;
     collectImageUsage(scene_, usage);
 
-    imageTextures_.clear();
-    imageTextures_.resize(imageCount);
-    residentImageBytes_ = 0;
+    // The entry names every view it holds by its shared token; the display
+    // members are installed from it by installDisplay() once this returns.
+    RetainedScene& entry = retainedFor(displayedId_);
+    entry.images.assign(imageCount, RetainedScene::Views{});
+
     std::size_t createdTextures = 0;
     std::size_t totalMips = 0;
     std::size_t mipViews = 0;
@@ -3720,15 +3824,32 @@ bool Renderer::createImageTextures(std::string& error)
 
         const std::string label = "image[" + std::to_string(index) + "]";
 
+        auto record = [&entry, index](bool srgbChannel, const std::string& token,
+            std::size_t bytes) {
+            if (srgbChannel) {
+                entry.images[index].srgb = token;
+                entry.images[index].srgbBytes = bytes;
+            } else {
+                entry.images[index].linear = token;
+                entry.images[index].linearBytes = bytes;
+            }
+        };
+
         if (image.format == asset::ImageFormat::Bc7) {
             auto createView = [&](bool srgbChannel) {
-                gpu::Texture& target = srgbChannel
-                    ? imageTextures_[index].srgb
-                    : imageTextures_[index].linear;
-                std::vector<gpu::Device::TextureMipData> views;
-                views.reserve(image.mips.size());
+                const std::size_t bytes = image.byteSize();
+                const std::string token =
+                    imageToken(scene_, index, srgbChannel, false, 'k');
+                ViewLookup view = lookupView(token);
+                if (view.resident) {
+                    record(srgbChannel, token, bytes);
+                    return true;
+                }
+
+                std::vector<gpu::Device::TextureMipData> mips;
+                mips.reserve(image.mips.size());
                 for (const asset::ImageMip& mip : image.mips) {
-                    views.push_back(gpu::Device::TextureMipData{
+                    mips.push_back(gpu::Device::TextureMipData{
                         mip.bytes.data(),
                         mip.width,
                         mip.height,
@@ -3738,18 +3859,16 @@ bool Renderer::createImageTextures(std::string& error)
                 if (!device_->createTextureWithRgba8Mips(
                         imageViewFormat(image, srgbChannel),
                         SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        views.data(),
-                        static_cast<Uint32>(views.size()),
-                        target,
+                        mips.data(),
+                        static_cast<Uint32>(mips.size()),
+                        *view.slot,
                         error)) {
                     error = "Texture '" + label +
                         (srgbChannel ? " srgb" : " linear") + "': " + error;
                     return false;
                 }
-                const std::size_t bytes = image.byteSize();
+                record(srgbChannel, token, bytes);
                 uploadedBytes_ += bytes;
-                sceneBytes_ += bytes;
-                residentImageBytes_ += bytes;
                 totalMips += image.mips.size();
                 ++createdTextures;
                 return true;
@@ -3767,67 +3886,90 @@ bool Renderer::createImageTextures(std::string& error)
             const SDL_GPUTextureFormat format = imageViewFormat(image, srgbChannel);
             const bool normalMap = !srgbChannel && useNormal;
             const std::uint32_t levels = mipLevelCount(image.width, image.height);
-            gpu::Texture& target = srgbChannel
-                ? imageTextures_[index].srgb
-                : imageTextures_[index].linear;
+            const std::size_t chainBytes = mipChainByteCount(image.width, image.height);
+            const std::size_t levelZeroBytes =
+                static_cast<std::size_t>(image.width) * image.height * 4u;
 
-            if (mipGenerator_.ready() && levels > 1) {
-                gpu::PendingUpload levelZero;
-                gpu::PendingUpload generation;
-                std::string gpuError;
-                if (createGpuImageTexture(
-                        image,
+            auto installCpuChain = [&](const std::string& token, ViewLookup& view) {
+                const std::vector<MipLevel> mips = buildMipChain(image, srgbChannel, normalMap);
+                const std::size_t mipsBytes = mipChainBytes(mips);
+                if (!createTextureFromMips(
+                        *device_,
                         format,
-                        normalMap,
-                        levels,
-                        target,
-                        levelZero,
-                        generation,
-                        gpuError)) {
-                    const std::size_t levelZeroBytes =
-                        static_cast<std::size_t>(image.width) * image.height * 4u;
-                    const std::size_t chainBytes =
-                        mipChainByteCount(image.width, image.height);
-                    if (!device_->releaseUpload(levelZero, error) ||
-                        !device_->releaseUpload(generation, error)) {
-                        error = "Texture '" + label +
-                            (srgbChannel ? " srgb" : " linear") + "': " + error;
-                        return false;
-                    }
-                    uploadedBytes_ += chainBytes;
-                    sceneBytes_ += chainBytes;
-                    residentImageBytes_ += chainBytes;
-                    totalMips += levels;
-                    ++createdTextures;
-                    ++mipViews;
-                    mipLevels += levels - 1u;
-                    mipStaged += levelZeroBytes;
-                    mipGenerated += chainBytes - levelZeroBytes;
+                        mips,
+                        *view.slot,
+                        error,
+                        label + (srgbChannel ? " srgb" : " linear"))) {
+                    return false;
+                }
+                record(srgbChannel, token, mipsBytes);
+                uploadedBytes_ += mipsBytes;
+                totalMips += mips.size();
+                ++createdTextures;
+                return true;
+            };
+
+            if (!mipGenerator_.ready() || levels <= 1) {
+                const std::string token =
+                    imageToken(scene_, index, srgbChannel, normalMap, 'c');
+                ViewLookup view = lookupView(token);
+                if (view.resident) {
+                    record(srgbChannel, token, chainBytes);
                     return true;
                 }
-                logWarn("%s %s: GPU mip generation failed (%s); filtering on the CPU",
-                    label.c_str(),
-                    srgbChannel ? "srgb" : "linear",
-                    gpuError.c_str());
+                return installCpuChain(token, view);
             }
 
-            const std::vector<MipLevel> mips = buildMipChain(image, srgbChannel, normalMap);
-            const std::size_t mipsBytes = mipChainBytes(mips);
-            if (!createTextureFromMips(
-                    *device_,
-                    format,
-                    mips,
-                    target,
-                    error,
-                    label + (srgbChannel ? " srgb" : " linear"))) {
-                return false;
+            std::string token = imageToken(scene_, index, srgbChannel, normalMap, 'g');
+            ViewLookup view = lookupView(token);
+            if (view.resident) {
+                record(srgbChannel, token, chainBytes);
+                return true;
             }
-            uploadedBytes_ += mipsBytes;
-            sceneBytes_ += mipsBytes;
-            residentImageBytes_ += mipsBytes;
-            totalMips += mips.size();
-            ++createdTextures;
-            return true;
+
+            gpu::PendingUpload levelZero;
+            gpu::PendingUpload generation;
+            std::string gpuError;
+            if (createGpuImageTexture(
+                    image,
+                    format,
+                    normalMap,
+                    levels,
+                    *view.slot,
+                    levelZero,
+                    generation,
+                    gpuError)) {
+                if (!device_->releaseUpload(levelZero, error) ||
+                    !device_->releaseUpload(generation, error)) {
+                    error = "Texture '" + label +
+                        (srgbChannel ? " srgb" : " linear") + "': " + error;
+                    return false;
+                }
+                record(srgbChannel, token, chainBytes);
+                uploadedBytes_ += chainBytes;
+                totalMips += levels;
+                ++createdTextures;
+                ++mipViews;
+                mipLevels += levels - 1u;
+                mipStaged += levelZeroBytes;
+                mipGenerated += chainBytes - levelZeroBytes;
+                return true;
+            }
+
+            logWarn("%s %s: GPU mip generation failed (%s); filtering on the CPU",
+                label.c_str(),
+                srgbChannel ? "srgb" : "linear",
+                gpuError.c_str());
+            // The helper left no texture behind, so the token it was reserved for
+            // has to go back before the CPU chain asks for one of its own.
+            viewCache_.erase(token);
+            token = imageToken(scene_, index, srgbChannel, normalMap, 'c');
+            view = lookupView(token);
+            if (view.resident) {
+                record(srgbChannel, token, chainBytes);
+                return true;
+            }
+            return installCpuChain(token, view);
         };
 
         if (useSrgb && !createView(true)) {
@@ -3905,16 +4047,368 @@ std::uint64_t Renderer::loadTimeSliceNs() const
     return static_cast<std::uint64_t>(ms) * 1'000'000ull;
 }
 
+// ---------------------------------------------------------------------------
+// Asset registry
+// ---------------------------------------------------------------------------
+
+asset::AssetKey Renderer::makeSceneKey(const std::string& path, int sceneIndex) const
+{
+    if (!registryEnabled_) {
+        return asset::AssetKey{};
+    }
+    return asset::makeAssetKey(
+        path, sceneIndex, asset::LoadOptions{ config_.ktx2, config_.draco });
+}
+
+void Renderer::trackRequest(std::uint64_t id, asset::AssetKey key)
+{
+    if (id == 0 || !key.valid()) {
+        return;
+    }
+    requestKeys_.insert_or_assign(id, std::move(key));
+}
+
+asset::AssetKey Renderer::untrackRequest(std::uint64_t id)
+{
+    const auto found = requestKeys_.find(id);
+    if (found == requestKeys_.end()) {
+        return asset::AssetKey{};
+    }
+    asset::AssetKey key = std::move(found->second);
+    requestKeys_.erase(found);
+    return key;
+}
+
+std::string Renderer::imageToken(
+    const asset::Scene& scene,
+    std::size_t image,
+    bool srgbChannel,
+    bool normalMap,
+    char mipMode)
+{
+    const asset::ImageData& data = scene.images[image];
+    std::string token;
+    if (!registryEnabled_) {
+        // A serial instead of the source key means no two bypass views can ever
+        // collide, so every image keeps getting its own texture and its own
+        // retirement exactly as it did before the cache existed.
+        token = std::to_string(++bypassViewSerial_);
+    } else {
+        // An image the importer could not name falls back to the scene path plus
+        // its index: no real file can produce that key, and it stays stable for
+        // this entry's own reloads.
+        token = !data.sourceKey.empty()
+            ? data.sourceKey
+            : scene.path + "#image/" + std::to_string(image);
+    }
+
+    const std::uint32_t levels = data.format == asset::ImageFormat::Bc7
+        ? static_cast<std::uint32_t>(data.mips.size())
+        : mipLevelCount(data.width, data.height);
+    token += '|';
+    // Format, channel, normal-map flag, mip mode, extent and level count: every
+    // one of them can change what a sampler reads out of the same bytes.
+    token += data.format == asset::ImageFormat::Bc7 ? 'b' : 'r';
+    token += srgbChannel ? 's' : 'l';
+    token += normalMap ? 'n' : '-';
+    token += mipMode;
+    token += '|';
+    token += std::to_string(data.width);
+    token += 'x';
+    token += std::to_string(data.height);
+    token += '|';
+    token += std::to_string(levels);
+    return token;
+}
+
+Renderer::ViewLookup Renderer::lookupView(const std::string& token)
+{
+    const auto found = viewCache_.find(token);
+    if (found != viewCache_.end()) {
+        return ViewLookup{ found->second.get(), &found->second };
+    }
+    // The slot is reserved here so the creator can hand its handle straight to
+    // the device. Rehashing an unordered_map never invalidates a reference to an
+    // element, so the pointer stays usable for as long as the token does.
+    const auto inserted = viewCache_.try_emplace(token);
+    MR_ASSERT_MSG(inserted.second, "image view token reserved twice");
+    return ViewLookup{ nullptr, &inserted.first->second };
+}
+
+SDL_GPUTexture* Renderer::viewObject(const std::string& token)
+{
+    if (token.empty()) {
+        return nullptr;
+    }
+    const auto found = viewCache_.find(token);
+    MR_ASSERT_MSG(found != viewCache_.end(), "image view token has no cache entry");
+    return found == viewCache_.end() ? nullptr : found->second.get();
+}
+
+Renderer::RetainedScene& Renderer::retainedFor(const std::string& id)
+{
+    return retained_[id];
+}
+
+void Renderer::installDisplay(const std::string& id)
+{
+    RetainedScene& entry = retainedFor(id);
+    vertexBuffer_ = entry.vertexBuffer.get();
+    indexBuffer_ = entry.indexBuffer.get();
+    morphDeltasBuffer_ = entry.morphDeltasBuffer.get();
+
+    imageTextures_.assign(scene_.images.size(), ImageTextures{});
+    const std::size_t views = std::min(imageTextures_.size(), entry.images.size());
+    for (std::size_t index = 0; index < views; ++index) {
+        imageTextures_[index].srgb = viewObject(entry.images[index].srgb);
+        imageTextures_[index].linear = viewObject(entry.images[index].linear);
+    }
+
+    // The ledger describes the displayed scene whether its bytes arrived in this
+    // swap or in the one that first uploaded them.
+    residentVertexCount_ = entry.vertexCount;
+    residentIndexCount_ = entry.indexCount;
+    residentGeometryBytes_ = entry.vertexBytes;
+    residentIndexBytes_ = entry.indexBytes;
+    residentImageBytes_ = entry.viewBytes;
+    displayedId_ = id;
+}
+
+std::vector<asset::AssetRegistry::ViewRef> Renderer::collectViews(RetainedScene& entry)
+{
+    std::vector<asset::AssetRegistry::ViewRef> views;
+    entry.viewBytes = 0;
+
+    auto add = [&views, &entry](const std::string& token, std::size_t bytes) {
+        if (token.empty()) {
+            return;
+        }
+        // Two image indices of one file name one token, and the device holds one
+        // texture for them, so the entry is charged once.
+        const auto duplicate = std::find_if(
+            views.begin(),
+            views.end(),
+            [&token](const asset::AssetRegistry::ViewRef& view) {
+                return view.token == token;
+            });
+        if (duplicate != views.end()) {
+            return;
+        }
+        entry.viewBytes += bytes;
+        views.push_back(asset::AssetRegistry::ViewRef{ token, bytes });
+    };
+
+    for (const RetainedScene::Views& image : entry.images) {
+        add(image.srgb, image.srgbBytes);
+        add(image.linear, image.linearBytes);
+    }
+    return views;
+}
+
+void Renderer::retainEntry(
+    const asset::AssetKey& key,
+    asset::SceneMetadata&& metadata,
+    RetainedScene& entry,
+    std::vector<asset::AssetRegistry::ViewRef>&& views)
+{
+    if (!registryEnabled_ || !key.valid()) {
+        return;
+    }
+    ++registryClock_;
+    [[maybe_unused]] asset::AssetRegistry::Entry* inserted = registry_.insert(
+        key,
+        std::move(metadata),
+        entry.geometryTotal(),
+        std::move(views),
+        registryClock_);
+    MR_ASSERT_MSG(inserted != nullptr, "a registry entry was inserted twice");
+    registry_.use(key, registryClock_);
+}
+
+void Renderer::dropView(const std::string& token, std::vector<gpu::Texture>& textures)
+{
+    if (token.empty()) {
+        return;
+    }
+    const auto found = viewCache_.find(token);
+    if (found == viewCache_.end()) {
+        return;
+    }
+    if (registryEnabled_ && registry_.viewRefs(token) > 0u) {
+        // Another entry still samples through it; the count reached zero only
+        // for the holders `retireAfterSwap()` dropped.
+        return;
+    }
+    textures.push_back(std::move(found->second));
+    viewCache_.erase(found);
+}
+
+void Renderer::retireAfterSwap(const std::string& displayed)
+{
+    // Eviction belongs at the swap point and nowhere else: it is the only moment
+    // the incoming scene has taken over every binding, so what it does not name
+    // can go to the deferred queue without waiting on a fence.
+    MR_ASSERT(!pending_ || pending_->phase == PendingScene::Phase::Done);
+
+    std::vector<gpu::Texture> textures;
+    std::vector<gpu::Buffer> buffers;
+    auto dropEntry = [this, &textures, &buffers](RetainedScene& entry) {
+        for (const RetainedScene::Views& views : entry.images) {
+            dropView(views.srgb, textures);
+            dropView(views.linear, textures);
+        }
+        buffers.push_back(std::move(entry.vertexBuffer));
+        buffers.push_back(std::move(entry.indexBuffer));
+        buffers.push_back(std::move(entry.morphDeltasBuffer));
+    };
+
+    if (!registryEnabled_ || !displayedKey_.valid()) {
+        for (auto it = retained_.begin(); it != retained_.end();) {
+            if (it->first == displayed) {
+                ++it;
+                continue;
+            }
+            dropEntry(it->second);
+            it = retained_.erase(it);
+        }
+        retireTargets(std::move(textures), std::move(buffers));
+        return;
+    }
+
+    const asset::AssetRegistry::Eviction eviction = registry_.evict(displayedKey_);
+    for (const asset::AssetRegistry::Entry& dropped : eviction.dropped) {
+        MR_ASSERT_MSG(
+            !(dropped.key == displayedKey_), "the displayed entry was evicted");
+        const auto found = retained_.find(dropped.key.id);
+        if (found == retained_.end()) {
+            continue;
+        }
+        // The registry already released this entry's refs, so a view that no
+        // other holder names is freed here and a shared one stays.
+        dropEntry(found->second);
+        retained_.erase(found);
+    }
+    retireTargets(std::move(textures), std::move(buffers));
+}
+
+void Renderer::logRegistrySwap(const asset::AssetKey& key, bool hit, double metadataCopyMs)
+{
+    if (!registryEnabled_ || !key.valid()) {
+        return;
+    }
+    const asset::AssetRegistry::Entry* entry = registry_.find(key);
+    if (!entry) {
+        return;
+    }
+    const RetainedScene& retained = retainedFor(key.id);
+    std::size_t shared = 0;
+    for (const asset::AssetRegistry::ViewRef& view : entry->views) {
+        if (registry_.viewRefs(view.token) > 1u) {
+            ++shared;
+        }
+    }
+
+    if (hit) {
+        logInfo(
+            "Asset registry: hit %s | decode skipped %.2f ms | upload skipped %.2f MiB"
+            " | metadata copy %.2f ms | shared image view(s) %zu",
+            key.label().c_str(),
+            entry->metadata.decodeMs,
+            mibOf(retained.geometryTotal() + retained.viewBytes),
+            metadataCopyMs,
+            shared);
+    } else {
+        logInfo(
+            "Asset registry: insert %s | metadata copy %.2f ms / %.2f MiB"
+            " | geometry %.2f MiB | %zu image view(s), %zu shared",
+            key.label().c_str(),
+            metadataCopyMs,
+            mibOf(entry->metadata.bytes),
+            mibOf(retained.geometryTotal()),
+            entry->views.size(),
+            shared);
+    }
+
+    // The resident ledger keeps describing the displayed scene alone, so what the
+    // registry holds on top of it has to be readable as its own row.
+    const std::size_t displayedBytes =
+        entry->metadata.bytes + entry->geometryBytes + retained.viewBytes;
+    const std::size_t retainedBytes = registry_.retainedBytes();
+    logInfo("Asset registry: %zu entry(s), %.2f MiB retained beyond the displayed scene",
+        registry_.entryCount(),
+        mibOf(retainedBytes > displayedBytes ? retainedBytes - displayedBytes : 0));
+}
+
+void Renderer::logRegistryStats()
+{
+    if (!registryEnabled_) {
+        return;
+    }
+    const asset::AssetRegistry::Stats& stats = registry_.stats();
+    if (stats.hits == 0 && stats.misses == 0 && stats.insertions == 0) {
+        return;
+    }
+    logInfo(
+        "Asset registry: %zu entry(s), %zu hit(s), %zu miss(s)"
+        " | decoded %.2f MiB skipped, uploaded %.2f MiB skipped"
+        " | evictions %zu | retained %.2f MiB",
+        registry_.entryCount(),
+        stats.hits,
+        stats.misses,
+        mibOf(stats.decodedBytes),
+        mibOf(stats.uploadedBytes),
+        stats.evictions,
+        mibOf(registry_.retainedBytes()));
+}
+
 bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
 {
     if (!loader_ || path.empty()) {
         return false;
     }
-    return loader_->request(path, sceneIndex) != 0;
+    const asset::AssetKey key = makeSceneKey(path, sceneIndex);
+    if (key.valid() && registry_.find(key)) {
+        // The entry is already resident, so the worker is never asked to decode it
+        // again. The install itself waits for the frame path, because that is the
+        // only moment an eviction may happen, and anything still in flight belongs
+        // to an older request: latest wins, so it is cancelled here.
+        for (const auto& request : requestKeys_) {
+            loader_->cancel(request.first);
+        }
+        pendingHit_ = key;
+        loadRequestAt_ = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    const std::uint64_t id = loader_->request(path, sceneIndex);
+    if (id == 0) {
+        return false;
+    }
+    trackRequest(id, std::move(key));
+    loadRequestAt_ = std::chrono::steady_clock::now();
+    return true;
 }
 
 void Renderer::pumpAsyncLoad()
 {
+    // A queued hit is the newest request, so it installs before anything else and
+    // the slot its decode left behind is dropped with it.
+    if (pendingHit_.valid()) {
+        const asset::AssetKey key = pendingHit_;
+        pendingHit_ = asset::AssetKey{};
+        discardPendingSlot();
+        std::string hitError;
+        if (!activateRegistryHit(key, hitError)) {
+            logError("Registry swap failed: %s | %s",
+                key.label().c_str(),
+                hitError.c_str());
+            if (!sceneReady_) {
+                loadFailed_ = true;
+            }
+        }
+        return;
+    }
+
     // Reap finished copies first: the staging buffers of a slot must not pile
     // up while a long decode is still running. Order is kept, so the compaction
     // moves the copies that are still in flight down.
@@ -3937,6 +4431,9 @@ void Renderer::pumpAsyncLoad()
 
     asset::LoadResult result;
     while (loader_ && loader_->poll(result)) {
+        // Every request reports exactly one result, cancelled or not, so its
+        // identity leaves the table here.
+        const asset::AssetKey key = untrackRequest(result.id);
         if (result.state == asset::LoadState::Failed) {
             logError(
                 "Async load failed: %s | %s",
@@ -3955,8 +4452,15 @@ void Renderer::pumpAsyncLoad()
         // being uploaded replaces it, because the newer request is what the
         // caller asked for last.
         discardPendingSlot();
+        if (key.valid() && registry_.find(key)) {
+            // The same file was requested twice and the first answer is already
+            // retained; this decode is the redundant one, so it is dropped and the
+            // resident entry installs instead.
+            pendingHit_ = key;
+            continue;
+        }
         std::string error;
-        if (!adoptLoadResult(result, error)) {
+        if (!adoptLoadResult(result, key, error)) {
             logError("Async load rejected: %s", error.c_str());
             if (!sceneReady_) {
                 loadFailed_ = true;
@@ -4014,13 +4518,33 @@ void Renderer::pumpAsyncLoad()
     }
 }
 
-bool Renderer::adoptLoadResult(asset::LoadResult& result, std::string& error)
+bool Renderer::adoptLoadResult(
+    asset::LoadResult& result,
+    asset::AssetKey key,
+    std::string& error)
 {
     auto slot = std::make_unique<PendingScene>();
     slot->id = result.id;
     slot->path = std::move(result.path);
     slot->decodeMs = result.decodeMs;
     slot->scene = std::move(result.scene);
+    slot->key = std::move(key);
+    slot->entryId = slot->key.valid()
+        ? slot->key.id
+        : bypassEntryId(++bypassEntrySerial_);
+
+    if (slot->key.valid()) {
+        // One decode requested for a key the registry did not hold: that is the
+        // miss the exit summary counts, whether or not the upload reaches the end.
+        registry_.countMiss();
+        // The snapshot is taken here, while the scene is still exactly what the
+        // importer described: the upload only reads it, and the derived state that
+        // runs at the swap writes into the renderer's own working copy.
+        const auto snapshotStart = std::chrono::steady_clock::now();
+        slot->metadata = asset::makeSceneMetadata(slot->scene, slot->decodeMs);
+        slot->metadataCopyMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - snapshotStart).count();
+    }
 
     if (!beginPendingUpload(*slot, error)) {
         error = "'" + slot->path + "': " + error;
@@ -4045,12 +4569,16 @@ bool Renderer::beginPendingUpload(PendingScene& slot, std::string& error)
 
     slot.vertexBytes = static_cast<Uint32>(scene.vertices.size() * sizeof(asset::Vertex));
     slot.indexBytes = static_cast<Uint32>(scene.indices.size() * sizeof(std::uint32_t));
+    slot.retained.vertexCount = static_cast<std::uint32_t>(scene.vertices.size());
+    slot.retained.indexCount = static_cast<std::uint32_t>(scene.indices.size());
+    slot.retained.vertexBytes = slot.vertexBytes;
+    slot.retained.indexBytes = slot.indexBytes;
     // Allocation is not counted; only the chunked copies below fill
     // slot.uploadedBytes, so buffers and deltas are never reported twice.
     if (!device_->createBuffer(
             SDL_GPU_BUFFERUSAGE_VERTEX,
             slot.vertexBytes,
-            slot.vertexBuffer,
+            slot.retained.vertexBuffer,
             error)) {
         error = "Vertex buffer: " + error;
         return false;
@@ -4058,7 +4586,7 @@ bool Renderer::beginPendingUpload(PendingScene& slot, std::string& error)
     if (!device_->createBuffer(
             SDL_GPU_BUFFERUSAGE_INDEX,
             slot.indexBytes,
-            slot.indexBuffer,
+            slot.retained.indexBuffer,
             error)) {
         error = "Index buffer: " + error;
         return false;
@@ -4071,7 +4599,7 @@ bool Renderer::beginPendingUpload(PendingScene& slot, std::string& error)
         slot.deltaBases.assign(scene.morphs.size(), 0);
         for (std::size_t index = 0; index < scene.morphs.size(); ++index) {
             slot.deltaBases[index] = static_cast<std::uint32_t>(deltaFloat4s);
-            deltaFloat4s += scene.morphs[index].deltas.size();
+            deltaFloat4s += scene.morphs[index].deltaCount();
         }
         if (deltaFloat4s > 0) {
             if (deltaFloat4s > std::numeric_limits<Uint32>::max() / sizeof(glm::vec4)) {
@@ -4083,16 +4611,17 @@ bool Renderer::beginPendingUpload(PendingScene& slot, std::string& error)
             if (!device_->createBuffer(
                     SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
                     deltaBytes,
-                    slot.morphDeltasBuffer,
+                    slot.retained.morphDeltasBuffer,
                     error)) {
                 error = "Morph delta buffer: " + error;
                 return false;
             }
+            slot.retained.deltaBytes = deltaBytes;
         }
     }
 
     collectImageUsage(scene, slot.imageUsage);
-    slot.imageTextures.resize(scene.images.size());
+    slot.retained.images.assign(scene.images.size(), RetainedScene::Views{});
     for (std::size_t index = 0; index < scene.images.size(); ++index) {
         const asset::ImageData& image = scene.images[index];
         if (slot.imageUsage[index] != 0 && !image.valid()) {
@@ -4119,7 +4648,7 @@ bool Renderer::advancePendingUpload(std::uint32_t budgetBytes, std::string& erro
     if (slot.phase == PendingScene::Phase::Vertices) {
         const std::uint32_t before = slot.vertexCursor;
         if (!uploadPendingChunk(
-                slot.vertexBuffer,
+                slot.retained.vertexBuffer,
                 0u,
                 slot.vertexCursor,
                 slot.vertexBytes,
@@ -4142,7 +4671,7 @@ bool Renderer::advancePendingUpload(std::uint32_t budgetBytes, std::string& erro
     if (slot.phase == PendingScene::Phase::Indices) {
         const std::uint32_t before = slot.indexCursor;
         if (!uploadPendingChunk(
-                slot.indexBuffer,
+                slot.retained.indexBuffer,
                 0u,
                 slot.indexCursor,
                 slot.indexBytes,
@@ -4160,20 +4689,20 @@ bool Renderer::advancePendingUpload(std::uint32_t budgetBytes, std::string& erro
     }
 
     if (slot.phase == PendingScene::Phase::MorphDeltas) {
-        if (!slot.morphDeltasBuffer) {
+        if (!slot.retained.morphDeltasBuffer) {
             slot.phase = PendingScene::Phase::Images;
         } else {
             while (slot.deltaIndex < slot.scene.morphs.size()) {
                 const asset::MorphGeometry& geometry = slot.scene.morphs[slot.deltaIndex];
                 const Uint32 regionBytes = static_cast<Uint32>(
-                    geometry.deltas.size() * sizeof(glm::vec4));
+                    geometry.deltaCount() * sizeof(glm::vec4));
                 if ((remaining == 0 || sliceExpired()) && slot.deltaCursor < regionBytes) {
                     return true;
                 }
                 if (regionBytes > 0) {
                     const std::uint32_t before = slot.deltaCursor;
                     if (!uploadPendingChunk(
-                            slot.morphDeltasBuffer,
+                            slot.retained.morphDeltasBuffer,
                             static_cast<Uint32>(
                                 slot.deltaBases[slot.deltaIndex] * sizeof(glm::vec4)),
                             slot.deltaCursor,
@@ -4292,9 +4821,6 @@ bool Renderer::uploadPendingImageWindow(
         }
 
         const SDL_GPUTextureFormat viewFormat = imageViewFormat(image, srgbChannel);
-        gpu::Texture& texture = srgbChannel
-            ? slot.imageTextures[slot.imageIndex].srgb
-            : slot.imageTextures[slot.imageIndex].linear;
         if (slot.imageLevels == 0) {
             slot.imageLevels = image.format == asset::ImageFormat::Bc7
                 ? static_cast<std::uint32_t>(image.mips.size())
@@ -4312,6 +4838,43 @@ bool Renderer::uploadPendingImageWindow(
             }
         };
 
+        // One shared view per image channel. The token names it, and a view an
+        // older entry already holds is installed without a single byte crossing
+        // the bus. Recording the token as soon as this frame claims the channel is
+        // what lets the next frame find the same half-filled texture again, and
+        // what the adopted entry owns at the swap.
+        const bool normalMap = !srgbChannel && (usage & 4u) != 0;
+        std::string& token = srgbChannel
+            ? slot.retained.images[slot.imageIndex].srgb
+            : slot.retained.images[slot.imageIndex].linear;
+        std::size_t& viewByteCount = srgbChannel
+            ? slot.retained.images[slot.imageIndex].srgbBytes
+            : slot.retained.images[slot.imageIndex].linearBytes;
+        const bool channelNew = token.empty();
+        if (channelNew) {
+            const char mipMode = image.format == asset::ImageFormat::Bc7
+                ? 'k'
+                : (mipGenerator_.ready() && slot.imageLevels > 1 ? 'g' : 'c');
+            token = imageToken(
+                slot.scene, slot.imageIndex, srgbChannel, normalMap, mipMode);
+        }
+        ViewLookup channel = lookupView(token);
+        if (channelNew) {
+            viewByteCount = image.format == asset::ImageFormat::Bc7
+                ? image.byteSize()
+                : mipChainByteCount(image.width, image.height);
+            if (channel.resident) {
+                ++slot.borrowedViews;
+                finishView(srgbChannel);
+                continue;
+            }
+            slot.createdTokens.push_back(token);
+        }
+        // The cache node this channel writes its handle into. It is a pointer, not
+        // a reference, because the GPU-mip fallback below re-tokens the channel and
+        // the node it reserved a moment ago is already gone.
+        gpu::Texture* texture = channel.slot;
+
         if (image.format == asset::ImageFormat::Bc7) {
             const std::uint32_t level = slot.imageLevel;
             const asset::ImageMip& mip = image.mips[level];
@@ -4322,13 +4885,13 @@ bool Renderer::uploadPendingImageWindow(
                 return true;
             }
 
-            if (!texture && !device_->createTextureWithMipLevels(
+            if (!*texture && !device_->createTextureWithMipLevels(
                     viewFormat,
                     SDL_GPU_TEXTUREUSAGE_SAMPLER,
                     image.width,
                     image.height,
                     slot.imageLevels,
-                    texture,
+                    *texture,
                     error)) {
                 error = "image[" + std::to_string(slot.imageIndex) + "] " +
                     (srgbChannel ? "srgb" : "linear") + ": " + error;
@@ -4343,7 +4906,7 @@ bool Renderer::uploadPendingImageWindow(
             };
             gpu::PendingUpload upload;
             if (!device_->uploadTextureMipLevels(
-                    texture, &data, level, 1u, upload, error)) {
+                    *texture, &data, level, 1u, upload, error)) {
                 error = "image[" + std::to_string(slot.imageIndex) + "] level " +
                     std::to_string(level) + ": " + error;
                 return false;
@@ -4359,7 +4922,6 @@ bool Renderer::uploadPendingImageWindow(
             progress = true;
 
             if (slot.imageLevel >= slot.imageLevels) {
-                slot.imageBytes += image.byteSize();
                 finishView(srgbChannel);
             }
             if (SDL_GetTicksNS() >= slot.cpuDeadlineNs) {
@@ -4368,12 +4930,10 @@ bool Renderer::uploadPendingImageWindow(
             continue;
         }
 
-        const bool normalMap = !srgbChannel && (usage & 4u) != 0;
+        const std::size_t chainBytes = mipChainByteCount(image.width, image.height);
         if (slot.imageLevel == 0 && mipGenerator_.ready() && slot.imageLevels > 1) {
             const std::size_t levelZeroBytes =
                 static_cast<std::size_t>(image.width) * image.height * 4u;
-            const std::size_t chainBytes =
-                mipChainByteCount(image.width, image.height);
             // The job is accounted by the whole chain it makes resident; the
             // "frame did nothing else" rule still lets one oversized view
             // through, so the slot cannot stick on its own ceiling.
@@ -4389,12 +4949,11 @@ bool Renderer::uploadPendingImageWindow(
                     viewFormat,
                     normalMap,
                     slot.imageLevels,
-                    texture,
+                    *texture,
                     levelZero,
                     generation,
                     gpuError)) {
                 slot.uploadedBytes += chainBytes;
-                slot.imageBytes += chainBytes;
                 slot.stagedBytes += levelZeroBytes;
                 slot.mipStagedBytes += levelZeroBytes;
                 slot.generatedBytes += chainBytes - levelZeroBytes;
@@ -4422,16 +4981,30 @@ bool Renderer::uploadPendingImageWindow(
                 slot.imageIndex,
                 srgbChannel ? "srgb" : "linear",
                 gpuError.c_str());
-            // The helper dropped its texture, so the CPU chain can take over.
+            // The helper dropped its texture, so the reservation it was created
+            // for goes back and the CPU chain claims a view of its own: a
+            // generated chain and a filtered one are not the same bytes, so they
+            // must not share a token.
+            viewCache_.erase(token);
+            MR_ASSERT(!slot.createdTokens.empty() && slot.createdTokens.back() == token);
+            slot.createdTokens.pop_back();
+            token = imageToken(slot.scene, slot.imageIndex, srgbChannel, normalMap, 'c');
+            channel = lookupView(token);
+            if (channel.resident) {
+                finishView(srgbChannel);
+                continue;
+            }
+            slot.createdTokens.push_back(token);
+            texture = channel.slot;
         }
 
-        if (!texture && !device_->createTextureWithMipLevels(
+        if (!*texture && !device_->createTextureWithMipLevels(
                 viewFormat,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER,
                 image.width,
                 image.height,
                 slot.imageLevels,
-                texture,
+                *texture,
                 error)) {
             error = "image[" + std::to_string(slot.imageIndex) + "] " +
                 (srgbChannel ? "srgb" : "linear") + ": " + error;
@@ -4509,7 +5082,7 @@ bool Renderer::uploadPendingImageWindow(
 
             gpu::PendingUpload upload;
             if (!device_->uploadTextureMipLevels(
-                    texture,
+                    *texture,
                     &mip,
                     level,
                     1u,
@@ -4530,7 +5103,6 @@ bool Renderer::uploadPendingImageWindow(
             progress = true;
 
             if (slot.imageLevel >= slot.imageLevels) {
-                slot.imageBytes += mipChainByteCount(image.width, image.height);
                 finishView(srgbChannel);
                 break;
             }
@@ -4571,6 +5143,15 @@ void Renderer::discardPendingSlot()
         std::string ignored;
         drainPendingUploads(*pending_, ignored);
     }
+    // A view this slot created was never adopted, so no entry retains it and it
+    // leaves the cache here. A borrowed view stays with the entry that owns it,
+    // which is why only `createdTokens` is walked.
+    std::vector<gpu::Texture> textures;
+    for (const std::string& token : pending_->createdTokens) {
+        dropView(token, textures);
+    }
+    pending_->createdTokens.clear();
+    retireTargets(std::move(textures), {});
     pending_.reset();
 }
 
@@ -4597,23 +5178,79 @@ bool Renderer::activatePending(std::string& error)
     const double waitMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - swapStart).count() - drainMs;
 
-    std::vector<gpu::Texture> retired;
-    for (ImageTextures& views : imageTextures_) {
-        if (views.srgb) {
-            retired.push_back(std::move(views.srgb));
-        }
-        if (views.linear) {
-            retired.push_back(std::move(views.linear));
-        }
+    SwapReport report;
+    report.drainMs = drainMs;
+    report.waitMs = waitMs;
+    report.decodeMs = slot.decodeMs;
+    report.jobs = slot.jobCount;
+    report.deviceBytes = slot.uploadedBytes;
+    report.uploadFrames = slot.uploadFrames;
+    report.peakFrameBytes = slot.peakFrameUploadBytes;
+    report.mipViews = slot.mipViews;
+    report.mipLevels = slot.mipLevels;
+    report.mipStagedBytes = slot.mipStagedBytes;
+    report.mipGeneratedBytes = slot.generatedBytes;
+    report.mipJobs = slot.mipJobs;
+
+    const asset::AssetKey key = slot.key;
+    const std::string entryId = slot.entryId;
+    const double metadataCopyMs = slot.metadataCopyMs;
+    const std::size_t uploadedBytes = slot.uploadedBytes;
+    asset::SceneMetadata metadata = std::move(slot.metadata);
+
+    // The slot's GPU half becomes the entry that owns it from here on and the
+    // display members borrow from that entry, which is what lets the next request
+    // for the same key install without putting a byte on the bus.
+    MR_ASSERT_MSG(
+        retained_.find(entryId) == retained_.end(),
+        "a retained entry was adopted twice");
+    retained_[entryId] = std::move(slot.retained);
+    RetainedScene& entry = retained_[entryId];
+    std::vector<asset::AssetRegistry::ViewRef> views = collectViews(entry);
+
+    // The scene moves in first: `installDisplay` sizes the per-image view table
+    // from `scene_.images`, so borrowing the handles before that would bind an
+    // empty table and leave every material on the default white texture.
+    scene_ = std::move(slot.scene);
+    installDisplay(entryId);
+    displayedKey_ = key;
+    uploadedBytes_ += uploadedBytes;
+    // Released before the retirement pass, which asserts that no slot is still
+    // mid-upload when an entry goes away.
+    pending_.reset();
+
+    // Insert first: a view shared with an older entry needs both holders recorded
+    // before the eviction pass releases references, or the entry that just
+    // borrowed the view could be reported as its last holder.
+    retainEntry(key, std::move(metadata), entry, std::move(views));
+    retireAfterSwap(entryId);
+    report.retireMs = elapsedMilliseconds(swapStart) - drainMs - waitMs;
+
+    if (!installSceneTail(report, error)) {
+        return false;
     }
-    imageTextures_.clear();
-    // Every frame fence just passed, so this releases the handles at once.
-    retireTargets(std::move(retired));
+    logRegistrySwap(key, false, metadataCopyMs);
+    return true;
+}
+
+// Derived state, per-frame buffers, pipelines and bindings for a scene whose
+// geometry and image views are already installed, then the swap's log lines. Both
+// swap paths end here, because a hit has to reproduce the miss path's logs and its
+// pixel state exactly.
+bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
+{
+    const auto tailStart = std::chrono::steady_clock::now();
+
+    const std::size_t separator = scene_.path.find_last_of("/\\");
+    modelName_ = separator == std::string::npos
+        ? scene_.path
+        : scene_.path.substr(separator + 1);
 
     materialBindings_.clear();
-    vertexBuffer_.reset();
-    indexBuffer_.reset();
-    morphDeltasBuffer_.reset();
+    // The scratch streams are sized from the derived counts of the incoming scene,
+    // so they are rebuilt here. Dropping these handles in place is safe because
+    // every frame fence has just passed: the miss path waits inside
+    // activatePending() and the hit path inside activateRegistryHit().
     for (FrameResources& frame : frames_) {
         frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
@@ -4630,38 +5267,8 @@ bool Renderer::activatePending(std::string& error)
     debugOverlayBuildLogged_ = false;
     debugOverlayTruncationLogged_ = false;
     debugFrustumValid_ = false;
-    uploadedBytes_ -= std::min(uploadedBytes_, sceneBytes_);
-    sceneBytes_ = 0;
 
-    const bool deltasOnDevice = static_cast<bool>(slot.morphDeltasBuffer);
-    const double decodeMs = slot.decodeMs;
-    const std::size_t jobs = slot.jobCount;
-    const std::size_t slotBytes = slot.uploadedBytes;
-    const std::size_t uploadFrames = slot.uploadFrames;
-    const std::size_t peakFrameBytes = slot.peakFrameUploadBytes;
-    const std::size_t mipViews = slot.mipViews;
-    const std::size_t mipLevels = slot.mipLevels;
-    const std::size_t mipStaged = slot.mipStagedBytes;
-    const std::size_t mipGenerated = slot.generatedBytes;
-    const std::size_t mipJobs = slot.mipJobs;
-    const double retireMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - swapStart).count() - drainMs - waitMs;
-    scene_ = std::move(slot.scene);
-    vertexBuffer_ = std::move(slot.vertexBuffer);
-    indexBuffer_ = std::move(slot.indexBuffer);
-    morphDeltasBuffer_ = std::move(slot.morphDeltasBuffer);
-    imageTextures_ = std::move(slot.imageTextures);
-    uploadedBytes_ += slot.uploadedBytes;
-    sceneBytes_ += slot.uploadedBytes;
-    residentGeometryBytes_ = slot.vertexBytes;
-    residentIndexBytes_ = slot.indexBytes;
-    residentImageBytes_ = slot.imageBytes;
-
-    const std::size_t separator = scene_.path.find_last_of("/\\");
-    modelName_ = separator == std::string::npos
-        ? scene_.path
-        : scene_.path.substr(separator + 1);
-
+    const bool deltasOnDevice = static_cast<bool>(morphDeltasBuffer_);
     if (!initializeSkinning(error)) {
         return false;
     }
@@ -4689,9 +5296,7 @@ bool Renderer::activatePending(std::string& error)
         camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, aspect);
     }
     captureDebugFrustum();
-    const double derivedMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - swapStart).count() -
-        drainMs - waitMs - retireMs;
+    const double derivedMs = elapsedMilliseconds(tailStart);
 
     selectVertexVariants();
     if (!ensureSceneShaders(error) ||
@@ -4705,9 +5310,7 @@ bool Renderer::activatePending(std::string& error)
         !createMaterialBindings(error)) {
         return false;
     }
-    const double deviceMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - swapStart).count() -
-        drainMs - waitMs - retireMs - derivedMs;
+    const double deviceMs = elapsedMilliseconds(tailStart) - derivedMs;
     updateShadowMatrix(true);
     if (!uploadShadowDebugLines(error)) {
         return false;
@@ -4720,38 +5323,109 @@ bool Renderer::activatePending(std::string& error)
 
     sceneReady_ = true;
     loadFailed_ = false;
-    pending_.reset();
-    logSceneSummary(decodeMs);
+    logSceneSummary(report.decodeMs);
 
     const std::size_t releasedBytes = releaseSceneCpuCopies();
-    const double swapMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - swapStart).count();
+    const double tailMs = elapsedMilliseconds(tailStart);
+    const double swapMs = report.drainMs + report.waitMs + report.retireMs + tailMs;
+    // Measured from the request, so a miss carries its decode and every frame its
+    // upload was amortized across while a hit carries only the install above.
+    const double requestMs = loadRequestAt_ ? elapsedMilliseconds(*loadRequestAt_) : 0.0;
+    loadRequestAt_.reset();
     logInfo("Scene swap: %.2f ms | %zu upload job(s), %.2f MiB on the device | %zu retired group(s) waiting",
         swapMs,
-        jobs,
-        static_cast<double>(slotBytes) / (1024.0 * 1024.0),
+        report.jobs,
+        mibOf(report.deviceBytes),
         retiredTargets_.size());
     logInfo("Upload window: %zu frame(s), %.2f MiB in the heaviest frame",
-        uploadFrames,
-        static_cast<double>(peakFrameBytes) / (1024.0 * 1024.0));
-    if (mipViews > 0) {
+        report.uploadFrames,
+        mibOf(report.peakFrameBytes));
+    if (report.mipViews > 0) {
         logInfo("GPU mips: %zu view(s), %zu level(s), %.2f MiB generated from %.2f MiB staged in %zu job(s)",
-            mipViews,
-            mipLevels,
-            static_cast<double>(mipGenerated) / (1024.0 * 1024.0),
-            static_cast<double>(mipStaged) / (1024.0 * 1024.0),
-            mipJobs);
+            report.mipViews,
+            report.mipLevels,
+            mibOf(report.mipGeneratedBytes),
+            mibOf(report.mipStagedBytes),
+            report.mipJobs);
+    }
+    if (report.hit) {
+        // Staging is what the upload path pays and a hit pays nothing, so the hit
+        // keeps its own row instead of hiding the zero inside the split.
+        logInfo("Registry swap: staging 0.00 ms");
     }
     logInfo("Swap split: staging %.2f ms, frame fences %.2f ms, deferred release %.2f ms, "
-        "derived state %.2f ms, pipelines and bindings %.2f ms, bookkeeping %.2f ms",
-        drainMs,
-        waitMs,
-        retireMs,
+        "derived state %.2f ms, pipelines and bindings %.2f ms, bookkeeping %.2f ms"
+        " | request to ready %.2f ms",
+        report.drainMs,
+        report.waitMs,
+        report.retireMs,
         derivedMs,
         deviceMs,
-        swapMs - drainMs - waitMs - retireMs - derivedMs - deviceMs);
-    logInfo("CPU copies released: %.2f MiB",
-        static_cast<double>(releasedBytes) / (1024.0 * 1024.0));
+        tailMs - derivedMs - deviceMs,
+        requestMs);
+    logInfo("CPU copies released: %.2f MiB", mibOf(releasedBytes));
+    return true;
+}
+
+bool Renderer::activateRegistryHit(const asset::AssetKey& key, std::string& error)
+{
+    asset::AssetRegistry::Entry* record = registry_.find(key);
+    if (!record) {
+        error = "'" + key.label() + "' is no longer registered.";
+        return false;
+    }
+    const auto retained = retained_.find(key.id);
+    if (retained == retained_.end()) {
+        // Metadata without its GPU half is not a hit: the snapshot gave its pixels
+        // back, so nothing could be re-uploaded from it.
+        error = "'" + key.label() + "' has no retained GPU objects.";
+        return false;
+    }
+
+    const auto swapStart = std::chrono::steady_clock::now();
+    // A hit uploads nothing, but it still replaces every handle the displayed scene
+    // owned, so the swap point has to hold the same "all frame fences just passed"
+    // invariant the miss path relies on.
+    if (!waitForAllFences(error)) {
+        return false;
+    }
+
+    const auto copyStart = std::chrono::steady_clock::now();
+    // The working copy is a fresh deep copy of the snapshot, which is what keeps
+    // the per-frame writes to node transforms, bounds and morph weights from
+    // reaching the entry a future hit will install.
+    scene_ = record->metadata.scene;
+    const double metadataCopyMs = elapsedMilliseconds(copyStart);
+
+    RetainedScene& entry = retained->second;
+    installDisplay(key.id);
+    displayedKey_ = key;
+    ++registryClock_;
+    registry_.use(key, registryClock_);
+    // "decoded skipped" is the whole CPU payload the worker would have produced,
+    // not just what the entry keeps: the snapshot dropped the bulk arrays, so a hit
+    // never materializes them either.
+    registry_.countHit(
+        record->metadata.bytes + record->metadata.releasedBytes,
+        entry.geometryTotal() + entry.viewBytes,
+        record->metadata.decodeMs);
+
+    SwapReport report;
+    report.waitMs = elapsedMilliseconds(swapStart);
+    report.decodeMs = record->metadata.decodeMs;
+    report.jobs = 0;
+    // The entry's own resident bytes are what this swap put on the device, even
+    // though they crossed the bus during an earlier one.
+    report.deviceBytes = entry.geometryTotal() + entry.viewBytes;
+    report.hit = true;
+
+    retireAfterSwap(key.id);
+    report.retireMs = elapsedMilliseconds(swapStart) - report.waitMs;
+
+    if (!installSceneTail(report, error)) {
+        return false;
+    }
+    logRegistrySwap(key, true, metadataCopyMs);
     return true;
 }
 
@@ -5749,7 +6423,6 @@ bool Renderer::createLodOverlayBuffers(std::string& error)
 
     lodOverlayScratch_.reserve(kLodOverlayMaxBoxes * kLodOverlayBoxVertices);
     uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
-    sceneBytes_ += byteSize * static_cast<Uint32>(frames_.size());
     return true;
 }
 
@@ -5966,7 +6639,6 @@ bool Renderer::createDebugOverlayBuffers(std::string& error)
         static_cast<std::size_t>(boxes) * kDebugOverlayBoxVertices);
     debugOverlayBytes_ = byteSize;
     uploadedBytes_ += static_cast<std::size_t>(byteSize) * frames_.size();
-    sceneBytes_ += static_cast<std::size_t>(byteSize) * frames_.size();
     return true;
 }
 
@@ -6018,7 +6690,7 @@ SDL_GPUTexture* Renderer::resolveTexture(
     }
 
     const ImageTextures& textures = imageTextures_[static_cast<std::size_t>(reference.image)];
-    SDL_GPUTexture* texture = srgbSlot ? textures.srgb.get() : textures.linear.get();
+    SDL_GPUTexture* texture = srgbSlot ? textures.srgb : textures.linear;
     return texture ? texture : fallback;
 }
 
@@ -6074,9 +6746,12 @@ bool Renderer::waitForAllFences(std::string& error)
     return true;
 }
 
-void Renderer::retireTargets(std::vector<gpu::Texture>&& textures)
+void Renderer::retireTargets(
+    std::vector<gpu::Texture>&& textures,
+    std::vector<gpu::Buffer>&& buffers,
+    std::vector<gpu::TransferBuffer>&& transfers)
 {
-    if (textures.empty()) {
+    if (textures.empty() && buffers.empty() && transfers.empty()) {
         return;
     }
 
@@ -6088,9 +6763,19 @@ void Renderer::retireTargets(std::vector<gpu::Texture>&& textures)
     }
 
     if (pendingFences == 0) {
+        // Nothing is in flight, so dropping the vectors here releases every
+        // handle at once -- the same moment a `reset()` would have.
         return;
     }
-    retiredTargets_.push_back(RetiredTargets{ std::move(textures), pendingFences });
+    // The hit path does not wait for the frames in flight, so the geometry
+    // buffers and the scratch streams it replaces have to be counted here too:
+    // releasing a buffer another frame still binds is exactly the read-after-free
+    // this queue exists for.
+    retiredTargets_.push_back(RetiredTargets{
+        std::move(textures),
+        std::move(buffers),
+        std::move(transfers),
+        pendingFences });
 }
 
 void Renderer::releaseRetiredTargets()
@@ -6831,7 +7516,7 @@ void Renderer::bindVariantStorage(
     // family means re-binding whatever slots that shader reads.
     SDL_GPUBuffer* slots[3] = {
         frame.skinPaletteBuffer.get(),
-        morphDeltasBuffer_.get(),
+        morphDeltasBuffer_,
         frame.morphStateBuffer.get() };
     switch (variant) {
     case VertexVariant::Static:
@@ -7068,7 +7753,7 @@ void Renderer::bindSceneResources(
     SDL_BindGPUFragmentSamplers(renderPass, 6, iblBindings, 3);
 
     SDL_GPUBufferBinding vertexBindings[2]{};
-    vertexBindings[0].buffer = vertexBuffer_.get();
+    vertexBindings[0].buffer = vertexBuffer_;
     vertexBindings[1].buffer = frame.instanceBuffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
@@ -7076,7 +7761,7 @@ void Renderer::bindSceneResources(
     // batch instead of here.
 
     SDL_GPUBufferBinding indexBinding{};
-    indexBinding.buffer = indexBuffer_.get();
+    indexBinding.buffer = indexBuffer_;
     indexBinding.offset = 0;
     SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
 }
@@ -7199,12 +7884,12 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
     }
 
     SDL_GPUBufferBinding vertexBindings[2]{};
-    vertexBindings[0].buffer = vertexBuffer_.get();
+    vertexBindings[0].buffer = vertexBuffer_;
     vertexBindings[1].buffer = frame.instanceBuffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
     SDL_GPUBufferBinding indexBinding{};
-    indexBinding.buffer = indexBuffer_.get();
+    indexBinding.buffer = indexBuffer_;
     indexBinding.offset = 0;
     SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
 

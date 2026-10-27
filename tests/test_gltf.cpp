@@ -1,5 +1,7 @@
 #include "asset/gltf.h"
 #include "asset/morph.h"
+#include "asset/path.h"
+#include "asset/registry.h"
 #include "asset/skinning.h"
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -1620,13 +1622,19 @@ void testMaterialExtensions()
     }
 }
 
-void expectFailure(const char* file, const char* message)
+void expectFailure(const char* file, const char* message, const char* reason = nullptr)
 {
     mr::asset::Scene scene;
     std::string error;
     const std::string path = std::string(MR_FIXTURE_DIR) + "/" + file;
     check(!mr::asset::loadGltf(path, -1, scene, error), message);
     check(!error.empty(), "failure reports an error message");
+    if (reason != nullptr) {
+        if (error.find(reason) == std::string::npos) {
+            std::fprintf(stderr, "FAIL[%s]: %s\n", file, error.c_str());
+        }
+        check(error.find(reason) != std::string::npos, "failure names its reason");
+    }
 }
 
 void testDraco()
@@ -1928,10 +1936,100 @@ void testLodValidation()
         "the one valid member is tagged");
 }
 
+// The registry keys image views by ImageData::sourceKey, so the identity each
+// source kind produces is a compatibility surface, not an implementation detail.
+std::string identityPath(const std::string& path)
+{
+#ifdef _WIN32
+    return mr::asset::asciiLower(mr::asset::normalizePath(path));
+#else
+    return mr::asset::normalizePath(path);
+#endif
+}
+
+void testImageSourceKeys()
+{
+    const std::string fixture = std::string(MR_FIXTURE_DIR);
+    mr::asset::Scene scene;
+    std::string error;
+
+    // A GLB chunk has no file of its own, so its model carries the identity.
+    check(load(fixture + "/material_extensions.glb", scene, error),
+        "embedded image fixture loads");
+    check(scene.images.size() == 1, "the material fixture keeps one embedded image");
+    if (scene.images.size() == 1) {
+        check(scene.images[0].sourceKey ==
+                identityPath(fixture + "/material_extensions.glb") + "#image/0",
+            "an embedded GLB image is keyed by model path and index");
+    }
+
+    // A .ktx2 beside the model is its own file even though the importer produced
+    // the pixels, and its core PNG fallback stays inside the model.
+    mr::asset::Scene ktx2;
+    check(load(fixture + "/ktx2_uastc.gltf", ktx2, error), "UASTC fixture loads for identity");
+    check(ktx2.images.size() == 2, "the UASTC fixture keeps the KTX2 and its PNG fallback");
+    if (ktx2.images.size() == 2) {
+        check(ktx2.images[0].sourceKey == identityPath(fixture + "/ktx2_uastc.ktx2"),
+            "a KTX2 source is keyed by its own path");
+        check(ktx2.images[1].sourceKey ==
+                identityPath(fixture + "/ktx2_uastc.gltf") + "#image/1",
+            "a data URI image is keyed by model path and index");
+    }
+
+    // An external PNG is keyed by the file, not by the model that names it.
+    const std::string externalDirectory =
+        std::string(MR_ASSET_DIR) + "/models/外部 资产";
+    mr::asset::Scene external;
+    check(load(externalDirectory + "/外部场景.gltf", external, error),
+        "external texture scene loads for the identity check");
+    check(external.images.size() == 1, "the external scene keeps one image");
+    if (external.images.size() == 1) {
+        check(external.images[0].sourceKey ==
+                identityPath(externalDirectory + "/纹理 图像.png"),
+            "an external PNG is keyed by its normalized path");
+    }
+
+    // The escape fixture names a PNG that really exists one directory up, so a
+    // rejection can only come from the root guard.
+    mr::asset::Scene escaped;
+    std::string escapeError;
+    check(!mr::asset::loadGltf(fixture + "/escape_root.gltf", -1, escaped, escapeError),
+        "an image above the model directory is rejected");
+    check(escapeError.find("escapes the model directory") != std::string::npos,
+        "the rejection names the root guard");
+    check(escapeError.find("../outside.png") != std::string::npos,
+        "the rejection names the URI");
+
+#ifdef _WIN32
+    // One file, two spellings: the key folds and the open still finds it.
+    const std::string lower = fixture + "/case_key.gltf";
+    const std::string upper = fixture + "/CASE_KEY.GLTf";
+    const mr::asset::LoadOptions options;
+    const mr::asset::AssetKey lowerKey = mr::asset::makeAssetKey(lower, -1, options);
+    const mr::asset::AssetKey upperKey = mr::asset::makeAssetKey(upper, -1, options);
+    check(lowerKey == upperKey, "a differently cased path folds to one asset key");
+    check(mr::asset::AssetKeyHash{}(lowerKey) == mr::asset::AssetKeyHash{}(upperKey),
+        "the folded keys hash alike");
+
+    mr::asset::Scene lowerScene;
+    mr::asset::Scene upperScene;
+    check(load(lower, lowerScene, error), "the lowercase spelling loads");
+    check(load(upper, upperScene, error), "the uppercase spelling opens the same model");
+    check(upperScene.vertices.size() == lowerScene.vertices.size() &&
+            upperScene.indices.size() == lowerScene.indices.size() &&
+            upperScene.images.size() == lowerScene.images.size(),
+        "both spellings decode the same geometry");
+    if (upperScene.images.size() == 1 && lowerScene.images.size() == 1) {
+        check(upperScene.images[0].sourceKey == lowerScene.images[0].sourceKey,
+            "the image identity does not depend on the caller's path casing");
+    }
+#endif
+}
+
 void testFailures()
 {
     expectFailure("triangles_strip.gltf", "triangle strips are rejected");
-    expectFailure("missing_image.gltf", "missing external image is rejected");
+    expectFailure("missing_image.gltf", "missing external image is rejected", "was not loaded");
     expectFailure("bad_accessor.gltf", "out-of-range accessor is rejected");
     expectFailure("required_extension.gltf", "unsupported required extension is rejected");
     expectFailure("draco_corrupt.glb", "a corrupt Draco bitstream is rejected");
@@ -1969,6 +2067,7 @@ int main()
     testMorph();
     testMorphShowcase();
     testKtx2Textures();
+    testImageSourceKeys();
     testMaterialExtensions();
     testDraco();
     testLodChains();

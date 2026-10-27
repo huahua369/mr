@@ -223,6 +223,8 @@ add_library(mr_core STATIC
   src/asset/ktx2.cpp
   src/asset/loader.cpp
   src/asset/morph.cpp
+  src/asset/path.cpp
+  src/asset/registry.cpp
   src/asset/skinning.cpp
   src/asset/texture.cpp
   src/asset/tinygltf_impl.cpp
@@ -291,3 +293,11 @@ target_compile_definitions(mr_loader_tests PRIVATE
   MR_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
 )
 add_test(NAME mr_loader COMMAND mr_loader_tests)
+
+add_executable(mr_registry_tests tests/test_registry.cpp)
+target_link_libraries(mr_registry_tests PRIVATE mr_core glm::glm)
+target_compile_definitions(mr_registry_tests PRIVATE
+  MR_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+  MR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+)
+add_test(NAME mr_registry COMMAND mr_registry_tests)
