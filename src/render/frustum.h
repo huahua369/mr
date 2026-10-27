@@ -2,11 +2,28 @@
 
 #include <glm/glm.hpp>
 
+#include <array>
+
 namespace mr {
 
 struct Frustum
 {
     glm::vec4 planes[6];
+
+    // NDC corners of a view-projection, index bits 0/1/2 = +x/+y/+far.
+    // z uses the zero-to-one depth range this renderer uses.
+    static std::array<glm::vec3, 8> worldCorners(const glm::mat4& inverseViewProjection)
+    {
+        std::array<glm::vec3, 8> corners{};
+        for (std::uint32_t index = 0; index < corners.size(); ++index) {
+            const float x = (index & 1u) ? 1.0f : -1.0f;
+            const float y = (index & 2u) ? 1.0f : -1.0f;
+            const float z = (index & 4u) ? 1.0f : 0.0f;
+            const glm::vec4 world = inverseViewProjection * glm::vec4(x, y, z, 1.0f);
+            corners[index] = glm::vec3(world) / world.w;
+        }
+        return corners;
+    }
 
     void fromViewProjection(const glm::mat4& matrix)
     {

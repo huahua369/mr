@@ -29,6 +29,7 @@ struct SceneFramePS
     float4 shadowTexel;             // x: 1 / shadow map size, y: world units per texel
     float4 iblParams;               // x: enabled, y: prefiltered cubemap max mip
     float4 oitParams;               // x: weight depth range in world units
+    float4 debugParams;             // x: 0 off, 1 world normals, 2 base color
 };
 
 // Keep in sync with mr::shader::kMaterialTextureSlots. Slots follow the
@@ -84,7 +85,8 @@ struct TonemapPSUniforms
     uint oitEnabled;
     uint bloomEnabled;
     float bloomIntensity;
-    float3 padding;
+    uint debugView;         // 0 off, otherwise skip exposure/bloom/ACES
+    float2 padding;
 };
 
 // Shared by the three bloom passes. thresholdKnee.z carries the exposure so

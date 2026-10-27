@@ -1,6 +1,7 @@
 #include "asset/animation.h"
 #include "asset/texture_transform.h"
 #include "render/camera.h"
+#include "render/debug_view.h"
 #include "render/frustum.h"
 #include "render/instance_batch.h"
 #include "render/lod.h"
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -627,10 +629,104 @@ void testLodSelection()
         "a single zero bound never culls the chain");
 }
 
+void testDebugView()
+{
+    check(std::string_view(mr::debugViewName(mr::DebugView::None)) == "none",
+        "the default debug view is named none");
+    check(std::string_view(mr::debugViewName(mr::DebugView::Aabb)) == "aabb", "aabb keeps its name");
+    check(std::string_view(mr::debugViewName(mr::DebugView::Frustum)) == "frustum",
+        "frustum keeps its name");
+    check(std::string_view(mr::debugViewName(mr::DebugView::Normals)) == "normals",
+        "normals keeps its name");
+    check(std::string_view(mr::debugViewName(mr::DebugView::Material)) == "material",
+        "material keeps its name");
+
+    const char* names[] = { "none", "aabb", "frustum", "normals", "material" };
+    for (int index = 0; index < 5; ++index) {
+        mr::DebugView parsed = mr::DebugView::Material;
+        check(mr::parseDebugView(names[index], parsed), "every view name parses");
+        check(static_cast<int>(parsed) == index, "every view name parses to its own value");
+        check(std::string_view(mr::debugViewName(parsed)) == names[index],
+            "the parsed view round-trips through its name");
+    }
+    mr::DebugView parsed = mr::DebugView::Aabb;
+    check(mr::parseDebugView("NoRmAlS", parsed) && parsed == mr::DebugView::Normals,
+        "view names are case insensitive");
+    check(!mr::parseDebugView("", parsed) && parsed == mr::DebugView::Normals,
+        "an empty view name is rejected without changing the output");
+    check(!mr::parseDebugView("normal", parsed), "a truncated view name is rejected");
+    check(!mr::parseDebugView("wireframe", parsed), "an unknown view name is rejected");
+    check(!mr::parseDebugView("normals-extra", parsed), "a longer view name is rejected");
+
+    check(mr::debugViewIsLines(mr::DebugView::Aabb), "aabb draws lines");
+    check(mr::debugViewIsLines(mr::DebugView::Frustum), "frustum draws lines");
+    check(!mr::debugViewIsLines(mr::DebugView::None), "the default view draws no lines");
+    check(!mr::debugViewIsLines(mr::DebugView::Normals), "normals replaces shading, not lines");
+    check(mr::debugShading(mr::DebugView::Normals), "normals overrides shading");
+    check(mr::debugShading(mr::DebugView::Material), "material overrides shading");
+    check(!mr::debugShading(mr::DebugView::Aabb), "aabb keeps the scene shader");
+    check(mr::debugShadingCode(mr::DebugView::None) == 0, "the default view has no shading code");
+    check(mr::debugShadingCode(mr::DebugView::Normals) == 1, "normals encodes as one");
+    check(mr::debugShadingCode(mr::DebugView::Material) == 2, "material encodes as two");
+    check(mr::debugShadingCode(mr::DebugView::Aabb) == 0 &&
+            mr::debugShadingCode(mr::DebugView::Frustum) == 0,
+        "line views do not alter the scene shader");
+
+    check(mr::kDebugBoxEdges == 12, "a box draws twelve edges");
+    check(mr::kDebugBoxVertices == 24, "a box expands to twenty-four line vertices");
+    std::array<bool, 8> referenced{};
+    std::array<std::array<int, 2>, 12> edges{};
+    for (std::size_t index = 0; index < mr::kDebugBoxEdgeIndices.size(); ++index) {
+        const int first = mr::kDebugBoxEdgeIndices[index][0];
+        const int second = mr::kDebugBoxEdgeIndices[index][1];
+        check(first >= 0 && first < 8 && second >= 0 && second < 8,
+            "every edge index addresses a box corner");
+        check(first != second, "an edge does not connect a corner to itself");
+        referenced[static_cast<std::size_t>(first)] = true;
+        referenced[static_cast<std::size_t>(second)] = true;
+        for (std::size_t other = 0; other < index; ++other) {
+            check(edges[other][0] != first || edges[other][1] != second,
+                "the edge list has no duplicate");
+        }
+        edges[index] = { first, second };
+    }
+    for (bool used : referenced) {
+        check(used, "every box corner is part of the wireframe");
+    }
+
+    mr::Camera camera;
+    const glm::vec3 boundsMin(-4.0f, 0.0f, -2.5f);
+    const glm::vec3 boundsMax(4.0f, 2.0f, 2.5f);
+    camera.frame(boundsMin, boundsMax, mr::CameraMode::Orbit, 16.0f / 9.0f);
+    const glm::mat4 viewProjection = camera.projectionMatrix(16.0f / 9.0f) * camera.viewMatrix();
+    const std::array<glm::vec3, 8> corners = mr::Frustum::worldCorners(glm::inverse(viewProjection));
+    for (std::uint32_t index = 0; index < corners.size(); ++index) {
+        const glm::vec4 clip = viewProjection * glm::vec4(corners[index], 1.0f);
+        check(clip.w > 0.0f, "the reconstructed frustum corner is in front of the camera");
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        const float expectedX = (index & 1u) ? 1.0f : -1.0f;
+        const float expectedY = (index & 2u) ? 1.0f : -1.0f;
+        const float expectedZ = (index & 4u) ? 1.0f : 0.0f;
+        check(std::abs(ndc.x - expectedX) < 1.0e-4f, "corner x maps back to its NDC side");
+        check(std::abs(ndc.y - expectedY) < 1.0e-4f, "corner y maps back to its NDC side");
+        check(std::abs(ndc.z - expectedZ) < 1.0e-4f, "corner z uses the zero-to-one depth range");
+    }
+    const glm::vec3 nearCenter =
+        (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25f;
+    const glm::vec3 farCenter =
+        (corners[4] + corners[5] + corners[6] + corners[7]) * 0.25f;
+    check(glm::distance(nearCenter, camera.position()) <
+            glm::distance(farCenter, camera.position()),
+        "the near corners sit closer to the camera than the far corners");
+    check(glm::length(nearCenter - farCenter) > 1.0f,
+        "the reconstructed frustum has a non-zero depth");
+}
+
 int main()
 {
     testCameraFraming();
     testFrustumCulling();
+    testDebugView();
     testBenchmarkPoses();
     testCameraModes();
     testInstanceBatching();

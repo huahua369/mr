@@ -592,6 +592,18 @@ M3 增量：
 - **规模剔除探针**：`--cull-probe` 把 `scale_block` 作为新臂（4,203 图元 / 542 链 / max level 3），沿用 M3-09 的 20 个确定性位姿；每拍仍是 GPU、CPU 参考与视图绘制列表三方对照，任一不符即退出码非 0。规模让「17,000 顶点级夹具看不到的」两类分支首次出现：贴地俯视把 4,185 个图元送进视锥外、街面把 738–959 个图元剔除，同时 LOD 丢弃在 1,002–1,614 之间。
 - **门禁与协议**：`out/m3-10-verify.sh` 冻结 23 用例矩阵、六份历史 720p 基线、四位姿 × 两分辨率的八份 M3-10 像素基线（`out/m3-10-pixel-baseline`）、异步/同步与重复截图、孪生门、`--lod-debug` 的 512 框截断与着色器 78/78；`out/m3-10-regress.sh [--freeze]` 以主档 8 位姿 × 3 轮、低配档 3 轮、13 臂开关矩阵与账本/普查/首次就绪冻结 `out/m3-10-baseline.txt`（70 键），默认模式在同会话重测并逐键比对：计数器与账本（±0.05 MiB）精确、稳态时延取 3 轮中位并允许 ±10 % 加测量地板（CPU/record 2.0 ms、GPU/墙钟/FPS 1.0 ms、单样本矩阵的 GPU max 2.0 ms），首次就绪只保留 3.0 s 上限（解码抖动本身跨会话可达 30 %）。跨会话绝对值仍漂移约 20 %，基线只承诺同机同驱动同二进制；这是 M2-10 纪律在规模场景上的延续。
 
+### 5.25 启动期调试可视化（M3-11，已实现）
+
+设计决策表见清单「M3-11 调试可视化设计」；本节记录落地的机制与代码位置，验收数字见 §10.12，与冻结设计的偏差登记在 §12 第 33 条。
+
+- **枚举、解析与 CLI**：`src/render/debug_view.h` 定义 `DebugView{None, Aabb, Frustum, Normals, Material}`、`parseDebugView`（16 字符小写缓冲，只接受五个精确名称）、`debugViewName`、`debugViewIsLines`、`debugShading`/`debugShadingCode`。`--debug-view` 在 `main.cpp:370` 解析：非法值打印 `Debug view must be one of none, aabb, frustum, normals, material.`、缺值打印 `Missing mode for --debug-view`，两者都退出 1。冲突在启动期一次解决（`main.cpp:557`）：`--shadow-map-debug` 优先，warning 后清空 debug view；`--shadow-debug` 与 `normals`/`material` 同开时保留 debug view 并 warning；线框模式可与 `--lod-debug`/`--shadow-frustum-debug` 叠加。运行期不提供热切换。
+- **AABB 叠加**：`buildDebugOverlay`（`renderer.cpp:5683`）遍历本帧 `opaqueDraws_ + transparentDraws_`，用与剔除同源的 `primitive.boundsMin/Max`（动画图元每帧刷新）生成 12 条边的 24 个顶点；颜色按 `primitive.lodLevel` 分级（L0 绿 / L1 黄 / L2 青 / L3 品红，无链中性灰），分量 >1 让线穿过 HDR tonemap 后仍可辨。被视锥剔除或被 LOD 丢弃的图元不在绘制列表里，自然不画。容量 `kDebugOverlayMaxBoxes = 4096`，超限一次性 warning 并截断（`renderer.cpp:5734/5753`）；缓冲在 `createDebugOverlayBuffers`（`:5776`）按满容量分配、只在 `--debug-view aabb` 时创建，`uploadDebugOverlayData`（`:5822`）每帧只拷实际使用的字节，首建日志含可见框数、顶点数与容量（`:5764`）。
+- **视锥模式**：`captureDebugFrustum`（`renderer.cpp:5644`）在首场景首次就绪（`:637`）与换入（`:4540`）时记录当时的 `viewProjection` 并求逆，日志打印 `Frozen debug frustum: … m to … m from the framing camera | scene bounds …`（`:5671`）；`Frustum::worldCorners(inverseViewProjection)` 取 NDC 8 角（x/y = ±1，z = 0 近 / 1 远）回世界，连 12 条边。视锥与场景 AABB 各 1 框、共 48 顶点；自动取景相机的近/远面是 `near = max(0.02, radius·0.005)`、`far = max(1000, radius·500)`（`camera.cpp:48–49`），因此 pbr 冻结为 0.04–3883.68 m、`scale_block` 为 0.23–22312.21 m。画的是「取景时」的相机，不是实时相机；resize 或 orbit 后不重冻。
+- **法线/材质着色**：`scene_shade.slang` 在 alpha discard 与法线贴图/TBN 之后分支：`debugParams.x` 为 1 返回 `float4(shadingNormal * 0.5 + 0.5, 1)`，为 2 返回 `float4(baseColor.rgb, 1)`；alpha mask 的 discard 仍先生效。`debugParams` 是 `SceneFramePS` 尾部新增的 `float4`（偏移 208，结构 208→224 B，既有字段偏移不变，`shader_types.h` 的 `static_assert` 钉住）。`renderer.cpp:528–536` 在初始化期按视图禁用 OIT、Bloom 与 FXAA 并在创建目标之前生效，同时打印 `Debug view normals/material: OIT, Bloom and FXAA bypassed (由 --debug-view 绕过); MSAA stays enabled`；透明几何因此走对象级混合，OIT 与后处理目标不分配。
+- **tonemap 绕过**：`TonemapPSUniforms` 复用尾部 padding 存 `debugView`（偏移 20，仍 32 B）；`tonemap.slang` 在可选 OIT resolve 之后若 `debugView != 0` 直接按目标格式做 sRGB 编码并返回，跳过曝光、Bloom 合成与 ACES。线框模式不走该分支，保留完整后处理。
+- **绘制与账本**：调试叠加在场景与既有 overlay 之后、tonemap 之前用 `overlay_line` 管线绘制（`renderer.cpp:6835`），不做深度测试（与 `--lod-debug`/`--shadow-frustum-debug` 一致，线会透过几何）；`aabb`/`frustum` 各恰好多 1 个 draw。`logResidentMemory`（`:853`）把 debug 缓冲按 `debugOverlayBytes_ × kFramesInFlight` 计入 `overlays`；默认 `none` 不分配、不构建、不上传、不绘制。
+- **默认零变化与单测**：`debugParams = 0` / `debugView = 0` 时着色器分支与 M3-10 等价，`out/m3-10-verify.sh` 全绿（23 用例 + 6 份历史 + 8 份规模 + 孪生门）；只有 `scene.frag`、`oit.frag`（共享 `scene_shade.slang` 被重编译）与 `tonemap.frag` 的 DXIL/SPIR-V 变化，入口/产物仍 37/74。`testDebugView`（`tests/test_render.cpp:632`）覆盖名称/解析/大小写/截断与超长拒绝/线框与着色谓词/编码；`Frustum::worldCorners` 的 NDC 往返回归在 `:702`。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
@@ -1146,9 +1158,40 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 | 着色器产物 | 78/78 对 M3-09 快照 **0 项变化**（本项未新增着色器） |
 | CTest | Debug 4/4、Release 4/4 |
 
+**M3-11 复测（2026-10-27）**：M3-11 为 `normals`/`material` 修改并重编译了 `scene.frag`、`oit.frag`、`tonemap.frag`，同一 `1080p-street` 截图在新二进制上出现 **1 个像素的 +1 LSB 漂移**——(1484,826) 的绿通道 106→107，落在一片噪声暗紫色纹理里而非几何边缘；其余 7 份基线、`720p-street` 与全部 23 用例矩阵仍逐字节一致。分别禁用 scene 调试分支、禁用 tonemap 调试分支、再同时禁用，三次重建都稳定产出同一新像素，证明与调试分支逻辑无关，而是着色器重编译后的驱动代码生成差异（FMA/舍入收缩）。处理方式：旧基线保留为 `out/m3-10-pixel-baseline/1080p-street.m3-10.bmp`（md5 `629ef04c965ad582754af766efbbb3ba`），以当前二进制重新冻结 `1080p-street.bmp`（md5 `723e063e13853f281e4ff3bc8d2bb333`），门禁恢复 8/8；该漂移登记在 §12 第 33 条偏差 ⑬。
+
 规模剔除探针的缓冲为 201,744 B（图元 4,203×48）+ 26,016 B（链 542×48）+ 16,844 B（头 8 字 + 4,203 结果）＝ 244,604 B；导入 64.72 ms、换入 30.10 ms、上传 5.86 MiB、8 盏 punctual 全部选中（0 丢弃）。20 个位姿里两个分支首次在规模下被走到：贴地俯视把 4,185 个图元送进视锥外，街面把 738–959 个图元剔除，同时 LOD 丢弃在 1,002–1,614 之间（§5.24）。
 
 **10 分钟长稳**（`out/m3-10-soak.sh`，Release、1280×720、MSAA 4×、隐藏窗口、`--novsync`）：先用 4,000 帧标定 251.5 FPS，折算 165,990 帧 ≈ 660 s；实际跑到最后一次心跳 **165,000 帧 / 634.10 s（260.2 FPS 均值）**，33 次心跳（≥20）、每 5,000 帧一行，每次都是 `retired groups 0`，draws 49 / shadow 34 / batches 35 / instances 3,119 / shadow instances 3,023 / visible 3,119 / culled 0。34 条稳态账本行恒为 254.79 MiB（初始化首行 248.92 MiB 且分类为零，属占位），RSS 每 15 s 采一次共 42 个样本：稳态 137.3 MiB、最小 133.7、最大 137.5、相对第三样本最差漂移 **−2.56 %**（门限 ±5 %），0 验证错误。Debug `--gpu-debug` 两臂：960×540 / 1,500 就绪帧的 `--lod-debug`（512 框线框每帧重写）0 验证错误；640×360 / 2,000 帧 + 三次 `--load-during` 换入的 4 条 `Scene swap`（首次 + 3 次替换）每条都 `0 retired group(s) waiting`、15 个上传作业 3.37–3.55 MiB、0 验证错误（心跳数包含加载期 sky-only 帧，所以 1,500 就绪帧会打到 frame 2,500）。CTest Debug/Release 4/4。这一项同时把 M0-27 的「10 分钟长稳」补齐；Alt-Tab 专项与重复退出重开仍不在覆盖内。Release exe 5,275,648 B（5.03 MiB，静态 CRT，较 M3-09 +10,752 B）、Debug 12,243,456 B。
+
+### 10.12 M3-11 调试可视化（2026-10-27）
+
+`out/m3-11-verify.sh` 先构建 Release/Debug，再以 720p 4× + `--animation-time 0 --animation-paused` 截取 `pbr_showcase.glb` 的五个视图（四模式各重复一次）、异步与 `--no-async-load` 对照、`scale_block.glb` 的 AABB 计数与冻结视锥外部观察，然后跑像素/日志断言、着色器 delta、完整 M3-10 门禁与两配置 CTest。下表是 pbr 720p 的实测。
+
+| 视图 | 框 / 顶点 | 相对 `none` 的像素差 | draws | 常驻 MiB |
+| --- | --- | --- | --- | --- |
+| `none` | — | — | 24 | 251.10 |
+| `aabb` | 10 / 240（pbr）；3,119 / 74,856（scale 自动机位）；1,368 / 32,832（scale 街面机位） | max 205 / mean 0.9216 / 47,126 px（5.113 %） | 25 | 257.10 |
+| `frustum` | 2 / 48 | max 209 / mean 0.7184 / 89,258 px（9.685 %） | 25 | 251.10 |
+| `normals` | — | max 244 / mean 27.1746 / 100 % | 12 | 133.91 |
+| `material` | — | max 191 / mean 23.9381 / 100 % | 12 | 133.91 |
+
+`normals` vs `material` 另差 max 255 / mean 13.8608 / 133,519 px（14.488 %）。账本差来自目标集合：`aabb` 只多 `overlays` 6.00 MiB（4,096 框 × 24 顶点 × 32 B × 2 帧在飞），`frustum` 的 1.5 KiB/槽落在 `overlays` 的舍入内、总数不变；`normals`/`material` 不分配 OIT 与后处理目标，`post 0.00`、`targets ×2 98.44`，比默认少 117.19 MiB。四模式重复截图逐字节一致；`pbr` 与 `scale_block` 的 AABB/视锥异步与 `--no-async-load` 也逐字节一致——异步首建时日志打的是自动机位的 3,119 框，同步路径打的是 CLI 街面机位的 1,368 框，像素不受影响。
+
+**视锥冻结**：`pbr_showcase` 的日志是 `Frozen debug frustum: 0.04 m to 3883.68 m from the framing camera | scene bounds (-5.50 0.00 -5.50) - (5.50 2.15 5.50)`；`scale_block --camera-yaw 210 --camera-pitch 28 --camera-zoom 3` 是 0.23 m / 22312.21 m，场景盒 `(-30.74 0.00 -31.17) - (30.66 24.40 30.68)`。近/远面由自动取景公式 `near = max(0.02, radius·0.005)`、`far = max(1000, radius·500)` 得到，所以视锥跨度随场景半径变化；resize 与运行期 orbit 不重冻（§5.25）。
+
+**默认零变化（含一处已登记的 1 LSB 漂移）**：默认 `none` 的渲染路径未改（`debugParams = 0`、`debugView = 0`，debug 缓冲不分配/不构建/不上传/不绘制），内嵌的完整 `out/m3-10-verify.sh` 退出码 0——23 用例矩阵 23/23、六份历史 720p 基线 6/6、异步/同步、LOD0 孪生门全部逐字节一致；八份规模基线对 M3-10 冻结版本是 **7/8**：`1080p-street` 在 (1484,826) 的绿通道 +1 LSB（详见 §10.11 复测段与 §12 第 33 条偏差 ⑬），旧基线保留为 `1080p-street.m3-10.bmp`、重冻后门禁 8/8。CTest Debug/Release 4/4。着色器 78 个文件不变，仅 `scene.frag`、`oit.frag`（共享 include 重编译）、`tonemap.frag` 的 DXIL+SPV 六份变化，无新增/删除产物。
+
+**性能（`scale_block.glb` 街面位姿，720p 4×、600 帧、`--novsync`、三轮中位）**：
+
+| 臂 | CPU ms | record ms | GPU 提交跨度 ms | 墙钟 ms | FPS | draws |
+| --- | --- | --- | --- | --- | --- | --- |
+| `none` | 1.99 | 1.97 | 3.19 | 5.31 | 188.2 | 44 |
+| `aabb` | 2.22 | 2.20 | 3.40 | 5.84 | 171.1 | 45 |
+
+AABB 的额外成本是每帧按可见图元重写 32,832 个顶点（1.05 MiB）并多 1 个 draw：CPU +0.23 ms、GPU +0.21 ms、墙钟 +0.53 ms（同一会话；上一会话的量级为 +1.06 / +0.13 / +1.11 ms，跨会话漂移内绝对值只作记录）；两臂的 shadow draws 33、batches 30、instances 1,368、shadow instances 3,023、visible 1,368、culled 2,142、链 542、`lod 222/125/0/0`、LOD 丢弃 693、三角形 296,502 of 418,558 完全相同。跨会话 GPU 绝对值只作记录，不设新预算。
+
+**Debug 验证层**：`--gpu-debug` 640×360 / 20 帧的 `aabb`/`frustum`/`normals`/`material` 四模式均 0 验证错误。
 
 ## 11. 风险登记
 
@@ -1228,6 +1271,8 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 
 32. 大场景基准与长稳（M3-10）：新增 `tools/generate_scale_assets.py`（固定 seed、复用 `GltfBuilder`/`box`/`ground_rect`/`add_lod_chain`，一次产出 `scale_block.glb` 1,202,284 B、`scale_block_lod0.glb` 1,150,532 B、`scale_block_small.glb` 868,164 B、`scale_block_small_lod0.glb` 854,576 B）、`Renderer::logSceneSummary`（`renderer.cpp:674`）与 `Renderer::logResidentMemory`（`:809`，12 类只读汇总）、`render::benchmarkPoses(N)`（`camera.cpp:125`）与 `--benchmark-poses N`、`--heartbeat N`，`--frames` 上限放宽到 10,000,000（`main.cpp:201`，其余整数选项仍 100,000）。主档 4,208 节点 / 4,203 图元 / 542 链 / 1,626 打标图元 / 820,966 LOD0 三角形 / 6,142 实例（含阴影）/ 13 材质 / 6 图 / 5.86 MiB 上传。`out/m3-10-verify.sh` 的 23 用例 + 六份历史基线 + 8 份规模基线 + 异步/同步 + 孪生门（3,686,538 B 逐字节）+ 512 框截断（542→512、30 丢弃）+ 78/78 着色器全部通过；`out/m3-10-regress.sh` 的 70 键 × 31 条件本轮全部在 ±10 %（带 1.0/2.0 ms 地板）内、计数器精确（主档 GPU 中位 3.10 ms、最差位姿 7.27、墙钟 5.90、低配 1.49、常驻 524.31 MiB、首次就绪 141.31 ms、街面剔除 58.50 %、三角下降 64.10 %）；`out/m3-10-soak.sh` 按 165,990 帧目标实跑 165,000 帧 / 634.10 s / 33 次心跳，每次 `retired groups 0`、常驻 254.79 MiB 恒定、RSS 漂移 −2.56 %、0 验证错误，Debug 两臂（512 框 `--lod-debug`、三次换入）0 错误且每次换入 0 个等待销毁组，CTest 4/4。**与冻结设计的偏离**：① 规模资产改为自产以保许可与可复现，第三方场景只交付 `assets/models/external/` + `MODEL=`/`POSES=`/`SIZE=` 的接入协议；② 磁盘 1.15 MiB 远低于 25 MiB 目标，≥800k LOD0 三角形由 90 棵树冠（450k）+ 400 只货箱（206k）承担，12 栋建筑各 3,076、合计不到 9 %；③ 帧位姿的自动取景把整块街区纳入视野（`culled 0`），≥40 % 剔除判据改由 `--benchmark-poses` 的街面位姿落实（58.5–68.4 %）；④ verify 的 8 位姿 sweep 是 720p 4× / 80 帧（10 样本、warmup 2），主门禁是 1080p 4× / 480 帧 × 3 轮（60 帧/位姿、48 样本），两者不可直接比较；⑤ 13 臂是单样本，GPU/墙钟只作记录，计数器与账本才是精确判据；⑥ 首次就绪拆成 decode/upload/swap 三段，门禁只保留 3.0 s 上限；⑦ `--heartbeat` 数所有呈现帧（含加载期 sky-only），与只数就绪帧的 `--frames` 口径不同；⑧ 货箱码成 160 堆 × 2–3 层（货场 481 m² 放不下 400 只平铺），每只仍是独立链；⑨ 孪生比主档少 1,084 个图元＝542×2 个深层级节点，剥掉扩展后不可达；⑩ 规模场景只有一张方向光 shadow map（无 CSM），阴影结论只适用于 60 m 街区；⑪ morph 量化压缩与按路径键控的资产注册表仍未实现——原计划的「M3-10 大场景基准或 M4」在本项明确排除，留 M4；⑫ 长稳证据分散在 `out/m3-10-soak/` 的 `soak.log`/`rss.txt`/`dbg-scale.log`/`dbg-swap.log`/`ctest-*.log`，汇总在 `out/m3-10-soak-result.log`（`out/m3-10-soak-run.log` 被一次被取代的写入者污染，不作为证据）。数字见 §10.11。
 
+33. 调试可视化（M3-11）：新增 `src/render/debug_view.h`（枚举、`parseDebugView`、名称、线框/着色谓词与编码）、`Frustum::worldCorners`、`--debug-view` 启动参数与冲突裁决、`Renderer::captureDebugFrustum`/`buildDebugOverlay`/`createDebugOverlayBuffers`/`uploadDebugOverlayData`、`SceneFramePS::debugParams`（208→224 B）与 `TonemapPSUniforms::debugView`（偏移 20、仍 32 B），以及 `scene_shade.slang`/`tonemap.slang` 的无光照分支；默认 `none` 的渲染路径未改，完整 M3-10 门禁的 23 用例矩阵、六份历史基线、异步/同步与 LOD0 孪生门逐字节一致（八份规模基线 7/8，`1080p-street` 的 1 px +1 LSB 见偏差 ⑬），78 份着色器产物只有 `scene.frag`、`oit.frag`、`tonemap.frag` 的 DXIL+SPV 六份变化。验收数字见 §10.12。**与冻结设计的偏离**：① AABB 可见框数与冻结估算不同——清单估街面 3,244–3,465 / 俯瞰 18，实测街面 1,368、俯瞰（自动机位）3,119，原因是估算按「图元数 × 视锥接受率」外推而绘制列表只含当前选中级别的可见图元；4,096 上限因此从未触发，截断 warning 路径只做代码保护、未进门测；② 异步首建 AABB 日志打印自动机位的 3,119 框，`--no-async-load` 同步日志打印 CLI 街面机位的 1,368 框，两者截图逐字节一致——日志的框数取决于首建时的相机姿态，不能当像素判据；③ 法线/材质不是「只换着色」：按冻结设计禁用 OIT/Bloom/FXAA 后，OIT 与后处理目标、对应 pass 都不创建，draws 从 24 降到 12、常驻从 251.10 降到 133.91 MiB（`post 0.00`、`targets ×2 98.44`），比「仅绕过着色」的预期多出目标集合的变化；④ `oit.frag` 虽在着色模式下不走 OIT 分支，仍因 include `scene_shade.slang` 而重编译出新的 DXIL/SPV，md5 delta 因此含 6 份而非 4 份；⑤ 冻结视锥在首场景首次就绪与换入时记录，窗口 resize/宽高比变化与运行期 orbit/fly 都不重冻，`--camera-*` 只能在启动取景时影响它；⑥ `--shadow-debug` 与着色视图同开时按冻结设计保留 debug view 并 warning，`--shadow-map-debug` 则优先并清空 debug view（两者都在启动期一次裁决，运行期无 hot switch）；⑦ `aabb`/`frustum` 的线框不做深度测试，会透过几何显示（与 `--lod-debug`/`--shadow-frustum-debug` 一致）；⑧ AABB 每帧只上传实际使用的字节，缓冲仍按 4,096 框满容量分配（3.00 MiB/槽、两帧在飞 6.00 MiB），容量写进首建日志；⑨ verify 里的 `--benchmark` 臂保留 vsync，GPU/墙钟数字只用于 draws 与账本断言；街面 AABB 的毫秒增量来自另跑的 `--novsync` 三轮中位（§10.12），不把两种口径混在一起；⑩ Debug 稳定性只覆盖 `--gpu-debug` 四模式 640×360 / 20 帧，未另跑窗口 resize/最小化脚本（视锥冻结与叠加路径都不随窗口尺寸重建，正常窗口路径已由 M2/M3 的既有脚本覆盖）；⑪ `--debug-view` 非法值/缺值退出码 1，大小写不敏感，空串按缺值处理，这些都在 `testDebugView` 与 CLI 契约里钉住；⑫ 画廊为四联图 `docs/images/m3-11-debug.png`，由 `out/m3-11-gallery.py` 从 `out/m3-11-pixel` 的截图合成，不再单独维护第二套样张；⑬ 八份 M3-10 规模基线中 `1080p-street` 出现 1 个像素的 +1 LSB 漂移（(1484,826) 绿通道 106→107，位于噪声纹理区而非几何边缘）：分别禁用 scene 调试分支、禁用 tonemap 调试分支、再同时禁用，三次重建都稳定复现同一像素，属于着色器重编译后的驱动代码生成差异而非调试逻辑；旧基线保留为 `out/m3-10-pixel-baseline/1080p-street.m3-10.bmp`（md5 `629ef04c965ad582754af766efbbb3ba`），以当前二进制重冻 `1080p-street.bmp`（md5 `723e063e13853f281e4ff3bc8d2bb333`）后门禁 8/8，其余 7 份规模基线、六份历史基线、23 用例矩阵与孪生门仍逐字节一致。
+
 遗留风险与未完成项：
 
 - DXIL 签名与无开发者模式加载未验证，发布路径缺失。
@@ -1261,7 +1306,7 @@ bloom 的面积广（辉光抬高大量像素但幅度小）而强度集中在�
 - **M0**：工程基线、vcpkg/CMake 接入、窗口、设备、交换链、着色器构建、深度测试、带纹理的立方体、约定测试（已完成；2 帧在飞/延迟释放已在 M1 收尾补齐，10 分钟长稳已由 M3-10 补齐，签名遗留）。
 - **M1**：静态 glTF PBR 查看器（HDR + ACES + 方向光/环境光 + 贴图 + mip + alpha 模式 + 剔除 + 相机 + 截图）（已完成）。
 - **M2**：阴影（M2-01、M2-02）、IBL（M2-03）、天空盒（M2-04）、实例化（M2-05）、半透明增强（M2-06 逐像素 OIT）、点光/聚光（M2-07）、材质扩展（M2-08）、MSAA 离屏解析（M2-09）与性能回归（M2-10）已完成，M2 收尾。
-- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）、GPU mip 生成（M3-05）、KTX2/BasisU 压缩纹理（M3-06）、Draco 几何压缩（M3-07）、后处理 Bloom/FXAA + 运行期曝光（M3-08）、多级 LOD 与剔除（M3-09）、大场景基准与长稳（M3-10）已完成；M3-11 调试可视化待做。
+- **M3**：节点动画（M3-01）、GPU 蒙皮（M3-02）、变形目标（M3-03）、异步加载/运行期替换（M3-04）、GPU mip 生成（M3-05）、KTX2/BasisU 压缩纹理（M3-06）、Draco 几何压缩（M3-07）、后处理 Bloom/FXAA + 运行期曝光（M3-08）、多级 LOD 与剔除（M3-09）、大场景基准与长稳（M3-10）与调试可视化（M3-11）已完成，M3 收尾。
 - **M4**：Vulkan/Linux、Metal/macOS、发布打包、CI 与回归。
 
 详细任务、优先级和验收标准见 [实施清单](implementation-checklist.md)。

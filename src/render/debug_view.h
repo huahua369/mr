@@ -1,0 +1,101 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string_view>
+
+namespace mr {
+
+enum class DebugView : std::uint8_t {
+    None = 0,
+    Aabb = 1,
+    Frustum = 2,
+    Normals = 3,
+    Material = 4,
+};
+
+inline constexpr std::uint32_t kDebugBoxEdges = 12;
+inline constexpr std::uint32_t kDebugBoxVertices = kDebugBoxEdges * 2;
+
+// Corner bits: 0 = +x, 1 = +y, 2 = far plane. The order matches
+// Frustum::worldCorners().
+inline constexpr std::array<std::array<std::uint8_t, 2>, kDebugBoxEdges> kDebugBoxEdgeIndices = { {
+    { 0, 1 }, { 1, 3 }, { 3, 2 }, { 2, 0 },
+    { 4, 5 }, { 5, 7 }, { 7, 6 }, { 6, 4 },
+    { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+} };
+
+inline const char* debugViewName(DebugView view)
+{
+    switch (view) {
+    case DebugView::Aabb:
+        return "aabb";
+    case DebugView::Frustum:
+        return "frustum";
+    case DebugView::Normals:
+        return "normals";
+    case DebugView::Material:
+        return "material";
+    case DebugView::None:
+        break;
+    }
+    return "none";
+}
+
+inline bool parseDebugView(std::string_view text, DebugView& view)
+{
+    std::array<char, 16> lower{};
+    if (text.empty() || text.size() >= lower.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        const char character = text[index];
+        if (character >= 'A' && character <= 'Z') {
+            lower[index] = static_cast<char>(character - 'A' + 'a');
+        } else {
+            lower[index] = character;
+        }
+    }
+    const std::string_view name(lower.data(), text.size());
+    if (name == "none") {
+        view = DebugView::None;
+    } else if (name == "aabb") {
+        view = DebugView::Aabb;
+    } else if (name == "frustum") {
+        view = DebugView::Frustum;
+    } else if (name == "normals") {
+        view = DebugView::Normals;
+    } else if (name == "material") {
+        view = DebugView::Material;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+inline bool debugViewIsLines(DebugView view)
+{
+    return view == DebugView::Aabb || view == DebugView::Frustum;
+}
+
+inline bool debugShading(DebugView view)
+{
+    return view == DebugView::Normals || view == DebugView::Material;
+}
+
+// Encoded into SceneFramePS::debugParams.x and TonemapPSUniforms::debugView.
+// Line views have no shading override, so they encode as zero.
+inline std::uint32_t debugShadingCode(DebugView view)
+{
+    switch (view) {
+    case DebugView::Normals:
+        return 1;
+    case DebugView::Material:
+        return 2;
+    default:
+        break;
+    }
+    return 0;
+}
+
+}
