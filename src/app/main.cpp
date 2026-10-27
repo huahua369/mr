@@ -59,6 +59,9 @@ struct Options
     bool gpuMip = true;
     bool ktx2 = true;
     bool draco = true;
+    bool registry = true;
+    int registryCapacity = 3;
+    int registryGpuMib = 256;
     bool bloom = true;
     float bloomThreshold = 1.0f;
     float bloomIntensity = 0.10f;
@@ -77,6 +80,10 @@ struct Options
     // Presented-frame index paired with the model to queue at that point, as
     // written by --load-during; kept in command-line order.
     std::vector<std::pair<int, std::string>> loadDuring;
+    // Presented-frame index paired with the BMP to write at that point, as
+    // written by --capture-at. Unlike --screenshot the run keeps going, and a
+    // capture waits until the scene has settled, so a swap can be photographed.
+    std::vector<std::pair<int, std::string>> captureAt;
     std::optional<std::string> screenshotPath;
     std::string assetRoot;
     std::string modelPath;
@@ -125,6 +132,9 @@ void printUsage()
         "  --no-gpu-mip         filter asset mip levels on the CPU instead of the GPU\n"
         "  --no-ktx2            decode KTX2 textures to RGBA8 instead of BC7\n"
         "  --no-draco           reject KHR_draco_mesh_compression instead of decoding it\n"
+        "  --no-asset-registry  drop every loaded scene and re-upload on each request\n"
+        "  --registry-capacity N  scenes the registry retains, displayed one included, 1-64 (default 3)\n"
+        "  --registry-gpu-mib N   device megabytes all retained scenes may occupy together (default 256)\n"
         "  --no-bloom           disable the bloom pyramid (default on)\n"
         "  --bloom-threshold V  bloom soft-knee threshold on exposure-scaled HDR, 0-100 (default 1.0)\n"
         "  --bloom-intensity V  bloom contribution scale in the composite, 0-10 (default 0.10)\n"
@@ -140,6 +150,7 @@ void printUsage()
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
         "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
         "  --load-during FRAME=MODEL  queue MODEL after FRAME presented frames (repeatable)\n"
+        "  --capture-at FRAME=FILE    write a BMP after FRAME presented frames, keep running (repeatable)\n"
         "  --no-gltf-lights     ignore KHR_lights_punctual and keep the built-in sun\n"
         "  --light-scale V      scale imported light intensities (default 1.0)\n"
         "  --no-animation       ignore glTF animations and keep the static default pose\n"
@@ -355,6 +366,26 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.ktx2 = false;
         } else if (argument == "--no-draco") {
             options.draco = false;
+        } else if (argument == "--no-asset-registry") {
+            options.registry = false;
+        } else if (argument == "--registry-capacity") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --registry-capacity");
+                return false;
+            }
+            if (!parseInteger(argv[++index], options.registryCapacity, 1, 64)) {
+                mr::logError("Registry capacity must be 1-64.");
+                return false;
+            }
+        } else if (argument == "--registry-gpu-mib") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --registry-gpu-mib");
+                return false;
+            }
+            if (!parseInteger(argv[++index], options.registryGpuMib, 0, 65536)) {
+                mr::logError("Registry GPU budget must be 0-65536 MiB.");
+                return false;
+            }
         } else if (argument == "--no-bloom") {
             options.bloom = false;
         } else if (argument == "--no-fxaa") {
@@ -452,6 +483,27 @@ bool parseOptions(int argc, char** argv, Options& options)
                 return false;
             }
             options.loadDuring.emplace_back(frame, std::string(spec.substr(separator + 1)));
+        } else if (argument == "--capture-at") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing FRAME=FILE for --capture-at");
+                return false;
+            }
+            const std::string_view spec(argv[++index]);
+            const std::size_t separator = spec.find('=');
+            int frame = 0;
+            if (separator == std::string_view::npos ||
+                separator + 1 >= spec.size() ||
+                !parseInteger(
+                    std::string(spec.substr(0, separator)).c_str(),
+                    frame,
+                    1)) {
+                mr::logError(
+                    "Expected FRAME=FILE for --capture-at, got %.*s",
+                    static_cast<int>(spec.size()),
+                    spec.data());
+                return false;
+            }
+            options.captureAt.emplace_back(frame, std::string(spec.substr(separator + 1)));
         } else if (argument == "--no-shadows") {
             options.shadows = false;
         } else if (argument == "--shadow-debug") {
@@ -567,6 +619,23 @@ bool parseOptions(int argc, char** argv, Options& options)
     if (options.screenshotPath) {
         // Offscreen captures default to the initial pose so repeated runs match.
         options.animationPaused = true;
+    }
+    if (options.screenshotPath && !options.captureAt.empty()) {
+        // --screenshot stops the run at the first ready frame, so a scheduled
+        // capture would never be reached.
+        mr::logWarn("--capture-at is ignored with --screenshot.");
+        options.captureAt.clear();
+    }
+    if (!options.captureAt.empty()) {
+        // Captures fire in the order listed, so sort them by frame instead of
+        // letting an out-of-order spec snap back onto an earlier frame.
+        std::stable_sort(
+            options.captureAt.begin(),
+            options.captureAt.end(),
+            [](const std::pair<int, std::string>& left,
+                const std::pair<int, std::string>& right) {
+                return left.first < right.first;
+            });
     }
 
     if (options.shadowMapDebug && options.debugView != mr::DebugView::None) {
@@ -786,6 +855,9 @@ int main(int argc, char** argv)
         rendererConfig.passTimings = options.passTimings;
         rendererConfig.loadBudgetKib = static_cast<std::uint32_t>(options.loadBudgetKib);
         rendererConfig.loadTimeSliceMs = static_cast<std::uint32_t>(options.loadTimeSliceMs);
+        rendererConfig.registry = options.registry;
+        rendererConfig.registryCapacity = options.registryCapacity;
+        rendererConfig.registryGpuMib = options.registryGpuMib;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
@@ -960,6 +1032,7 @@ int main(int argc, char** argv)
         int renderedFrames = 0;
         int presentedFrames = 0;
         std::size_t loadDuringIndex = 0;
+        std::size_t captureIndex = 0;
         int fpsFrames = 0;
         std::uint64_t previousTicks = SDL_GetTicksNS();
         std::uint64_t fpsStartTicks = previousTicks;
@@ -1113,6 +1186,24 @@ int main(int argc, char** argv)
                 screenshotRequested = false;
                 if (options.screenshotPath) {
                     running = false;
+                }
+            } else if (captureIndex < options.captureAt.size() &&
+                presentedFrames + 1 >= options.captureAt[captureIndex].first &&
+                renderer.sceneReady() && !renderer.pendingLoad()) {
+                // Like --screenshot this replaces the frame it fires on. It waits
+                // for the swap to settle, so the file always shows the scene its
+                // frame number was meant to describe.
+                const std::string& file = options.captureAt[captureIndex].second;
+                ++captureIndex;
+                if (renderer.captureScreenshot(file, error)) {
+                    mr::logInfo("Captured at frame %d: %s", presentedFrames + 1, file.c_str());
+                } else {
+                    mr::logError(
+                        "Capture at frame %d failed: %s",
+                        presentedFrames + 1,
+                        error.c_str());
+                    exitCode = 1;
+                    frameFailed = true;
                 }
             } else if (probeFrame) {
                 // The probe walks its own fixed poses, so it needs a scene and

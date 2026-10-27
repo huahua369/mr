@@ -3,6 +3,7 @@
 #include "asset/draco.h"
 #include "asset/ktx2.h"
 #include "asset/morph.h"
+#include "asset/path.h"
 #include "asset/skinning.h"
 #include "core/log.h"
 
@@ -87,74 +88,6 @@ struct ImageDecodeContext
     std::uint64_t transcodeNs = 0;
 };
 
-bool isAsciiAlpha(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-std::string normalizePath(std::string_view input)
-{
-    std::string path(input);
-    std::replace(path.begin(), path.end(), '\\', '/');
-
-    std::string drive;
-    size_t start = 0;
-    if (path.size() >= 2 && isAsciiAlpha(path[0]) && path[1] == ':') {
-        drive = path.substr(0, 2);
-        start = 2;
-    }
-
-    const bool absolute = start < path.size() && path[start] == '/';
-    std::vector<std::string_view> parts;
-    size_t begin = start;
-    while (begin <= path.size()) {
-        const size_t end = path.find('/', begin);
-        const size_t length = (end == std::string::npos ? path.size() : end) - begin;
-        std::string_view part(path.data() + begin, length);
-        if (!part.empty() && part != ".") {
-            if (part == "..") {
-                if (!parts.empty() && parts.back() != "..") {
-                    parts.pop_back();
-                } else if (!absolute) {
-                    parts.push_back(part);
-                }
-            } else {
-                parts.push_back(part);
-            }
-        }
-        if (end == std::string::npos) {
-            break;
-        }
-        begin = end + 1;
-    }
-
-    std::string result = drive;
-    if (absolute) {
-        result.push_back('/');
-    }
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) {
-            result.push_back('/');
-        }
-        result.append(parts[i]);
-    }
-    if (result.empty()) {
-        result = ".";
-    }
-    return result;
-}
-
-bool isAbsolutePath(std::string_view path)
-{
-    if (path.empty()) {
-        return false;
-    }
-    if (path.front() == '/' || path.front() == '\\') {
-        return true;
-    }
-    return path.size() >= 2 && isAsciiAlpha(path[0]) && path[1] == ':';
-}
-
 std::string currentDirectory()
 {
     char* directory = SDL_GetCurrentDirectory();
@@ -164,51 +97,6 @@ std::string currentDirectory()
     std::string result(directory);
     SDL_free(directory);
     return result;
-}
-
-std::string directoryOf(const std::string& path)
-{
-    const size_t slash = path.find_last_of('/');
-    if (slash == std::string::npos) {
-        return ".";
-    }
-    if (slash == 0) {
-        return "/";
-    }
-    if (slash == 2 && path.size() >= 2 && path[1] == ':') {
-        return path.substr(0, 3);
-    }
-    return path.substr(0, slash);
-}
-
-std::string asciiLower(std::string text)
-{
-    for (char& c : text) {
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<char>(c - 'A' + 'a');
-        }
-    }
-    return text;
-}
-
-bool isUnderRoot(const std::string& path, const std::string& root)
-{
-    const std::string normalizedPath = normalizePath(path);
-    const std::string normalizedRoot = normalizePath(root);
-#ifdef _WIN32
-    const std::string candidate = asciiLower(normalizedPath);
-    std::string prefix = asciiLower(normalizedRoot);
-#else
-    const std::string& candidate = normalizedPath;
-    std::string prefix = normalizedRoot;
-#endif
-    if (prefix.empty()) {
-        return false;
-    }
-    if (prefix.back() != '/') {
-        prefix.push_back('/');
-    }
-    return candidate.size() > prefix.size() && candidate.compare(0, prefix.size(), prefix) == 0;
 }
 
 bool readFile(const std::string& path, size_t maxBytes, std::vector<std::uint8_t>& bytes, std::string& error)
@@ -3849,9 +3737,50 @@ void loadAnimations(const tinygltf::Model& model, Scene& scene)
     }
 }
 
+bool isDataUri(const std::string& uri)
+{
+    return uri.compare(0, 5, "data:") == 0;
+}
+
+bool isEmbeddedImage(const tinygltf::Image& image)
+{
+    return image.bufferView >= 0 || image.uri.empty() || isDataUri(image.uri);
+}
+
+// Identity of the bytes behind one `images[i]` entry. External files (plain
+// PNG/JPG and .ktx2 sources alike) resolve against the model directory the same
+// way the file callbacks do, so two models sharing a texture file share the key.
+// Anything that has no file of its own - a GLB chunk or a data URI - is only
+// unique inside its own model, so the model path carries it.
+std::string imageSourceKey(
+    const std::string& modelPath,
+    const std::string& modelDirectory,
+    const tinygltf::Image& image,
+    size_t index)
+{
+    std::string key;
+    if (isEmbeddedImage(image)) {
+        key = modelPath + "#image/" + std::to_string(index);
+    } else {
+        const std::string decoded = percentDecode(image.uri);
+        key = normalizePath(
+            isAbsolutePath(decoded) ? decoded : modelDirectory + "/" + decoded);
+    }
+#ifdef _WIN32
+    // One file has many spellings here, and AssetKey folds its path the same
+    // way, so a texture reached through a differently cased directory must not
+    // become a second GPU copy.
+    return asciiLower(key);
+#else
+    return key;
+#endif
+}
+
 bool loadImages(
     const tinygltf::Model& model,
     ImageDecodeContext& decode,
+    const std::string& modelPath,
+    const std::string& modelDirectory,
     Scene& scene,
     std::vector<std::string>& imageErrors,
     std::string& error)
@@ -3865,6 +3794,13 @@ bool loadImages(
     imageErrors.assign(model.images.size(), std::string{});
     size_t totalBytes = 0;
     for (size_t i = 0; i < model.images.size(); ++i) {
+        std::string sourceKey = imageSourceKey(modelPath, modelDirectory, model.images[i], i);
+        if (!isEmbeddedImage(model.images[i]) && !isUnderRoot(sourceKey, modelDirectory)) {
+            // The file callbacks already refuse to read it; saying so here keeps
+            // the failure attributable instead of looking like a missing image.
+            imageErrors[i] = "escapes the model directory";
+            continue;
+        }
         if (i < decode.ktx2.size() && decode.ktx2[i].attempted) {
             Ktx2ImageRecord& record = decode.ktx2[i];
             if (!record.error.empty()) {
@@ -3880,6 +3816,7 @@ bool loadImages(
             if (record.image.valid()) {
                 ImageData& destination = scene.images[i];
                 destination = std::move(record.image);
+                destination.sourceKey = std::move(sourceKey);
                 totalBytes += destination.byteSize();
                 if (totalBytes > kMaxExternalBytes) {
                     error = "the model's decoded image data exceeds the memory limit.";
@@ -3903,6 +3840,7 @@ bool loadImages(
         destination.width = static_cast<std::uint32_t>(image.width);
         destination.height = static_cast<std::uint32_t>(image.height);
         destination.rgba = image.image;
+        destination.sourceKey = std::move(sourceKey);
         totalBytes += destination.rgba.size();
         if (totalBytes > kMaxExternalBytes) {
             error = "the model's decoded image data exceeds the memory limit.";
@@ -4085,7 +4023,7 @@ bool loadGltf(
     }
 
     std::vector<std::string> imageErrors;
-    if (!loadImages(model, decode, scene, imageErrors, error)) {
+    if (!loadImages(model, decode, absolutePath, modelDirectory, scene, imageErrors, error)) {
         error = absolutePath + ": " + error;
         return false;
     }

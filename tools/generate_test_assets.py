@@ -3794,6 +3794,7 @@ def build_fixtures() -> None:
                 "uri": data_uri(
                     position_bytes
                     + struct.pack("<3H", 0, 1, 2)
+                    + struct.pack("<2x")
                     + struct.pack("<6f", 0, 0, 1, 0, 0, 1)
                 ),
             }
@@ -4143,6 +4144,97 @@ def build_fixtures() -> None:
         0,
     )
     write_light_failure("light_bad_type.gltf", [{"type": "area"}], 0)
+
+    # --- M1-08 asset identity -------------------------------------------------
+    # outside.png is a real, decodable image one directory above the fixture
+    # root: escape_root.gltf must be rejected because of the root guard, not
+    # because the file is missing.
+    (FIXTURE_DIR.parent / "outside.png").write_bytes(make_material_checker())
+
+    identity_buffer = (
+        b"".join(struct.pack("<3f", *p) for p in [(-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        + struct.pack("<3H", 0, 1, 2)
+        + struct.pack("<2x")
+        + struct.pack("<6f", 0, 0, 1, 0, 0, 1)
+    )
+
+    def identity_document(images: list[dict], textures: list[dict], materials: list[dict]) -> dict:
+        return {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [
+                {
+                    "primitives": [
+                        {
+                            "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                            "indices": 2,
+                            "material": 0,
+                        }
+                    ]
+                }
+            ],
+            "materials": materials,
+            "textures": textures,
+            "images": images,
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": COMPONENT_FLOAT,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [-1.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0],
+                },
+                {"bufferView": 2, "componentType": COMPONENT_FLOAT, "count": 3, "type": "VEC2"},
+                {"bufferView": 1, "componentType": COMPONENT_UINT16, "count": 3, "type": "SCALAR"},
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+                {"buffer": 0, "byteOffset": 44, "byteLength": 24},
+            ],
+            "buffers": [{"byteLength": 68, "uri": data_uri(identity_buffer)}],
+        }
+
+    (FIXTURE_DIR / "escape_root.gltf").write_text(
+        json.dumps(
+            identity_document(
+                [{"uri": "../outside.png"}],
+                [{"source": 0}],
+                [
+                    {
+                        "name": "Escaped",
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                    }
+                ],
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # case_key.gltf is loaded twice under two spellings of one path. The image
+    # next to it must fold to one identity either way, and both opens must reach
+    # the same bytes.
+    (FIXTURE_DIR / "case_key_image.png").write_bytes(make_material_checker())
+    (FIXTURE_DIR / "case_key.gltf").write_text(
+        json.dumps(
+            identity_document(
+                [{"uri": "case_key_image.png"}],
+                [{"source": 0}],
+                [
+                    {
+                        "name": "Case",
+                        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                    }
+                ],
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 def build_skinning_sampling() -> None:
