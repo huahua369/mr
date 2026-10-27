@@ -333,13 +333,13 @@ bash out/m3-05-verify.sh      # 23 个用例的 GPU/CPU mip 对照 + 六份基�
 bash out/m3-05-stability.sh   # Debug --gpu-debug 的替换/scratch churn/错误传播八场景
 bash out/m3-06-verify.sh      # KTX2 异步/同步/--no-ktx2/PNG 孪生四组 + 六份 720p 基线 + md5 汇总
 bash out/m3-06-stability.sh   # Debug --gpu-debug 的 KTX2 替换/组合开关/坏资产/不支持格式九套件
-bash out/m3-07-verify.sh      # Draco/raw/同步三组 + --no-draco 错误 + 六份 720p 基线 + 56 份着色器产物
+bash out/m3-07-verify.sh      # Draco/raw/同步三组 + --no-draco 错误 + 六份 720p 基线（带 --no-bloom --no-fxaa --no-asset-registry，按 M3-05 记录产生时的口径）+ 50 份产物仍等于 M3-05 且 6 份匹配 M3-11 重钉值
 bash out/m3-07-stability.sh   # Debug --gpu-debug 的 Draco 替换/突发/churn/坏资产/--no-draco 八套件
-bash out/m3-08-verify.sh      # 23 用例三向截图（后处理开 / --no-async-load / --no-bloom --no-fxaa）+ 与 M3-07 状态逐字节一致 + 4 例确定性 + 六份基线 + FXAA vs MSAA 画质对照 + 56 份既有产物只 tonemap.frag 变化
+bash out/m3-08-verify.sh      # 23 用例三向截图（后处理开 / --no-async-load / --no-bloom --no-fxaa）+ 与 M3-07 状态逐字节一致 + 4 例确定性 + 六份基线 + FXAA vs MSAA 画质对照 + 56 份既有产物 50 份不变、恰好 scene/oit/tonemap 三个片元的 .dxil/.spv 六份变（M3-11 的 debug-view uniform）
 bash out/m3-08-postdiff.sh    # 仅 Bloom / 仅 FXAA 相对无后处理的单项像素差异量化（诊断，非门禁）
 bash out/m3-08-perf.sh        # 1080p 4× 四档（关/bloom/fxaa/全开）× 3 轮的 GPU 提交跨度与 draws 预算检查
 bash out/m3-08-stability.sh   # Debug --gpu-debug 的后处理组合、7 次换入与窗口状态脚本
-bash out/m3-09-verify.sh      # 23 用例矩阵逐字节不变 + 16 用例 LOD 矩阵三向截图 + 异步/同步与重复确定性 + LOD0 孪生逐字节一致 + 16 份冻结基线 + 级别分布/丢弃数/三角数断言 + 剔除记账不变量 + 分辨率不变项 + 8 种作废原因 + 76 份既有产物 md5 只增 cull
+bash out/m3-09-verify.sh      # 23 用例矩阵逐字节不变 + 16 用例 LOD 矩阵三向截图 + 异步/同步与重复确定性 + LOD0 孪生逐字节一致 + 16 份冻结基线 + 级别分布/丢弃数/三角数断言 + 剔除记账不变量 + 分辨率不变项 + 8 种作废原因 + 76 份既有产物 md5 只增 cull、且仅 M3-11 重钉的六份片元产物变化
 bash out/m3-09-cull-probe.sh  # --cull-probe 在 8 个臂（无链/62 图元/300 透明/12 链/LOD 关/限级/拒绝夹具/孪生）× 20 位姿上三方对照，要求每臂 20 行匹配且 0 分歧
 bash out/m3-09-perf.sh        # 1080p 4× 三臂（无链 LOD 开 vs --no-lod 漂移门、链场景开/关收益、--lod-debug 代价）× 3 轮 + 4.0 ms 预算与 draws +1 检查
 bash out/m3-09-stability.sh   # Debug --gpu-debug 的 LOD/overlay/换入抖动/1800 帧长跑 + 两配置 CTest
@@ -513,6 +513,10 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 | 构建极慢/依赖重装 | manifest 变更或 triplet 不一致 | 固定 triplet；使用默认二进制缓存；manifest 变更单独提交 |
 | 第二次加载同一模型没有 `Asset registry: hit`，仍打 `Async decode ready` | 键含规范化绝对路径 + `sceneIndex` + 文件字节数 + mtime + ktx2/draco 位，任何一项不同就是另一条条目：编辑器存过一次盘（size/mtime 变了）、`--scene` 不同、或两次跑的 `--no-ktx2`/`--no-draco` 组合不同。大小写与相对/绝对拼写不会造成 miss——Windows 下整串会 ASCII 小写折叠并规范化成绝对路径 | 看启动行 `Asset registry: on \| capacity N, GPU budget M MiB` 确认没带 `--no-asset-registry`；比对两次 `Asset registry: insert <label>` 的标签；`--registry-capacity 1` 只保正在显示那条，`--registry-gpu-mib 0` 的预算容不下第二条，其余非 `pinned` 条目会在换入点按 LRU 淘汰光——两者都会让第二次加载变成 miss |
 | `Resident GPU memory:` 与任务管理器/`Asset registry: … retained beyond` 对不上 | 前者口径仍是「当前显示场景 + 固定目标」（M3-10 的 1.5 GiB 预算门读这一行），注册表多留的缓存不计入；后者只报**除正在显示之外**保留的字节 | 两行相加才是本进程注册表 + 显示场景的设备总量；退出前的 `GPU resource ledger: 0 live \| created C, released R, peak P` 才是全生命周期真值（架构 §10.13） |
+| Debug 断言自检不退出，门禁里 `assert-debug exit=124` | Debug CRT 的 `abort()` 会为「Debug Error! / abort() has been called」弹模态框；后台运行（stderr 重定向、无可交互前台）没人点它，`timeout 60` 只能等到超时 | `assertionFailed` 已在 `abort()` 前把 `_CRT_ASSERT`/`_CRT_ERROR` 的报告目标改为 stderr（架构 §5.26），无头运行稳定拿到退出码 3；门禁判据就是「非 0 且非 124 并含断言文本」 |
+| 窗口门禁报 `expected 20 focus losses from 20 rounds, got N` | 脚本先对启动期的焦点抖动做基线（`focus events before the rounds: …` 那行），只对 20 轮切换计数，所以 N≠20 意味着确实有一轮没产生成对的 lost/gained——焦点切换、鼠标捕获释放或窗口激活出了问题 | 单独复跑 `powershell -NoProfile -File out/m0-27-window.ps1` 定位是第几轮；期间不要并发构建或手动切窗口，别把外部干扰算成回归 |
+| `out/m3-10-regress.sh` 报 `M3-10 regress: FAIL`，但时延越界项全是「比基线更快」 | 基线是 M3-10 那次会话冻结的 `out/m3-10-baseline.txt`，判据是 ±10 % 配 1.0/2.0 ms 下限的**双边**带（脚本头部就写了跨会话 ~20 % 抖动），尾部列（每位姿 GPU max / wall、summary 的 wall_worst、matrix 的 FPS 折算）最容易整带越界。2026-10-27 收尾当天：10:44 一轮 31/31 全过，20:27 与 20:33 两轮分别越界 3 条与 6 条——五类时延项方向全为变快（p8 wall 中位 9.88 → 8.84、matrix default 的 FPS 折算 6.29 → 5.24 ms、p8 GPU max 8.40 → 7.23 ms），第六条是 20:33 那轮的 `upload window frames 7 vs 3`，而脚本自己就注明该窗口跟随解码时序、可移动一帧，那一轮首次就绪也从 109.71 ms 涨到 237.95 ms；两轮之间同一 `matrix.default` 臂的 CPU 中位自己就从 1.91 跳到 3.70 ms | 先看「budgets」八行是否全 `ok` 与计数器是否逐字段精确——回退看这两处，不看双边带；越界幅度若只有 1 ms 量级且方向有利，按跨会话抖动登记即可，**不要**为了让门禁变绿而 `--freeze` 重写 M3-10 的基线（那份记录属于 M3-10）；需要同会话 A/B 时把两臂跑在同一轮脚本里 |
+| `out/m3-07-verify.sh` / `out/m3-08-verify.sh` 这类里程碑门禁的尾节报 `DIFFERS` | 这两节比的是**更早**里程碑冻结的记录：六份 720p 基线冻结于 M3-05（M3-08 之后 bloom+FXAA 默认开、M1-08 之后资产注册表默认开），`out/shader-baseline-m3-05` 的 56 份产物快照早于 M3-11 给 scene/oit/tonemap 三个片元着色器加 debug-view uniform | 按记录产生时的配置测量而不是按今天的默认值：`out/m3-07-verify.sh` 的六份基线已改为带 `--no-bloom --no-fxaa --no-asset-registry` 截图，产物节拆成「50 份仍等于 M3-05 字节 + 6 份比对 `out/m3-11-shader-md5.txt` 的重钉值」，2026-10-27 复跑退出码 0；`out/m3-08-verify.sh` 的产物节把期望改成「50 不变 + 恰好这六份变化」。两脚本都在 2026-10-27 的当前二进制上复跑退出码 0（`out/m3-07-verify-2026-10-27.log`、`out/m3-08-verify-2026-10-27.log`）。里程碑当时的数字仍留在各自快照行里不回写，当前权威门禁是 `out/m3-11-verify.sh` → `out/m0-close-verify.sh` → `out/m1-08-verify.sh` |
 
 ## 9. 版本与升级策略
 

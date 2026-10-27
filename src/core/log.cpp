@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#if defined(_MSC_VER) && !defined(NDEBUG)
+#include <crtdbg.h>
+#endif
+
 namespace mr {
 namespace {
 
@@ -67,6 +71,15 @@ void assertionFailed(
         logError("Assertion failed: %s at %s:%d", expression, file, line);
     }
     std::fflush(stdout);
+#if defined(_MSC_VER) && !defined(NDEBUG)
+    // The debug CRT routes abort() through a "Debug Error!" message box, which
+    // a headless gate run cannot dismiss, so the process never exits. Send the
+    // report to stderr instead; the error line above already carries the text.
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+#endif
     std::abort();
 }
 

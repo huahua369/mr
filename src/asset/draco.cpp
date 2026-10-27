@@ -45,7 +45,9 @@ bool copyAttribute(
     for (std::uint32_t point = 0; point < pointCount; ++point) {
         const draco::AttributeValueIndex value =
             attribute.mapped_index(draco::PointIndex(point));
-        if (!attribute.ConvertValue<T>(value, components, values)) {
+        // Draco takes the component count as int8_t; callers pass 1..4 (the size
+        // of `values`), so the narrowing cannot lose a bit.
+        if (!attribute.ConvertValue<T>(value, static_cast<std::int8_t>(components), values)) {
             error = "Draco attribute " + std::to_string(attribute.unique_id()) +
                 " could not be converted to the requested component type.";
             return false;
