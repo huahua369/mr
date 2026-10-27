@@ -44,6 +44,9 @@ public:
     void destroy();
 
     SDL_GPUDevice* handle() const { return device_; }
+    // Live resources owned by gpu::UniqueResource wrappers; see ledger.h for
+    // the counting scope.
+    int liveResourceCount() const;
     SDL_GPUShaderFormat shaderFormat() const { return shaderFormat_; }
     const char* shaderExtension() const;
     const char* shaderFormatName() const;

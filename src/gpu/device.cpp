@@ -181,6 +181,8 @@ void Device::destroy()
         if (windowClaimed_ && window_) {
             SDL_ReleaseWindowFromGPUDevice(device_, window_);
         }
+        logResourceLedger(device_);
+        forgetResourceLedger(device_);
         SDL_DestroyGPUDevice(device_);
     }
     device_ = nullptr;
@@ -188,6 +190,11 @@ void Device::destroy()
     windowClaimed_ = false;
     shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
     swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
+}
+
+int Device::liveResourceCount() const
+{
+    return device_ ? ::mr::gpu::liveResourceCount(device_) : 0;
 }
 
 const char* Device::shaderExtension() const

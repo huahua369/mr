@@ -33,6 +33,12 @@
 namespace mr {
 namespace {
 
+double elapsedMilliseconds(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
 constexpr SDL_GPUTextureFormat kHdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 constexpr SDL_GPUTextureFormat kDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 constexpr SDL_GPUTextureFormat kScreenshotFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -521,6 +527,11 @@ bool Renderer::initialize(
     bloomThreshold_ = std::max(config.bloomThreshold, 0.0f);
     bloomIntensity_ = std::max(config.bloomIntensity, 0.0f);
     fxaaEnabled_ = config.fxaa;
+    passTimingsEnabled_ = config.passTimings;
+    logInfo("GPU pass timing: %s",
+        gpuPassTimingAvailable()
+            ? "available"
+            : "unavailable (SDL_GPU has no timestamp query API; interface reserved)");
 
     // Normals and material replace lighting with values that must not be
     // exposure-scaled, bloomed or resolved through OIT. The bypass is logged as
@@ -937,6 +948,8 @@ void Renderer::logResidentMemory() const
 
 void Renderer::shutdown()
 {
+    logPassTimings();
+
     // Joining the worker comes first: it never touches the device, and a
     // running decode cannot be interrupted, so this waits out at most one
     // import instead of leaving a thread that can still call the importer.
@@ -1009,12 +1022,9 @@ void Renderer::shutdown()
     bloomPrefilterPipeline_.reset();
     overlayLinePipeline_.reset();
     skyPipeline_.reset();
-    for (gpu::GraphicsPipeline& pipeline : scenePipelines_) {
-        pipeline.reset();
-    }
-    for (gpu::GraphicsPipeline& pipeline : shadowPipelines_) {
-        pipeline.reset();
-    }
+    pipelineCache_.clear();
+    scenePipelines_.fill(nullptr);
+    shadowPipelines_.fill(nullptr);
 
     brdfLutFragmentShader_.reset();
     brdfLutVertexShader_.reset();
@@ -1128,8 +1138,95 @@ void Renderer::shutdown()
     sceneReady_ = false;
     loadFailed_ = false;
     cameraUserAdjusted_ = false;
+    passTimingsEnabled_ = false;
+    passTimingFrameActive_ = false;
+    for (PassTimingSeries& series : passTimings_) {
+        series.count = 0;
+        series.cursor = 0;
+    }
+    frameCpuTimingCount_ = 0;
+    frameCpuTimingCursor_ = 0;
     window_ = nullptr;
     device_ = nullptr;
+}
+
+void Renderer::recordPassTiming(PassTimingId id, double milliseconds)
+{
+    if (!passTimingActive()) {
+        return;
+    }
+    PassTimingSeries& series = passTimings_[id];
+    series.samples[series.cursor] = milliseconds;
+    series.cursor = (series.cursor + 1) % kPassTimingCapacity;
+    series.count = std::min(series.count + 1, kPassTimingCapacity);
+}
+
+void Renderer::recordFrameCpuTiming(double milliseconds)
+{
+    if (!passTimingsEnabled_) {
+        return;
+    }
+    frameCpuTimings_[frameCpuTimingCursor_] = milliseconds;
+    frameCpuTimingCursor_ = (frameCpuTimingCursor_ + 1) % kPassTimingCapacity;
+    frameCpuTimingCount_ = std::min(frameCpuTimingCount_ + 1, kPassTimingCapacity);
+}
+
+void Renderer::logPassTimings() const
+{
+    if (!passTimingsEnabled_ || frameCpuTimingCount_ == 0) {
+        return;
+    }
+
+    struct Stats
+    {
+        double mean = 0.0;
+        double median = 0.0;
+        double max = 0.0;
+    };
+    const auto summarize = [](const double* samples, std::size_t count, std::size_t cursor) {
+        Stats stats;
+        if (count == 0) {
+            return stats;
+        }
+        std::vector<double> ordered;
+        ordered.reserve(count);
+        if (count < kPassTimingCapacity) {
+            ordered.assign(samples, samples + count);
+        } else {
+            // Once the ring wraps, the cursor is the oldest sample.
+            ordered.insert(ordered.end(), samples + cursor, samples + kPassTimingCapacity);
+            ordered.insert(ordered.end(), samples, samples + cursor);
+        }
+        double sum = 0.0;
+        for (double value : ordered) {
+            sum += value;
+        }
+        std::sort(ordered.begin(), ordered.end());
+        stats.mean = sum / static_cast<double>(count);
+        stats.median = ordered[count / 2];
+        stats.max = ordered.back();
+        return stats;
+    };
+
+    logInfo("Pass timings: %zu frame(s) sampled (ring %zu)",
+        frameCpuTimingCount_,
+        kPassTimingCapacity);
+    for (const PassTimingSeries& series : passTimings_) {
+        const Stats stats = summarize(series.samples.data(), series.count, series.cursor);
+        logInfo("Pass timing %s: mean %.3f median %.3f max %.3f ms (%zu sample(s))",
+            series.name,
+            stats.mean,
+            stats.median,
+            stats.max,
+            series.count);
+    }
+    const Stats frame =
+        summarize(frameCpuTimings_.data(), frameCpuTimingCount_, frameCpuTimingCursor_);
+    logInfo("Pass timing frame CPU: mean %.3f median %.3f max %.3f ms (%zu sample(s))",
+        frame.mean,
+        frame.median,
+        frame.max,
+        frameCpuTimingCount_);
 }
 
 bool Renderer::loadScene(std::string& error)
@@ -2450,7 +2547,7 @@ bool Renderer::ensureVariantPipelines(
         for (std::size_t kind = 0; kind < kBatchPipelines; ++kind) {
             const BatchPipeline batch = static_cast<BatchPipeline>(kind);
             for (Uint32 side = 0; side < 2; ++side) {
-                gpu::GraphicsPipeline& slot =
+                SDL_GPUGraphicsPipeline*& slot =
                     scenePipelines_[scenePipelineSlot(variant, batch) + side];
                 if (slot) {
                     continue;
@@ -2563,6 +2660,10 @@ bool Renderer::createPipelines(std::string& error)
             "3 bloom, 2 fxaa, overlay line",
         scenePipelineCount,
         shadowPipelineCount);
+    logInfo("Pipeline cache: %zu miss(es), %zu hit(s), %zu live",
+        pipelineCache_.misses(),
+        pipelineCache_.hits(),
+        pipelineCache_.size());
     return true;
 }
 
@@ -2572,7 +2673,7 @@ bool Renderer::createScenePipeline(
     bool doubleSided,
     bool oitTargets,
     VertexVariant variant,
-    gpu::GraphicsPipeline& pipeline,
+    SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
     const bool skinned =
@@ -2733,18 +2834,45 @@ bool Renderer::createScenePipeline(
 
     SDL_PropertiesID properties = createPipelineProperties(debugName);
     pipelineInfo.props = properties;
-    SDL_GPUGraphicsPipeline* handle =
-        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+
+    gpu::GraphicsPipelineKey key{};
+    key.vertexShader = pipelineInfo.vertex_shader;
+    key.fragmentShader = pipelineInfo.fragment_shader;
+    key.vertexLayout = static_cast<std::uint8_t>(variant);
+    key.kind = oitTargets ? gpu::PipelineKind::Oit
+                          : (blend ? gpu::PipelineKind::Blend : gpu::PipelineKind::Opaque);
+    key.doubleSided =
+        pipelineInfo.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE;
+    key.colorTargetCount = static_cast<std::uint8_t>(numColorTargets);
+    for (Uint32 index = 0; index < numColorTargets; ++index) {
+        key.colorFormats[index] = colorTargets[index].format;
+    }
+    key.depthFormat = targetInfo.depth_stencil_format;
+    key.depthCompare = pipelineInfo.depth_stencil_state.compare_op;
+    key.depthWrite = pipelineInfo.depth_stencil_state.enable_depth_write;
+    key.depthTest = pipelineInfo.depth_stencil_state.enable_depth_test;
+    key.sampleCount = pipelineInfo.multisample_state.sample_count;
+
+    std::string factoryError;
+    gpu::GraphicsPipeline& cached = pipelineCache_.acquire(key, [&] {
+        SDL_GPUGraphicsPipeline* handle =
+            SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+        if (!handle) {
+            factoryError = std::string("SDL_CreateGPUGraphicsPipeline failed for ")
+                + debugName + ": " + SDL_GetError();
+            return gpu::GraphicsPipeline{};
+        }
+        return gpu::GraphicsPipeline(device_->handle(), handle);
+    });
     if (properties) {
         SDL_DestroyProperties(properties);
     }
-    if (!handle) {
-        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + debugName + ": " +
-            SDL_GetError();
+    if (!cached) {
+        error = factoryError;
         return false;
     }
 
-    pipeline = gpu::GraphicsPipeline(device_->handle(), handle);
+    pipeline = cached.get();
     return true;
 }
 
@@ -2794,7 +2922,7 @@ bool Renderer::createSkyPipeline(std::string& error)
 bool Renderer::createShadowPipeline(
     const char* debugName,
     VertexVariant variant,
-    gpu::GraphicsPipeline& pipeline,
+    SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
     const bool skinned =
@@ -2902,18 +3030,41 @@ bool Renderer::createShadowPipeline(
 
     SDL_PropertiesID properties = createPipelineProperties(debugName);
     pipelineInfo.props = properties;
-    SDL_GPUGraphicsPipeline* handle =
-        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+
+    gpu::GraphicsPipelineKey key{};
+    key.vertexShader = pipelineInfo.vertex_shader;
+    key.fragmentShader = pipelineInfo.fragment_shader;
+    key.vertexLayout = static_cast<std::uint8_t>(variant);
+    key.kind = gpu::PipelineKind::Shadow;
+    key.doubleSided =
+        pipelineInfo.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE;
+    key.colorTargetCount = 0;
+    key.depthFormat = targetInfo.depth_stencil_format;
+    key.depthCompare = pipelineInfo.depth_stencil_state.compare_op;
+    key.depthWrite = pipelineInfo.depth_stencil_state.enable_depth_write;
+    key.depthTest = pipelineInfo.depth_stencil_state.enable_depth_test;
+    key.sampleCount = pipelineInfo.multisample_state.sample_count;
+
+    std::string factoryError;
+    gpu::GraphicsPipeline& cached = pipelineCache_.acquire(key, [&] {
+        SDL_GPUGraphicsPipeline* handle =
+            SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+        if (!handle) {
+            factoryError = std::string("SDL_CreateGPUGraphicsPipeline failed for ")
+                + debugName + ": " + SDL_GetError();
+            return gpu::GraphicsPipeline{};
+        }
+        return gpu::GraphicsPipeline(device_->handle(), handle);
+    });
     if (properties) {
         SDL_DestroyProperties(properties);
     }
-    if (!handle) {
-        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + debugName +
-            ": " + SDL_GetError();
+    if (!cached) {
+        error = factoryError;
         return false;
     }
 
-    pipeline = gpu::GraphicsPipeline(device_->handle(), handle);
+    pipeline = cached.get();
     return true;
 }
 
@@ -6219,6 +6370,19 @@ bool Renderer::ensureScreenshotTarget(int width, int height, std::string& error)
 
 bool Renderer::renderFrame(std::string& error)
 {
+    struct FrameTimingScope
+    {
+        bool& active;
+        explicit FrameTimingScope(bool& value)
+            : active(value)
+        {
+            active = true;
+        }
+        ~FrameTimingScope() { active = false; }
+    } timingScope(passTimingFrameActive_);
+
+    const auto frameTimingStart = std::chrono::steady_clock::now();
+
     lastDrawCalls_ = 0;
     lastShadowDrawCalls_ = 0;
     lastInstances_ = 0;
@@ -6282,20 +6446,25 @@ bool Renderer::renderFrame(std::string& error)
     const auto recordStart = std::chrono::steady_clock::now();
     renderContent(command, frame);
     if (config_.shadowMapDebug && shadowMap_) {
+        const auto passStart = std::chrono::steady_clock::now();
         renderShadowMapDebug(
             command,
             swapchainTexture,
             shadowMapDebugSwapchainPipeline_.get(),
             static_cast<float>(swapchainWidth) / static_cast<float>(swapchainHeight),
             !isSrgbFormat(device_->swapchainFormat()));
+        recordPassTiming(PassTimingShadowMapDebug, elapsedMilliseconds(passStart));
     } else {
         if (bloomEnabled_) {
+            const auto passStart = std::chrono::steady_clock::now();
             renderBloom(command, frame.hdrColor.get(), frame);
+            recordPassTiming(PassTimingBloom, elapsedMilliseconds(passStart));
         }
         // FXAA samples an offscreen LDR copy of the tonemapped image, so the
         // screenshot path runs the identical chain; without it the tonemap
         // writes the swapchain directly, exactly as before M3-08.
         const bool fxaaPass = fxaaEnabled_ && frame.ldrColor;
+        const auto tonemapStart = std::chrono::steady_clock::now();
         renderTonemap(
             command,
             frame.hdrColor.get(),
@@ -6303,13 +6472,16 @@ bool Renderer::renderFrame(std::string& error)
             fxaaPass ? tonemapScreenshotPipeline_.get() : tonemapSwapchainPipeline_.get(),
             fxaaPass || !isSrgbFormat(device_->swapchainFormat()),
             frame);
+        recordPassTiming(PassTimingTonemap, elapsedMilliseconds(tonemapStart));
         if (fxaaPass) {
+            const auto fxaaStart = std::chrono::steady_clock::now();
             renderFxaa(
                 command,
                 frame.ldrColor.get(),
                 swapchainTexture,
                 fxaaSwapchainPipeline_.get(),
                 isSrgbFormat(device_->swapchainFormat()));
+            recordPassTiming(PassTimingFxaa, elapsedMilliseconds(fxaaStart));
         }
     }
 
@@ -6322,6 +6494,7 @@ bool Renderer::renderFrame(std::string& error)
         std::chrono::steady_clock::now() - recordStart).count();
     frame.fence = gpu::Fence(device_->handle(), rawFence);
     frameSlot_ = (frameSlot_ + 1) % frames_.size();
+    recordFrameCpuTiming(elapsedMilliseconds(frameTimingStart));
     return true;
 }
 
@@ -6632,7 +6805,7 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineFor(
     VertexVariant variant) const
 {
     const BatchPipeline kind = blend ? BatchPipeline::Blend : BatchPipeline::Opaque;
-    return scenePipelines_[scenePipelineSlot(variant, kind) + (doubleSided ? 1u : 0u)].get();
+    return scenePipelines_[scenePipelineSlot(variant, kind) + (doubleSided ? 1u : 0u)];
 }
 
 SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
@@ -6640,7 +6813,7 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
     VertexVariant variant) const
 {
     return scenePipelines_[
-        scenePipelineSlot(variant, BatchPipeline::Oit) + (doubleSided ? 1u : 0u)].get();
+        scenePipelineSlot(variant, BatchPipeline::Oit) + (doubleSided ? 1u : 0u)];
 }
 
 void Renderer::bindVariantStorage(
@@ -6703,16 +6876,22 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     shader::SceneFrameVS frameVS{};
     shader::SceneFramePS framePS{};
     if (hasScene) {
+        const auto drawListStart = std::chrono::steady_clock::now();
         buildDrawList(viewProjection);
         buildDebugOverlay();
-        if (!uploadInstanceData(command, frame) ||
-            !uploadSkinPaletteData(command, frame) ||
-            !uploadMorphData(command, frame) ||
-            !uploadLodOverlayData(command, frame) ||
-            !uploadDebugOverlayData(command, frame)) {
+        const bool uploaded =
+            uploadInstanceData(command, frame) &&
+            uploadSkinPaletteData(command, frame) &&
+            uploadMorphData(command, frame) &&
+            uploadLodOverlayData(command, frame) &&
+            uploadDebugOverlayData(command, frame);
+        recordPassTiming(PassTimingDrawList, elapsedMilliseconds(drawListStart));
+        if (!uploaded) {
             return;
         }
+        const auto shadowStart = std::chrono::steady_clock::now();
         renderShadowPass(command, frame);
+        recordPassTiming(PassTimingShadow, elapsedMilliseconds(shadowStart));
 
         frameVS.viewProjection = viewProjection;
         framePS.cameraPosition = glm::vec4(camera_.position(), 0.0f);
@@ -6780,6 +6959,7 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 
+    const auto sceneStart = std::chrono::steady_clock::now();
     SDL_GPURenderPass* renderPass =
         SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
     if (!renderPass) {
@@ -6847,10 +7027,13 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     }
 
     SDL_EndGPURenderPass(renderPass);
+    recordPassTiming(PassTimingScene, elapsedMilliseconds(sceneStart));
 
     if (hasScene && oitEnabled_ && !transparentBatches_.empty()) {
         oitFrameRecorded_ = true;
+        const auto oitStart = std::chrono::steady_clock::now();
         renderOitPass(command, frame, frameVS, framePS);
+        recordPassTiming(PassTimingOit, elapsedMilliseconds(oitStart));
     }
 }
 
@@ -7034,7 +7217,7 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
     for (const InstanceBatch& batch : shadowBatches_) {
         const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
         SDL_GPUGraphicsPipeline* pipeline =
-            shadowPipelines_[static_cast<std::size_t>(variant)].get();
+            shadowPipelines_[static_cast<std::size_t>(variant)];
         if (pipeline != currentPipeline) {
             SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
             currentPipeline = pipeline;
