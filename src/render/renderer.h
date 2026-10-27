@@ -336,6 +336,9 @@ private:
         glm::vec4 color;
     };
 
+    // Pure material/geometry -> pipeline mappings. They are public only so
+    // `mr_render` can pin their algebra; nothing outside the renderer uses them.
+public:
     enum class BatchPipeline
     {
         Opaque,
@@ -395,6 +398,41 @@ private:
         return static_cast<std::uint8_t>(1u << static_cast<std::uint8_t>(variant));
     }
 
+    // One material state maps to exactly one of the three batch pipelines, and
+    // the two booleans below are the only reading of it: blended batches get
+    // SRC_ALPHA blending and no depth write, the OIT batch swaps in the additive
+    // two-target pass. The pipeline cache key has no blend-state fields, so the
+    // kind below is what keeps those states from sharing a compiled pipeline.
+    static constexpr bool batchBlends(BatchPipeline kind)
+    {
+        return kind != BatchPipeline::Opaque;
+    }
+
+    static constexpr bool batchUsesOitTargets(BatchPipeline kind)
+    {
+        return kind == BatchPipeline::Oit;
+    }
+
+    static constexpr gpu::PipelineKind pipelineKindFor(bool oitTargets, bool blend)
+    {
+        return oitTargets
+            ? gpu::PipelineKind::Oit
+            : (blend ? gpu::PipelineKind::Blend : gpu::PipelineKind::Opaque);
+    }
+
+    // The decomposition of `variantFor`; the two together are what let the
+    // instance key, the vertex layout and the shader choice agree on one variant.
+    static constexpr bool variantSkinned(VertexVariant variant)
+    {
+        return variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph;
+    }
+
+    static constexpr bool variantMorphed(VertexVariant variant)
+    {
+        return variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph;
+    }
+
+private:
     static constexpr std::uint32_t kNoMorphBlock = 0xffffffffu;
 
     // An AABB has 12 edges and the overlay pipeline is a line list, so a box is

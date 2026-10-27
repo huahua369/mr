@@ -9,9 +9,11 @@
 #include "render/oit.h"
 #include "render/post.h"
 #include "render/punctual_light.h"
+#include "render/renderer.h"
 
 #include <glm/glm.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -821,6 +823,193 @@ void testPipelineCache()
         "clear drops the entries but keeps the diagnostics");
 }
 
+void testMaterialVariants()
+{
+    using Batch = mr::Renderer::BatchPipeline;
+    using Variant = mr::Renderer::VertexVariant;
+    using mr::Renderer;
+    using mr::gpu::GraphicsPipelineKey;
+    using mr::gpu::GraphicsPipelineKeyHash;
+    using mr::gpu::KeyedCache;
+
+    check(Renderer::variantFor(false, false) == Variant::Static,
+        "an ordinary primitive takes the static vertex stage");
+    check(Renderer::variantFor(false, true) == Variant::Morph,
+        "morph alone takes the morph vertex stage");
+    check(Renderer::variantFor(true, false) == Variant::Skin,
+        "skinning alone takes the skin vertex stage");
+    check(Renderer::variantFor(true, true) == Variant::SkinMorph,
+        "skinning and morphing together take the combined vertex stage");
+
+    // The instance key, the vertex layout and the shader choice all decompose the
+    // same variant, so the round trip has to close for every one of them.
+    for (std::size_t index = 0; index < Renderer::kVertexVariants; ++index) {
+        const Variant variant = static_cast<Variant>(index);
+        check(Renderer::variantFor(
+                Renderer::variantSkinned(variant), Renderer::variantMorphed(variant)) ==
+                variant,
+            "a variant is recoverable from its two feature bits");
+    }
+    check(Renderer::variantSkinned(Variant::Static) == false &&
+            Renderer::variantSkinned(Variant::Morph) == false &&
+            Renderer::variantSkinned(Variant::Skin) &&
+            Renderer::variantSkinned(Variant::SkinMorph),
+        "only the two skin variants read the palette");
+    check(Renderer::variantMorphed(Variant::Static) == false &&
+            Renderer::variantMorphed(Variant::Skin) == false &&
+            Renderer::variantMorphed(Variant::Morph) &&
+            Renderer::variantMorphed(Variant::SkinMorph),
+        "only the two morph variants read the delta buffer");
+
+    // neededVariants_ is an OR of these bits, so a shared bit would silently
+    // create a pipeline the scene never binds.
+    std::uint8_t mask = 0;
+    for (std::size_t index = 0; index < Renderer::kVertexVariants; ++index) {
+        const std::uint8_t bit =
+            Renderer::variantBit(static_cast<Variant>(index));
+        check(bit != 0u && (bit & static_cast<std::uint8_t>(bit - 1u)) == 0u,
+            "a variant bit is one-hot");
+        check((mask & bit) == 0u, "no two variants share a bit");
+        mask = static_cast<std::uint8_t>(mask | bit);
+    }
+    check(mask == static_cast<std::uint8_t>((1u << Renderer::kVertexVariants) - 1u),
+        "the mask covers exactly the declared variants");
+
+    check(std::string_view(Renderer::variantSuffix(Variant::Static)).empty(),
+        "the static variant keeps the pre-M3 pipeline name");
+    check(std::string_view(Renderer::variantSuffix(Variant::Morph)) == "-morph" &&
+            std::string_view(Renderer::variantSuffix(Variant::Skin)) == "-skin" &&
+            std::string_view(Renderer::variantSuffix(Variant::SkinMorph)) == "-skin-morph",
+        "every other variant gets its own debug-name suffix");
+
+    // 4 variants x 3 batch pipelines x 2 sidedness is the whole scene pipeline
+    // array; a collision here would bind the wrong blend or cull mode.
+    check(Renderer::kScenePipelineSlots ==
+            Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u,
+        "the slot count is the variant, batch and sidedness product");
+    std::array<bool, Renderer::kScenePipelineSlots> used{};
+    for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
+        ++variantIndex) {
+        for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+            ++kindIndex) {
+            const std::size_t slot = Renderer::scenePipelineSlot(
+                static_cast<Variant>(variantIndex), static_cast<Batch>(kindIndex));
+            check(slot % 2u == 0u && slot + 1u < Renderer::kScenePipelineSlots,
+                "sidedness is the low bit of a slot and stays inside the array");
+            check(!used[slot] && !used[slot + 1u],
+                "no two material variants claim the same pipeline slot");
+            used[slot] = true;
+            used[slot + 1u] = true;
+        }
+    }
+    for (const bool slot : used) {
+        check(slot, "every pipeline slot is claimed by exactly one variant");
+    }
+
+    check(!Renderer::batchBlends(Batch::Opaque) && Renderer::batchBlends(Batch::Blend) &&
+            Renderer::batchBlends(Batch::Oit),
+        "only the two transparent batches blend");
+    check(Renderer::batchUsesOitTargets(Batch::Oit) &&
+            !Renderer::batchUsesOitTargets(Batch::Opaque) &&
+            !Renderer::batchUsesOitTargets(Batch::Blend),
+        "only the OIT batch writes the accumulation targets");
+    check(Renderer::pipelineKindFor(false, false) == mr::gpu::PipelineKind::Opaque &&
+            Renderer::pipelineKindFor(false, true) == mr::gpu::PipelineKind::Blend &&
+            Renderer::pipelineKindFor(true, true) == mr::gpu::PipelineKind::Oit,
+        "the three blend states get three distinct cache kinds");
+    check(Renderer::pipelineKindFor(true, false) == mr::gpu::PipelineKind::Oit,
+        "the OIT kind wins over the blend flag");
+
+    // One key per pipeline the creation loop can actually request, built the way
+    // createScenePipeline builds it, so the cache is exercised on real states.
+    const auto keyFor = [](Variant variant, Batch batch, bool doubleSided) {
+        const bool blend = Renderer::batchBlends(batch);
+        const bool oit = Renderer::batchUsesOitTargets(batch);
+        GraphicsPipelineKey key;
+        key.vertexShader =
+            reinterpret_cast<SDL_GPUShader*>(0x1000 + static_cast<std::uintptr_t>(variant));
+        key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(
+            static_cast<std::uintptr_t>(oit ? 0x2001 : 0x2000));
+        key.vertexLayout = static_cast<std::uint8_t>(variant);
+        key.kind = Renderer::pipelineKindFor(oit, blend);
+        key.doubleSided = doubleSided;
+        key.colorTargetCount = oit ? 2 : 1;
+        key.colorFormats[0] = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        key.colorFormats[1] = oit ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT
+                                  : SDL_GPU_TEXTUREFORMAT_INVALID;
+        key.depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        key.depthCompare = SDL_GPU_COMPAREOP_LESS;
+        key.depthWrite = !blend;
+        key.depthTest = true;
+        key.sampleCount = SDL_GPU_SAMPLECOUNT_4;
+        return key;
+    };
+
+    std::array<GraphicsPipelineKey, Renderer::kScenePipelineSlots> keys{};
+    std::array<std::size_t, Renderer::kScenePipelineSlots> hashes{};
+    const GraphicsPipelineKeyHash hash;
+    std::size_t written = 0;
+    for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
+        ++variantIndex) {
+        for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+            ++kindIndex) {
+            for (std::size_t side = 0; side < 2; ++side) {
+                const std::size_t slot = Renderer::scenePipelineSlot(
+                    static_cast<Variant>(variantIndex), static_cast<Batch>(kindIndex)) +
+                    side;
+                keys[slot] = keyFor(
+                    static_cast<Variant>(variantIndex),
+                    static_cast<Batch>(kindIndex),
+                    side != 0);
+                hashes[slot] = hash(keys[slot]);
+                ++written;
+            }
+        }
+    }
+    check(written == Renderer::kScenePipelineSlots,
+        "the enumeration covers one key per pipeline slot");
+
+    std::size_t equal = 0;
+    std::size_t aliased = 0;
+    for (std::size_t left = 0; left < keys.size(); ++left) {
+        for (std::size_t right = left + 1; right < keys.size(); ++right) {
+            if (keys[left] == keys[right]) {
+                ++equal;
+            }
+            if (hashes[left] == hashes[right]) {
+                ++aliased;
+            }
+        }
+    }
+    check(equal == 0, "no two material pipeline states share one key");
+    check(aliased == 0, "the key hash separates all material pipeline states");
+
+    KeyedCache<GraphicsPipelineKey, std::size_t, GraphicsPipelineKeyHash> cache;
+    std::size_t factories = 0;
+    for (std::size_t slot = 0; slot < keys.size(); ++slot) {
+        cache.acquire(keys[slot], [&factories, slot] {
+            ++factories;
+            return slot;
+        });
+    }
+    check(cache.size() == keys.size() && cache.misses() == keys.size() &&
+            cache.hits() == 0 && factories == keys.size(),
+        "the first round creates exactly one pipeline per material state");
+    std::size_t repeated = 0;
+    for (std::size_t slot = 0; slot < keys.size(); ++slot) {
+        const std::size_t value = cache.acquire(keys[slot], [&factories] {
+            ++factories;
+            return std::size_t{ 1000 };
+        });
+        if (value < keys.size()) {
+            ++repeated;
+        }
+    }
+    check(repeated == keys.size() && cache.hits() == keys.size() &&
+            cache.size() == keys.size() && factories == keys.size(),
+        "the second round hits every entry without creating a pipeline");
+}
+
 int main()
 {
     testCameraFraming();
@@ -836,6 +1025,7 @@ int main()
     testPostPipeline();
     testLodSelection();
     testPipelineCache();
+    testMaterialVariants();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

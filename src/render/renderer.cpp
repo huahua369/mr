@@ -2656,9 +2656,9 @@ bool Renderer::ensureVariantPipelines(
                     (side ? "-cull-none" : "-cull-back") + suffix;
                 if (!createScenePipeline(
                         debugName.c_str(),
-                        batch != BatchPipeline::Opaque,
+                        batchBlends(batch),
                         side != 0,
-                        batch == BatchPipeline::Oit,
+                        batchUsesOitTargets(batch),
                         variant,
                         slot,
                         error)) {
@@ -2775,10 +2775,8 @@ bool Renderer::createScenePipeline(
     SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
-    const bool skinned =
-        variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph;
-    const bool morphed =
-        variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph;
+    const bool skinned = variantSkinned(variant);
+    const bool morphed = variantMorphed(variant);
 
     SDL_GPUVertexBufferDescription vertexBuffers[2]{};
     vertexBuffers[0].slot = 0;
@@ -2938,8 +2936,7 @@ bool Renderer::createScenePipeline(
     key.vertexShader = pipelineInfo.vertex_shader;
     key.fragmentShader = pipelineInfo.fragment_shader;
     key.vertexLayout = static_cast<std::uint8_t>(variant);
-    key.kind = oitTargets ? gpu::PipelineKind::Oit
-                          : (blend ? gpu::PipelineKind::Blend : gpu::PipelineKind::Opaque);
+    key.kind = pipelineKindFor(oitTargets, blend);
     key.doubleSided =
         pipelineInfo.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE;
     key.colorTargetCount = static_cast<std::uint8_t>(numColorTargets);
@@ -3024,10 +3021,8 @@ bool Renderer::createShadowPipeline(
     SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
-    const bool skinned =
-        variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph;
-    const bool morphed =
-        variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph;
+    const bool skinned = variantSkinned(variant);
+    const bool morphed = variantMorphed(variant);
 
     SDL_GPUVertexBufferDescription vertexBuffers[2]{};
     vertexBuffers[0].slot = 0;
@@ -7453,8 +7448,8 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
                     primitive.indexCount,
                     primitive.material,
                     keyOnDoubleSided ? primitive.doubleSided : false,
-                    variant == VertexVariant::Skin || variant == VertexVariant::SkinMorph,
-                    variant == VertexVariant::Morph || variant == VertexVariant::SkinMorph },
+                    variantSkinned(variant),
+                    variantMorphed(variant) },
                 item.primitive });
         }
 
