@@ -4,7 +4,13 @@
   "description": "Game-oriented 3D renderer built with SDL3 GPU, Slang, GLM and tinygltf.",
   "builtin-baseline": "45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4",
   "dependencies": [
-    "sdl3",
+    {
+      "name": "sdl3",
+      "version>=": "3.4.2#1",
+      "features": [
+        "vulkan"
+      ]
+    },
     "glm",
     "tinygltf",
     "ktx",
