@@ -1,5 +1,8 @@
 #include "asset/animation.h"
 #include "asset/texture_transform.h"
+#include "core/failure.h"
+#include "core/incident.h"
+#include "core/log.h"
 #include "gpu/pipeline_cache.h"
 #include "render/camera.h"
 #include "render/debug_view.h"
@@ -10,6 +13,8 @@
 #include "render/post.h"
 #include "render/punctual_light.h"
 #include "render/renderer.h"
+
+#include <SDL3/SDL_log.h>
 
 #include <glm/glm.hpp>
 
@@ -1010,6 +1015,422 @@ void testMaterialVariants()
         "the second round hits every entry without creating a pipeline");
 }
 
+void testFailureClassification()
+{
+    using mr::classifyFailure;
+    using mr::detectStage;
+    using mr::FailureClass;
+    using mr::FailureStage;
+    using mr::isTerminalFailure;
+
+    // One assertion per device-loss needle, spelled the way a driver or the
+    // D3D12 debug layer spells it (mixed case proves the match is insensitive).
+    check(classifyFailure("Present failed, device lost") == FailureClass::TerminalDevice,
+        "the lost-device prose terminates as a device failure");
+    check(classifyFailure("SDL_SubmitGPUCommandBufferAndAcquireFence failed: "
+            "D3D12 device removed (0x887A0006)") == FailureClass::TerminalDevice,
+        "the removed-device prose terminates as a device failure");
+    check(classifyFailure("DXGI_ERROR_DEVICE_RESET") == FailureClass::TerminalDevice,
+        "the reset symbol name terminates as a device failure");
+    check(classifyFailure("GPU device hang detected") == FailureClass::TerminalDevice,
+        "the hang prose in present tense terminates as a device failure");
+    check(classifyFailure("The graphics device hung and was reset")
+            == FailureClass::TerminalDevice,
+        "the hung prose in past tense terminates as a device failure");
+    check(classifyFailure("dxgi_error_device_hung") == FailureClass::TerminalDevice,
+        "a lower-case DXGI device symbol still terminates");
+    check(classifyFailure("DXGI_ERROR_DRIVER_INTERNAL_ERROR")
+            == FailureClass::TerminalDevice,
+        "the driver internal error terminates as a device failure");
+    check(classifyFailure("failure 0x887A0005") == FailureClass::TerminalDevice,
+        "DXGI_ERROR_DEVICE_HUNG by value terminates");
+    check(classifyFailure("failure 0x887a0006") == FailureClass::TerminalDevice,
+        "DXGI_ERROR_DEVICE_REMOVED by value terminates");
+    check(classifyFailure("failure 0x887A0007") == FailureClass::TerminalDevice,
+        "DXGI_ERROR_DEVICE_RESET by value terminates");
+    check(classifyFailure("failure 0x887A000A") == FailureClass::TerminalDevice,
+        "DXGI_ERROR_DRIVER_INTERNAL_ERROR by value terminates");
+
+    // Bring-up and capability texts can never fix themselves by frame N+1.
+    check(classifyFailure("GPU device creation failed for driver 'vulkan': no device")
+            == FailureClass::Configuration,
+        "a device creation failure is a configuration failure");
+    check(classifyFailure("SDL_CreateGPUDevice failed: no driver")
+            == FailureClass::Configuration,
+        "a create call is attributed to configuration");
+    // Measured shape of the string this build hands to the caller when every
+    // driver attempt failed (src/gpu/device.cpp:107, seen on a --driver typo).
+    check(classifyFailure(
+                "Could not create a GPU device. Update the graphics driver, install the "
+                "D3D12 Graphics Tools optional feature, or try again outside a remote "
+                "desktop session.") == FailureClass::Configuration,
+        "the device's own give-up text is configuration");
+    check(classifyFailure("Requires shader model 6.0") == FailureClass::Configuration,
+        "a shader model requirement is a configuration failure");
+    check(classifyFailure("The GPU device does not expose a usable shader format.")
+            == FailureClass::Configuration,
+        "the renderer's own shader format error is configuration");
+    check(classifyFailure(
+                "The GPU device does not support any shader format this build can provide.")
+            == FailureClass::Configuration,
+        "the device's own unsupported-format error is configuration");
+    check(classifyFailure("Present mode IMMEDIATE is not supported")
+            == FailureClass::Configuration,
+        "an unsupported present mode is configuration");
+    check(classifyFailure("D3D12: no compatible adapter found")
+            == FailureClass::Configuration,
+        "an adapter enumeration failure is configuration");
+
+    // Frame-local conditions: the next frame may well be fine.
+    check(classifyFailure(
+                "Cannot capture a screenshot: the window has no drawable pixels.")
+            == FailureClass::Transient,
+        "a window without drawable pixels is transient");
+    check(classifyFailure("ResizeBuffers: back buffer size 0 is invalid")
+            == FailureClass::Transient,
+        "a zero extent is transient");
+    check(classifyFailure("Window is minimized") == FailureClass::Transient,
+        "a minimized window is transient");
+    check(classifyFailure("DXGI_ERROR_WAIT_TIMEOUT (0x887A0008)")
+            == FailureClass::Transient,
+        "the wait timeout value is transient");
+    check(classifyFailure("SDL_WaitForGPUFences failed: wait timed out")
+            == FailureClass::Transient,
+        "a fence wait timeout is transient");
+
+    // Anything unrecognised stops the run; a wrong "keep going" would render
+    // into a dead device and produce an unexplained second picture.
+    check(classifyFailure("the GPU went sideways in a way nobody spelled out")
+            == FailureClass::TerminalInternal,
+        "unknown text falls back to the conservative terminal class");
+    check(classifyFailure(std::string_view{}) == FailureClass::TerminalInternal,
+        "an empty message falls back too");
+
+    // Order matters: the device family is checked before the configuration and
+    // transient families, so a lost device never reads as a capability problem.
+    check(classifyFailure("D3D12 device creation failed: DXGI_ERROR_DEVICE_REMOVED")
+            == FailureClass::TerminalDevice,
+        "a lost device outranks the creation wording around it");
+    check(classifyFailure("Swapchain not supported: device lost")
+            == FailureClass::TerminalDevice,
+        "a lost device outranks the unsupported wording around it");
+    // Configuration is checked before transient, so a size-0 note inside a
+    // capability failure does not turn it into a retry.
+    check(classifyFailure("Feature level not supported at size 0")
+            == FailureClass::Configuration,
+        "the configuration family outranks an incidental size note");
+
+    check(isTerminalFailure(FailureClass::TerminalDevice) &&
+            isTerminalFailure(FailureClass::TerminalInternal) &&
+            isTerminalFailure(FailureClass::Configuration),
+        "the three terminal classes all stop the run");
+    check(!isTerminalFailure(FailureClass::Transient),
+        "the transient class is the only one allowed to continue");
+
+    // Stage attribution, including the call names that overlap.
+    check(detectStage("SDL_AcquireGPUCommandBuffer failed: odd")
+            == FailureStage::CommandBuffer,
+        "command buffer acquisition is its own stage");
+    check(detectStage("SDL_AcquireGPUSwapchainTexture failed: odd")
+            == FailureStage::SwapchainAcquire,
+        "swapchain texture acquisition is its own stage");
+    check(detectStage("SDL_SubmitGPUCommandBufferAndAcquireFence failed: odd")
+            == FailureStage::Submit,
+        "the submit-and-acquire-fence call is a submit, not a fence wait");
+    check(detectStage("SDL_WaitForGPUSwapchain failed: odd") == FailureStage::Present,
+        "waiting for the swapchain belongs to presenting");
+    check(detectStage("present failed") == FailureStage::Present,
+        "the present prose names the present stage");
+    check(detectStage("SDL_WaitForGPUFences failed: odd") == FailureStage::FenceWait,
+        "the fence wait call names the fence stage");
+    check(detectStage("a fence never signalled") == FailureStage::FenceWait,
+        "fence prose falls back to the fence stage");
+    check(detectStage("SDL_ClaimWindowForGPUDevice failed: odd")
+            == FailureStage::SwapchainClaim,
+        "claiming the window is the swapchain claim stage");
+    check(detectStage("D3D12 device creation failed: odd") == FailureStage::DeviceCreate,
+        "the creation prose names the device stage");
+    check(detectStage("Could not create a GPU device. Update the graphics driver.")
+            == FailureStage::DeviceCreate,
+        "the give-up text also names the device stage");
+    check(detectStage("SDL_CreateWindow failed: odd") == FailureStage::Window,
+        "window creation is its own stage");
+    check(detectStage("SDL_MapGPUTransferBuffer failed: odd") == FailureStage::Map,
+        "mapping a transfer buffer is its own stage");
+    check(detectStage("SDL_CreateGPUShader failed: odd") == FailureStage::Import,
+        "shader creation is the import stage");
+    check(detectStage("SDL_CreateGPUTexture failed for rgba8: odd")
+            == FailureStage::ResourceCreate,
+        "a texture creation failure names the resource stage");
+    check(detectStage("SDL_CreateGPUBuffer failed for the instance stream: odd")
+            == FailureStage::ResourceCreate,
+        "a buffer creation failure names the resource stage");
+    check(detectStage("SDL_CreateGPUTransferBuffer failed: odd")
+            == FailureStage::ResourceCreate,
+        "a transfer buffer creation failure names the resource stage");
+    check(detectStage("SDL_CreateGPUSampler failed for cube-linear: odd")
+            == FailureStage::ResourceCreate,
+        "a sampler creation failure names the resource stage");
+    check(detectStage("SDL_CreateGPUGraphicsPipeline failed for sky: odd")
+            == FailureStage::ResourceCreate,
+        "a pipeline creation failure names the resource stage");
+    check(detectStage("nothing recognisable here") == FailureStage::Unknown,
+        "an unattributable message stays unknown");
+}
+
+void testFailureVerdictFormat()
+{
+    char verdict[128];
+
+    mr::formatFailureVerdict(
+        verdict,
+        sizeof(verdict),
+        mr::FailureClass::TerminalDevice,
+        mr::FailureStage::Submit);
+    check(std::string_view(verdict)
+            == "Failure class: TerminalDevice stage=submit policy=terminate",
+        "the verdict line matches the frozen shape");
+
+    mr::formatFailureVerdict(
+        verdict,
+        sizeof(verdict),
+        mr::FailureClass::Transient,
+        mr::FailureStage::Unknown);
+    check(std::string_view(verdict)
+            == "Failure class: Transient stage=unknown policy=retry",
+        "a transient verdict records the retry policy");
+
+    mr::formatFailureVerdict(
+        verdict,
+        sizeof(verdict),
+        mr::FailureClass::Configuration,
+        mr::FailureStage::DeviceCreate);
+    check(std::string_view(verdict)
+            == "Failure class: Configuration stage=device_create policy=terminate",
+        "a configuration verdict still terminates the run");
+
+    check(std::string_view(mr::failureClassName(mr::FailureClass::TerminalInternal))
+            == "TerminalInternal",
+        "every class has exactly one spelling");
+    check(std::string_view(mr::failureStageName(mr::FailureStage::SwapchainAcquire))
+            == "swapchain_acquire",
+        "stage names are lower case with underscores");
+    check(std::string_view(mr::failurePolicyName(mr::FailureClass::TerminalDevice))
+            == "terminate" &&
+            std::string_view(mr::failurePolicyName(mr::FailureClass::Transient))
+                == "retry",
+        "the policy name is derived from the class");
+
+    // The verdict is printed on failure paths, so a short buffer must not be a
+    // second failure: nothing is written out of bounds and the string stays
+    // terminated.
+    char tiny[4] = { 'x', 'x', 'x', '\0' };
+    mr::formatFailureVerdict(tiny, sizeof(tiny), mr::FailureClass::TerminalDevice,
+        mr::FailureStage::Submit);
+    check(std::string_view(tiny).size() < sizeof(tiny),
+        "a too-small buffer stays null terminated");
+    mr::formatFailureVerdict(nullptr, 0, mr::FailureClass::TerminalDevice,
+        mr::FailureStage::Submit);
+    char zero[1] = { 'x' };
+    mr::formatFailureVerdict(zero, 0, mr::FailureClass::TerminalDevice,
+        mr::FailureStage::Submit);
+    check(zero[0] == 'x', "a zero capacity buffer is left untouched");
+}
+
+void testLogFileLineFormat()
+{
+    char line[256];
+
+    check(mr::formatLogFileLine(
+            line,
+            sizeof(line),
+            "2026-10-28 10:11:12.130",
+            mr::LogLevel::Info,
+            -1,
+            "Frame 12"),
+        "an application line reports success");
+    check(std::string_view(line) == "[2026-10-28 10:11:12.130][INFO] Frame 12",
+        "the application line keeps the frozen shape");
+
+    check(mr::formatLogFileLine(
+            line,
+            sizeof(line),
+            "2026-10-28 10:11:12.130",
+            mr::LogLevel::Error,
+            6,
+            "gpu says hello"),
+        "a categorised line reports success");
+    check(std::string_view(line)
+            == "[2026-10-28 10:11:12.130][ERROR][c6] gpu says hello",
+        "a non-application category gets its own tag");
+
+    // SDL 3 spells the unusable priority SDL_LOG_PRIORITY_INVALID; SDL 2 called
+    // it UNKNOWN. Both fall onto INFO, which is what the file sink prints.
+    check(mr::logLevelFromPriority(SDL_LOG_PRIORITY_INVALID) == mr::LogLevel::Info &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_COUNT) == mr::LogLevel::Info,
+        "an out-of-range priority maps onto INFO");
+    check(mr::logLevelFromPriority(SDL_LOG_PRIORITY_TRACE) == mr::LogLevel::Trace &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_VERBOSE) == mr::LogLevel::Verbose &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_DEBUG) == mr::LogLevel::Debug &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_INFO) == mr::LogLevel::Info &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_WARN) == mr::LogLevel::Warn &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_ERROR) == mr::LogLevel::Error &&
+            mr::logLevelFromPriority(SDL_LOG_PRIORITY_CRITICAL)
+                == mr::LogLevel::Critical,
+        "every SDL priority has exactly one level");
+    check(std::string_view(mr::logLevelName(mr::LogLevel::Verbose)) == "VERBOSE" &&
+            std::string_view(mr::logLevelName(mr::LogLevel::Critical)) == "CRITICAL",
+        "level names are upper case");
+
+    char small[8] = { 'x', 'x', 'x', 'x', 'x', 'x', 'x', '\0' };
+    check(!mr::formatLogFileLine(
+            small,
+            sizeof(small),
+            "2026-10-28 10:11:12.130",
+            mr::LogLevel::Warn,
+            -1,
+            "a message far longer than the destination can hold"),
+        "an overlong line reports that it did not fit");
+    check(std::string_view(small).size() < sizeof(small),
+        "an overlong line is still null terminated inside the buffer");
+    check(!mr::formatLogFileLine(
+            small, 0, "2026-10-28 10:11:12.130", mr::LogLevel::Warn, -1, "hello"),
+        "a zero capacity destination reports failure");
+}
+
+void testInjectedFailureShapes()
+{
+    using mr::classifyFailure;
+    using mr::detectStage;
+    using mr::FailureClass;
+    using mr::FailureStage;
+    using mr::InjectedStage;
+
+    struct Expectation
+    {
+        InjectedStage stage;
+        FailureClass value;
+        FailureStage location;
+        const char* message;
+    };
+
+    // Each arm was designed to reach one class through one stage; the table is
+    // the same one the renderer emits, so a rewritten message breaks here rather
+    // than silently changing what the gate measures.
+    constexpr Expectation expectations[] = {
+        {mr::InjectedAcquire, FailureClass::TerminalInternal, FailureStage::CommandBuffer,
+            "the acquire arm falls through to the internal class"},
+        {mr::InjectedSwapchain, FailureClass::Configuration, FailureStage::SwapchainAcquire,
+            "the swapchain arm reports a capability problem"},
+        {mr::InjectedNullTexture, FailureClass::Transient, FailureStage::SwapchainAcquire,
+            "the null texture arm stays transient"},
+        {mr::InjectedSubmit, FailureClass::TerminalDevice, FailureStage::Submit,
+            "the submit arm reports a lost device"},
+        {mr::InjectedFence, FailureClass::TerminalDevice, FailureStage::FenceWait,
+            "the fence arm reports a lost device"},
+    };
+    for (const Expectation& expectation : expectations) {
+        const std::string_view text = mr::kInjectedFailures[expectation.stage].message;
+        check(classifyFailure(text) == expectation.value, expectation.message);
+        check(detectStage(text) == expectation.location, expectation.message);
+    }
+    check(mr::isTerminalFailure(FailureClass::TerminalInternal)
+            && mr::isTerminalFailure(FailureClass::Configuration)
+            && mr::isTerminalFailure(FailureClass::TerminalDevice)
+            && !mr::isTerminalFailure(FailureClass::Transient),
+        "only the null texture arm takes the skip path");
+
+    int tokens = 0;
+    for (const mr::InjectedFailureInfo& injected : mr::kInjectedFailures) {
+        tokens += injected.stage && injected.stage[0] && injected.message ? 1 : 0;
+    }
+    check(tokens == mr::InjectedCount, "every inject stage has a message");
+}
+
+void testIncidentBlockShape()
+{
+    mr::IncidentFields fields;
+    fields.reason = "gpu failure terminal";
+    fields.build = "Release | _MSC_VER 1951 | x64 | __cplusplus 202002";
+    fields.argv = "mr.exe --frames 3 --log-file run.log";
+    fields.presentedFrames = 7;
+    fields.skippedFrames = 2;
+    fields.failure = "class=TerminalDevice stage=submit policy=terminate raw=boom";
+    fields.gpu = "direct3d12 | Test GPU | d3d12 | 1.0 | info";
+    fields.ledger = "GPU resource ledger: 40 live";
+    fields.exception = "-";
+    fields.teardown = "waits ignored";
+    fields.stack = "mr.exe+0x1000\nmr.exe+0x2000";
+    fields.lastLog = "[clock][INFO] one\n[clock][WARN] two";
+
+    char block[8192];
+    check(mr::formatIncidentBlock(block, sizeof(block), fields),
+        "a realistic block fits the handler buffer");
+
+    // The field names and their order are what the gate greps, so the check is
+    // shared with the all-default block below.
+    constexpr std::string_view names[] = {
+        "reason: ", "build: ", "argv: ", "frames: ", "failure: ", "gpu: ",
+        "ledger: ", "exception: ", "teardown: ", "stack:\n", "last log:\n",
+        "=== mr incident end ==="};
+    const auto fieldsInOrder = [&](std::string_view text) {
+        std::size_t cursor = 0;
+        for (std::string_view name : names) {
+            const std::size_t found = text.find(name, cursor);
+            if (found == std::string_view::npos) {
+                return false;
+            }
+            cursor = found + 1;
+        }
+        return true;
+    };
+
+    const std::string_view text(block);
+    check(text.starts_with("=== mr incident begin ===\n"),
+        "the block opens with the frozen banner");
+    check(text.ends_with("=== mr incident end ===\nIncident written.\n"),
+        "the trailer closes the block");
+    check(fieldsInOrder(text), "every frozen field appears, in the frozen order");
+    check(text.find("reason: gpu failure terminal\n") != std::string_view::npos,
+        "the reason is the first field after the banner");
+    check(text.find("frames: 7 presented, 2 skipped\n") != std::string_view::npos,
+        "the frame counters print both numbers");
+    check(text.find("stack:\nmr.exe+0x1000\nmr.exe+0x2000\nlast log:\n")
+            != std::string_view::npos,
+        "stack frames print one per line before the log tail");
+    check(text.find("[clock][INFO] one\n[clock][WARN] two\n=== mr incident end ===")
+            != std::string_view::npos,
+        "the ring tail ends where the block closes");
+    check(text.find("teardown: waits ignored\n") != std::string_view::npos,
+        "the ignored shutdown waits are recorded in the block");
+
+    const mr::IncidentFields empty;
+    char minimal[1024];
+    check(mr::formatIncidentBlock(minimal, sizeof(minimal), empty),
+        "an all-default block formats");
+    const std::string_view minimalText(minimal);
+    check(fieldsInOrder(minimalText), "the all-default block keeps the field order");
+    check(minimalText.find("reason: -\nbuild: -\n") != std::string_view::npos,
+        "a field nobody filled prints a dash");
+    check(minimalText.find("frames: 0 presented, 0 skipped\n") != std::string_view::npos,
+        "the counters start at zero");
+
+    char tiny[16];
+    check(!mr::formatIncidentBlock(tiny, sizeof(tiny), fields),
+        "a too small buffer reports that the block did not fit");
+    check(std::string_view(tiny).size() < sizeof(tiny),
+        "a truncated block stays inside the buffer");
+    check(!mr::formatIncidentBlock(nullptr, sizeof(block), fields),
+        "a null buffer is refused");
+    char untouched[2] = {'x', '\0'};
+    check(!mr::formatIncidentBlock(untouched, 0, fields) && untouched[0] == 'x',
+        "a zero capacity buffer is left untouched");
+
+    // Only the main program arms the handlers; this binary must keep printing
+    // exactly the two-line assert shape the M0 gate pinned.
+    check(!mr::incidentHandlersInstalled(), "the test binary leaves the handlers unarmed");
+}
+
 int main()
 {
     testCameraFraming();
@@ -1026,6 +1447,11 @@ int main()
     testLodSelection();
     testPipelineCache();
     testMaterialVariants();
+    testFailureClassification();
+    testFailureVerdictFormat();
+    testLogFileLineFormat();
+    testInjectedFailureShapes();
+    testIncidentBlockShape();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

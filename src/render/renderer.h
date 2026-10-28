@@ -29,6 +29,37 @@
 
 namespace mr {
 
+// Fault injection for the stability gate: every entry pairs a --inject-failure
+// token with the message the matching detection point reports. The enum order
+// is the table order, and the table is public so the classifier test can feed
+// the exact bytes an arm emits instead of a copy of them.
+enum InjectedStage
+{
+    InjectedAcquire,
+    InjectedSwapchain,
+    InjectedNullTexture,
+    InjectedSubmit,
+    InjectedFence,
+    InjectedCount
+};
+
+struct InjectedFailureInfo
+{
+    const char* stage;
+    const char* message;
+};
+
+inline constexpr InjectedFailureInfo kInjectedFailures[InjectedCount] = {
+    {"acquire", "SDL_AcquireGPUCommandBuffer failed: out of memory (injected)"},
+    {"swapchain",
+        "SDL_AcquireGPUSwapchainTexture failed: the adapter does not support this swapchain format (injected)"},
+    {"nulltexture",
+        "SDL_AcquireGPUSwapchainTexture returned a null swapchain texture: window size 0 (injected)"},
+    {"submit",
+        "SDL_SubmitGPUCommandBufferAndAcquireFence failed: DXGI_ERROR_DEVICE_REMOVED (injected)"},
+    {"fence", "SDL_WaitForGPUFences failed: D3D12 device lost (injected)"},
+};
+
 struct RendererConfig
 {
     std::string shaderDir;
@@ -106,6 +137,8 @@ struct RendererConfig
     // Ceiling on the device bytes the registry may keep beyond the displayed
     // scene; over budget evicts the least recently used entries.
     int registryGpuMib = 256;
+    // One of the --inject-failure stages, empty when injection is off.
+    std::string injectFailure;
 };
 
 class Renderer
@@ -727,6 +760,10 @@ private:
     bool ensureScreenshotTarget(int width, int height, std::string& error);
     bool waitForFence(gpu::Fence& fence, std::string& error);
     bool waitForAllFences(std::string& error);
+    // Fault injection for the stability gate: replaces the message of an
+    // existing detection point with synthetic text of the same shape, once per
+    // run, so every failure class is reachable without a real driver fault.
+    bool consumeInjectedFailure(InjectedStage stage, std::string& error);
     void retireTargets(
         std::vector<gpu::Texture>&& textures,
         std::vector<gpu::Buffer>&& buffers = {},
@@ -1107,6 +1144,13 @@ private:
     bool lastFrameSkipped_ = false;
     bool oitFrameRecorded_ = false;
     double lastRecordMs_ = 0.0;
+
+    // Fault injection bookkeeping: the shot only arms while a real frame runs,
+    // and only after the first one, so a screenshot or shutdown wait cannot
+    // spend it.
+    bool injectFrameActive_ = false;
+    bool injectConsumed_ = false;
+    int renderFrameCount_ = 0;
 
     bool lodEnabled_ = true;
     std::uint32_t lodMaxLevel_ = static_cast<std::uint32_t>(lod::kMaxLevels) - 1u;

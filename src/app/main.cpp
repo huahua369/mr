@@ -1,5 +1,8 @@
+#include "core/failure.h"
+#include "core/incident.h"
 #include "core/log.h"
 #include "gpu/device.h"
+#include "gpu/ledger.h"
 #include "gpu/upload_probe.h"
 #include "platform/window.h"
 #include "render/cull.h"
@@ -85,6 +88,17 @@ struct Options
     // capture waits until the scene has settled, so a swap can be photographed.
     std::vector<std::pair<int, std::string>> captureAt;
     std::optional<std::string> screenshotPath;
+    // Log mirror for the stability gate and for field reports: every line also
+    // goes to this file with a timestamp and a level tag. stderr keeps its
+    // existing shape, and an empty path installs nothing at all.
+    std::string logFile;
+    // Fault injection for the stability gate: replaces the message of an
+    // existing detection point with synthetic text of the same shape, so each
+    // failure class can be walked without a real driver fault. Empty = off.
+    std::string injectFailure;
+    // Deliberately dies so the gate reads the incident block a real crash
+    // leaves. "none" installs nothing.
+    std::string incidentArm = "none";
     std::string assetRoot;
     std::string modelPath;
     bool benchmark = false;
@@ -172,6 +186,9 @@ void printUsage()
         "  --camera-pitch DEG   override the orbit pitch (default -22)\n"
         "  --camera-zoom K      scale the framed orbit distance, 0.1-10 (default 1)\n"
         "  --screenshot FILE    render one offscreen frame to a BMP file, then exit\n"
+        "  --log-file FILE      mirror every log line into FILE (append, timestamped)\n"
+        "  --inject-failure STAGE  fail STAGE once on the frame after the first: acquire, submit, fence, swapchain, nulltexture\n"
+        "  --incident-arm KIND  write an incident block and abort: terminate, access (default none)\n"
         "  --asset-root DIR     directory containing assets/ (default: executable directory)\n"
         "  --driver NAME        SDL_GPU driver, e.g. direct3d12 or vulkan\n"
         "  --gpu-debug          force the GPU debug/validation layer\n"
@@ -569,6 +586,24 @@ bool parseOptions(int argc, char** argv, Options& options)
                 return false;
             }
             options.screenshotPath = argv[++index];
+        } else if (argument == "--log-file") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing path for --log-file");
+                return false;
+            }
+            options.logFile = argv[++index];
+        } else if (argument == "--inject-failure") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing stage for --inject-failure");
+                return false;
+            }
+            options.injectFailure = argv[++index];
+        } else if (argument == "--incident-arm") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing kind for --incident-arm");
+                return false;
+            }
+            options.incidentArm = argv[++index];
         } else if (argument == "--asset-root") {
             if (index + 1 >= argc) {
                 mr::logError("Missing path for --asset-root");
@@ -638,6 +673,28 @@ bool parseOptions(int argc, char** argv, Options& options)
             });
     }
 
+    if (!options.injectFailure.empty()) {
+        const bool known = std::any_of(
+            std::begin(mr::kInjectedFailures),
+            std::end(mr::kInjectedFailures),
+            [&options](const mr::InjectedFailureInfo& injected) {
+                return options.injectFailure == injected.stage;
+            });
+        if (!known) {
+            mr::logError(
+                "Unknown --inject-failure stage: %s (expected acquire, submit, fence, swapchain or nulltexture).",
+                options.injectFailure.c_str());
+            return false;
+        }
+    }
+    if (options.incidentArm != "none" && options.incidentArm != "terminate"
+        && options.incidentArm != "access") {
+        mr::logError(
+            "Unknown --incident-arm kind: %s (expected none, terminate or access).",
+            options.incidentArm.c_str());
+        return false;
+    }
+
     if (options.shadowMapDebug && options.debugView != mr::DebugView::None) {
         mr::logWarn("--debug-view %s is ignored with --shadow-map-debug.",
             mr::debugViewName(options.debugView));
@@ -694,6 +751,70 @@ TimingSummary summarizeTiming(std::vector<double> samples)
     return summary;
 }
 
+// One grep-able line for every GPU or driver failure the run records. The class
+// comes from the error text we already collect, so no call site needs a new
+// probe; the policy name is what the run does next, which for every terminal
+// class here is the same thing it did before M4-07: stop and exit 1.
+// The incident block that follows a terminal verdict is written by the caller,
+// because only a caller knows whether a device and a frame loop exist yet.
+void logFailureVerdict(const std::string& message)
+{
+    char verdict[128];
+    const mr::FailureClass value = mr::classifyFailure(message);
+    mr::formatFailureVerdict(
+        verdict,
+        sizeof(verdict),
+        value,
+        mr::detectStage(message));
+    mr::logError("%s", verdict);
+}
+
+// The incident block only carries a gpu/ledger pair once a device exists, so
+// the startup failures above stop at the verdict line and the two in-loop sites
+// use this one.
+void writeTerminalIncident(
+    const std::string& message,
+    int presentedFrames,
+    int skippedFrames)
+{
+    if (mr::isTerminalFailure(mr::classifyFailure(message))) {
+        mr::writeGpuFailureIncident(message.c_str(), presentedFrames, skippedFrames);
+    }
+}
+
+// The ledger line the incident block asks for. Kept as a free function with a
+// file-scope device pointer because a handler cannot capture anything.
+mr::gpu::Device* gIncidentDevice = nullptr;
+
+bool writeIncidentLedgerLine(char* buffer, std::size_t capacity)
+{
+    return gIncidentDevice
+        && mr::gpu::tryFormatResourceLedgerLine(
+            gIncidentDevice->handle(),
+            buffer,
+            capacity);
+}
+
+// Driver name plus the four device property strings, cached once the device
+// exists: a handler that asked SDL for them would take its locks.
+void publishIncidentGpuText(const mr::gpu::Device& device)
+{
+    const SDL_PropertiesID properties = SDL_GetGPUDeviceProperties(device.handle());
+    const char* fallback = "unavailable";
+    const char* driver = SDL_GetGPUDeviceDriver(device.handle());
+    char text[448] = {};
+    (void)std::snprintf(
+        text,
+        sizeof(text),
+        "%s | %s | %s | %s | %s",
+        driver ? driver : fallback,
+        properties ? SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_NAME_STRING, fallback) : fallback,
+        properties ? SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, fallback) : fallback,
+        properties ? SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, fallback) : fallback,
+        properties ? SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, fallback) : fallback);
+    mr::setIncidentGpuText(text);
+}
+
 }
 
 int main(int argc, char** argv)
@@ -706,6 +827,22 @@ int main(int argc, char** argv)
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         mr::logError("SDL_Init failed: %s", SDL_GetError());
         return 1;
+    }
+
+    // Arming the handlers is the first thing after SDL owns the file layer: a
+    // failure in window or device creation has to leave the same block a real
+    // crash would. Test binaries never call this, so their stderr is unchanged.
+    mr::installIncidentHandlers(argc, argv);
+
+    // Opened only once SDL owns the file layer, and before the first banner
+    // line, so a session log always starts with the configuration it ran.
+    if (!options.logFile.empty()) {
+        std::string logError;
+        if (!mr::openLogFile(options.logFile.c_str(), argc, argv, logError)) {
+            mr::logError("%s", logError.c_str());
+            SDL_Quit();
+            return 1;
+        }
     }
 
     int exitCode = 0;
@@ -730,6 +867,7 @@ int main(int argc, char** argv)
         windowConfig.title = "mr | SDL3 GPU";
         if (!window.create(windowConfig, error)) {
             mr::logError("Window creation failed: %s", error.c_str());
+            mr::closeLogFile(1);
             SDL_Quit();
             return 1;
         }
@@ -741,14 +879,20 @@ int main(int argc, char** argv)
         deviceConfig.driver = options.driver;
         if (!device.create(window.handle(), deviceConfig, error)) {
             mr::logError("GPU initialization failed: %s", error.c_str());
+            logFailureVerdict(error);
+            mr::closeLogFile(1);
             SDL_Quit();
             return 1;
         }
+        gIncidentDevice = &device;
+        mr::setIncidentLedgerFormatter(writeIncidentLedgerLine);
+        publishIncidentGpuText(device);
 
         const std::string basePath = mr::Window::basePath();
         if (basePath.empty()) {
             mr::logError("Could not determine the executable directory.");
             device.destroy();
+            mr::closeLogFile(1);
             SDL_Quit();
             return 1;
         }
@@ -773,6 +917,7 @@ int main(int argc, char** argv)
                 mr::logError("Mip probe failed: %s", error.c_str());
             }
             device.destroy();
+            mr::closeLogFile(passed ? 0 : 1);
             SDL_Quit();
             return passed ? 0 : 1;
         }
@@ -785,6 +930,7 @@ int main(int argc, char** argv)
             if (!device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, 4096, *leaked, error)) {
                 mr::logError("Leak probe failed: %s", error.c_str());
                 device.destroy();
+                mr::closeLogFile(1);
                 SDL_Quit();
                 return 1;
             }
@@ -792,7 +938,15 @@ int main(int argc, char** argv)
             const int live = device.liveResourceCount();
             mr::logInfo(
                 "Leak probe: dropped the owner of a 4 KiB buffer (%d live before shutdown).", live);
+            // Debug treats the deliberately dropped resource as a failure;
+            // Release only warns, so the banner has to carry the same code the
+            // process returns.
             device.destroy();
+#ifdef NDEBUG
+            mr::closeLogFile(0);
+#else
+            mr::closeLogFile(1);
+#endif
             SDL_Quit();
 #ifndef NDEBUG
             return 1;
@@ -807,6 +961,7 @@ int main(int argc, char** argv)
                 mr::logError("Upload probe failed: %s", error.c_str());
             }
             device.destroy();
+            mr::closeLogFile(passed ? 0 : 1);
             SDL_Quit();
             return passed ? 0 : 1;
         }
@@ -858,11 +1013,14 @@ int main(int argc, char** argv)
         rendererConfig.registry = options.registry;
         rendererConfig.registryCapacity = options.registryCapacity;
         rendererConfig.registryGpuMib = options.registryGpuMib;
+        rendererConfig.injectFailure = options.injectFailure;
 
         mr::Renderer renderer;
         if (!renderer.initialize(device, window.handle(), rendererConfig, error)) {
             mr::logError("Renderer initialization failed: %s", error.c_str());
+            logFailureVerdict(error);
             device.destroy();
+            mr::closeLogFile(1);
             SDL_Quit();
             return 1;
         }
@@ -1031,6 +1189,7 @@ int main(int argc, char** argv)
         std::string pendingScreenshot = options.screenshotPath.value_or(std::string{});
         int renderedFrames = 0;
         int presentedFrames = 0;
+        int skippedFrames = 0;
         std::size_t loadDuringIndex = 0;
         std::size_t captureIndex = 0;
         int fpsFrames = 0;
@@ -1132,6 +1291,17 @@ int main(int argc, char** argv)
                 case SDL_EVENT_WINDOW_FOCUS_GAINED:
                     mr::logInfo("Window focus gained");
                     break;
+                // Defensive: SDL spells this event for the 2D renderer
+                // subsystem and this build creates no SDL_Renderer, so it is
+                // never observed here (measured: 0 occurrences). Fed through
+                // the classifier so a backend that does emit it stops instead
+                // of continuing to draw on a lost device.
+                case SDL_EVENT_RENDER_DEVICE_LOST:
+                    mr::logError("Render device lost event: %s", SDL_GetError());
+                    logFailureVerdict("device lost");
+                    exitCode = 1;
+                    running = false;
+                    break;
                 default:
                     break;
                 }
@@ -1219,6 +1389,8 @@ int main(int argc, char** argv)
                 running = false;
             } else if (!renderer.renderFrame(error)) {
                 mr::logError("Frame failed: %s", error.c_str());
+                logFailureVerdict(error);
+                writeTerminalIncident(error, presentedFrames, skippedFrames);
                 exitCode = 1;
                 frameFailed = true;
             }
@@ -1227,6 +1399,8 @@ int main(int argc, char** argv)
             if (!frameFailed && benchmark && !frameSkipped) {
                 if (!renderer.waitForLastFrame(error)) {
                     mr::logError("GPU wait failed: %s", error.c_str());
+                    logFailureVerdict(error);
+                    writeTerminalIncident(error, presentedFrames, skippedFrames);
                     exitCode = 1;
                     frameFailed = true;
                 }
@@ -1288,7 +1462,13 @@ int main(int argc, char** argv)
             }
             if (!frameSkipped) {
                 ++presentedFrames;
+            } else {
+                ++skippedFrames;
             }
+            // Cached for the incident block: a crash handler cannot ask the
+            // renderer for anything, so the counters have to be plain integers
+            // published on every frame.
+            mr::setIncidentFrameCounters(presentedFrames, skippedFrames);
             ++fpsFrames;
             if (options.heartbeatFrames > 0 && presentedFrames > 0 &&
                 presentedFrames % options.heartbeatFrames == 0) {
@@ -1596,6 +1776,11 @@ int main(int argc, char** argv)
 
         renderer.camera().releaseMouse(window.handle());
 
+        // Deliberate crashes happen while the device, the ledger and the log
+        // ring are all still alive, so the block carries what a mid-frame fault
+        // would. Both arms abort inside the call and never come back.
+        mr::runIncidentArm(options.incidentArm.c_str());
+
         // Release the scene before the device so the ledger report reflects
         // only genuine leaks, and let Debug fail the run on any of them.
         renderer.shutdown();
@@ -1613,6 +1798,7 @@ int main(int argc, char** argv)
         device.destroy();
     }
 
+    mr::closeLogFile(exitCode);
     SDL_Quit();
     return exitCode;
 }
