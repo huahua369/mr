@@ -6707,6 +6707,19 @@ SDL_GPUSampler* Renderer::resolveSampler(const asset::TextureRef& reference) con
     return samplerEntries_[defaultSamplerIndex_].sampler.get();
 }
 
+bool Renderer::consumeInjectedFailure(InjectedStage stage, std::string& error)
+{
+    const InjectedFailureInfo& injected = kInjectedFailures[stage];
+    if (!injectFrameActive_ || injectConsumed_ || renderFrameCount_ < 2
+        || config_.injectFailure != injected.stage) {
+        return false;
+    }
+    injectConsumed_ = true;
+    error = injected.message;
+    logWarn("Injected failure: %s", error.c_str());
+    return true;
+}
+
 bool Renderer::waitForFence(gpu::Fence& fence, std::string& error)
 {
     if (!fence) {
@@ -7060,6 +7073,10 @@ bool Renderer::renderFrame(std::string& error)
         }
         ~FrameTimingScope() { active = false; }
     } timingScope(passTimingFrameActive_);
+    // The same flag-on/flag-off scope marks the injection window: a shot may
+    // only be spent by a detection point that runs inside a real frame.
+    FrameTimingScope injectScope(injectFrameActive_);
+    ++renderFrameCount_;
 
     const auto frameTimingStart = std::chrono::steady_clock::now();
 
@@ -7094,6 +7111,15 @@ bool Renderer::renderFrame(std::string& error)
     }
 
     FrameResources& frame = frames_[frameSlot_];
+    // The fence arm is armed here rather than inside waitForFence: that helper
+    // also serves the swap and shutdown paths, and an injection that lands in
+    // them is handled as a load failure instead of reaching the frame loop's
+    // terminal verdict. Waiting before the real call keeps the slot's fence
+    // owned and skips the retired-target accounting, exactly as a genuine wait
+    // failure does.
+    if (consumeInjectedFailure(InjectedFence, error)) {
+        return false;
+    }
     if (!waitForFence(frame.fence, error)) {
         return false;
     }
@@ -7102,6 +7128,27 @@ bool Renderer::renderFrame(std::string& error)
     if (!command) {
         error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
         return false;
+    }
+    if (consumeInjectedFailure(InjectedAcquire, error)) {
+        SDL_CancelGPUCommandBuffer(command);
+        return false;
+    }
+
+    // The two swapchain arms are decided before the real acquire: SDL marks the
+    // command buffer as "swapchain texture acquired" the moment a texture comes
+    // back, and its debug layer then refuses SDL_CancelGPUCommandBuffer outright.
+    // Injecting after the call would be a state a real acquire failure can never
+    // produce, and Debug aborts inside SDL rather than in our code.
+    if (consumeInjectedFailure(InjectedSwapchain, error)) {
+        SDL_CancelGPUCommandBuffer(command);
+        return false;
+    }
+    if (consumeInjectedFailure(InjectedNullTexture, error)) {
+        // The real no-texture case is the silent skip below, so the injection
+        // warning is the only difference from it.
+        SDL_CancelGPUCommandBuffer(command);
+        lastFrameSkipped_ = true;
+        return true;
     }
 
     SDL_GPUTexture* swapchainTexture = nullptr;
@@ -7170,9 +7217,15 @@ bool Renderer::renderFrame(std::string& error)
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") + SDL_GetError();
         return false;
     }
+    const bool submitInjected = consumeInjectedFailure(InjectedSubmit, error);
     lastRecordMs_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - recordStart).count();
     frame.fence = gpu::Fence(device_->handle(), rawFence);
+    if (submitInjected) {
+        // The fence the real submit produced is owned by the frame slot before
+        // the injected failure is reported, so nothing escapes the ledger.
+        return false;
+    }
     frameSlot_ = (frameSlot_ + 1) % frames_.size();
     recordFrameCpuTiming(elapsedMilliseconds(frameTimingStart));
     return true;

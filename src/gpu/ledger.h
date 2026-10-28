@@ -43,6 +43,11 @@ int liveResourceCount(SDL_GPUDevice* device);
 // Logs one summary line; live resources turn it into a warning.
 void logResourceLedger(SDL_GPUDevice* device);
 
+// The same line into caller storage, for the incident block. A crash handler
+// may not block, so this takes the ledger with a try-lock and reports failure
+// when the lock or the bucket is unavailable.
+bool tryFormatResourceLedgerLine(SDL_GPUDevice* device, char* buffer, std::size_t capacity);
+
 // Drops the bucket once the device is gone, so a reused address starts clean.
 void forgetResourceLedger(SDL_GPUDevice* device);
 

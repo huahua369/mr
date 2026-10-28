@@ -228,6 +228,8 @@ add_library(mr_core STATIC
   src/asset/skinning.cpp
   src/asset/texture.cpp
   src/asset/tinygltf_impl.cpp
+  src/core/failure.cpp
+  src/core/incident.cpp
   src/core/log.cpp
   src/gpu/device.cpp
   src/gpu/ledger.cpp
@@ -244,6 +246,11 @@ target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::gl
 
 add_executable(mr src/app/main.cpp)
 target_link_libraries(mr PRIVATE mr_core)
+# The incident block records frames as mr.exe+0xoffset, which only becomes a
+# function name through the link map. Release carries no usable PDB next to the
+# shipped binary, so /MAP writes bin/mr.map; it adds a text file to bin/ and no
+# library to the link line, which is what the license census reads.
+target_link_options(mr PRIVATE $<$<CONFIG:Release>:/MAP>)
 
 # Offline KTX2 fixture encoder; not linked into the runtime.
 add_executable(mr_ktx2_encode tools/ktx2_encode.cpp)
