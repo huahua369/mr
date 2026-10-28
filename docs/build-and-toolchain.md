@@ -228,6 +228,8 @@ shaders/
 ├─ fxaa.slang                 # M3-08：sRGB 亮度上一档紧凑 FXAA
 ├─ cull.slang                 # M3-09：compute 剔除探针（仅 --cull-probe 加载）
 └─ include/{mr_shared,sky_common,ibl_common,scene_shade,oit_resolve}.slang
+LICENSES/                        # M4-06：14 个端口的 `copyright` 逐字镜像 + ktx/ 子目录
+LICENSES/ktx/                    # KTX-Software 随包提供的 16 份 REUSE 捆绑文本，整套镜像
 tests/fixtures/                # sparse、interleaved、坏资产、lights_punctual、animation_sampling、skinning_sampling、morph_sampling、ktx2_*、draco_*、registry_shared_* 等
 tools/generate_test_assets.py  # 生成 showcase / 夹具
 tools/generate_ktx2_assets.py  # 调用 mr_ktx2_encode 生成 KTX2 夹具与 ktx2_showcase
@@ -237,9 +239,11 @@ tools/draco_encode.cpp         # mr_draco_encode：量化位宽 0 的离线 Drac
 tools/generate_scale_assets.py # M3-10：固定 seed 生成 scale_block / _small 及其 _lod0 孪生
 tools/generate_registry_assets.py # M1-08：生成 registry_shared_{a,b}.gltf 与两张共享 PNG
 tools/dxil_validate.cpp        # mr_dxil_validate：构建期 DXIL 容器校验 + 截断自检（§5.3/§5.4）
+tools/collect_licenses.py      # M4-06：从安装树逐字复制生成 LICENSES/；--check 只核对不写入，--table 打印依赖表原样行
+tools/check_licenses.py        # M4-06：把 docs/third-party-licenses.md 的每张表与每个数字从同一批真源重新派生并比对
 ```
 
-产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。
+产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。`LICENSES/` 与 `docs/third-party-licenses.md` 是**源树里的声明工件**，既不复制进构建目录也不被运行期读取——它按 M4-04 的发布包要求随包交付（该文档 §6）。
 
 已实现的 glTF 路径规则：
 
@@ -321,17 +325,17 @@ out\build\x64-release\bin\mr_dxil_validate.exe --dxil out\vcpkg_installed\x64-wi
 
 最后一行只是 `mr_dxil_validate` 的调用形态示例：cmd 不展开通配符，真实复校要把构建登记的 37 个 `.dxil` 逐个列出（`out/m0-close-verify.sh` 从 `out/build/x64-release/build.ninja` 的 `build shaders\dxil-validated.stamp` 行读取输入表，因此文件清单来自构建图而不是目录 glob）。
 
-M0 收尾门禁、M1-08 资产注册表门禁与 M3 各里程碑的验收脚本（在 Git-Bash、仓库根目录下执行，画廊脚本用 `python`）把上面这些调用串成回归：
+M0 收尾门禁、M1-08 资产注册表门禁、M4-06 第三方声明门禁与 M3 各里程碑的验收脚本（在 Git-Bash、仓库根目录下执行，画廊脚本用 `python`）把上面这些调用串成回归：
 
 ```bash
 bash out/m0-close-verify.sh   # M0 收尾门禁：干净 Release/Debug 构建（含 37/37 DXIL 校验与截断自检）→ 账本/场景摘要/管线缓存 → 泄漏探针 → Debug 断言 → 上传探针 → 分段计时 → 内嵌完整 M3-11 门禁 → M0-27 窗口脚本 → 两配置 CTest
 powershell -NoProfile -File out/m0-27-window.ps1  # 20 轮真实焦点切换（Alt-Tab 语义）+ 10 轮 Release/Debug 退出重开，独立复跑用这条
 bash out/m1-08-verify.sh      # 资产注册表门禁：两配置构建 + CTest 5/5 → A→B→A 命中量化与三份截图逐字节一致 → 跨模型共享视图与账本对照 → capacity 1 / gpu-mib 0 / --no-asset-registry 三臂像素一致 + 六份历史基线 → capacity 2 连换五模型的淘汰与 0 live → Debug --gpu-debug 换入 0 验证错误 → 命中/未命中墙钟 → 内嵌 M3-10 长稳换入段 + 完整 M3-04 稳定性 + 完整 M0 收尾门禁
-bash out/m3-04-verify.sh      # 23 个用例各截异步与 --no-async-load 两张 + 六份冻结 720p 基线 + md5 汇总
+bash out/m3-04-verify.sh      # 23 个用例各截异步与 --no-async-load 两张并逐字节互为门禁 + 与 M3-03 的 CPU 过滤记录做量化差异（那份记录已被 M3-05 的 GPU mip 有意取代，不再断言逐字节）+ md5 汇总
 bash out/m3-04-stability.sh   # Debug --gpu-debug 的替换/突发/极端预算/错误传播六套件
-bash out/m3-05-verify.sh      # 23 个用例的 GPU/CPU mip 对照 + 六份基线重新冻结 + 截图 md5 汇总
+bash out/m3-05-verify.sh      # 23 个用例的 GPU/CPU mip 对照（异步与 --no-async-load 逐字节一致、GPU 与 CPU 过滤量化）+ 六份 `out/m3-05-baseline/` 基线按 `--no-bloom --no-fxaa --no-asset-registry` 口径逐字节复验（默认只读不写这份冻结记录，确要重冻须显式传 `--freeze`）+ 同一口径下与 `out/m3-03-regress/` 的 mip 漂移量化 + 截图 md5 汇总
 bash out/m3-05-stability.sh   # Debug --gpu-debug 的替换/scratch churn/错误传播八场景
-bash out/m3-06-verify.sh      # KTX2 异步/同步/--no-ktx2/PNG 孪生四组 + 六份 720p 基线 + md5 汇总
+bash out/m3-06-verify.sh      # KTX2 异步/同步/--no-ktx2/PNG 孪生四组（当前默认口径）+ 六份 720p 基线（带 `--no-bloom --no-fxaa --no-asset-registry`，按 M3-05 记录产生时的口径）+ md5 汇总
 bash out/m3-06-stability.sh   # Debug --gpu-debug 的 KTX2 替换/组合开关/坏资产/不支持格式九套件
 bash out/m3-07-verify.sh      # Draco/raw/同步三组 + --no-draco 错误 + 六份 720p 基线（带 --no-bloom --no-fxaa --no-asset-registry，按 M3-05 记录产生时的口径）+ 50 份产物仍等于 M3-05 且 6 份匹配 M3-11 重钉值
 bash out/m3-07-stability.sh   # Debug --gpu-debug 的 Draco 替换/突发/churn/坏资产/--no-draco 八套件
@@ -339,7 +343,7 @@ bash out/m3-08-verify.sh      # 23 用例三向截图（后处理开 / --no-asyn
 bash out/m3-08-postdiff.sh    # 仅 Bloom / 仅 FXAA 相对无后处理的单项像素差异量化（诊断，非门禁）
 bash out/m3-08-perf.sh        # 1080p 4× 四档（关/bloom/fxaa/全开）× 3 轮的 GPU 提交跨度与 draws 预算检查
 bash out/m3-08-stability.sh   # Debug --gpu-debug 的后处理组合、7 次换入与窗口状态脚本
-bash out/m3-09-verify.sh      # 23 用例矩阵逐字节不变 + 16 用例 LOD 矩阵三向截图 + 异步/同步与重复确定性 + LOD0 孪生逐字节一致 + 16 份冻结基线 + 级别分布/丢弃数/三角数断言 + 剔除记账不变量 + 分辨率不变项 + 8 种作废原因 + 76 份既有产物 md5 只增 cull、且仅 M3-11 重钉的六份片元产物变化
+bash out/m3-09-verify.sh      # 23 用例矩阵逐字节不变 + 16 用例 LOD 矩阵三向截图 + 异步/同步与重复确定性 + LOD0 孪生逐字节一致 + 16 份冻结基线 + 级别分布/丢弃数/三角数断言 + 剔除记账不变量 + 分辨率不变项 + 8 种作废原因 + 孪生节只按 benchmark 行的 `chains N | lod …` 段判违规（M3-10 的 `Scene summary:` 也打印 `0 chains, 0 levels`，那是证据不是冲突）+ 76 份既有产物 md5 只增 cull、且仅 M3-11 重钉的六份片元产物变化
 bash out/m3-09-cull-probe.sh  # --cull-probe 在 8 个臂（无链/62 图元/300 透明/12 链/LOD 关/限级/拒绝夹具/孪生）× 20 位姿上三方对照，要求每臂 20 行匹配且 0 分歧
 bash out/m3-09-perf.sh        # 1080p 4× 三臂（无链 LOD 开 vs --no-lod 漂移门、链场景开/关收益、--lod-debug 代价）× 3 轮 + 4.0 ms 预算与 draws +1 检查
 bash out/m3-09-stability.sh   # Debug --gpu-debug 的 LOD/overlay/换入抖动/1800 帧长跑 + 两配置 CTest
@@ -350,6 +354,9 @@ bash out/m3-10-soak.sh        # 10 分钟长稳（RSS/心跳/账本）+ Debug --
 bash out/m3-10-gallery.py     # 由 out/m3-10-regress 的截图合成 docs/images/m3-10-scale.png
 bash out/m3-11-verify.sh      # 四模式各两次截图逐字节一致 + 与默认/彼此的像素差 + draws/账本/框数断言 + 78 份产物恰好 6 份变化 + 完整 M3-10 门禁 + 两配置 CTest
 bash out/m3-11-gallery.py     # 由 out/m3-11-pixel 的截图合成 docs/images/m3-11-debug.png
+bash out/m4-06-verify.sh      # 第三方声明门禁：Release 构建 + CTest 5/5 → LICENSES/ 与安装树 copyright 逐字节 cmp（30 份，且目录内无非 .txt 残留）→ tools/check_licenses.py 把 docs/third-party-licenses.md 的依赖表/链接闭包/sha256 普查/资产表/正文数字全部从真源重派生 → 78 份着色器产物与 M3-11 快照 0 变化 → 内嵌完整 M1-08 门禁（→ M0 收尾 → M3-11 → M3-10 → M3-09）
+python tools/collect_licenses.py [--table|--check]  # 重生成 LICENSES/ / 打印依赖表 / 只核对不写入（单跑声明核对不必构建，比完整门禁快）
+python tools/check_licenses.py # 只核对文档与真源是否一致，不写任何文件；退出码非 0 即声明过期
 ```
 
 `out/m3-10-verify.sh`、`out/m3-10-regress.sh`、`out/m3-10-soak.sh` 支持 `MODEL=`/`POSES=`/`SIZE=`（regress 另有 `EXE`/`OUT`/`BASE`）换模型与口径，任何第三方 `.glb` 放进 `assets/models/external/` 后都用同一命令与同一预算表测量；默认资产与基线仍指向上表的 `scale_block*.glb`。
@@ -517,10 +524,14 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 | 窗口门禁报 `expected 20 focus losses from 20 rounds, got N` | 脚本先对启动期的焦点抖动做基线（`focus events before the rounds: …` 那行），只对 20 轮切换计数，所以 N≠20 意味着确实有一轮没产生成对的 lost/gained——焦点切换、鼠标捕获释放或窗口激活出了问题 | 单独复跑 `powershell -NoProfile -File out/m0-27-window.ps1` 定位是第几轮；期间不要并发构建或手动切窗口，别把外部干扰算成回归 |
 | `out/m3-10-regress.sh` 报 `M3-10 regress: FAIL`，但时延越界项全是「比基线更快」 | 基线是 M3-10 那次会话冻结的 `out/m3-10-baseline.txt`，判据是 ±10 % 配 1.0/2.0 ms 下限的**双边**带（脚本头部就写了跨会话 ~20 % 抖动），尾部列（每位姿 GPU max / wall、summary 的 wall_worst、matrix 的 FPS 折算）最容易整带越界。2026-10-27 收尾当天：10:44 一轮 31/31 全过，20:27 与 20:33 两轮分别越界 3 条与 6 条——五类时延项方向全为变快（p8 wall 中位 9.88 → 8.84、matrix default 的 FPS 折算 6.29 → 5.24 ms、p8 GPU max 8.40 → 7.23 ms），第六条是 20:33 那轮的 `upload window frames 7 vs 3`，而脚本自己就注明该窗口跟随解码时序、可移动一帧，那一轮首次就绪也从 109.71 ms 涨到 237.95 ms；两轮之间同一 `matrix.default` 臂的 CPU 中位自己就从 1.91 跳到 3.70 ms | 先看「budgets」八行是否全 `ok` 与计数器是否逐字段精确——回退看这两处，不看双边带；越界幅度若只有 1 ms 量级且方向有利，按跨会话抖动登记即可，**不要**为了让门禁变绿而 `--freeze` 重写 M3-10 的基线（那份记录属于 M3-10）；需要同会话 A/B 时把两臂跑在同一轮脚本里 |
 | `out/m3-07-verify.sh` / `out/m3-08-verify.sh` 这类里程碑门禁的尾节报 `DIFFERS` | 这两节比的是**更早**里程碑冻结的记录：六份 720p 基线冻结于 M3-05（M3-08 之后 bloom+FXAA 默认开、M1-08 之后资产注册表默认开），`out/shader-baseline-m3-05` 的 56 份产物快照早于 M3-11 给 scene/oit/tonemap 三个片元着色器加 debug-view uniform | 按记录产生时的配置测量而不是按今天的默认值：`out/m3-07-verify.sh` 的六份基线已改为带 `--no-bloom --no-fxaa --no-asset-registry` 截图，产物节拆成「50 份仍等于 M3-05 字节 + 6 份比对 `out/m3-11-shader-md5.txt` 的重钉值」，2026-10-27 复跑退出码 0；`out/m3-08-verify.sh` 的产物节把期望改成「50 不变 + 恰好这六份变化」。两脚本都在 2026-10-27 的当前二进制上复跑退出码 0（`out/m3-07-verify-2026-10-27.log`、`out/m3-08-verify-2026-10-27.log`）。里程碑当时的数字仍留在各自快照行里不回写，当前权威门禁是 `out/m3-11-verify.sh` → `out/m0-close-verify.sh` → `out/m1-08-verify.sh` |
+| 历史像素门禁的其它尾节在当前二进制上退红，而内嵌链 `out/m3-11-verify.sh` → `out/m0-close-verify.sh` → `out/m1-08-verify.sh` 全绿 | 三类成因，都不是渲染回归：**(a) 口径漂移**——冻结记录是用当时的默认值截的（见上一行）；**(b) 记录被有意取代**——`out/m3-03-regress/` 是 CPU 盒式过滤时代的产物，M3-05 的 GPU mip 本来就改了这些像素，而 `out/m3-04-regress/` 每次复跑都会被 `out/m3-04-verify.sh` 重写，不能当历史参照；**(c) 日志形状冲突**——M3-10 新增的 `Scene summary: … 0 chains, 0 levels` 让 `out/m3-09-verify.sh` 里裸 `grep "chains"` 的「孪生没有链」判据把证据读成违规 | 按类别修，不改判据强度：(a) 交给产生记录的那套开关；(b) 把被取代的记录降级成量化诊断（`out/m3-04-verify.sh` 的第三节只打印 `out/bmp_diff.py` 的差异，不再 `cmp`；`out/m3-05-verify.sh` 改在**同一份无后处理口径**下比对 `out/m3-03-regress/`，把 mip 与后处理两笔账分开）；(c) 谓词锚定到具体片段形状而不是裸词（`out/m3-09-verify.sh` 现在匹配 `chains [0-9]+ \| lod [0-9/]+ \| lod culled`，并新增一条正面判据 `Scene summary:.*0 chains, 0 levels`）。另一条硬规矩：**门禁不许写冻结记录**——`out/m3-05-verify.sh` 过去会把自己的截图 `cp` 进 `out/m3-05-baseline/`（m3-06/m3-07/m1-08 都读它），现在默认只读、确要重冻必须显式传 `--freeze`。2026-10-28 这四份脚本在当前二进制上复跑退出码全 0（`out/m3-04-verify-2026-10-28.log`、`out/m3-05-verify-2026-10-28.log`、`out/m3-06-verify-2026-10-28.log`、`out/m3-09-verify-2026-10-28.log`；m3-09 退红那一轮完整留在 `out/m3-09-verify-2026-10-27-before-fix.log` 作为证据，汇总见 `out/quality-gate-exits-2026-10-28.txt`）|
+
+| 升级 vcpkg baseline 或端口后，第三方声明还能信吗 | `LICENSES/` 与 `docs/third-party-licenses.md` 的每一行都是从**当前安装树**派生的快照（`status`、各端口 `vcpkg.spdx.json` 的 `licenseConcluded`、`share/<端口>/copyright`、`build.ninja` 的 `bin\mr.exe` 链接行），端口一变就会与磁盘不符 | 三步：`python tools/collect_licenses.py --check` 先判是否过期（只读）；过期就 `python tools/collect_licenses.py` 重生成 `LICENSES/`（逐字复制，**不许手工编辑文本或只改文档里的数字**——两边都必须来自安装树），再 `python tools/check_licenses.py` 读它点名哪几行需要跟着改，最后 `bash out/m4-06-verify.sh` 复跑。新增端口/新增资产同理：先登记再跑门禁，否则失败模式是「门禁红」而不是「发布物带过期声明出去」 |
+| `zstd` 声明成 BSD-3-Clause，可 vcpkg 的 `licenseConcluded` 写的是 `(BSD-3-Clause OR GPL-2.0-only)` | 端口的聚合表达式是「端口内所有文件」的并集，且把上游的双许可原样留在 `or` 里；它不等于我们的取支。本项目作为闭源发布物取 BSD-3-Clause 支，GPL-2.0-only 支不采用（`stb` 的 `(MIT OR CC-PDDC)`、`glm` 文本里的 Happy Bunny 附加条款同理） | 两种口径都要出现在文档里（§1 按端口列聚合、§3 按上游列取支），否则会读成有人改过许可。取支一旦写进声明就是对外承诺，改取支需要重新评审而不是改一个字 |
 
 ## 9. 版本与升级策略
 
-- vcpkg baseline 升级必须单独评审：记录 sdl3 / glm / tinygltf / ktx / draco / shader-slang / directx-dxc 版本变化，重跑 M0 约定测试与 M1 样例回归；升级 ktx/libktx 后还要重跑 `mr_gltf` 的 KTX2 用例与 `out/m3-06-verify.sh`（转码结果可能随 BasisU 版本变化）；升级 draco 后重跑 `mr_gltf` 的 `testDraco` 与 `out/m3-07-verify.sh`（解码顺序/位流兼容性可能随版本变化）。
+- vcpkg baseline 升级必须单独评审：记录 sdl3 / glm / tinygltf / ktx / draco / shader-slang / directx-dxc 版本变化，重跑 M0 约定测试与 M1 样例回归；升级 ktx/libktx 后还要重跑 `mr_gltf` 的 KTX2 用例与 `out/m3-06-verify.sh`（转码结果可能随 BasisU 版本变化）；升级 draco 后重跑 `mr_gltf` 的 `testDraco` 与 `out/m3-07-verify.sh`（解码顺序/位流兼容性可能随版本变化）。任何端口或三元组变化都必须再跑 `bash out/m4-06-verify.sh`：第三方声明的版本、SPDX 表达式、许可文本 sha256 与链接闭包全部钉在安装树快照上（M4-06）。
 - `shader-slang` 与 `directx-dxc` 都只作构建工具；CLI 或 DXIL 行为变化时更新构建集成并重新生成全部着色器。**两者的版本必须一起看**：实测用更旧的 DXC 1.8 校验器去验证 Slang 1.9 生成的 DXIL 会以 `0x80aa0009` 拒绝，即校验器版本低于编译器支持的 DXIL 版本时构建会被卡住；此时要么提升 DXC，要么降低 Slang，不能靠关闭校验绕过（关掉就等于放弃「运行期同一份代码」这条保证）。签名器一旦可得（M4-04 评估），其版本同样进入版本清单。
 - 不使用系统 SDL/GLM 头文件，避免与 vcpkg 版本混用。
 - CMake 最低版本与 preset 版本保持一致；修改 presets 时同步更新本文档。

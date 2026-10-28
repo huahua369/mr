@@ -538,11 +538,20 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - **统计口径**：`Asset registry: N entry(s), H hit(s), M miss(s) | decoded D MiB skipped, uploaded U MiB skipped | evictions E | retained R MiB` 里 `decoded skipped` 按「worker 本会产出的全部 CPU 载荷」计（保留元数据 + 快照丢掉的重数组），不是只算保留字段；缓存多留的字节走独立的 `Asset registry: N entry(s), X MiB retained beyond the displayed scene` 行，与 `Resident GPU memory:`（仍只算当前显示场景 + 固定目标）**相加**才是设备总量，M3-10 的 1.5 GiB 预算门继续只读后一行。
 - **已知限制**：键含字节数与 mtime，但**不做文件监听**——同一文件被原地改写后能否命中取决于 mtime/大小是否变化，没有主动失效、TTL 与磁盘校验；跨模型只共享图片视图，几何仍各存一份（无顶点级去重）；`--no-async-load` 的同步路径同样成键、插条目，但那条路径没有运行期二次加载，所以只有插入与 miss、不会命中；注册表不做流式 LOD 与按需释放，条目只能整条淘汰。逐条见架构 §12 第 35 条与清单 M1-08 快照。
 
+## M4-06 第三方声明（已完成，2026-10-28）
+
+- **它是什么**：一份**可机器核对**的第三方声明，不是抄来的清单。交付物是仓库根的 `LICENSES/`（30 份逐字许可文本、493,986 字节）与[第三方许可与声明](docs/third-party-licenses.md)（14 端口依赖表、代码三层去向、双许可取支、义务清单、sha256 普查、86 份资产逐名登记、发布包交付要求）。零源码改动、零新增 CLI、零着色器改动。
+- **四条真源**：`out/vcpkg_installed/vcpkg/status`（安装闭包与版本）、各端口 `share/<端口>/vcpkg.spdx.json` 里 `SPDXRef-port` 的 `versionInfo`/`licenseConcluded`/`homepage`、`share/<端口>/copyright`（vcpkg 随包安装的逐字文本，`LICENSES/` 每一份的唯一来源）、`out/build/x64-release/build.ninja` 的 `build bin\mr.exe:` 链接行（真正进 exe 的 `.lib`）。文档一次都不自己写版本号或 SPDX 表达式。
+- **取支是写出来的，不是猜出来的**：`zstd` 取 **BSD-3-Clause**、明确不采用 GPL-2.0-only 支（本项目作为闭源发布物时的关键选择）；`stb` 取 MIT、`glm` 取 MIT 而不采用带军事限制句子的 Happy Bunny 支；`tinygltf` 的 `BSL-1.0` 归属 vcpkg 配方文件而非上游。vcpkg 的聚合表达式与我们的取支分列两栏，避免读成「改动了许可」。
+- **实测而非默认**：`bin/` 下 **0 个 `.dll`**（静态 CRT + 六份静态 `.lib`，运行期不加载任何第三方二进制）；Apache-2.0 的 `NOTICE` 转递义务按安装树里 **0 份 `NOTICE*`** 落实；86 份资产全部自产，唯一非脚本产物是随初始提交就在的 `assets/textures/checker.bmp`。
+- **门禁**：`bash out/m4-06-verify.sh` 六段——Release 构建 → Release CTest 5/5 → 30 份文本与安装树 `cmp` 逐字节 → `tools/check_licenses.py` 把文档五个面重派生比对（`0 failure(s)`）→ 78 份着色器产物对 M3-11 快照 0 变化 → 内嵌完整 `out/m1-08-verify.sh`（→ M0 收尾 → M3-11 → M3-10 → M3-09）——末行 `M4-06 verify: PASS`、退出码 0（`out/m4-06-verify-2026-10-28.log`）。日常最便宜的一次核对是 `python tools/check_licenses.py`，不需要构建。
+- **已知限制**：声明钉在安装树快照上，换 baseline、换三元组、加端口或往 `assets/` 放文件都必须重跑门禁，失败模式是「文档过期」；KTX 的 16 份捆绑文本整套镜像，不做逐对象归属；`mr` 自有代码的许可证仍未选择，运行期不打印声明、不产出 SBOM。机制见架构 §5.28，偏离登记见 §12 第 36 条，验收数字见清单「M4-06 第三方声明验收快照」。
+
 ## 验证现状（2026-10-27）
 
 - Debug/Release 干净构建通过；CTest 5/5（`mr_math`、`mr_gltf`、`mr_render`、`mr_loader`、`mr_registry`——最后一个是 M1-08 新增的）。测试入口 `out/test-*.bat` 现在先构建再 ctest，构建失败即退出，避免残留的旧测试二进制被当成「通过」；uniform 布局期望值只保留在 `src/render/shader_types.h` 的 `static_assert` 中。
 - M0 收尾门禁 `out/m0-close-verify.sh` 实跑 `M0 close verify: PASS`（退出码 0，逐项日志在 `out/m0-close/`）：构建期 DXIL `37/37` + 截断容器自检、账本 `0 live`、`--leak-probe` Debug 1/Release 0、`--assert-fail` Debug 3/Release 0、`--upload-probe` 56 作业 479,232 B 回读一致、`--pass-timings` 240 帧八段齐全且与不开该开关的截图逐字节一致、`out/m0-27-window.ps1` 的 20 轮焦点 + 10 轮退出重开、内嵌的完整 M3-11/M3-10 像素门与 Debug/Release CTest（M0 结项时 4/4，M1-08 新增 `mr_registry` 后为 5/5）。
-- 质量门禁收尾（2026-10-27）：「材质→管线」映射收拢成 `src/render/renderer.h:342–430` 一份 `constexpr` 真源，`mr_render` 的 `testMaterialVariants`（`tests/test_render.cpp:826`，25 条判定）与既有 `testPipelineCache`（`:728`）一起把清单里最后一条单元测试门禁（管线键/材质变体：相同输入命中缓存、不同输入不误命中）钉住；两配置干净构建 0 编译警告（`draco.cpp:48` 的 C4244 以显式 `static_cast<std::int8_t>` 消除）。行为等价由 `out/m1-08-verify.sh` 复跑背书：六份冻结 720p 基线与全部像素臂逐字节一致、`M1-08 verify: PASS`（`out/m1-08-verify-2026-10-27-close.log`）；同二进制上 `out/m3-10-regress.sh` 的八条硬预算全 `ok`、计数器逐字段精确，只有对 M3-10 冻结基线的 ±10 % 双边带在尾部时延列越界且方向全是变快、另有一条上传窗口帧数跟随解码抖动（同机跨会话抖动，构建文档 §8 已登记，基线未重冻）。历史门禁 `out/m3-07-verify.sh`、`out/m3-08-verify.sh` 的尾节改为按记录产生时的口径比对后复跑退出码 0。
+- 质量门禁收尾（2026-10-27 起、2026-10-28 完成）：「材质→管线」映射收拢成 `src/render/renderer.h:342–430` 一份 `constexpr` 真源，`mr_render` 的 `testMaterialVariants`（`tests/test_render.cpp:826`，25 条判定）与既有 `testPipelineCache`（`:728`）一起把清单里最后一条单元测试门禁（管线键/材质变体：相同输入命中缓存、不同输入不误命中）钉住；两配置干净构建 0 编译警告（`draco.cpp:48` 的 C4244 以显式 `static_cast<std::int8_t>` 消除）。行为等价由 `out/m1-08-verify.sh` 复跑背书：六份冻结 720p 基线与全部像素臂逐字节一致、`M1-08 verify: PASS`（`out/m1-08-verify-2026-10-27-close.log`）；同二进制上 `out/m3-10-regress.sh` 的八条硬预算全 `ok`、计数器逐字段精确，只有对 M3-10 冻结基线的 ±10 % 双边带在尾部时延列越界且方向全是变快、另有一条上传窗口帧数跟随解码抖动（同机跨会话抖动，构建文档 §8 已登记，基线未重冻）。六份独立历史像素门禁（`out/m3-04` 到 `out/m3-09-verify.sh`）也全部修成可在当前二进制复跑、退出码 0（2026-10-27 两份、2026-10-28 四份，汇总 `out/quality-gate-exits-2026-10-28.txt`）：修的是口径与判据形状——按记录产生时的配置测量、把被后续里程碑有意取代的记录降级成量化诊断、谓词锚定到具体日志片段而不是裸词，并把 `out/m3-05-verify.sh` 默认重写 `out/m3-05-baseline/` 冻结记录的行为改成显式 `--freeze`；判据强度一条没降，细节登记在构建文档 §8。
 - D3D12 + DXIL、GTX 1650（驱动 32.0.16.2101）；`--gpu-debug` 运行无验证错误。
 - 1280×720 与 1920×1080 截图确认 10 个 showcase primitive 全部可见，alphaMask、BLEND、双面、自发光、负缩放与 mip 正常。
 - 方向光阴影：9 个 caster、光空间 15.63×15.63 m；所有物体的投影方向/接触一致；bias=0 时出现预期 acne，默认参数下地面与曲面均无可见 acne、无明显 peter-panning；1024/2048/4096 图与 PCF 1/2 可切换。
@@ -605,6 +614,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 性能：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 时间，也没有逐 pass 数据（`--pass-timings` 只有 CPU 分段，GPU 侧因 SDL_GPU 无 timestamp query API 只留接口）；4K 墙钟受 CPU 提交与呈现影响、波动明显；基准夹具是合成场景；自动资源泄漏检测已由 GPU 资源账本提供并进了本机门禁，但 CI 性能门禁与 CI 化脚本仍未接（M4-05）。
 - 管线缓存只覆盖 `createScenePipeline`/`createShadowPipeline` 这两条创建路径（7 条命中缓存），天空、全屏与叠加管线仍各自直接创建；设备丢失与驱动错误策略、日志文件仍在 M4-07。
 - DXIL 只做构建期验证（37/37 容器过 `dxil.dll` 验证器 + 截断容器自检），**运行期签名在当前工具链不可得**（DXC 1.9/2026 的产物均无 `SIGN` part，见架构 §12 第 34 条），加载仍依赖 Windows 开发者模式，无开发者模式机器的验证留给 M4-04 发布包测试；SPIR-V 仅做编译校验，Vulkan 运行路径未适配。
+- 第三方声明（M4-06）覆盖 vcpkg 安装闭包（14 端口）、静态链接闭包与 86 份自产资产，逐字许可文本在 `LICENSES/`、说明在[第三方许可与声明](docs/third-party-licenses.md)；它钉在安装树快照上，换 baseline、换三元组、加端口或往 `assets/` 放文件都必须重跑 `bash out/m4-06-verify.sh`。**`mr` 自有代码的许可证仍未选择**（选不选开源、加不加 SPDX 文件头是作者的决定），仓库因此没有根 `LICENSE`；运行期不打印声明（无 `--licenses`，保持零源码改动），也不产出 SPDX SBOM/CycloneDX。
 - 截图格式为 BMP；10/16 位 HDR 显示与色彩管理未做。
 
 ## 文档
@@ -613,3 +623,4 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - [架构分析](docs/architecture.md)
 - [实施清单](docs/implementation-checklist.md)
 - [构建与工具链](docs/build-and-toolchain.md)
+- [第三方许可与声明](docs/third-party-licenses.md)
