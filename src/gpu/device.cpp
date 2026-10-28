@@ -11,946 +11,952 @@
 #include <string>
 
 namespace mr::gpu {
-namespace {
+	namespace {
 
-std::string lastError(const char* context)
-{
-    std::string error(context);
-    const char* sdlError = SDL_GetError();
-    if (sdlError && *sdlError) {
-        error.append(": ");
-        error.append(sdlError);
-    }
-    return error;
-}
+		std::string lastError(const char* context)
+		{
+			std::string error(context);
+			const char* sdlError = SDL_GetError();
+			if (sdlError && *sdlError) {
+				error.append(": ");
+				error.append(sdlError);
+			}
+			return error;
+		}
 
-const char* formatName(SDL_GPUShaderFormat format)
-{
-    switch (format) {
-    case SDL_GPU_SHADERFORMAT_DXBC: return "DXBC";
-    case SDL_GPU_SHADERFORMAT_DXIL: return "DXIL";
-    case SDL_GPU_SHADERFORMAT_MSL: return "MSL";
-    case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
-    case SDL_GPU_SHADERFORMAT_SPIRV: return "SPIR-V";
-    default: return "unknown";
-    }
-}
+		const char* formatName(SDL_GPUShaderFormat format)
+		{
+			switch (format) {
+			case SDL_GPU_SHADERFORMAT_DXBC: return "DXBC";
+			case SDL_GPU_SHADERFORMAT_DXIL: return "DXIL";
+			case SDL_GPU_SHADERFORMAT_MSL: return "MSL";
+			case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
+			case SDL_GPU_SHADERFORMAT_SPIRV: return "SPIR-V";
+			default: return "unknown";
+			}
+		}
 
-const char* textureFormatName(SDL_GPUTextureFormat format)
-{
-    switch (format) {
-    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
-    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
-    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
-    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
-    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
-    case SDL_GPU_TEXTUREFORMAT_D32_FLOAT: return "D32_FLOAT";
-    default: return "other";
-    }
-}
+		const char* textureFormatName(SDL_GPUTextureFormat format)
+		{
+			switch (format) {
+			case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+			case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
+			case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+			case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+			case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+			case SDL_GPU_TEXTUREFORMAT_D32_FLOAT: return "D32_FLOAT";
+			default: return "other";
+			}
+		}
 
-std::size_t mipByteSize(const Device::TextureMipData& mip)
-{
-    return mip.byteSize != 0
-        ? mip.byteSize
-        : static_cast<std::size_t>(mip.width) * mip.height * 4;
-}
+		std::size_t mipByteSize(const Device::TextureMipData& mip)
+		{
+			return mip.byteSize != 0
+				? mip.byteSize
+				: static_cast<std::size_t>(mip.width) * mip.height * 4;
+		}
 
-}
+	}
 
-Device::~Device()
-{
-    destroy();
-}
+	Device::~Device()
+	{
+		destroy();
+	}
 
-bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string& error)
-{
-    destroy();
-    window_ = window;
+	bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string& error)
+	{
+		destroy();
+		window_ = window;
 
-    const SDL_GPUShaderFormat requestedFormats =
-        SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
+		const SDL_GPUShaderFormat requestedFormats =
+			SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
 
-    bool debug = config.debug;
-    for (int attempt = 0; attempt < 2 && !device_; ++attempt) {
-        if (config.driver) {
-            device_ = SDL_CreateGPUDevice(requestedFormats, debug, config.driver);
-            if (!device_) {
-                logWarn("GPU device creation failed for driver '%s': %s", config.driver, SDL_GetError());
-            }
-        } else {
+		bool debug = config.debug;
+		for (int attempt = 0; attempt < 2 && !device_; ++attempt) {
+			if (config.driver) {
+				device_ = SDL_CreateGPUDevice(requestedFormats, debug, config.driver);
+				if (!device_) {
+					logWarn("GPU device creation failed for driver '%s': %s", config.driver, SDL_GetError());
+				}
+			}
+			else {
 #ifdef _WIN32
-            device_ = SDL_CreateGPUDevice(requestedFormats, debug, "direct3d12");
-            if (!device_) {
-                logWarn("D3D12 device creation failed: %s", SDL_GetError());
-                device_ = SDL_CreateGPUDevice(requestedFormats, debug, "vulkan");
-                if (!device_) {
-                    logWarn("Vulkan device creation failed: %s", SDL_GetError());
-                }
-            }
+				device_ = SDL_CreateGPUDevice(requestedFormats, debug, "vulkan");
+				if (!device_) {
+					logWarn("Vulkan device creation failed: %s", SDL_GetError());
+
+					device_ = SDL_CreateGPUDevice(requestedFormats, debug, "direct3d12");
+					if (!device_) {
+						logWarn("D3D12 device creation failed: %s", SDL_GetError());
+					}
+				}
 #else
-            device_ = SDL_CreateGPUDevice(requestedFormats, debug, nullptr);
+				device_ = SDL_CreateGPUDevice(requestedFormats, debug, nullptr);
 #endif
-        }
-
-        if (device_) {
-            break;
-        }
-
-        if (debug) {
-            logWarn("Retrying GPU device creation without the debug layer.");
-            debug = false;
-        }
-    }
-
-    if (!device_) {
-        error = "Could not create a GPU device. Update the graphics driver, install the D3D12 Graphics Tools optional feature, or try again outside a remote desktop session.";
-        return false;
-    }
-
-    const SDL_GPUShaderFormat availableFormats = SDL_GetGPUShaderFormats(device_);
-    if (availableFormats & SDL_GPU_SHADERFORMAT_DXIL) {
-        shaderFormat_ = SDL_GPU_SHADERFORMAT_DXIL;
-    } else if (availableFormats & SDL_GPU_SHADERFORMAT_SPIRV) {
-        shaderFormat_ = SDL_GPU_SHADERFORMAT_SPIRV;
-    } else if (availableFormats & SDL_GPU_SHADERFORMAT_MSL) {
-        shaderFormat_ = SDL_GPU_SHADERFORMAT_MSL;
-    } else if (availableFormats & SDL_GPU_SHADERFORMAT_METALLIB) {
-        shaderFormat_ = SDL_GPU_SHADERFORMAT_METALLIB;
-    } else {
-        error = "The GPU device does not support any shader format this build can provide (DXIL or SPIR-V).";
-        destroy();
-        return false;
-    }
-
-    if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
-        error = lastError("SDL_ClaimWindowForGPUDevice failed");
-        destroy();
-        return false;
-    }
-    windowClaimed_ = true;
-
-    SDL_GPUPresentMode presentMode = config.vsync
-        ? SDL_GPU_PRESENTMODE_VSYNC
-        : SDL_GPU_PRESENTMODE_IMMEDIATE;
-    if (!SDL_WindowSupportsGPUPresentMode(device_, window_, presentMode)) {
-        logWarn("Present mode %s is not supported; falling back to VSync.",
-            config.vsync ? "VSYNC" : "IMMEDIATE");
-        presentMode = SDL_GPU_PRESENTMODE_VSYNC;
-    }
-
-    if (!SDL_SetGPUSwapchainParameters(
-            device_,
-            window_,
-            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-            presentMode)) {
-        error = lastError("SDL_SetGPUSwapchainParameters failed");
-        destroy();
-        return false;
-    }
-
-    swapchainFormat_ = SDL_GetGPUSwapchainTextureFormat(device_, window_);
-    if (swapchainFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID) {
-        error = lastError("Could not query the swapchain texture format");
-        destroy();
-        return false;
-    }
-
-    if (!SDL_SetGPUAllowedFramesInFlight(device_, 2)) {
-        logWarn("Could not limit frames in flight to 2: %s", SDL_GetError());
-    }
-
-    logInfo("GPU driver: %s", SDL_GetGPUDeviceDriver(device_));
-    const SDL_PropertiesID properties = SDL_GetGPUDeviceProperties(device_);
-    if (properties) {
-        const char* deviceName = SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
-        const char* driverVersion = SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, "unknown");
-        logInfo("GPU: %s (driver version %s)", deviceName, driverVersion);
-    }
-    logInfo("Shader format: %s (available mask 0x%x)", formatName(shaderFormat_), static_cast<unsigned>(availableFormats));
-    logInfo("Swapchain format: %s, composition SDR, present mode %s",
-        textureFormatName(swapchainFormat_),
-        presentMode == SDL_GPU_PRESENTMODE_VSYNC ? "VSYNC" : "IMMEDIATE");
-    return true;
-}
-
-void Device::destroy()
-{
-    if (device_) {
-        SDL_WaitForGPUIdle(device_);
-        if (windowClaimed_ && window_) {
-            SDL_ReleaseWindowFromGPUDevice(device_, window_);
-        }
-        logResourceLedger(device_);
-        forgetResourceLedger(device_);
-        SDL_DestroyGPUDevice(device_);
-    }
-    device_ = nullptr;
-    window_ = nullptr;
-    windowClaimed_ = false;
-    shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
-    swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
-}
-
-int Device::liveResourceCount() const
-{
-    return device_ ? ::mr::gpu::liveResourceCount(device_) : 0;
-}
-
-const char* Device::shaderExtension() const
-{
-    switch (shaderFormat_) {
-    case SDL_GPU_SHADERFORMAT_DXIL: return "dxil";
-    case SDL_GPU_SHADERFORMAT_SPIRV: return "spv";
-    case SDL_GPU_SHADERFORMAT_MSL: return "msl";
-    case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
-    default: return "";
-    }
-}
-
-const char* Device::shaderFormatName() const
-{
-    return formatName(shaderFormat_);
-}
-
-bool Device::acquireSwapchain(
-    SDL_GPUCommandBuffer* commandBuffer,
-    SDL_GPUTexture** texture,
-    Uint32* width,
-    Uint32* height) const
-{
-    return SDL_AcquireGPUSwapchainTexture(commandBuffer, window_, texture, width, height);
-}
-
-bool Device::createShader(
-    const std::string& path,
-    SDL_GPUShaderStage stage,
-    const char* entrypoint,
-    Uint32 numSamplers,
-    Uint32 numUniformBuffers,
-    Shader& shader,
-    std::string& error,
-    Uint32 numStorageBuffers) const
-{
-    if (!device_) {
-        error = "Cannot create a shader without a GPU device.";
-        return false;
-    }
-
-    size_t fileSize = 0;
-    void* fileData = SDL_LoadFile(path.c_str(), &fileSize);
-    if (!fileData) {
-        error = lastError(("SDL_LoadFile failed for " + path).c_str());
-        return false;
-    }
-
-    SDL_GPUShaderCreateInfo createInfo{};
-    createInfo.code_size = fileSize;
-    createInfo.code = static_cast<const Uint8*>(fileData);
-    createInfo.entrypoint = entrypoint;
-    createInfo.format = shaderFormat_;
-    createInfo.stage = stage;
-    createInfo.num_samplers = numSamplers;
-    createInfo.num_uniform_buffers = numUniformBuffers;
-    createInfo.num_storage_buffers = numStorageBuffers;
-
-    SDL_GPUShader* handle = SDL_CreateGPUShader(device_, &createInfo);
-    SDL_free(fileData);
-
-    if (!handle) {
-        error = lastError(("SDL_CreateGPUShader failed for " + path).c_str());
-        return false;
-    }
-
-    shader = Shader(device_, handle);
-    return true;
-}
-
-bool Device::createComputePipeline(
-    const std::string& path,
-    const char* entrypoint,
-    Uint32 numSamplers,
-    Uint32 numUniformBuffers,
-    Uint32 numReadwriteStorageTextures,
-    Uint32 numReadonlyStorageBuffers,
-    Uint32 numReadwriteStorageBuffers,
-    Uint32 threadcountX,
-    Uint32 threadcountY,
-    Uint32 threadcountZ,
-    ComputePipeline& pipeline,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot create a compute pipeline without a GPU device.";
-        return false;
-    }
-
-    size_t fileSize = 0;
-    void* fileData = SDL_LoadFile(path.c_str(), &fileSize);
-    if (!fileData) {
-        error = lastError(("SDL_LoadFile failed for " + path).c_str());
-        return false;
-    }
-
-    SDL_GPUComputePipelineCreateInfo createInfo{};
-    createInfo.code_size = fileSize;
-    createInfo.code = static_cast<const Uint8*>(fileData);
-    createInfo.entrypoint = entrypoint;
-    createInfo.format = shaderFormat_;
-    createInfo.num_samplers = numSamplers;
-    createInfo.num_uniform_buffers = numUniformBuffers;
-    createInfo.num_readwrite_storage_textures = numReadwriteStorageTextures;
-    createInfo.num_readonly_storage_buffers = numReadonlyStorageBuffers;
-    createInfo.num_readwrite_storage_buffers = numReadwriteStorageBuffers;
-    createInfo.threadcount_x = threadcountX;
-    createInfo.threadcount_y = threadcountY;
-    createInfo.threadcount_z = threadcountZ;
-
-    SDL_GPUComputePipeline* handle = SDL_CreateGPUComputePipeline(device_, &createInfo);
-    SDL_free(fileData);
-
-    if (!handle) {
-        error = lastError(("SDL_CreateGPUComputePipeline failed for " + path).c_str());
-        return false;
-    }
-
-    pipeline = ComputePipeline(device_, handle);
-    return true;
-}
-
-bool Device::createBufferWithData(
-    SDL_GPUBufferUsageFlags usage,
-    const void* data,
-    Uint32 size,
-    Buffer& buffer,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot create a buffer without a GPU device.";
-        return false;
-    }
-
-    SDL_GPUBufferCreateInfo bufferInfo{};
-    bufferInfo.usage = usage;
-    bufferInfo.size = size;
-    SDL_GPUBuffer* bufferHandle = SDL_CreateGPUBuffer(device_, &bufferInfo);
-    if (!bufferHandle) {
-        error = lastError("SDL_CreateGPUBuffer failed");
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = size;
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
-    if (!transfer) {
-        SDL_ReleaseGPUBuffer(device_, bufferHandle);
-        error = lastError("SDL_CreateGPUTransferBuffer failed");
-        return false;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        SDL_ReleaseGPUBuffer(device_, bufferHandle);
-        error = lastError("SDL_MapGPUTransferBuffer failed");
-        return false;
-    }
-    std::memcpy(mapped, data, size);
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
-    if (!command) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        SDL_ReleaseGPUBuffer(device_, bufferHandle);
-        error = lastError("SDL_AcquireGPUCommandBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    const SDL_GPUTransferBufferLocation source{ transfer, 0 };
-    const SDL_GPUBufferRegion destination{ bufferHandle, 0, size };
-    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
-    SDL_EndGPUCopyPass(copyPass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!fence) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        SDL_ReleaseGPUBuffer(device_, bufferHandle);
-        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
-        return false;
-    }
-    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
-    SDL_ReleaseGPUFence(device_, fence);
-    SDL_ReleaseGPUTransferBuffer(device_, transfer);
-
-    if (!waited) {
-        SDL_ReleaseGPUBuffer(device_, bufferHandle);
-        error = lastError("SDL_WaitForGPUFences failed");
-        return false;
-    }
-
-    buffer = Buffer(device_, bufferHandle);
-    return true;
-}
-
-bool Device::createTextureWithPixels(
-    SDL_GPUTextureFormat format,
-    SDL_GPUTextureUsageFlags usage,
-    Uint32 width,
-    Uint32 height,
-    const void* rgbaPixels,
-    Texture& texture,
-    std::string& error) const
-{
-    const TextureMipData mip{ rgbaPixels, width, height };
-    return createTextureWithRgba8Mips(format, usage, &mip, 1, texture, error);
-}
-
-bool Device::createTextureWithRgba8Mips(
-    SDL_GPUTextureFormat format,
-    SDL_GPUTextureUsageFlags usage,
-    const TextureMipData* mips,
-    Uint32 mipCount,
-    Texture& texture,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot create a texture without a GPU device.";
-        return false;
-    }
-    if (!mips || mipCount == 0 || mips[0].width == 0 || mips[0].height == 0) {
-        error = "Texture upload requires at least one non-empty mip level.";
-        return false;
-    }
-
-    std::size_t totalBytes = 0;
-    for (Uint32 level = 0; level < mipCount; ++level) {
-        if (!mips[level].pixels || mips[level].width == 0 || mips[level].height == 0) {
-            error = "Texture mip level " + std::to_string(level) + " is empty.";
-            return false;
-        }
-        totalBytes += mipByteSize(mips[level]);
-    }
-    if (totalBytes > std::numeric_limits<Uint32>::max()) {
-        error = "Texture upload exceeds the maximum transfer buffer size.";
-        return false;
-    }
-
-    SDL_GPUTextureCreateInfo textureInfo{};
-    textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    textureInfo.format = format;
-    textureInfo.usage = usage;
-    textureInfo.width = mips[0].width;
-    textureInfo.height = mips[0].height;
-    textureInfo.layer_count_or_depth = 1;
-    textureInfo.num_levels = mipCount;
-    textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    SDL_GPUTexture* textureHandle = SDL_CreateGPUTexture(device_, &textureInfo);
-    if (!textureHandle) {
-        error = lastError("SDL_CreateGPUTexture failed");
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = static_cast<Uint32>(totalBytes);
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
-    if (!transfer) {
-        SDL_ReleaseGPUTexture(device_, textureHandle);
-        error = lastError("SDL_CreateGPUTransferBuffer failed");
-        return false;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        SDL_ReleaseGPUTexture(device_, textureHandle);
-        error = lastError("SDL_MapGPUTransferBuffer failed");
-        return false;
-    }
-
-    auto* destinationBytes = static_cast<std::uint8_t*>(mapped);
-    std::size_t offset = 0;
-    for (Uint32 level = 0; level < mipCount; ++level) {
-        const std::size_t levelBytes = mipByteSize(mips[level]);
-        std::memcpy(destinationBytes + offset, mips[level].pixels, levelBytes);
-        offset += levelBytes;
-    }
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
-    if (!command) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        SDL_ReleaseGPUTexture(device_, textureHandle);
-        error = lastError("SDL_AcquireGPUCommandBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    offset = 0;
-    for (Uint32 level = 0; level < mipCount; ++level) {
-        SDL_GPUTextureTransferInfo source{};
-        source.transfer_buffer = transfer;
-        source.offset = static_cast<Uint32>(offset);
-        source.pixels_per_row = mips[level].width;
-        source.rows_per_layer = mips[level].height;
-
-        SDL_GPUTextureRegion destination{};
-        destination.texture = textureHandle;
-        destination.mip_level = level;
-        destination.layer = 0;
-        destination.x = 0;
-        destination.y = 0;
-        destination.z = 0;
-        destination.w = mips[level].width;
-        destination.h = mips[level].height;
-        destination.d = 1;
-
-        SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
-        offset += mipByteSize(mips[level]);
-    }
-    SDL_EndGPUCopyPass(copyPass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!fence) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        SDL_ReleaseGPUTexture(device_, textureHandle);
-        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
-        return false;
-    }
-    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
-    SDL_ReleaseGPUFence(device_, fence);
-    SDL_ReleaseGPUTransferBuffer(device_, transfer);
-
-    if (!waited) {
-        SDL_ReleaseGPUTexture(device_, textureHandle);
-        error = lastError("SDL_WaitForGPUFences failed");
-        return false;
-    }
-
-    texture = Texture(device_, textureHandle);
-    return true;
-}
-
-bool Device::createBuffer(
-    SDL_GPUBufferUsageFlags usage,
-    Uint32 size,
-    Buffer& buffer,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot create a buffer without a GPU device.";
-        return false;
-    }
-    if (size == 0) {
-        error = "Cannot create a zero-sized buffer.";
-        return false;
-    }
-
-    SDL_GPUBufferCreateInfo bufferInfo{};
-    bufferInfo.usage = usage;
-    bufferInfo.size = size;
-    SDL_GPUBuffer* bufferHandle = SDL_CreateGPUBuffer(device_, &bufferInfo);
-    if (!bufferHandle) {
-        error = lastError("SDL_CreateGPUBuffer failed");
-        return false;
-    }
-
-    buffer = Buffer(device_, bufferHandle);
-    return true;
-}
-
-bool Device::uploadBufferRange(
-    const Buffer& buffer,
-    Uint32 destinationOffset,
-    const void* data,
-    Uint32 size,
-    PendingUpload& upload,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot upload without a GPU device.";
-        return false;
-    }
-    if (!buffer.get()) {
-        error = "Cannot upload into a buffer that does not exist.";
-        return false;
-    }
-    if (!data || size == 0) {
-        error = "Buffer range upload requires data and a non-zero size.";
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = size;
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
-    if (!transfer) {
-        error = lastError("SDL_CreateGPUTransferBuffer failed");
-        return false;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_MapGPUTransferBuffer failed");
-        return false;
-    }
-    std::memcpy(mapped, data, size);
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
-    if (!command) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_AcquireGPUCommandBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    const SDL_GPUTransferBufferLocation source{ transfer, 0 };
-    const SDL_GPUBufferRegion destination{ buffer.get(), destinationOffset, size };
-    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
-    SDL_EndGPUCopyPass(copyPass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!fence) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
-        return false;
-    }
-
-    // Deliberately not waited on: the queue already orders this copy ahead of
-    // any draw submitted afterwards, so only the staging buffer needs a fence.
-    upload = PendingUpload{ TransferBuffer(device_, transfer), Fence(device_, fence), size };
-    return true;
-}
-
-bool Device::createTextureWithMipLevels(
-    SDL_GPUTextureFormat format,
-    SDL_GPUTextureUsageFlags usage,
-    Uint32 width,
-    Uint32 height,
-    Uint32 mipCount,
-    Texture& texture,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot create a texture without a GPU device.";
-        return false;
-    }
-    if (width == 0 || height == 0 || mipCount == 0) {
-        error = "Texture creation needs a size and at least one mip level.";
-        return false;
-    }
-
-    SDL_GPUTextureCreateInfo textureInfo{};
-    textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    textureInfo.format = format;
-    textureInfo.usage = usage;
-    textureInfo.width = width;
-    textureInfo.height = height;
-    textureInfo.layer_count_or_depth = 1;
-    textureInfo.num_levels = mipCount;
-    textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    SDL_GPUTexture* textureHandle = SDL_CreateGPUTexture(device_, &textureInfo);
-    if (!textureHandle) {
-        error = lastError("SDL_CreateGPUTexture failed");
-        return false;
-    }
-
-    texture = Texture(device_, textureHandle);
-    return true;
-}
-
-bool Device::uploadTextureMipLevels(
-    const Texture& texture,
-    const TextureMipData* mips,
-    Uint32 firstMip,
-    Uint32 mipCount,
-    PendingUpload& upload,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot upload without a GPU device.";
-        return false;
-    }
-    if (!texture.get()) {
-        error = "Cannot upload into a texture that does not exist.";
-        return false;
-    }
-    if (!mips || mipCount == 0) {
-        error = "Texture mip upload needs at least one level.";
-        return false;
-    }
-
-    std::size_t totalBytes = 0;
-    for (Uint32 level = 0; level < mipCount; ++level) {
-        const TextureMipData& mip = mips[level];
-        if (!mip.pixels || mip.width == 0 || mip.height == 0) {
-            error = "Texture mip level " + std::to_string(firstMip + level) + " is empty.";
-            return false;
-        }
-        totalBytes += mipByteSize(mip);
-    }
-    if (totalBytes > std::numeric_limits<Uint32>::max()) {
-        error = "Texture mip upload exceeds the maximum transfer buffer size.";
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = static_cast<Uint32>(totalBytes);
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
-    if (!transfer) {
-        error = lastError("SDL_CreateGPUTransferBuffer failed");
-        return false;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_MapGPUTransferBuffer failed");
-        return false;
-    }
-
-    auto* destinationBytes = static_cast<std::uint8_t*>(mapped);
-    std::size_t offset = 0;
-    for (Uint32 level = 0; level < mipCount; ++level) {
-        const TextureMipData& mip = mips[level];
-        const std::size_t levelBytes = mipByteSize(mip);
-        std::memcpy(destinationBytes + offset, mip.pixels, levelBytes);
-        offset += levelBytes;
-    }
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
-    if (!command) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_AcquireGPUCommandBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    offset = 0;
-    for (Uint32 level = 0; level < mipCount; ++level) {
-        const TextureMipData& mip = mips[level];
-        const std::size_t levelBytes = mipByteSize(mip);
-
-        SDL_GPUTextureTransferInfo source{};
-        source.transfer_buffer = transfer;
-        source.offset = static_cast<Uint32>(offset);
-        source.pixels_per_row = mip.width;
-        source.rows_per_layer = mip.height;
-
-        SDL_GPUTextureRegion destination{};
-        destination.texture = texture.get();
-        destination.mip_level = firstMip + level;
-        destination.layer = 0;
-        destination.x = 0;
-        destination.y = 0;
-        destination.z = 0;
-        destination.w = mip.width;
-        destination.h = mip.height;
-        destination.d = 1;
-
-        SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
-        offset += levelBytes;
-    }
-    SDL_EndGPUCopyPass(copyPass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!fence) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
-        return false;
-    }
-
-    upload = PendingUpload{ TransferBuffer(device_, transfer), Fence(device_, fence),
-        static_cast<Uint32>(totalBytes) };
-    return true;
-}
-
-bool Device::uploadComplete(const PendingUpload& upload) const
-{
-    if (!upload.fence) {
-        return true;
-    }
-    return SDL_QueryGPUFence(device_, upload.fence.get());
-}
-
-bool Device::releaseUpload(PendingUpload& upload, std::string& error) const
-{
-    if (!upload.fence) {
-        upload = PendingUpload{};
-        return true;
-    }
-
-    SDL_GPUFence* raw = upload.fence.get();
-    const bool waited = SDL_WaitForGPUFences(device_, true, &raw, 1);
-    upload = PendingUpload{};
-    if (!waited) {
-        error = lastError("SDL_WaitForGPUFences failed");
-        return false;
-    }
-    return true;
-}
-
-bool Device::downloadTextureLevel(
-    const Texture& texture,
-    Uint32 mipLevel,
-    Uint32 width,
-    Uint32 height,
-    std::vector<std::uint8_t>& pixels,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot download without a GPU device.";
-        return false;
-    }
-    if (!texture.get() || width == 0 || height == 0) {
-        error = "Texture download needs an existing texture and a size.";
-        return false;
-    }
-
-    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4u;
-    if (bytes > std::numeric_limits<Uint32>::max()) {
-        error = "Texture download exceeds the maximum transfer buffer size.";
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    transferInfo.size = static_cast<Uint32>(bytes);
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
-    if (!transfer) {
-        error = lastError("SDL_CreateGPUTransferBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
-    if (!command) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_AcquireGPUCommandBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    SDL_GPUTextureRegion source{};
-    source.texture = texture.get();
-    source.mip_level = mipLevel;
-    source.layer = 0;
-    source.x = 0;
-    source.y = 0;
-    source.z = 0;
-    source.w = width;
-    source.h = height;
-    source.d = 1;
-    SDL_GPUTextureTransferInfo destination{};
-    destination.transfer_buffer = transfer;
-    destination.offset = 0;
-    destination.pixels_per_row = width;
-    destination.rows_per_layer = height;
-    SDL_DownloadFromGPUTexture(copyPass, &source, &destination);
-    SDL_EndGPUCopyPass(copyPass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!fence) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
-        return false;
-    }
-    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
-    SDL_ReleaseGPUFence(device_, fence);
-    if (!waited) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_WaitForGPUFences failed");
-        return false;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_MapGPUTransferBuffer failed");
-        return false;
-    }
-    pixels.resize(bytes);
-    std::memcpy(pixels.data(), mapped, bytes);
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-    SDL_ReleaseGPUTransferBuffer(device_, transfer);
-    return true;
-}
-
-// Blocking buffer readback for --cull-probe; mirrors downloadTextureLevel's
-// transfer + fence + map + release sequence.
-bool Device::downloadBufferRange(
-    const Buffer& buffer,
-    Uint32 offset,
-    Uint32 size,
-    std::vector<std::uint8_t>& bytes,
-    std::string& error) const
-{
-    if (!device_) {
-        error = "Cannot download without a GPU device.";
-        return false;
-    }
-    if (!buffer.get() || size == 0) {
-        error = "Buffer download needs an existing buffer and a byte count.";
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    transferInfo.size = size;
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
-    if (!transfer) {
-        error = lastError("SDL_CreateGPUTransferBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
-    if (!command) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_AcquireGPUCommandBuffer failed");
-        return false;
-    }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    SDL_GPUBufferRegion source{};
-    source.buffer = buffer.get();
-    source.offset = offset;
-    source.size = size;
-    SDL_GPUTransferBufferLocation destination{};
-    destination.transfer_buffer = transfer;
-    destination.offset = 0;
-    SDL_DownloadFromGPUBuffer(copyPass, &source, &destination);
-    SDL_EndGPUCopyPass(copyPass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
-    if (!fence) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
-        return false;
-    }
-    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
-    SDL_ReleaseGPUFence(device_, fence);
-    if (!waited) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_WaitForGPUFences failed");
-        return false;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(device_, transfer);
-        error = lastError("SDL_MapGPUTransferBuffer failed");
-        return false;
-    }
-    bytes.resize(size);
-    std::memcpy(bytes.data(), mapped, size);
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-    SDL_ReleaseGPUTransferBuffer(device_, transfer);
-    return true;
-}
+			}
+
+			if (device_) {
+				break;
+			}
+
+			if (debug) {
+				logWarn("Retrying GPU device creation without the debug layer.");
+				debug = false;
+			}
+		}
+
+		if (!device_) {
+			error = "Could not create a GPU device. Update the graphics driver, install the D3D12 Graphics Tools optional feature, or try again outside a remote desktop session.";
+			return false;
+		}
+
+		const SDL_GPUShaderFormat availableFormats = SDL_GetGPUShaderFormats(device_);
+		if (availableFormats & SDL_GPU_SHADERFORMAT_DXIL) {
+			shaderFormat_ = SDL_GPU_SHADERFORMAT_DXIL;
+		}
+		else if (availableFormats & SDL_GPU_SHADERFORMAT_SPIRV) {
+			shaderFormat_ = SDL_GPU_SHADERFORMAT_SPIRV;
+		}
+		else if (availableFormats & SDL_GPU_SHADERFORMAT_MSL) {
+			shaderFormat_ = SDL_GPU_SHADERFORMAT_MSL;
+		}
+		else if (availableFormats & SDL_GPU_SHADERFORMAT_METALLIB) {
+			shaderFormat_ = SDL_GPU_SHADERFORMAT_METALLIB;
+		}
+		else {
+			error = "The GPU device does not support any shader format this build can provide (DXIL or SPIR-V).";
+			destroy();
+			return false;
+		}
+
+		if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
+			error = lastError("SDL_ClaimWindowForGPUDevice failed");
+			destroy();
+			return false;
+		}
+		windowClaimed_ = true;
+
+		SDL_GPUPresentMode presentMode = config.vsync
+			? SDL_GPU_PRESENTMODE_VSYNC
+			: SDL_GPU_PRESENTMODE_IMMEDIATE;
+		if (!SDL_WindowSupportsGPUPresentMode(device_, window_, presentMode)) {
+			logWarn("Present mode %s is not supported; falling back to VSync.",
+				config.vsync ? "VSYNC" : "IMMEDIATE");
+			presentMode = SDL_GPU_PRESENTMODE_VSYNC;
+		}
+
+		if (!SDL_SetGPUSwapchainParameters(
+			device_,
+			window_,
+			SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+			presentMode)) {
+			error = lastError("SDL_SetGPUSwapchainParameters failed");
+			destroy();
+			return false;
+		}
+
+		swapchainFormat_ = SDL_GetGPUSwapchainTextureFormat(device_, window_);
+		if (swapchainFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID) {
+			error = lastError("Could not query the swapchain texture format");
+			destroy();
+			return false;
+		}
+
+		if (!SDL_SetGPUAllowedFramesInFlight(device_, 2)) {
+			logWarn("Could not limit frames in flight to 2: %s", SDL_GetError());
+		}
+
+		logInfo("GPU driver: %s", SDL_GetGPUDeviceDriver(device_));
+		const SDL_PropertiesID properties = SDL_GetGPUDeviceProperties(device_);
+		if (properties) {
+			const char* deviceName = SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
+			const char* driverVersion = SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, "unknown");
+			logInfo("GPU: %s (driver version %s)", deviceName, driverVersion);
+		}
+		logInfo("Shader format: %s (available mask 0x%x)", formatName(shaderFormat_), static_cast<unsigned>(availableFormats));
+		logInfo("Swapchain format: %s, composition SDR, present mode %s",
+			textureFormatName(swapchainFormat_),
+			presentMode == SDL_GPU_PRESENTMODE_VSYNC ? "VSYNC" : "IMMEDIATE");
+		return true;
+	}
+
+	void Device::destroy()
+	{
+		if (device_) {
+			SDL_WaitForGPUIdle(device_);
+			if (windowClaimed_ && window_) {
+				SDL_ReleaseWindowFromGPUDevice(device_, window_);
+			}
+			logResourceLedger(device_);
+			forgetResourceLedger(device_);
+			SDL_DestroyGPUDevice(device_);
+		}
+		device_ = nullptr;
+		window_ = nullptr;
+		windowClaimed_ = false;
+		shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
+		swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
+	}
+
+	int Device::liveResourceCount() const
+	{
+		return device_ ? ::mr::gpu::liveResourceCount(device_) : 0;
+	}
+
+	const char* Device::shaderExtension() const
+	{
+		switch (shaderFormat_) {
+		case SDL_GPU_SHADERFORMAT_DXIL: return "dxil";
+		case SDL_GPU_SHADERFORMAT_SPIRV: return "spv";
+		case SDL_GPU_SHADERFORMAT_MSL: return "msl";
+		case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
+		default: return "";
+		}
+	}
+
+	const char* Device::shaderFormatName() const
+	{
+		return formatName(shaderFormat_);
+	}
+
+	bool Device::acquireSwapchain(
+		SDL_GPUCommandBuffer* commandBuffer,
+		SDL_GPUTexture** texture,
+		Uint32* width,
+		Uint32* height) const
+	{
+		return SDL_AcquireGPUSwapchainTexture(commandBuffer, window_, texture, width, height);
+	}
+
+	bool Device::createShader(
+		const std::string& path,
+		SDL_GPUShaderStage stage,
+		const char* entrypoint,
+		Uint32 numSamplers,
+		Uint32 numUniformBuffers,
+		Shader& shader,
+		std::string& error,
+		Uint32 numStorageBuffers) const
+	{
+		if (!device_) {
+			error = "Cannot create a shader without a GPU device.";
+			return false;
+		}
+
+		size_t fileSize = 0;
+		void* fileData = SDL_LoadFile(path.c_str(), &fileSize);
+		if (!fileData) {
+			error = lastError(("SDL_LoadFile failed for " + path).c_str());
+			return false;
+		}
+
+		SDL_GPUShaderCreateInfo createInfo{};
+		createInfo.code_size = fileSize;
+		createInfo.code = static_cast<const Uint8*>(fileData);
+		createInfo.entrypoint = entrypoint;
+		createInfo.format = shaderFormat_;
+		createInfo.stage = stage;
+		createInfo.num_samplers = numSamplers;
+		createInfo.num_uniform_buffers = numUniformBuffers;
+		createInfo.num_storage_buffers = numStorageBuffers;
+
+		SDL_GPUShader* handle = SDL_CreateGPUShader(device_, &createInfo);
+		SDL_free(fileData);
+
+		if (!handle) {
+			error = lastError(("SDL_CreateGPUShader failed for " + path).c_str());
+			return false;
+		}
+
+		shader = Shader(device_, handle);
+		return true;
+	}
+
+	bool Device::createComputePipeline(
+		const std::string& path,
+		const char* entrypoint,
+		Uint32 numSamplers,
+		Uint32 numUniformBuffers,
+		Uint32 numReadwriteStorageTextures,
+		Uint32 numReadonlyStorageBuffers,
+		Uint32 numReadwriteStorageBuffers,
+		Uint32 threadcountX,
+		Uint32 threadcountY,
+		Uint32 threadcountZ,
+		ComputePipeline& pipeline,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot create a compute pipeline without a GPU device.";
+			return false;
+		}
+
+		size_t fileSize = 0;
+		void* fileData = SDL_LoadFile(path.c_str(), &fileSize);
+		if (!fileData) {
+			error = lastError(("SDL_LoadFile failed for " + path).c_str());
+			return false;
+		}
+
+		SDL_GPUComputePipelineCreateInfo createInfo{};
+		createInfo.code_size = fileSize;
+		createInfo.code = static_cast<const Uint8*>(fileData);
+		createInfo.entrypoint = entrypoint;
+		createInfo.format = shaderFormat_;
+		createInfo.num_samplers = numSamplers;
+		createInfo.num_uniform_buffers = numUniformBuffers;
+		createInfo.num_readwrite_storage_textures = numReadwriteStorageTextures;
+		createInfo.num_readonly_storage_buffers = numReadonlyStorageBuffers;
+		createInfo.num_readwrite_storage_buffers = numReadwriteStorageBuffers;
+		createInfo.threadcount_x = threadcountX;
+		createInfo.threadcount_y = threadcountY;
+		createInfo.threadcount_z = threadcountZ;
+
+		SDL_GPUComputePipeline* handle = SDL_CreateGPUComputePipeline(device_, &createInfo);
+		SDL_free(fileData);
+
+		if (!handle) {
+			error = lastError(("SDL_CreateGPUComputePipeline failed for " + path).c_str());
+			return false;
+		}
+
+		pipeline = ComputePipeline(device_, handle);
+		return true;
+	}
+
+	bool Device::createBufferWithData(
+		SDL_GPUBufferUsageFlags usage,
+		const void* data,
+		Uint32 size,
+		Buffer& buffer,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot create a buffer without a GPU device.";
+			return false;
+		}
+
+		SDL_GPUBufferCreateInfo bufferInfo{};
+		bufferInfo.usage = usage;
+		bufferInfo.size = size;
+		SDL_GPUBuffer* bufferHandle = SDL_CreateGPUBuffer(device_, &bufferInfo);
+		if (!bufferHandle) {
+			error = lastError("SDL_CreateGPUBuffer failed");
+			return false;
+		}
+
+		SDL_GPUTransferBufferCreateInfo transferInfo{};
+		transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		transferInfo.size = size;
+		SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+		if (!transfer) {
+			SDL_ReleaseGPUBuffer(device_, bufferHandle);
+			error = lastError("SDL_CreateGPUTransferBuffer failed");
+			return false;
+		}
+
+		void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+		if (!mapped) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			SDL_ReleaseGPUBuffer(device_, bufferHandle);
+			error = lastError("SDL_MapGPUTransferBuffer failed");
+			return false;
+		}
+		std::memcpy(mapped, data, size);
+		SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+		SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+		if (!command) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			SDL_ReleaseGPUBuffer(device_, bufferHandle);
+			error = lastError("SDL_AcquireGPUCommandBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+		const SDL_GPUTransferBufferLocation source{ transfer, 0 };
+		const SDL_GPUBufferRegion destination{ bufferHandle, 0, size };
+		SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+		SDL_EndGPUCopyPass(copyPass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+		if (!fence) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			SDL_ReleaseGPUBuffer(device_, bufferHandle);
+			error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+			return false;
+		}
+		const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+		SDL_ReleaseGPUFence(device_, fence);
+		SDL_ReleaseGPUTransferBuffer(device_, transfer);
+
+		if (!waited) {
+			SDL_ReleaseGPUBuffer(device_, bufferHandle);
+			error = lastError("SDL_WaitForGPUFences failed");
+			return false;
+		}
+
+		buffer = Buffer(device_, bufferHandle);
+		return true;
+	}
+
+	bool Device::createTextureWithPixels(
+		SDL_GPUTextureFormat format,
+		SDL_GPUTextureUsageFlags usage,
+		Uint32 width,
+		Uint32 height,
+		const void* rgbaPixels,
+		Texture& texture,
+		std::string& error) const
+	{
+		const TextureMipData mip{ rgbaPixels, width, height };
+		return createTextureWithRgba8Mips(format, usage, &mip, 1, texture, error);
+	}
+
+	bool Device::createTextureWithRgba8Mips(
+		SDL_GPUTextureFormat format,
+		SDL_GPUTextureUsageFlags usage,
+		const TextureMipData* mips,
+		Uint32 mipCount,
+		Texture& texture,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot create a texture without a GPU device.";
+			return false;
+		}
+		if (!mips || mipCount == 0 || mips[0].width == 0 || mips[0].height == 0) {
+			error = "Texture upload requires at least one non-empty mip level.";
+			return false;
+		}
+
+		std::size_t totalBytes = 0;
+		for (Uint32 level = 0; level < mipCount; ++level) {
+			if (!mips[level].pixels || mips[level].width == 0 || mips[level].height == 0) {
+				error = "Texture mip level " + std::to_string(level) + " is empty.";
+				return false;
+			}
+			totalBytes += mipByteSize(mips[level]);
+		}
+		if (totalBytes > std::numeric_limits<Uint32>::max()) {
+			error = "Texture upload exceeds the maximum transfer buffer size.";
+			return false;
+		}
+
+		SDL_GPUTextureCreateInfo textureInfo{};
+		textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
+		textureInfo.format = format;
+		textureInfo.usage = usage;
+		textureInfo.width = mips[0].width;
+		textureInfo.height = mips[0].height;
+		textureInfo.layer_count_or_depth = 1;
+		textureInfo.num_levels = mipCount;
+		textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+		SDL_GPUTexture* textureHandle = SDL_CreateGPUTexture(device_, &textureInfo);
+		if (!textureHandle) {
+			error = lastError("SDL_CreateGPUTexture failed");
+			return false;
+		}
+
+		SDL_GPUTransferBufferCreateInfo transferInfo{};
+		transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		transferInfo.size = static_cast<Uint32>(totalBytes);
+		SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+		if (!transfer) {
+			SDL_ReleaseGPUTexture(device_, textureHandle);
+			error = lastError("SDL_CreateGPUTransferBuffer failed");
+			return false;
+		}
+
+		void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+		if (!mapped) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			SDL_ReleaseGPUTexture(device_, textureHandle);
+			error = lastError("SDL_MapGPUTransferBuffer failed");
+			return false;
+		}
+
+		auto* destinationBytes = static_cast<std::uint8_t*>(mapped);
+		std::size_t offset = 0;
+		for (Uint32 level = 0; level < mipCount; ++level) {
+			const std::size_t levelBytes = mipByteSize(mips[level]);
+			std::memcpy(destinationBytes + offset, mips[level].pixels, levelBytes);
+			offset += levelBytes;
+		}
+		SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+		SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+		if (!command) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			SDL_ReleaseGPUTexture(device_, textureHandle);
+			error = lastError("SDL_AcquireGPUCommandBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+		offset = 0;
+		for (Uint32 level = 0; level < mipCount; ++level) {
+			SDL_GPUTextureTransferInfo source{};
+			source.transfer_buffer = transfer;
+			source.offset = static_cast<Uint32>(offset);
+			source.pixels_per_row = mips[level].width;
+			source.rows_per_layer = mips[level].height;
+
+			SDL_GPUTextureRegion destination{};
+			destination.texture = textureHandle;
+			destination.mip_level = level;
+			destination.layer = 0;
+			destination.x = 0;
+			destination.y = 0;
+			destination.z = 0;
+			destination.w = mips[level].width;
+			destination.h = mips[level].height;
+			destination.d = 1;
+
+			SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
+			offset += mipByteSize(mips[level]);
+		}
+		SDL_EndGPUCopyPass(copyPass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+		if (!fence) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			SDL_ReleaseGPUTexture(device_, textureHandle);
+			error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+			return false;
+		}
+		const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+		SDL_ReleaseGPUFence(device_, fence);
+		SDL_ReleaseGPUTransferBuffer(device_, transfer);
+
+		if (!waited) {
+			SDL_ReleaseGPUTexture(device_, textureHandle);
+			error = lastError("SDL_WaitForGPUFences failed");
+			return false;
+		}
+
+		texture = Texture(device_, textureHandle);
+		return true;
+	}
+
+	bool Device::createBuffer(
+		SDL_GPUBufferUsageFlags usage,
+		Uint32 size,
+		Buffer& buffer,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot create a buffer without a GPU device.";
+			return false;
+		}
+		if (size == 0) {
+			error = "Cannot create a zero-sized buffer.";
+			return false;
+		}
+
+		SDL_GPUBufferCreateInfo bufferInfo{};
+		bufferInfo.usage = usage;
+		bufferInfo.size = size;
+		SDL_GPUBuffer* bufferHandle = SDL_CreateGPUBuffer(device_, &bufferInfo);
+		if (!bufferHandle) {
+			error = lastError("SDL_CreateGPUBuffer failed");
+			return false;
+		}
+
+		buffer = Buffer(device_, bufferHandle);
+		return true;
+	}
+
+	bool Device::uploadBufferRange(
+		const Buffer& buffer,
+		Uint32 destinationOffset,
+		const void* data,
+		Uint32 size,
+		PendingUpload& upload,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot upload without a GPU device.";
+			return false;
+		}
+		if (!buffer.get()) {
+			error = "Cannot upload into a buffer that does not exist.";
+			return false;
+		}
+		if (!data || size == 0) {
+			error = "Buffer range upload requires data and a non-zero size.";
+			return false;
+		}
+
+		SDL_GPUTransferBufferCreateInfo transferInfo{};
+		transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		transferInfo.size = size;
+		SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+		if (!transfer) {
+			error = lastError("SDL_CreateGPUTransferBuffer failed");
+			return false;
+		}
+
+		void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+		if (!mapped) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_MapGPUTransferBuffer failed");
+			return false;
+		}
+		std::memcpy(mapped, data, size);
+		SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+		SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+		if (!command) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_AcquireGPUCommandBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+		const SDL_GPUTransferBufferLocation source{ transfer, 0 };
+		const SDL_GPUBufferRegion destination{ buffer.get(), destinationOffset, size };
+		SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+		SDL_EndGPUCopyPass(copyPass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+		if (!fence) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+			return false;
+		}
+
+		// Deliberately not waited on: the queue already orders this copy ahead of
+		// any draw submitted afterwards, so only the staging buffer needs a fence.
+		upload = PendingUpload{ TransferBuffer(device_, transfer), Fence(device_, fence), size };
+		return true;
+	}
+
+	bool Device::createTextureWithMipLevels(
+		SDL_GPUTextureFormat format,
+		SDL_GPUTextureUsageFlags usage,
+		Uint32 width,
+		Uint32 height,
+		Uint32 mipCount,
+		Texture& texture,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot create a texture without a GPU device.";
+			return false;
+		}
+		if (width == 0 || height == 0 || mipCount == 0) {
+			error = "Texture creation needs a size and at least one mip level.";
+			return false;
+		}
+
+		SDL_GPUTextureCreateInfo textureInfo{};
+		textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
+		textureInfo.format = format;
+		textureInfo.usage = usage;
+		textureInfo.width = width;
+		textureInfo.height = height;
+		textureInfo.layer_count_or_depth = 1;
+		textureInfo.num_levels = mipCount;
+		textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+		SDL_GPUTexture* textureHandle = SDL_CreateGPUTexture(device_, &textureInfo);
+		if (!textureHandle) {
+			error = lastError("SDL_CreateGPUTexture failed");
+			return false;
+		}
+
+		texture = Texture(device_, textureHandle);
+		return true;
+	}
+
+	bool Device::uploadTextureMipLevels(
+		const Texture& texture,
+		const TextureMipData* mips,
+		Uint32 firstMip,
+		Uint32 mipCount,
+		PendingUpload& upload,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot upload without a GPU device.";
+			return false;
+		}
+		if (!texture.get()) {
+			error = "Cannot upload into a texture that does not exist.";
+			return false;
+		}
+		if (!mips || mipCount == 0) {
+			error = "Texture mip upload needs at least one level.";
+			return false;
+		}
+
+		std::size_t totalBytes = 0;
+		for (Uint32 level = 0; level < mipCount; ++level) {
+			const TextureMipData& mip = mips[level];
+			if (!mip.pixels || mip.width == 0 || mip.height == 0) {
+				error = "Texture mip level " + std::to_string(firstMip + level) + " is empty.";
+				return false;
+			}
+			totalBytes += mipByteSize(mip);
+		}
+		if (totalBytes > std::numeric_limits<Uint32>::max()) {
+			error = "Texture mip upload exceeds the maximum transfer buffer size.";
+			return false;
+		}
+
+		SDL_GPUTransferBufferCreateInfo transferInfo{};
+		transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+		transferInfo.size = static_cast<Uint32>(totalBytes);
+		SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+		if (!transfer) {
+			error = lastError("SDL_CreateGPUTransferBuffer failed");
+			return false;
+		}
+
+		void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+		if (!mapped) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_MapGPUTransferBuffer failed");
+			return false;
+		}
+
+		auto* destinationBytes = static_cast<std::uint8_t*>(mapped);
+		std::size_t offset = 0;
+		for (Uint32 level = 0; level < mipCount; ++level) {
+			const TextureMipData& mip = mips[level];
+			const std::size_t levelBytes = mipByteSize(mip);
+			std::memcpy(destinationBytes + offset, mip.pixels, levelBytes);
+			offset += levelBytes;
+		}
+		SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+		SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+		if (!command) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_AcquireGPUCommandBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+		offset = 0;
+		for (Uint32 level = 0; level < mipCount; ++level) {
+			const TextureMipData& mip = mips[level];
+			const std::size_t levelBytes = mipByteSize(mip);
+
+			SDL_GPUTextureTransferInfo source{};
+			source.transfer_buffer = transfer;
+			source.offset = static_cast<Uint32>(offset);
+			source.pixels_per_row = mip.width;
+			source.rows_per_layer = mip.height;
+
+			SDL_GPUTextureRegion destination{};
+			destination.texture = texture.get();
+			destination.mip_level = firstMip + level;
+			destination.layer = 0;
+			destination.x = 0;
+			destination.y = 0;
+			destination.z = 0;
+			destination.w = mip.width;
+			destination.h = mip.height;
+			destination.d = 1;
+
+			SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
+			offset += levelBytes;
+		}
+		SDL_EndGPUCopyPass(copyPass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+		if (!fence) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+			return false;
+		}
+
+		upload = PendingUpload{ TransferBuffer(device_, transfer), Fence(device_, fence),
+			static_cast<Uint32>(totalBytes) };
+		return true;
+	}
+
+	bool Device::uploadComplete(const PendingUpload& upload) const
+	{
+		if (!upload.fence) {
+			return true;
+		}
+		return SDL_QueryGPUFence(device_, upload.fence.get());
+	}
+
+	bool Device::releaseUpload(PendingUpload& upload, std::string& error) const
+	{
+		if (!upload.fence) {
+			upload = PendingUpload{};
+			return true;
+		}
+
+		SDL_GPUFence* raw = upload.fence.get();
+		const bool waited = SDL_WaitForGPUFences(device_, true, &raw, 1);
+		upload = PendingUpload{};
+		if (!waited) {
+			error = lastError("SDL_WaitForGPUFences failed");
+			return false;
+		}
+		return true;
+	}
+
+	bool Device::downloadTextureLevel(
+		const Texture& texture,
+		Uint32 mipLevel,
+		Uint32 width,
+		Uint32 height,
+		std::vector<std::uint8_t>& pixels,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot download without a GPU device.";
+			return false;
+		}
+		if (!texture.get() || width == 0 || height == 0) {
+			error = "Texture download needs an existing texture and a size.";
+			return false;
+		}
+
+		const std::size_t bytes = static_cast<std::size_t>(width) * height * 4u;
+		if (bytes > std::numeric_limits<Uint32>::max()) {
+			error = "Texture download exceeds the maximum transfer buffer size.";
+			return false;
+		}
+
+		SDL_GPUTransferBufferCreateInfo transferInfo{};
+		transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+		transferInfo.size = static_cast<Uint32>(bytes);
+		SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+		if (!transfer) {
+			error = lastError("SDL_CreateGPUTransferBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+		if (!command) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_AcquireGPUCommandBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+		SDL_GPUTextureRegion source{};
+		source.texture = texture.get();
+		source.mip_level = mipLevel;
+		source.layer = 0;
+		source.x = 0;
+		source.y = 0;
+		source.z = 0;
+		source.w = width;
+		source.h = height;
+		source.d = 1;
+		SDL_GPUTextureTransferInfo destination{};
+		destination.transfer_buffer = transfer;
+		destination.offset = 0;
+		destination.pixels_per_row = width;
+		destination.rows_per_layer = height;
+		SDL_DownloadFromGPUTexture(copyPass, &source, &destination);
+		SDL_EndGPUCopyPass(copyPass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+		if (!fence) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+			return false;
+		}
+		const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+		SDL_ReleaseGPUFence(device_, fence);
+		if (!waited) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_WaitForGPUFences failed");
+			return false;
+		}
+
+		void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+		if (!mapped) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_MapGPUTransferBuffer failed");
+			return false;
+		}
+		pixels.resize(bytes);
+		std::memcpy(pixels.data(), mapped, bytes);
+		SDL_UnmapGPUTransferBuffer(device_, transfer);
+		SDL_ReleaseGPUTransferBuffer(device_, transfer);
+		return true;
+	}
+
+	// Blocking buffer readback for --cull-probe; mirrors downloadTextureLevel's
+	// transfer + fence + map + release sequence.
+	bool Device::downloadBufferRange(
+		const Buffer& buffer,
+		Uint32 offset,
+		Uint32 size,
+		std::vector<std::uint8_t>& bytes,
+		std::string& error) const
+	{
+		if (!device_) {
+			error = "Cannot download without a GPU device.";
+			return false;
+		}
+		if (!buffer.get() || size == 0) {
+			error = "Buffer download needs an existing buffer and a byte count.";
+			return false;
+		}
+
+		SDL_GPUTransferBufferCreateInfo transferInfo{};
+		transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+		transferInfo.size = size;
+		SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &transferInfo);
+		if (!transfer) {
+			error = lastError("SDL_CreateGPUTransferBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
+		if (!command) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_AcquireGPUCommandBuffer failed");
+			return false;
+		}
+
+		SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+		SDL_GPUBufferRegion source{};
+		source.buffer = buffer.get();
+		source.offset = offset;
+		source.size = size;
+		SDL_GPUTransferBufferLocation destination{};
+		destination.transfer_buffer = transfer;
+		destination.offset = 0;
+		SDL_DownloadFromGPUBuffer(copyPass, &source, &destination);
+		SDL_EndGPUCopyPass(copyPass);
+
+		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+		if (!fence) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+			return false;
+		}
+		const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+		SDL_ReleaseGPUFence(device_, fence);
+		if (!waited) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_WaitForGPUFences failed");
+			return false;
+		}
+
+		void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+		if (!mapped) {
+			SDL_ReleaseGPUTransferBuffer(device_, transfer);
+			error = lastError("SDL_MapGPUTransferBuffer failed");
+			return false;
+		}
+		bytes.resize(size);
+		std::memcpy(bytes.data(), mapped, size);
+		SDL_UnmapGPUTransferBuffer(device_, transfer);
+		SDL_ReleaseGPUTransferBuffer(device_, transfer);
+		return true;
+	}
 
 }
