@@ -7,11 +7,16 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<IblFilterPSUniforms> uniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+SamplerCube<float4> skyCube;
+#else
 [[vk::binding(0, 2)]]
 TextureCube<float4> skyCube : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState skySampler : register(s0, space2);
+#endif
 
 struct VSOutput
 {
@@ -50,7 +55,7 @@ float4 PSMain(VSOutput input) : SV_Target
         [loop] for (uint i = 0u; i < IBL_FILTER_SAMPLES; ++i)
         {
             float3 sampleDirection = iblCosineSampleHemisphere(iblHammersley(i, IBL_FILTER_SAMPLES), normal);
-            sum += skyCube.SampleLevel(skySampler, sampleDirection, sourceMip).rgb;
+            sum += MR_SAMPLE_LEVEL(skyCube, skySampler, sampleDirection, sourceMip).rgb;
         }
         return float4(sum / float(IBL_FILTER_SAMPLES), 1.0);
     }
@@ -69,14 +74,14 @@ float4 PSMain(VSOutput input) : SV_Target
 
         if (nDotL > 0.0)
         {
-            sum += skyCube.SampleLevel(skySampler, light, sourceMip).rgb * nDotL;
+            sum += MR_SAMPLE_LEVEL(skyCube, skySampler, light, sourceMip).rgb * nDotL;
             weight += nDotL;
         }
     }
 
     if (weight <= 0.0)
     {
-        return float4(skyCube.SampleLevel(skySampler, normal, sourceMip).rgb, 1.0);
+        return float4(MR_SAMPLE_LEVEL(skyCube, skySampler, normal, sourceMip).rgb, 1.0);
     }
     return float4(sum / weight, 1.0);
 }

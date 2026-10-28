@@ -128,6 +128,15 @@ function(mr_add_shader_variant shader_name stage entry)
     set(output "${MR_SHADER_OUTPUT_DIR}/${shader_name}.${stage_suffix}.${target_format}")
     set(depfile "${output}.d")
 
+    # Slang renames every SPIR-V entry point to "main"; SDL forwards
+    # createInfo.entrypoint into VkPipelineShaderStageCreateInfo::pName, so the
+    # SPIR-V products have to keep the source name. __HLSL__ is defined for both
+    # targets, so the combined-sampler branch needs its own define.
+    set(format_flags "")
+    if(NOT target_format STREQUAL "dxil")
+      set(format_flags -fvk-use-entrypoint-name -DMR_VULKAN)
+    endif()
+
     add_custom_command(
       OUTPUT "${output}"
       COMMAND "${SLANGC_EXECUTABLE}"
@@ -138,6 +147,7 @@ function(mr_add_shader_variant shader_name stage entry)
         -matrix-layout-column-major
         -I "${MR_SHADER_INCLUDE_DIR}"
         -depfile "${depfile}"
+        ${format_flags}
         ${MR_SHADER_DEBUG_FLAGS}
         -o "${output}"
         "${source}"

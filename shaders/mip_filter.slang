@@ -6,6 +6,12 @@
 // SDL_GPU binding contract (D3D12 spaces):
 //   space0 = sampled textures + samplers, space1 = read-write storage,
 //   space2 = compute uniform buffers.
+#if defined(MR_VULKAN)
+// SDL's compute read set binds this slot as one combined sampler, and Sampler2D
+// still offers the Load the box filter uses.
+[[vk::binding(0, 0)]]
+Sampler2D<float4> sourceTexture;
+#else
 [[vk::binding(0, 0)]]
 Texture2D<float4> sourceTexture : register(t0, space0);
 
@@ -13,6 +19,7 @@ Texture2D<float4> sourceTexture : register(t0, space0);
 // exist even though Load bypasses filtering entirely.
 [[vk::binding(1, 0)]]
 SamplerState pointSampler : register(s0, space0);
+#endif
 
 [[vk::binding(0, 1)]]
 RWTexture2D<float4> destinationTexture : register(u0, space1);

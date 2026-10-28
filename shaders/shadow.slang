@@ -28,10 +28,15 @@ ConstantBuffer<SceneFrameVS> frameVS : register(b0, space1);
 [[vk::binding(0, 3)]]
 ConstantBuffer<SceneMaterialPS> materialPS : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> baseColorTexture;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> baseColorTexture : register(t0, space2);
 [[vk::binding(1, 2)]]
 SamplerState baseColorSampler : register(s0, space2);
+#endif
 
 struct VSInput
 {
@@ -137,7 +142,7 @@ void PSMain(VSOutput input)
         // Match the main pass alpha cutout, including KHR_texture_transform.
         float2 baseColorUv = applyMaterialUvTransform(
             input.uv, materialPS.uvTransformA[0], materialPS.uvTransformB[0]);
-        float alpha = baseColorTexture.Sample(baseColorSampler, baseColorUv).a *
+        float alpha = MR_SAMPLE(baseColorTexture, baseColorSampler, baseColorUv).a *
             materialPS.baseColorFactor.a * input.color.a;
         if (alpha < materialPS.factors.z)
         {
