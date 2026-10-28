@@ -108,18 +108,28 @@ vcpkg 必须使用 **`x64-windows-static`**（静态库 + 静态 CRT）：
 | `-I shaders/include` | 共享模块搜索路径 |
 | `-depfile <output>.d` | 增量构建依赖 |
 | `-g` | 仅 Debug 构建生成调试信息 |
+| `-fvk-use-entrypoint-name` | **仅 `-target spirv`**：Slang 默认把 SPIR-V 的 `OpEntryPoint` 改名为 `main`，而 SDL 把 `createInfo.entrypoint` 原样填进 `VkPipelineShaderStageCreateInfo::pName`，产物必须保住源码里的 `VSMain`/`PSMain`/`CSMain`/`FSMain`（M4-01，见架构 §5.30） |
+| `-DMR_VULKAN` | **仅 `-target spirv`**：组合采样器分支的宏。**不能用 `__HLSL__` 分目标**——实测两个目标都定义它，于是同一份 `.slang` 在 DXIL 下仍会拿到 Vulkan 的声明 |
 | `-o` | 输出路径 |
 
-`-reflection-json`、`-fvk-use-dx-layout` 尚未接入，后续做布局核对时再启用。
+`-reflection-json`、`-fvk-use-dx-layout` 尚未接入，后续做布局核对时再启用（SPIR-V 侧的布局核对不走反射，而是用 `out/m4-01-spv-census.py` 自己解析产物，见 §5.5 与架构 §5.30）。
 
-示例（由 CMake 生成）：
+示例（由 CMake 生成，同一份 `scene.slang` 的两个目标）：
 
 ```text
 slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
   -matrix-layout-column-major -I <src>/shaders/include \
   -depfile <build>/shaders/scene.vert.dxil.d -o <build>/shaders/scene.vert.dxil \
   <src>/shaders/scene.slang
+
+slangc.exe -target spirv -profile sm_6_0 -entry VSMain -stage vertex \
+  -matrix-layout-column-major -I <src>/shaders/include \
+  -fvk-use-entrypoint-name -DMR_VULKAN \
+  -depfile <build>/shaders/scene.vert.spv.d -o <build>/shaders/scene.vert.spv \
+  <src>/shaders/scene.slang
 ```
+
+`-profile sm_6_0` 对两个目标都传（`CMakeLists.txt:144` 在 `foreach(target_format IN ITEMS dxil spv)` 内是无条件的），Slang 在 `spirv` 下忽略它；只有 `-fvk-use-entrypoint-name -DMR_VULKAN` 两个开关是 `spv` 分支独有的（`CMakeLists.txt:135-138`）。
 
 ### 5.3 DXIL 验证与签名现状（重要）
 
@@ -140,14 +150,15 @@ slangc.exe -target dxil -profile sm_6_0 -entry VSMain -stage vertex \
 - 在 Windows **开发者模式**下，D3D12/DXIL 加载器接受未签名产物；本机所有像素基线与门禁都在这一前提下取得，关闭开发者模式后的加载行为未验证，留给 M4-04 的发布包测试，不能把开发者模式当作发布方案。
 - 加载失败时 `Device::createShader` 会输出文件路径、stage/entry 与 SDL 错误，便于区分签名问题与绑定问题。
 
-SPIR-V 状态：
+SPIR-V 状态（M4-01，2026-10-28 起）：
 
-- 37 个 SPIR-V 产物均能通过 `slangc` 编译，作为跨后端语义校验。
-- **当前不能直接在 SDL_GPU Vulkan 上运行**：SDL Vulkan 期望合并图像采样器（combined image sampler），Slang 生成的是分离的 texture（set 2, binding 0/2/4/6/8/10）与 sampler（set 2, binding 1/3/5/7/9/11）。Vulkan 运行时适配推迟到 M4，当前只做编译验证。
+- 39 个 `.spv` 产物（37 个在用 + 2 个退役的 `ibl_env.*`）与 DXIL 在同一次构建里成对产出。构建期**没有** SPIR-V 校验步骤（没有接入与 `dxil.dll` 等价物），布局核对由 `out/m4-01-spv-census.py --check` 逐模块比对期望表 `out/m4-01-spv-expected.txt`，并附一组与期望表无关的结构判据（binding 紧凑、类别合法、在用模块不许叫 `main`、入口名必须命中 `src/` 实际传入的字符串）。
+- **`--driver vulkan` 在 Windows 上可用**，门禁是 `out/m4-01-verify.sh`（机制见架构 §5.30，数字见清单「M4-01 Vulkan 运行验证验收快照」）。要点是 SDL_gpu 的 Vulkan 后端**不做反射**：描述符布局完全由 `src/` 报上去的四个计数推导，所以着色器必须按它的形状写——采样槽在 `MR_VULKAN` 分支声明成组合类型 `Sampler2D<T>`/`SamplerCube<T>`（DXIL 分支保持分离声明），入口名保住源码里的名字，`SV_VertexID` 下调产生的 `Capability DrawParameters` 与 `mip_filter` 的 `StorageImageRead/WriteWithoutFormat` 由 `src/gpu/device.cpp:36-77` 手工镜像的 `SDL_GPUVulkanOptions` 打开（不引入 `vulkan-headers`，因此 M4-06 的许可普查不受影响）。
+- 原结论「不能直接运行」还剩两半是活的：两后端**不逐字节相同**（差值集中在几何边缘，架构 §10.14、诊断 `out/m4-01-edge-diagnostic.py`），且 `--hidden` 窗口下 Vulkan 拿不到交换链纹理（§8 与架构 §12 第 37 条 ⑤）。
 
 ### 5.4 构建集成
 
-- `mr_add_shader_variant(name stage entry)` 为每个阶段/目标组合创建 `add_custom_command`，输出到 `${CMAKE_BINARY_DIR}/shaders`。
+- `mr_add_shader_variant(name stage entry)` 为每个阶段/目标组合创建 `add_custom_command`，输出到 `${CMAKE_BINARY_DIR}/shaders`。两个目标共用同一条命令模板，差别只在 `format_flags`（`CMakeLists.txt:135-138`：`spv` 追加 `-fvk-use-entrypoint-name -DMR_VULKAN`，`dxil` 为空串），因此**任何一次构建都同时产出两份产物**，与运行期选哪个驱动无关；反过来说，只在 Vulkan 分支写的声明也会在每个 DXIL 构建里被编译一次，条件编译写错不会「等切了驱动才发现」。
 - `DEPFILE` + `DEPENDS` 覆盖 Slang 源与 `shaders/include/*.slang`；任一着色器编译失败会中断构建，并显示源文件、stage、entry、target。
 - **DXIL 验证是构建图的一条边**（仅 WIN32）：函数把每个 `.dxil` 输出累积到 `MR_SHADER_DXIL_OUTPUTS`，随后为 `${MR_SHADER_OUTPUT_DIR}/dxil-validated.stamp` 创建 `add_custom_command`，命令为 `mr_dxil_validate --dxil ${MR_DXIL_DLL} --selftest <全部 dxil>` + `cmake -E touch`，`DEPENDS mr_dxil_validate` 与全部 DXIL 输出；`mr_shaders` 的 ALL 目标同时依赖着色器产物与该 stamp（`CMakeLists.txt:196-213`）。非 Windows 只依赖产物，不建校验目标。
 - `VALIDATING` 的评论字段打印 `Validating ${MR_DXIL_COUNT} DXIL container(s)`，计数直接来自登记条数，因此「37」是构建图的值而非脚本里的常量。
@@ -161,7 +172,7 @@ SPIR-V 状态：
 
 - 矩阵列主序；C++ 侧 `shader_types.h` 与 Slang 结构体逐字段对应，并用 `static_assert` 校验可平凡拷贝与大小/偏移：`SceneFrameVS` 64 B、`SceneDrawVS` 144 B（128 B 矩阵列 + 4 B `skinOffset` + 4 B `morphOffset` + 8 B padding）、`SceneFramePS` 208 B、`SceneMaterialPS` 224 B（4×float4 头 + `uvTransformA[5]` + `uvTransformB[5]`）、`SceneLightPS` 64 B、`SceneLightsPS` 528 B、`SkyPSUniforms` 64 B、`TonemapPSUniforms` 16 B、`ShadowDebugPSUniforms` 16 B、`SkyCubePSUniforms` 96 B、`IblFilterPSUniforms` 32 B。这些断言只写在头文件里（结构的唯一定义处），测试不再用运行期数值复述——重复的一份期望值会在字段变化后失效并漂移（见 §8）。
 - D3D12 binding space：顶点 `b0, space1`（帧）；蒙皮顶点调色板 `t0, space0`（`StructuredBuffer<float4x4>`，`SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ`，管线 `num_storage_buffers = 1`，`SDL_BindGPUVertexStorageBuffers` 绑定原始 `SDL_GPUBuffer*` 数组）；像素 UBO `b0/b1/b2, space3`（帧/材质/灯光）；像素纹理 `t0..t4, space2` 与 `s0..s4, space2`（baseColor、MR、normal、occlusion、emissive 各一对）；阴影图 `t5/s5, space2`（scene 采样、shadow 通道只绑定 baseColor）；IBL 三张贴图 `t6..t8/s6..s8, space2`。灯光缓冲 `SceneLightsPS`（`counts` + 8 × 64 B）由 scene 与 OIT 片元共享，sky/tonemap/shadow/debug 不声明。OIT 片元与 scene 片元用**完全相同**的常量与九类纹理绑定（`oit.frag` 只把 `shadeScene` 的结果写进两张累加目标），因此复用同一份 `bindSceneResources`。sky 与 tonemap 使用 `b0, space3`；tonemap 另采 HDR 纹理 `t0/s0, space2` 与两张 OIT 累加纹理 `t1/s1`（`RGBA16F`）、`t2/s2`（`R16G16_FLOAT`），`--no-oit` 或该帧累加目标缺失时后两槽指向 1×1 占位贴图并把 `oitEnabled` 置 0。shadow-map debug 片元用 `b0, space3` + 阴影图 `t0/s0, space2`；overlay line 顶点用 `b0, space1`，无片元资源。M2-05 起 per-draw 变换不再是 `b1, space1` 的 UBO，而是 vertex slot 1 的实例流，两个顶点阶段的 `num_uniform_buffers` 都是 1；scene/OIT 片元的 uniform 数由 2 增至 3（帧/材质/灯光）。蒙皮变体额外在顶点阶段绑定调色板 storage buffer，静态变体不声明该槽。M3-03 起顶点阶段的 storage buffer **按变体各自紧凑编号**（不是全局统一编号），由 `Renderer::bindVariantStorage` 在切管线时重绑：静态 0 个；`scene_morph`/`shadow_morph` 2 个 = 增量 `morphDeltas`（`t0, space0`）+ 状态 `morphState`（`t1, space0`）；`scene_skin`/`shadow_skin` 1 个 = 调色板（`t0, space0`）；`scene_skin_morph`/`shadow_skin_morph` 3 个 = 调色板（`t0`）+ 增量（`t1`）+ 状态（`t2`），因此每个变体的 `num_storage_buffers` 必须与其实参声明一致。`morphState` 是每帧重建的 `StructuredBuffer<float4>`：每个几何块 1 个头部 float4（`asuint` 还原出 `deltaBase, vertexBase, targetCount | layout<<16, 0`）加 `ceil(targetCount/4)` 个权重 float4，2 帧在飞各一份，与调色板同样经 transfer buffer 每帧全量上传；`--no-morph` 或场景无 morph 几何时两者都不分配。
-- SPIR-V 侧通过 `[[vk::binding]]` 映射：顶点 UBO set 1；纹理/sampler set 2；像素 UBO set 3。
+- SPIR-V 侧的集合号不是「约定」而是 **SDL 的推导结果**：SDL_gpu 的 Vulkan 后端不反射，图形管线固定 4 个 set（set0 = 顶点 read 类、set1 = 顶点 uniform、set2 = 片元 read 类、set3 = 片元 uniform），compute 固定 3 个（set0 = read、set1 = write、set2 = uniform），同类内 binding 从 0 紧凑递增，采样一律 `COMBINED_IMAGE_SAMPLER`、只读 storage texture 一律 `SAMPLED_IMAGE`、uniform 一律 `UNIFORM_BUFFER_DYNAMIC`（逐行出处见架构 §5.30）。源码写法因此是：`[[vk::binding]]` 显式给号（顶点 UBO set 1、片元 read 类 set 2、片元 uniform set 3），采样资源在 `MR_VULKAN` 分支合并成一个组合声明（`scene.frag`/`oit.frag` 的 set2 是 `0..8` 九个 `combined`，顺序 `baseColor, metallicRoughness, normal, occlusion, emissive, shadowMap, irradianceCube, prefilteredCube, brdfLut`，与 `renderer.cpp` 的基槽一致——**转换只改声明、不改绑定代码**）。这张表由 `out/m4-01-spv-expected.txt`（39 行，`模块|阶段|入口名|set/binding/类别,…`）在每次构建后被 `out/m4-01-spv-census.py --check` 逐模块核对，`--emit` 用于在改动布局后重生成期望表。
 - 顶点属性使用 `TEXCOORDn` 语义并映射到 SDL `location n`：slot 0 的 `TEXCOORD0..4` 是 position、normal、uv、tangent、color；slot 1（实例速率，pitch 144 B）的 `TEXCOORD5..12` 是 `SceneDrawVS` 的 model/normalMatrix 列，深度-only 的 shadow 顶点输入只声明 `TEXCOORD5..8`。蒙皮管线在槽 0 追加 `TEXCOORD5/6`（JOINTS_0/WEIGHTS_0），实例槽只读 `TEXCOORD7`（`skinOffset`，UINT），共 8 个属性；静态管线仍是 13 个属性。M3-03 的 morph 变体只在实例槽追加一个 `TEXCOORD13`（UINT2 = `skinOffset` + `morphOffset`，两者在 `SceneDrawVS` 中相邻，所以一个属性喂饱两个消费者；非蒙皮的 `scene_morph` 因此是 14 个属性，蒙皮的 `scene_skin_morph` 用这个 uint2 取代原 `TEXCOORD7`，仍是 8 个），并要求 `SV_VertexID`——它是系统值，不占输入槽，只有 morph 变体声明它。`morphOffset` 缺省 `0xffffffff` 表示该实例的几何没有 morph 块，着色器据此完全跳过采样。布局不靠手写偏移：属性 offset 由 `offsetof` 生成。overlay line 顶点布局独立：position float4 + color float4，stride 32，location 0/1 对应 `TEXCOORD0/1`。SDL_GPU 的 D3D12 后端统一以 `TEXCOORDn` 生成输入布局，自定义语义（如 POSITION/COLOR）会导致管线创建 `E_INVALIDARG`。
 - **`instance_step_rate` 必须为 0**：SDL 3.4.14 的 `SDL_CreateGPUGraphicsPipeline` 对每个 vertex buffer description 做 release 断言 `instance_step_rate == 0`，且没有任何后端读取该字段——实例步进恒为 1，只能靠 `SDL_GPU_VERTEXINPUTRATE_INSTANCE` 表达分频需求。置 1 会让管线创建直接失败（实测报 `SDL_CreateGPUGraphicsPipeline failed for scene-opaque-cull-back`）。
 - **列主序与实例矩阵**：`-matrix-layout-column-major` 下每个 `float4` 属性是矩阵的一**列**，而 Slang 的 `float4x4(a,b,c,d)` 按**行**取参，因此 `mr_shared.slang` 的 `columnsToMatrix` 必须 `transpose` 才能还原合批前 UBO 携带的值。判据是像素级对比：`pbr_showcase.glb` 的 720p 截图与合批前基线逐字节一致。
@@ -357,9 +368,15 @@ bash out/m3-11-gallery.py     # 由 out/m3-11-pixel 的截图合成 docs/images/
 bash out/m4-06-verify.sh      # 第三方声明门禁：Release 构建 + CTest 5/5 → LICENSES/ 与安装树 copyright 逐字节 cmp（30 份，且目录内无非 .txt 残留）→ tools/check_licenses.py 把 docs/third-party-licenses.md 的依赖表/链接闭包/sha256 普查/资产表/正文数字全部从真源重派生 → 78 份着色器产物与 M3-11 快照 0 变化 → 内嵌完整 M1-08 门禁（→ M0 收尾 → M3-11 → M3-10 → M3-09）
 python tools/collect_licenses.py [--table|--check]  # 重生成 LICENSES/ / 打印依赖表 / 只核对不写入（单跑声明核对不必构建，比完整门禁快）
 python tools/check_licenses.py # 只核对文档与真源是否一致，不写任何文件；退出码非 0 即声明过期
+bash out/m4-01-verify.sh [--freeze] # Vulkan 门禁：两配置干净构建（警告 0）+ 两配置 CTest 5/5 → `out/m4-01-spv-census.py --check` 逐模块核对 39 个 `.spv` 的 `(set,binding,kind)` 与入口名 → `out/m4-01-arms.sh vulkan` 的 41 个臂（`--gpu-debug` 恒定，逐臂退出码 + 验证错误计数 + 33 张 BMP）→ 两后端 identify 与校验层计数（leakprobe 之外 0 条，且不许出现 `VkShaderModule` 的 `05137`）→ 干净 Debug + Vulkan 两臂 → 同编排两跑逐字节确定性 → `out/m4-01-arms.sh direct3d12` 与逐臂跨后端差值报告（阈值比对 `out/m4-01-cross-backend-thresholds.txt`，另把 `street` 对冻结基线）→ md5 两半（`.dxil` 等于 M4-07 快照且**没有 freeze 通道**、`.spv` 等于本里程碑快照）→ 内嵌完整 M1-08 门禁（→ M0 收尾 → M3-11 → M3-10）→ 第 10 段直接跑 M3-09 门禁（`out/m3-10-verify.sh` 不嵌套任何脚本，冻结行那句「…→ M3-10 → M3-09」的最后一环由这一段补齐，见架构 §12 第 37 条 ⑫）
+python out/m4-01-spv-census.py --check out/m4-01-spv-expected.txt # 布局核对（不构建、不改文件）；--emit 打印当前产物的规范表用于重生成期望表
+python out/m4-01-edge-diagnostic.py A.bmp B.bmp [阈值] # 诊断，不是门禁：把两张 BMP 的差异按「参考图邻域梯度」分成边缘/平坦两桶，回答「差在哪里」；退出码恒 0
+bash out/m4-01-arms.sh <driver> <out-dir> [额外 mr 参数] # 只跑 41 个臂的编排（被 m4-01-verify.sh 调三次：vulkan、vulkan 复跑、direct3d12）；任何臂非零即整体非零
 ```
 
 `out/m3-10-verify.sh`、`out/m3-10-regress.sh`、`out/m3-10-soak.sh` 支持 `MODEL=`/`POSES=`/`SIZE=`（regress 另有 `EXE`/`OUT`/`BASE`）换模型与口径，任何第三方 `.glb` 放进 `assets/models/external/` 后都用同一命令与同一预算表测量；默认资产与基线仍指向上表的 `scale_block*.glb`。
+
+`--driver` 的取值就是 SDL 的后端名（`direct3d12`、`vulkan`；不识别的名字在 `SDL_gpu.c:625` 报 `SDL_HINT_GPU_DRIVER <名字> unsupported!` 并由本项目归类为 `Configuration stage=device_create`，退出码 1）。**不传 `--driver` 时 Windows 优先 `direct3d12`、失败才回退 `vulkan`**（`src/gpu/device.cpp:148-156`，这条顺序是产品合同：所有冻结像素基线都在 D3D12 上取的，把默认改成 Vulkan-first 会让每一个不传驱动的臂换后端重画——M4-01 首跑就被内嵌链这么抓到过，见架构 §12 第 37 条 ⑨）。要比较两个后端只能显式传：`mr.exe --driver vulkan --gpu-debug --frames 3 --screenshot vk.bmp` 对 `--driver direct3d12`，同一台机器上两行 `GPU:`/`Shader format:` 证据（NVIDIA 卡、`621.1.0.0` / SPIR-V mask `0x2` 与 `32.0.16.2101` / DXIL mask `0xc`）是比对的前提。两个运行期注意点：① **`--hidden` 下 Vulkan 不出交换链纹理**（`SDL_AcquireGPUSwapchainTexture` 返回空 → 本帧记为 skipped），所以以「已呈现帧」为口径的东西不动，三条都是实测：`--benchmark` 打印 `Benchmark produced no samples (all frames were skipped)` 并仍退出 0（`out/m4-01-verify/arms-vulkan/benchmark.log`，D3D12 同臂打印完整的 `Benchmark: frames 24 …`）、`--load-during` 连排队都不发生（`arms-vulkan/registry.log` 0 行 `Load queued at frame` vs `arms-d3d12/registry.log` 1 行）、`--heartbeat` 一行 `Soak:` 也不打印（`--hidden` 12 帧 0 行，同一命令换 `--driver direct3d12` 是 7 行，去掉 `--hidden` 的可见窗口是 6 行，见 `out/m4-01-heartbeat-probe/`），截图仍可用（取离屏 LDR 目标）；后端耗时与这两条路径必须在**可见窗口**测（`out/m4-01-arms.sh` 的 `registryvis`/`benchmarkvis` 就是为此，判据见架构 §12 第 37 条 ⑤ 与其后的 ⑪）；② `--mip-probe` 在 Vulkan 上会打印 `GPU case skipped: a level framebuffer would be zero-sized on Vulkan` 并正常退出，那是零尺寸帧缓冲守卫（`src/render/mip.h:89-92`）在起作用，不是失败。
 
 `--load-during <frame=path>` 的分隔符是 `=`（不是 `:`），`--load-budget` 单位是 KiB（CLI 接受 64–100000，运行期再 clamp 到 64–262144），`--load-slice` 单位是 ms（1–500）。`--load-during` 与 `--screenshot` 互斥、在 `--no-async-load` 下被 warning 忽略，所以截图矩阵一律用默认异步路径。**夹具不在 exe 旁**：`tests/fixtures/` 不会被复制，坏资产用例必须传绝对 Windows 路径。`--frames N` 只统计「场景已就绪」的帧，纯天空加载帧单独计为 `Benchmark loading frames`；M3-10 起 `--frames` 的上限放宽到 10,000,000（长稳需要十余万帧），其余整数选项仍限 100,000。`--benchmark-poses N` 默认 1，`N > 1` 时每位姿先复位相机再取景、各采 `frames/N` 帧，`--camera-*` 会 warning 并被忽略。`--heartbeat N` 每 N 个**已呈现**帧（含加载期天空帧）打印一行 `Soak:` 统计与常驻显存账本，与 `--frames` 的 ready-frame 计数不可直接换算。
 
@@ -528,6 +545,14 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 
 | 升级 vcpkg baseline 或端口后，第三方声明还能信吗 | `LICENSES/` 与 `docs/third-party-licenses.md` 的每一行都是从**当前安装树**派生的快照（`status`、各端口 `vcpkg.spdx.json` 的 `licenseConcluded`、`share/<端口>/copyright`、`build.ninja` 的 `bin\mr.exe` 链接行），端口一变就会与磁盘不符 | 三步：`python tools/collect_licenses.py --check` 先判是否过期（只读）；过期就 `python tools/collect_licenses.py` 重生成 `LICENSES/`（逐字复制，**不许手工编辑文本或只改文档里的数字**——两边都必须来自安装树），再 `python tools/check_licenses.py` 读它点名哪几行需要跟着改，最后 `bash out/m4-06-verify.sh` 复跑。新增端口/新增资产同理：先登记再跑门禁，否则失败模式是「门禁红」而不是「发布物带过期声明出去」 |
 | `zstd` 声明成 BSD-3-Clause，可 vcpkg 的 `licenseConcluded` 写的是 `(BSD-3-Clause OR GPL-2.0-only)` | 端口的聚合表达式是「端口内所有文件」的并集，且把上游的双许可原样留在 `or` 里；它不等于我们的取支。本项目作为闭源发布物取 BSD-3-Clause 支，GPL-2.0-only 支不采用（`stb` 的 `(MIT OR CC-PDDC)`、`glm` 文本里的 Happy Bunny 附加条款同理） | 两种口径都要出现在文档里（§1 按端口列聚合、§3 按上游列取支），否则会读成有人改过许可。取支一旦写进声明就是对外承诺，改取支需要重新评审而不是改一个字 |
+| `--driver vulkan` 下管线创建失败，校验层报描述符类型或 binding 不符 | SDL_gpu 的 Vulkan 后端**不反射**：布局完全由 `src/` 报上去的四个计数与阶段推导（图形 4 个 set = VS read / VS uniform / FS read / FS uniform，compute 3 个 = read / write / uniform），采样一律 `COMBINED_IMAGE_SAMPLER`，binding 在同类内从 0 紧凑递增 | 先跑不必构建的 `python out/m4-01-spv-census.py --check out/m4-01-spv-expected.txt`；改布局必须**同时**改 `src/` 的计数与 `MR_VULKAN` 分支的声明，再用 `--emit` 重生成期望表并逐行人工确认它仍是 SDL 的形状（机制见架构 §5.30） |
+| `pName "VSMain" entry point not found ... (The only entry point found was "main")` | Slang 默认把 SPIR-V 的 `OpEntryPoint` 改名成 `main`，而 SDL 把 `createInfo.entrypoint` 原样填进 `VkPipelineShaderStageCreateInfo::pName` | `spv` 分支的 `-fvk-use-entrypoint-name`（`CMakeLists.txt:135-138`）；普查门禁逐模块断言入口名等于 `src/` 传入的字符串——`mip_copy.frag` 的 `FSMain` 与其余片元的 `PSMain` 拼写差异**原样保留**，不抹平 |
+| `vkCreateShaderModule(): SPIR-V Capability DrawParameters was declared, but ...` 或 `StorageImageRead/WriteWithoutFormat` 同类拒绝 | 前者是 Slang 把 `SV_VertexID` 下调成 `gl_VertexIndex - gl_BaseVertex`；后者是 `mip_filter` 的 `RWTexture2D` 目标格式跟随源 level（两种格式盖不住一张声明），image 保持 `Unknown` | 由 `src/gpu/device.cpp:36-77` 手工镜像的 `SDL_GPUVulkanOptions` 打开（`vulkan_api_version = 0x401000`、`sType = 1000063000`、55 字 `VkPhysicalDeviceFeatures` 镜像的第 31/32 位）。**别去请求扩展名**：`device_extension_names` 只是筛选器（`SDL_gpu_vulkan.c:11395-11416`），名字永不进 `ppEnabledExtensionNames`，写了也打不开能力 |
+| 传了 `--driver vulkan`，日志却是 `GPU driver: direct3d12`，而且没有报错 | 自定义 options 请求的特性在该驱动上不支持时，`ValidateOptInFeatures`（`:11683-11740`）会**淘汰该物理设备**，且只在 `debugMode` 下打文本；设备创建返回空后本项目的 `#ifdef _WIN32` 分支按合同回退 | 这是设计好的回退路径，不是静默失败。判据永远看首行 `GPU driver:` / `Shader format:` 两行，别用「有没有报错文本」判定后端；`--gpu-debug` 会让淘汰原因以 Verbose 文本现身 |
+| `VUID-vkCmdCopyBufferToImage-bufferRowLength-09106`（`-09107` 是同族的高度条） | KTX2/BC7 链尾部的 level 是 2 或 1 texel，显式 `pixels_per_row` 不再是块尺寸的整数倍 | 两处上传把 `pixels_per_row`/`rows_per_layer` 置 **0**（SDL 语义即「紧凑排列」，正是逐 level `memcpy` 背靠背的布局）；D3D12 本来就用 region extent 自己算 pitch（`SDL_gpu_d3d12.c:6015-6021`），置 0 不改变它已算出的数，故 DXIL 侧像素不动 |
+| Vulkan 下 `--benchmark` 打印 `Benchmark produced no samples (all frames were skipped)`、`--load-during` 连 `Load queued at frame` 都不打印、`--heartbeat` 一行不打印，可退出码仍是 0 | `--hidden` 窗口在 Vulkan 拿不到交换链纹理（`src/render/renderer.cpp:7167-7171` 取消命令缓冲并标记本帧 skipped），凡以**已呈现帧**为口径的计数与状态机都不动；D3D12 的 `--hidden` 照常出帧（实测同一 12 帧命令：Vulkan 隐藏 0 行心跳 / D3D12 隐藏 7 行 / Vulkan 可见 6 行，`out/m4-01-heartbeat-probe/`） | 这两个口径要在**可见窗口**测（去掉 `--hidden`）：`out/m4-01-arms.sh` 的 `registryvis`/`benchmarkvis` 就是为此，且脚本硬断言 `^Load queued at frame 8:`、`^Async decode ready: …` 与 `^Benchmark: frames ` 必须出现——「臂跑了」由它该做的事证明，不由退出码（`^Scene swap:` 不行：每臂的初始激活就有一行，见架构 §12 第 37 条 ⑪）。截图臂不受影响，它们取离屏 LDR 目标（`renderer.cpp:7293`） |
+| `--mip-probe` 在 Vulkan 打印 `GPU case skipped: a level framebuffer would be zero-sized on Vulkan` | 1×N 的 level 会让 `SDL_BlitGPUTexture` 推出的默认 scissor 有一维为 0，而 Vulkan 不允许零尺寸帧缓冲；`--mip-probe` 的某些用例（1024×1）必然命中 | 建链前由 `chainIsRenderable()`（`src/render/mip.h:89-92`）判定并走显式 viewport/scissor 的拷贝 pass。这条打印是守卫在起作用、不是失败；该标志只在 `SDL_GetGPUDeviceDriver` 等于 `"vulkan"` 时置位，D3D12 臂不受这条约束 |
+| 跨后端截图不逐字节相同 | 两条浮点管线与光栅化/coverage 规则本就不同；实测形状是差值**集中在几何边缘**——`street` 臂 34.83 % 的像素有差，其中 98.9 % 落在边缘上、逐通道差 >8 的那些 99.8 % 落在边缘上，同图自配对为 0（`out/m4-01-edge-diagnostic.txt`） | 判据是逐臂实测阈值 `out/m4-01-cross-backend-thresholds.txt`（34 行）+ 上面那张诊断的形状；「差多少」由 `out/bmp_diff.py` 出数。不允许靠调后处理抹平，也不允许动 `.dxil` 字节（门禁的 `.dxil` 半没有 freeze 通道） |
 
 ## 9. 版本与升级策略
 
