@@ -7,11 +7,16 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<BloomPSUniforms> bloomUniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> sourceTexture;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> sourceTexture : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState sourceSampler : register(s0, space2);
+#endif
 
 struct VSOutput
 {
@@ -35,7 +40,7 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
 
 float3 tap(float2 uv, float2 offset)
 {
-    return sourceTexture.Sample(sourceSampler, uv + offset).rgb;
+    return MR_SAMPLE(sourceTexture, sourceSampler, uv + offset).rgb;
 }
 
 [shader("fragment")]

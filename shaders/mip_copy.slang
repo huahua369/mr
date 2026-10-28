@@ -6,14 +6,19 @@
 // fullscreen triangle.
 //
 // SDL_GPU binding contract (D3D12 spaces): space2 = fragment sampled
-// textures + samplers.
+// textures + samplers. SDL binds them through one table, so a sampler must
+// exist even though Load bypasses filtering entirely; on Vulkan that table slot
+// is one combined sampler, and Sampler2D still offers Load.
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> sourceTexture;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> sourceTexture : register(t0, space2);
 
-// SDL binds sampled textures and samplers through one table, so a sampler must
-// exist even though Load bypasses filtering entirely.
 [[vk::binding(1, 2)]]
 SamplerState pointSampler : register(s0, space2);
+#endif
 
 [shader("vertex")]
 float4 VSMain(uint vertexID : SV_VertexID) : SV_Position

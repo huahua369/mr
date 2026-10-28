@@ -81,8 +81,19 @@ public:
         gpu::PendingUpload& completion,
         std::string& error) const;
 
+    // False when a level of this chain has a dimension that SDL's Vulkan backend
+    // shifts down to zero: it sizes a level's framebuffer as info.width >>
+    // mip_level with no floor of 1 (SDL_gpu_vulkan.c:7912-7913), so the copy pass
+    // of a 1024x1-style chain asks for a zero-height framebuffer and is rejected.
+    // The CPU filter reaches those levels, so such chains take the CPU path.
+    bool chainIsRenderable(
+        std::uint32_t width,
+        std::uint32_t height,
+        std::uint32_t mipCount) const;
+
 private:
     const gpu::Device* device_ = nullptr;
+    bool vkZeroExtentLevelsInvalid_ = false;
     gpu::ComputePipeline pipeline_;
     // One copy pipeline per destination encoding: the RTV applies the sRGB
     // transfer curve, so the target format has to match the image view.

@@ -16,6 +16,29 @@ ConstantBuffer<SceneMaterialPS> materialPS : register(b1, space3);
 [[vk::binding(2, 3)]]
 ConstantBuffer<SceneLightsPS> lightsPS : register(b2, space3);
 
+// The Vulkan branch keeps one combined sampler per material slot, numbered in
+// the order src/render/renderer.cpp binds them (five material slots, then the
+// shadow map at base slot 5, then the three IBL cubes at 6..8).
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> baseColorTexture;
+[[vk::binding(1, 2)]]
+Sampler2D<float4> metallicRoughnessTexture;
+[[vk::binding(2, 2)]]
+Sampler2D<float4> normalTexture;
+[[vk::binding(3, 2)]]
+Sampler2D<float4> occlusionTexture;
+[[vk::binding(4, 2)]]
+Sampler2D<float4> emissiveTexture;
+[[vk::binding(5, 2)]]
+Sampler2D<float> shadowMap;
+[[vk::binding(6, 2)]]
+SamplerCube<float4> irradianceCube;
+[[vk::binding(7, 2)]]
+SamplerCube<float4> prefilteredCube;
+[[vk::binding(8, 2)]]
+Sampler2D<float4> brdfLut;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> baseColorTexture : register(t0, space2);
 [[vk::binding(1, 2)]]
@@ -60,6 +83,7 @@ SamplerState prefilteredSampler : register(s7, space2);
 Texture2D<float4> brdfLut : register(t8, space2);
 [[vk::binding(17, 2)]]
 SamplerState brdfLutSampler : register(s8, space2);
+#endif
 
 struct PSInput
 {
@@ -255,7 +279,7 @@ float sampleDirectionalShadow(float3 worldPosition, float3 geometricNormal)
         [unroll] for (int x = -1; x <= 1; ++x)
         {
             float2 uv = saturate(shadowUv + float2(x, y) * texel * radius);
-            float storedDepth = shadowMap.SampleLevel(shadowSampler, uv, 0.0);
+            float storedDepth = MR_SAMPLE_LEVEL(shadowMap, shadowSampler, uv, 0.0);
             visibility += receiverDepth <= storedDepth ? 1.0 : 0.0;
         }
     }
@@ -277,7 +301,7 @@ float4 shadeScene(PSInput input)
     float2 emissiveUv = applyMaterialUvTransform(
         input.uv, materialPS.uvTransformA[4], materialPS.uvTransformB[4]);
 
-    float4 baseColor = baseColorTexture.Sample(baseColorSampler, baseColorUv) *
+    float4 baseColor = MR_SAMPLE(baseColorTexture, baseColorSampler, baseColorUv) *
         materialPS.baseColorFactor * input.color;
 
     float alphaMode = materialPS.factors.w;
@@ -287,10 +311,10 @@ float4 shadeScene(PSInput input)
     }
 
     float3 metallicRoughness =
-        metallicRoughnessTexture.Sample(metallicRoughnessSampler, metallicRoughnessUv).rgb;
+        MR_SAMPLE(metallicRoughnessTexture, metallicRoughnessSampler, metallicRoughnessUv).rgb;
     float metallic = saturate(metallicRoughness.b * materialPS.factors.x);
     float roughness = clamp(metallicRoughness.g * materialPS.factors.y, 0.04, 1.0);
-    float occlusion = lerp(1.0, occlusionTexture.Sample(occlusionSampler, occlusionUv).r,
+    float occlusion = lerp(1.0, MR_SAMPLE(occlusionTexture, occlusionSampler, occlusionUv).r,
         materialPS.textureParams.y);
 
     float3 normal = normalize(input.worldNormal);
@@ -317,7 +341,7 @@ float4 shadeScene(PSInput input)
         bitangent = frame.bitangent;
     }
 
-    float3 tangentNormal = normalTexture.Sample(normalSampler, normalUv).xyz * 2.0 - 1.0;
+    float3 tangentNormal = MR_SAMPLE(normalTexture, normalSampler, normalUv).xyz * 2.0 - 1.0;
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
@@ -397,12 +421,13 @@ float4 shadeScene(PSInput input)
         // cosine-weighted irradiance cube, a GGX-prefiltered radiance cube and
         // the residual GGX/Smith Fresnel integral in the BRDF LUT.
         float viewCosine = saturate(dot(shadingNormal, toView));
-        float3 irradiance = irradianceCube.Sample(irradianceSampler, shadingNormal).rgb;
+        float3 irradiance = MR_SAMPLE(irradianceCube, irradianceSampler, shadingNormal).rgb;
         float3 ambientFresnel = fresnelSchlickRoughness(viewCosine, f0, roughness);
         float3 reflection = reflect(-toView, shadingNormal);
-        float3 prefiltered = prefilteredCube.SampleLevel(
-            prefilteredSampler, reflection, roughness * framePS.iblParams.y).rgb;
-        float2 brdf = brdfLut.Sample(brdfLutSampler, float2(viewCosine, roughness)).rg;
+        float3 prefiltered = MR_SAMPLE_LEVEL(
+            prefilteredCube, prefilteredSampler, reflection,
+            roughness * framePS.iblParams.y).rgb;
+        float2 brdf = MR_SAMPLE(brdfLut, brdfLutSampler, float2(viewCosine, roughness)).rg;
 
         ambientDiffuse = (1.0 - ambientFresnel) * (1.0 - metallic) * baseColor.rgb * irradiance;
         ambientSpecular = prefiltered * (f0 * brdf.x + brdf.y);
@@ -416,7 +441,7 @@ float4 shadeScene(PSInput input)
     }
     float3 ambient = (ambientDiffuse + ambientSpecular) * occlusion;
 
-    float3 emissive = emissiveTexture.Sample(emissiveSampler, emissiveUv).rgb *
+    float3 emissive = MR_SAMPLE(emissiveTexture, emissiveSampler, emissiveUv).rgb *
         materialPS.emissiveFactor.rgb;
 
     return float4(direct + ambient + emissive, baseColor.a);

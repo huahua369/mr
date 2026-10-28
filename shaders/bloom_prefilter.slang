@@ -9,6 +9,16 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<BloomPSUniforms> bloomUniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> hdrTexture;
+
+[[vk::binding(1, 2)]]
+Sampler2D<float4> oitAccumTexture;
+
+[[vk::binding(2, 2)]]
+Sampler2D<float4> oitWeightsTexture;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> hdrTexture : register(t0, space2);
 
@@ -26,6 +36,7 @@ Texture2D<float4> oitWeightsTexture : register(t2, space2);
 
 [[vk::binding(5, 2)]]
 SamplerState oitWeightsSampler : register(s2, space2);
+#endif
 
 struct VSOutput
 {
@@ -49,11 +60,11 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
 
 float3 sampleComposited(float2 uv)
 {
-    float3 color = hdrTexture.Sample(hdrSampler, uv).rgb;
+    float3 color = MR_SAMPLE(hdrTexture, hdrSampler, uv).rgb;
     if (bloomUniforms.thresholdKnee.w != 0)
     {
-        float4 accum = oitAccumTexture.Sample(oitAccumSampler, uv);
-        float2 sums = oitWeightsTexture.Sample(oitWeightsSampler, uv).xy;
+        float4 accum = MR_SAMPLE(oitAccumTexture, oitAccumSampler, uv);
+        float2 sums = MR_SAMPLE(oitWeightsTexture, oitWeightsSampler, uv).xy;
         color = resolveOitAccum(accum, sums, color);
     }
     return color;

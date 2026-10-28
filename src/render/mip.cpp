@@ -261,6 +261,8 @@ bool MipGenerator::initialize(
     std::string& error)
 {
     device_ = &device;
+    vkZeroExtentLevelsInvalid_ =
+        SDL_strcmp(SDL_GetGPUDeviceDriver(device.handle()), "vulkan") == 0;
 
     if (!device.createComputePipeline(
             shaderPath,
@@ -367,6 +369,18 @@ bool MipGenerator::initialize(
     return true;
 }
 
+bool MipGenerator::chainIsRenderable(
+    std::uint32_t width,
+    std::uint32_t height,
+    std::uint32_t mipCount) const
+{
+    if (!vkZeroExtentLevelsInvalid_ || mipCount <= 1u) {
+        return true;
+    }
+    // The smallest level is the last one, so one shift covers the whole chain.
+    return (std::min(width, height) >> (mipCount - 1u)) != 0u;
+}
+
 bool MipGenerator::generate(
     const gpu::Texture& texture,
     SDL_GPUTextureFormat format,
@@ -392,6 +406,10 @@ bool MipGenerator::generate(
     if (format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB &&
         format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM) {
         error = "GPU mip generation only supports 8-bit RGBA asset textures.";
+        return false;
+    }
+    if (!chainIsRenderable(width, height, mipCount)) {
+        error = "a level of this chain has a zero-sized framebuffer on Vulkan";
         return false;
     }
 
@@ -661,6 +679,17 @@ bool runMipProbe(
                 std::to_string(reference.size()) + " levels, expected " +
                 std::to_string(levels) + ".";
             return false;
+        }
+        if (!generator.chainIsRenderable(probe.width, probe.height, levels)) {
+            logInfo("Mip probe %zu/%zu: %s | %ux%u, %u level(s) | GPU case skipped:"
+                " a level framebuffer would be zero-sized on Vulkan",
+                caseIndex + 1,
+                kProbeCases.size(),
+                probe.name,
+                probe.width,
+                probe.height,
+                levels);
+            continue;
         }
 
         const SDL_GPUTextureFormat format = probe.srgb

@@ -7,11 +7,16 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<SkyPSUniforms> skyUniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+SamplerCube<float4> skyCube;
+#else
 [[vk::binding(0, 2)]]
 TextureCube<float4> skyCube : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState skySampler : register(s0, space2);
+#endif
 
 struct VSOutput
 {
@@ -45,5 +50,5 @@ float4 PSMain(VSOutput input) : SV_Target
     float4 farPoint = mul(skyUniforms.inverseViewProjection, float4(ndc, 1.0, 1.0));
     float3 direction = normalize(farPoint.xyz / farPoint.w - nearPoint.xyz / nearPoint.w);
 
-    return float4(skyCube.SampleLevel(skySampler, direction, 0.0).rgb, 1.0);
+    return float4(MR_SAMPLE_LEVEL(skyCube, skySampler, direction, 0.0).rgb, 1.0);
 }

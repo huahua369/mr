@@ -5,11 +5,16 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<ShadowDebugPSUniforms> uniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float> shadowDepth;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float> shadowDepth : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState shadowDepthSampler : register(s0, space2);
+#endif
 
 struct VSOutput
 {
@@ -57,7 +62,7 @@ float4 PSMain(VSOutput input) : SV_Target
         return float4(bars, 1.0);
     }
 
-    const float depth = shadowDepth.SampleLevel(shadowDepthSampler, mapUv, 0.0);
+    const float depth = MR_SAMPLE_LEVEL(shadowDepth, shadowDepthSampler, mapUv, 0.0);
     float3 color;
     if (depth >= 0.99999)
     {

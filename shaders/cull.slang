@@ -54,8 +54,18 @@ StructuredBuffer<CullPrimitive> primitives : register(t0, space0);
 StructuredBuffer<CullChain> chains : register(t1, space0);
 
 // Words 0-7 are the counters, one per primitive result follows at 8 + index.
+// On Vulkan the results slot is a storage buffer: Slang lowers RWBuffer to an
+// OpTypeImage with Dim=Buffer plus Capability ImageBuffer, while SDL binds the
+// slot as a storage buffer, so the descriptor types disagree
+// (VUID-VkComputePipelineCreateInfo-layout-07990). The RWBuffer form is kept for
+// DXIL, whose bytes the pixel gates froze and whose UAV views SDL creates raw.
+#if defined(MR_VULKAN)
+[[vk::binding(0, 1)]]
+RWStructuredBuffer<uint> results;
+#else
 [[vk::binding(0, 1)]]
 RWBuffer<uint> results : register(u0, space1);
+#endif
 
 [[vk::binding(0, 2)]]
 ConstantBuffer<CullUniform> params : register(b0, space2);

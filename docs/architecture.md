@@ -644,6 +644,20 @@ M3 增量：
 - **取支与聚合是两列，不是一列**：`licenseConcluded` 是端口内所有文件的并集表达式，我们的取支写在文档 §3 并点名未被采用的一支（`zstd` → BSD-3-Clause，不采用 GPL-2.0-only；`stb` → MIT；`glm` → MIT，不采用 Happy Bunny 附加条款）。Apache-2.0 的 NOTICE 义务按实测「安装树 0 份 NOTICE」落实，而不是按「大概没有」写；「没有修改上游源码」这句也在 §3，`draco 1.5.7#1` 带的补丁归属在 vcpkg 端口而不是本项目。
 - **与 M4-04 的接口**：零 DLL（静态 CRT + 六个静态 `.lib`）是本声明覆盖范围成立的前提，`LICENSES/` 与 `docs/third-party-licenses.md` 是发布包必须携带的工件（不复制进构建目录，运行期不读取）。将来若改用 `x64-windows` 动态三元组，第三方 DLL 必须随包附各自的文本，本声明的覆盖范围要重跑门禁重定。未决项：`mr` **自有代码的许可证仍未选择**，属作者的法律决定而非工程任务（§12 第 36 条）。
 
+### 5.30 SPIR-V 产物与 SDL_GPU 的 Vulkan 后端对齐（M4-01，已实现）
+
+设计决策表见清单「M4-01 Vulkan 运行验证」，验收数字见清单「M4-01 Vulkan 运行验证验收快照」与 §10.14；与冻结设计的偏离登记在 §12 第 37 条。本节编号直接取冻结行写明的 **§5.30**，把 **§5.29 留给 M4-07**（该行的文档同步步骤仍未落地）——M4-07e 写 §5.29 时必须**插在本节之前**，不是接在本节之后。这一节只记录「SDL_gpu 的 Vulkan 后端到底要求什么，以及这套要求是怎么被机器盯住的」。
+
+- **合同的第一句话是「计数即布局」**：SDL_gpu 的 Vulkan 后端**不做任何 SPIR-V 反射**，`SDL_gpu_vulkan.c:6895-6898` 把 create info 里的 `num_samplers/num_storage_textures/num_storage_buffers/num_uniform_buffers` 原样存进 `VulkanShader`，描述符布局完全由这四个数**和阶段**推导。图形管线固定 **4 个 descriptor set**（`:4021-4059`，`setLayoutCount = 4` 在 `:4081`）：set0 = VS 的 read 类、set1 = VS uniform、set2 = FS 的 read 类、set3 = FS uniform；compute 固定 **3 个 set**（`:4141-4161`，`setLayoutCount = 3` 在 `:4187`）：set0 = read、set1 = write、set2 = uniform。类别也是固定的：采样槽一律 `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`（`:3896`），只读 storage texture 声明成 `VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE`（`:3904`，源码注释原文「because shaders are stupid」），storage buffer 是 `STORAGE_BUFFER`（`:3912`），write 类是 `STORAGE_IMAGE`/`STORAGE_BUFFER`（`:3921/:3929`），uniform 是 `UNIFORM_BUFFER_DYNAMIC`（`:3938`），binding 号**同类内从 0 紧凑递增**（`:3893-3941`）。所以 `src/` 报上去的计数不是「提示」而是**唯一真源**：任何一个模块的 SPIR-V 里只要出现独立的 `OpTypeSampler`、集合号偏移或 binding 空洞，管线创建就失败。
+- **缺陷 ①（入口名）用一条编译开关解决**：Slang 默认把 SPIR-V 的 `OpEntryPoint` 名字改成 `main`，而 `src/gpu/device.cpp` 把 `"VSMain"/"PSMain"/"CSMain"` 原样交给 `createInfo.entrypoint`，SDL 再原样填进 `VkPipelineShaderStageCreateInfo::pName`（`SDL_gpu_vulkan.c:6889-6893` 存名、`:6409/:6420` 填 `pStages`）。修法只加在 `CMakeLists.txt:121-149` 的 `spv` 分支：`-fvk-use-entrypoint-name`，同时补 `-DMR_VULKAN`——**`__HLSL__` 对两个目标都定义，不能用来分目标**（实测）。这条开关把「入口名」从没人管的细节变成硬约束，其中最尖的一处是 `src/render/mip.cpp` 给 `mip_copy.frag` 传的是 `"FSMain"` 而其余片元全是 `"PSMain"`：拼写不统一在 DXIL 侧从来无害，在 Vulkan 侧则是「产物的名字必须等于源码传进去的那个字符串」，普查门禁因此**逐模块**盯这一条而不是把它抹平（`out/m4-01-spv-expected.txt` 里 `mip_copy.frag.spv|Fragment|FSMain|…` 原样登记）。
+- **缺陷 ②（`Capability DrawParameters`）不能靠扩展名打开**：`shaders/` 里带 `vertexID : SV_VertexID` 的源文件被 Slang 下调成 `gl_VertexIndex - gl_BaseVertex`，产物于是声明 `DrawParameters` 能力，校验层在设备没启用 `shaderDrawParameters` 时拒绝 `vkCreateShaderModule`。两条绕路已被实测排除：`-emit-spirv-via-glsl` 照样发这条能力（且额外改名字与接口），去掉 `SV_VertexID` 会拆掉 morph 的增量块寻址并动到已冻结的 DXIL 字节。关键实测是 **`SDL_GPUVulkanOptions.device_extension_names` 只是筛选器不是开关**：`CheckOptInDeviceExtensions`（`:11395-11416`）只在物理设备不支持时淘汰它，而 `vkCreateDevice` 的启用清单由 `GetDeviceExtensionCount`/`CreateDeviceExtensionArray`（`:11289-11297`）**硬编码 6 个**扩展，opt-in 的名字永不进 `ppEnabledExtensionNames`。能走的只有自定义 options 路线，落在 `src/gpu/device.cpp:36-77` 的 `createDevice()`：`vulkan_api_version = 0x401000`（= `VK_MAKE_API_VERSION(0,1,1,0)`，SDL 只在 minor < 2 时扫描 feature 链）、`feature_list` 指向手写的 `VkPhysicalDeviceShaderDrawParametersFeatures` 镜像（`device.cpp:16-21/44`，`sType = 1000063000`）、`vulkan_10_physical_device_features` 指向一份 **55 字节的 `VkPhysicalDeviceFeatures` 镜像**并把第 31/32 位（`storageImageRead/WriteWithoutFormat`）置 1。后面这半是**第四个能力**，冻结表里没有它：`mip_filter.compute` 的 `RWTexture2D` 目标格式跟随源 level（`R16G16B16A16_FLOAT` 或 `R8G8B8A8_UNORM`，`src/render/mip.cpp:403`），一张声明里的 image 盖不住两种格式，Slang 保持 `Unknown`，产物于是声明 `StorageImageRead/WriteWithoutFormat`。SDL 侧链条逐段实测过：`AddOptInVulkanOptions`（`:11896-11952`）置 `usesCustomVulkanOptions`，命中的 feature 结构把位并进 `desiredVulkan11DeviceFeatures`，`ValidateOptInFeatures`（`:11683-11740`）不支持则**淘汰该物理设备**（只在 `debugMode` 下打 Verbose 文本，非调试期静默），`:12578` 才把 legacy 1.1 结构链上、`:12580` 保证 1.0 的默认特性集不因为走自定义路线而丢。**props 必须手工补齐**：`SDL_GPU_FillProperties`（`SDL_gpu.c:641-665`）是 static 不可调，所以 `device.cpp:61-76` 逐条复刻 `SHADERS_DXIL/SPIRV`、`DEBUGMODE`（缺省 **true**）、`NAME_STRING`，一条漏掉就改变 D3D12 的默认行为；options 指针只在 `!driver || driver == "vulkan"` 时挂上（`device.cpp:73-76`），D3D12 那条路径拿到的 props 与 `SDL_CreateGPUDevice` 逐字节同值。
+- **缺陷 ③（分离纹理/采样器 → 组合采样器）是本里程碑最大改动面**：39 个 `.spv` 里曾有 11 个模块各自声明独立的 `OpTypeImage` 与 `OpTypeSampler`（`scene.frag` 把 9 对纹理/采样器铺在 set2 的 binding 0..17，图偶数、采样器奇数），与 SDL「9 个 COMBINED 占 binding 0..8」**类型与编号双重不符**。改法是 `#if defined(MR_VULKAN)` 分支声明组合类型 `Sampler2D<T>`/`SamplerCube<T>`，DXIL 分支继续用分离声明，采样点写成宏：`shaders/include/mr_shared.slang:137-143` 的 `MR_SAMPLE(texture, sampler, coords)` 与 `MR_SAMPLE_LEVEL(..., lod)` 在 Vulkan 侧展开成 `(texture).Sample(coords)`、DXIL 侧展开成 `(texture).Sample(sampler, coords)`，于是**一份调用点喂两个目标**。实测规模：**12 个着色器文件、25 处组合声明（21 个 `Sampler2D` + 4 个 `SamplerCube`）、30 个采样点**（`MR_SAMPLE` 23 处 + `MR_SAMPLE_LEVEL` 7 处）。编号规则是机械的、取原「纹理」的槽位序号：`baseColor 0, metallicRoughness 1, normal 2, occlusion 3, emissive 4, shadowMap 5, irradianceCube 6, prefilteredCube 7, brdfLut 8`，这条顺序由 `src/render/renderer.cpp` 的基槽决定（`bindSceneResources` 把阴影绑在基槽 5、三张 IBL 绑在 6 起；`drawBatches` 把 5 个材质槽绑在基槽 0），所以**只改声明、不改绑定代码**，`scene.frag`/`oit.frag` 的期望布局就是 set2 的 `0..8` 九个 `combined` + set3 的三个 `uniform-buffer`。另两处类别错配各只改一行：`mip_filter.compute` 现在是 set0 一个 `combined`（读）+ set1 一个 `image`（写）+ set2 uniform，`mip_copy.frag` 是 set2 一个 `combined`。**`cull.compute` 本来就已对齐**（`num_samplers = 0`，2 只读 + 1 读写 storage buffer + 1 uniform），是现成的对照组，但它有**自己**的一处下调危险：`RWBuffer<uint>` 在 SPIR-V 侧是 `ImageBuffer` 形态（`buffer` 能力 + 单元素纹理），与 SDL 按 `num_storage_buffers` 造的 `STORAGE_BUFFER` 描述符类型不符（`VUID-VkComputePipelineCreateInfo-layout-07990`），`shaders/cull.slang:59-68` 因此在 Vulkan 分支换成 `RWStructuredBuffer<uint>`，DXIL 分支保留 `RWBuffer`（其 UAV 视图由 SDL 原样创建，字节又被门禁冻住）。
+- **两处上传/目标尺寸的地雷不在冻结的三缺陷里，是 Vulkan 侧新暴露的**：① KTX2/BC 链的尾部 level（2 或 1 texel）不满足块尺寸的整除要求，显式 `pixels_per_row` 直接违反 `VUID-vkCmdCopyBufferToImage-bufferRowLength-09106`（`rows` 那条是 `-09107`），所以 `src/gpu/device.cpp:558-571` 与 `:813-821` 两处上传把 `pixels_per_row`/`rows_per_layer` 置 **0**（SDL 的语义是「紧凑排列」），这正是逐 level `memcpy` 背靠背的布局；D3D12 后端本来就用 region extent 自己算 pitch（`SDL_gpu_d3d12.c:6015-6021`），置 0 不改变它已经算出来的数。② `SDL_BlitGPUTexture` 在 1×N 的 mip level 上不可用：它的 render pass 用未钳制的 `size >> mip_level` 推默认 scissor，短轴一旦为 0 该 level 就静默留空，`src/render/mip.cpp:481-500` 改成显式 viewport + scissor 的拷贝，并用 `chainIsRenderable()`（`src/render/mip.h:89-92`）在建链前判定「是否有 level 的零尺寸帧缓冲」，该标志由 `mip.cpp:264-265` 按 `SDL_GetGPUDeviceDriver` 是否等于 `"vulkan"` 置位——D3D12 臂不受这条约束，`--mip-probe` 在 Vulkan 臂打印 `GPU case skipped: a level framebuffer would be zero-sized on Vulkan`。
+- **布局的守卫不是「数个数」而是一张期望表**：`out/m4-01-spv-census.py` 从 `--emit` 变成 `--check`，逐模块产出规范串 `模块|阶段|入口名|set/binding/类别,…`（`out/m4-01-spv-expected.txt`，39 行），同时跑一组**与期望表无关**的结构判据：不许出现 `sampler` 类别、类别必须在合法集合内、每个 set 内 binding 从 0 紧凑、入口名唯一、**在用的模块不许叫 `main`**、入口名必须命中 `src/` 里传进去的字符串（按文件名命中 6 个，其余 31 个按阶段类命中——`src/` 的调用点是解析 `SDL_GPUShaderStage_*` 与 `createComputePipeline` 的实参得到的，不是手抄表）。退役的 `ibl_env.{frag,vert}.spv` 由 `shaders/` 是否还存在同名 `.slang` 判为 orphan 并豁免（构建目录里它们仍随 glob 出现，见 §12 第 34 条 ③）。表对不上要失败、规则对不上也要失败，两条各自被负例实验验证过。
+- **39 个臂的编排长在 `out/m4-01-arms.sh` 上**：冻结行说「沿用 `out/m4-01-probe.sh` 那 25 个臂」，实测把功能面补到 39 个——`--debug-view` 四模式、`--shadow-frustum-debug`、`--lod-debug`/`lod0`、KTX2/Draco/`load_stress`/`scale_block`、`--no-ibl`/`--no-gpu-mip`/`--no-asset-registry`/`--no-async-load`/`--novsync` 与 6 个探针/基准臂。每臂一律 `--driver <驱动> --gpu-debug --hidden --width 1280 --height 720`，产物是「退出码 + `Validation Error` 计数 +（能出图的臂）一张 BMP」；`--gpu-debug` 恒定开着的理由是布局错了要**看得见**，而不是等一帧黑。截图取自离屏 LDR 目标（`src/render/renderer.cpp:7293` 用 `ldrColor`/`screenshotTarget_`），所以隐藏窗口下 Vulkan 照样出图；但 `--hidden` 的 Vulkan 拿不到交换链纹理（`renderer.cpp:7167-7171` 走 `lastFrameSkipped_`），以「已呈现帧」为口径的基准臂因此打印 `Benchmark produced no samples (all frames were skipped)` 并**仍退出 0**，后端耗时对照只能在可见窗口测（§10.14）。`--leak-probe` 臂的唯一一条 `05137` 是夹具**故意**漏一个 `VkBuffer` 的产物，判据把它单独放行、其余臂必须为 0。
+- **md5 快照的 supersession 是这节的工程重点之一**：`out/m4-01-shader-md5.txt`（78 行）是向前快照，门禁分两半判：`.dxil` 半 39 行必须等于 `out/m4-07-shader-md5.txt` 的 `.dxil` 行（**首次实测把 37 个在用 + 2 个退役产物全部对上、0 变化**），`.spv` 半 39 行首跑用 `--freeze` 录制、复跑必须自洽。同时把向后指的两条链各补**一行 supersession**：`out/m4-06-verify.sh` 与 `out/m4-07-verify.sh` 的 `load()` 现在带后缀参数，`.spv` 行改读 `out/m4-01-shader-md5.txt`、`.dxil` 行仍读原快照，历史快照文件一个字节没动。两处偏离（supersession 早于 M4-07 结项就落地、`.spv` 半的「首跑录制」与「脚本不写冻结基线」的张力如何处置）见 §12 第 37 条。
+- **跨后端比图的口径**：三段判据（Vulkan 同编排两跑逐字节 → 33 个截图臂全绿；逐臂对 D3D12 出 max/mean/差异像素占比；阈值由实测冻结在 `out/m4-01-cross-backend-thresholds.txt`，34 行、含 `street` 与冻结基线的那一行）。`out/bmp_diff.py` 只回答「差多少」，差值**在哪里**由 `out/m4-01-edge-diagnostic.py` 回答（以参考图为邻域、统计差异像素落在几何边缘上的比例），结论见 §10.14：两个后端的差异几乎全部落在边缘像素上，平坦着色区不扩散——这是「rasterization/coverage 规则不同」的形状，不是「着色数学不同」的形状。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
@@ -1258,6 +1272,61 @@ AABB 的额外成本是每帧按可见图元重写 32,832 个顶点（1.05 MiB�
 **内存口径（读日志必须先理解的这一点）**：`Resident GPU memory:` 仍是「当前显示场景 + 固定目标」，M3-10 的 1.5 GiB 预算门继续只读这一行；注册表多缓存的字节走独立一行 `Asset registry: N entry(s), X MiB retained beyond the displayed scene`，**两行相加才是设备总量**。`A→B→A` 实例：命中后显示 `90.26 MiB` + `retained 0.12 MiB`（只剩 lights 的几何），退出时缓存 `retained 2.31 MiB`；`scale_block` 命中后 `93.07 MiB` + `retained 4.12 MiB`、退出 `9.79 MiB`；长跑换入段（M3-10 的 `scale_block` 2,000 帧 + 三次 `--load-during`）命中 2 次、`decoded 9.04 MiB skipped, uploaded 7.11 MiB skipped | evictions 0 | retained 9.91 MiB`、账本 `created 3451, released 3451, peak 155`、`0 live`、心跳 `retired groups 0`。默认 capacity 3 + 256 MiB 上限下，最多 2 条非显示条目能占的字节由 `--registry-gpu-mib` 直接约束，超预算按 LRU 丢整条（连带其独占视图，共享视图留到 `refs == 0`）。
 
 **默认零变化与稳定性**：`--no-asset-registry` 的六份 720p 基线（`--no-bloom --no-fxaa` 口径）对 `out/m3-05-baseline` 6/6 逐字节一致；内嵌的完整 M0 收尾门禁继续跑 23 用例矩阵、八份规模基线、异步/同步与 LOD0 孪生门并打印 `M0 close verify: PASS`；零着色器改动，78 份产物与 M3-11 快照一致。Debug `--gpu-debug` 200 帧三次换入（`pbr → lights → transparency → pbr`）0 验证错误、`3 entry(s), 1 hit(s), 3 miss(s)`、每次 `0 retired group(s) waiting`、账本 `0 live`；`out/m3-04-stability.sh` 六套件整跑退出码 0。`tools/generate_registry_assets.py` 复用 `generate_test_assets` 的 `GltfBuilder`/`box`/`uv_sphere`/`make_albedo`/`make_orm` 与 `FIXTURE_DIR`，重跑逐字节稳定（md5 `0a5db970…` / `e02f8099…` / `2004b8c8…` / `53fea6ea…`）。
+
+### 10.14 M4-01 Vulkan 跨后端差值与后端开销（2026-10-28）
+
+机制见 §5.30，逐条验收见清单「M4-01 Vulkan 运行验证验收快照」，偏离见 §12 第 37 条。本节全部数字由 `bash out/m4-01-verify.sh --freeze` 一次跑出的产物现场打印得到（`out/m4-01-verify/gate-run-1.log`，各臂日志与截图在 `out/m4-01-verify/arms-{vulkan,d3d12}/`），跨会话只作记录。
+
+**前提：两后端必须落在同一块 GPU 上**，否则「差值」里没有可比的东西。同一份二进制、同一台机器，门禁的校验层段原样打印两行 identify 证据（`out/m4-01-verify/gate-run-1.log`，逐字）：
+
+```text
+vulkan      GPU: NVIDIA GeForce GTX 1650 (driver version 621.1.0.0)
+            Shader format: SPIR-V (available mask 0x2)
+direct3d12  GPU: NVIDIA GeForce GTX 1650 (driver version 32.0.16.2101)
+            Shader format: DXIL (available mask 0xc)
+```
+
+裸 loader 侧记同一块卡的 `api 1.4.357 driver 621.4.0`、`deviceType` 被驱动报成 `INTEGRATED_GPU`（`out/m4-01-vk-probe.log`）；SDL 的驱动版本串与 loader 的不同是版本位数差异，属环境事实、不是缺陷。
+
+**同后端确定性**：Vulkan 编排（39 臂）连跑两遍，33 个截图臂的 BMP **全部逐字节相同**（`vulkan run-to-run: 33/33 screenshot arm(s) byte-identical`），两遍的退出码与验证错误计数也逐项同值（`=== driver vulkan: arms=39 nonzero_exit=0 validation_total=1 ===` ×2，那 1 条是 `--leak-probe` 夹具故意漏一个 `VkBuffer` 的 `05137`）。所以「Vulkan 自己不稳定」这条解释在跨后端差异上被排除。
+
+**跨后端逐臂差值**（`out/m4-01-cross-backend-thresholds.txt`，34 行 = 33 个截图臂 + `street` 对冻结基线那一行；口径是 `out/bmp_diff.py`，1280×720，「max」= 单通道最大绝对差，「mean」按通道求和摊到全帧）：
+
+| 分布 | 实测 |
+| --- | --- |
+| 逐字节相同的臂 | **0 个**（DXIL/SPIR-V 两条浮点管线不假设相等，这是把「不等」作为观测记录下来） |
+| max ≤ 1（1 LSB 内） | 7 个臂：`anim`、`draco`、`lights`、`morph`、`oitlayers`、`shadowmapdebug`、`skin`（`shadowmapdebug` 只 5 个像素有差、mean 0.0000） |
+| mean ≤ 0.07 | 26 / 34 个臂 |
+| 差异像素占比 ≤ 5 % | 27 / 34 个臂 |
+| max 的最坏值 | `loddebug` **196**、`viewaabb` 186、`nobloom` 156、`frustumdebug`/`viewfrustum` 140 |
+| 差异像素占比的最坏值 | `street` **34.832 %**（mean 0.8343、max 79、40,692 通道 >8）、`loadstress` 9.984 %、`viewfrustum` 8.693 %、`scaleblock` 7.237 % |
+
+`street` 是 `scale_block.glb` 的冻结 720p 城市位姿（`--msaa 4`、`--camera-zoom 0.25`），它既是「差异像素最多」的臂，也是**唯一一个**门禁直接与历史冻结基线对拍的臂——D3D12 侧的 `street.bmp` 与 `out/m3-10-pixel-baseline/720p-street.bmp` **逐字节相同**（门禁硬断言），所以那 34.832 % 也就是 Vulkan 相对冻结基线的偏差；阈值文件里 `street` 与 `street-frozen` 两行数字逐字相同不是巧合。
+
+**差值落在哪里**（`python out/m4-01-edge-diagnostic.py 参考.bmp 对照.bmp 8`，证据 `out/m4-01-edge-diagnostic.txt`；「边缘」= 参考图上该像素与四邻域任一通道差 ≥8）：
+
+| 臂 | 差异像素 | 帧内边缘像素 | 差异像素落在边缘 | `>8` 的差落在边缘 |
+| --- | --- | --- | --- | --- |
+| `street` | 321,016（34.83 %） | 495,520（53.77 %） | **317,450 = 98.9 %** | 23,909 / 23,957 = **99.8 %** |
+| `pbr` | 20,441（2.22 %） | 52,343（5.68 %） | 16,681 = 81.6 % | 1,874 / 1,875 = **99.9 %** |
+| 自对照（同一张图对同一张图） | 0 | 495,520 | — | — |
+
+差异像素上的平均差只有 3.44（`street`）/3.43（`pbr`），而 `>8` 的大差几乎全部落在边缘——这是**逐后端光栅化与覆盖规则不同**的形状（MSAA 边沿采样、半像素偏移、Y 翻转），不是着色数学分叉的形状：后者会在平坦面上成片亮起，而自对照臂证明判据本身不会凭空报差。`street` 的 98.9 % 比 `pbr` 的 81.6 % 更接近 100 %，是因为那座城市的帧本身有 53.77 % 的像素位于边缘（`pbr` 只有 5.68 %），基数就压在那里。
+
+**后端开销对照（可见窗口，不是预算门）**：`--hidden` 下 Vulkan 拿不到交换链纹理（`src/render/renderer.cpp:7167-7171` 走 `lastFrameSkipped_`），以「已呈现帧」为口径的基准臂打印 `Benchmark produced no samples (all frames were skipped)` 且**仍退出 0**，所以耗时对照用可见窗口 + `--novsync`（present mode IMMEDIATE）单独跑一轮：同一 `scale_block.glb`、640×360、MSAA 4×、16 帧（4 帧预热），两份日志 `out/m4-01c-bench-{vulkan,d3d12}-visible.log`。
+
+| 指标 | Vulkan | D3D12 |
+| --- | --- | --- |
+| CPU（record + submit）mean / median / p95 | **1.48 / 1.52 / 1.83 ms** | 2.30 / 2.22 / 2.98 ms |
+| record（命令编码 + tonemap）mean / median | 1.44 / 1.48 ms | 2.26 / 2.19 ms |
+| GPU 串行 submit→fence 跨度 mean / median | 1.41 / 1.40 ms | **0.93 / 0.95 ms** |
+| 墙钟 mean | 2.88 ms（346.7 FPS） | 3.22 ms（310.2 FPS） |
+| 加载帧数 / 其 CPU mean | 7 帧 / 2.09 ms | 3 帧 / 17.18 ms |
+| `Swap split:` 管线与绑定段 | 5.57 ms | 37.46 ms |
+| `request to ready` | 147.97 ms | 249.86 ms |
+| `draws 49`、`shadow draws 34`、`batches 35`、`instances 3119`、`visible 3119`、`culled 0`、`chains 542`、`lod 9/129/404/0`、`lod culled 1084`、`tris 166854 of 820966` | 逐项相同 | 逐项相同 |
+
+**最后一行是本节最有价值的一条**：两个后端在剔除与 LOD 记账上逐字段同值，说明上面所有耗时与像素差异都发生在「提交与着色」这一侧，CPU 侧的场景决策路径后端无关。Vulkan 侧 CPU 更便宜、GPU 跨度更长（1.41 vs 0.93 ms）——单次运行、640×360、只有 16 帧，**不构成结论也不设预算**；管线创建段差一个数量级（5.57 vs 37.46 ms）是首次换入的一次性成本，两后端在 `pipelines and bindings` 里做的活本来不同（D3D12 要 DXC 编译与 PSO 创建、Vulkan 只是 `vkCreateShaderModule` + `vkCreateGraphicsPipelines`），跨会话漂移大。真正的后端耗时对比要等 SDL 提供 timestamp query（§12 遗留项，本里程碑明确写在范围外）。
 
 ## 11. 风险登记
 

@@ -4,6 +4,19 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<TonemapPSUniforms> tonemapUniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> hdrTexture;
+
+[[vk::binding(1, 2)]]
+Sampler2D<float4> oitAccumTexture;
+
+[[vk::binding(2, 2)]]
+Sampler2D<float4> oitWeightsTexture;
+
+[[vk::binding(3, 2)]]
+Sampler2D<float4> bloomTexture;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> hdrTexture : register(t0, space2);
 
@@ -27,6 +40,7 @@ Texture2D<float4> bloomTexture : register(t3, space2);
 
 [[vk::binding(7, 2)]]
 SamplerState bloomSampler : register(s3, space2);
+#endif
 
 struct VSOutput
 {
@@ -69,14 +83,14 @@ float3 linearToSrgb(float3 color)
 [shader("fragment")]
 float4 PSMain(VSOutput input) : SV_Target
 {
-    float3 hdr = hdrTexture.Sample(hdrSampler, input.uv).rgb;
+    float3 hdr = MR_SAMPLE(hdrTexture, hdrSampler, input.uv).rgb;
 
     if (tonemapUniforms.oitEnabled != 0)
     {
         // Resolve the weighted-blended accumulation straight onto the opaque
         // background; see shaders/include/oit_resolve.slang.
-        float4 accum = oitAccumTexture.Sample(oitAccumSampler, input.uv);
-        float2 sums = oitWeightsTexture.Sample(oitWeightsSampler, input.uv).xy;
+        float4 accum = MR_SAMPLE(oitAccumTexture, oitAccumSampler, input.uv);
+        float2 sums = MR_SAMPLE(oitWeightsTexture, oitWeightsSampler, input.uv).xy;
         hdr = resolveOitAccum(accum, sums, hdr);
     }
 
@@ -99,7 +113,7 @@ float4 PSMain(VSOutput input) : SV_Target
         // The pyramid is already thresholded and exposure-scaled, so the
         // composite is a plain additive term before the tone curve.
         exposed += tonemapUniforms.bloomIntensity *
-            bloomTexture.Sample(bloomSampler, input.uv).rgb;
+            MR_SAMPLE(bloomTexture, bloomSampler, input.uv).rgb;
     }
 
     float3 mapped = acesFilm(exposed);

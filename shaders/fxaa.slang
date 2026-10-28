@@ -8,11 +8,16 @@
 [[vk::binding(0, 3)]]
 ConstantBuffer<FxaaPSUniforms> fxaaUniforms : register(b0, space3);
 
+#if defined(MR_VULKAN)
+[[vk::binding(0, 2)]]
+Sampler2D<float4> sourceTexture;
+#else
 [[vk::binding(0, 2)]]
 Texture2D<float4> sourceTexture : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState sourceSampler : register(s0, space2);
+#endif
 
 struct VSOutput
 {
@@ -36,7 +41,7 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
 
 float lumaOf(float2 uv)
 {
-    float3 rgb = sourceTexture.Sample(sourceSampler, uv).rgb;
+    float3 rgb = MR_SAMPLE(sourceTexture, sourceSampler, uv).rgb;
     return dot(rgb, float3(0.299, 0.587, 0.114));
 }
 
@@ -64,7 +69,7 @@ float4 PSMain(VSOutput input) : SV_Target
     float2 rcp = fxaaUniforms.rcpFrame;
     float2 uv = input.uv;
 
-    float3 rgbM = sourceTexture.Sample(sourceSampler, uv).rgb;
+    float3 rgbM = MR_SAMPLE(sourceTexture, sourceSampler, uv).rgb;
     float lumaM = dot(rgbM, float3(0.299, 0.587, 0.114));
     float lumaNW = lumaOf(uv + float2(-1.0, -1.0) * rcp);
     float lumaNE = lumaOf(uv + float2(1.0, -1.0) * rcp);
@@ -95,11 +100,11 @@ float4 PSMain(VSOutput input) : SV_Target
     dir = clamp(dir * rcpDirMin, float2(-8.0, -8.0), float2(8.0, 8.0)) * rcp;
 
     float3 rgbA = 0.5 * (
-        sourceTexture.Sample(sourceSampler, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-        sourceTexture.Sample(sourceSampler, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+        MR_SAMPLE(sourceTexture, sourceSampler, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        MR_SAMPLE(sourceTexture, sourceSampler, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
     float3 rgbB = rgbA * 0.5 + 0.25 * (
-        sourceTexture.Sample(sourceSampler, uv + dir * -0.5).rgb +
-        sourceTexture.Sample(sourceSampler, uv + dir * 0.5).rgb);
+        MR_SAMPLE(sourceTexture, sourceSampler, uv + dir * -0.5).rgb +
+        MR_SAMPLE(sourceTexture, sourceSampler, uv + dir * 0.5).rgb);
     float lumaB = dot(rgbB, float3(0.299, 0.587, 0.114));
 
     // The wider filter can overshoot on thin features; fall back to the

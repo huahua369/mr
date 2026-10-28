@@ -124,3 +124,20 @@ struct IblFilterPSUniforms
     float4 faceParams;   // x: face, y: roughness, z: environment mip to sample
     float4 sourceParams; // x: mode (0 irradiance, 1 prefiltered specular), y: unused
 };
+
+// SDL_gpu's Vulkan backend never reflects SPIR-V: it builds each descriptor
+// layout from the pipeline's create-info counts, and every sampler slot it
+// creates is a VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER. The D3D12-style
+// "texture + SamplerState" pairs therefore describe a layout that does not
+// exist, so the SPIR-V target declares combined types at compact bindings and
+// keeps the separate pairs for DXIL, whose bytes the pixel gates froze.
+//
+// One call site serves both targets: on Vulkan the sampler argument disappears
+// from the expanded text, so the sampler variables never have to exist.
+#if defined(MR_VULKAN)
+#define MR_SAMPLE(texture, sampler, coords) (texture).Sample(coords)
+#define MR_SAMPLE_LEVEL(texture, sampler, coords, lod) (texture).SampleLevel(coords, lod)
+#else
+#define MR_SAMPLE(texture, sampler, coords) (texture).Sample(sampler, coords)
+#define MR_SAMPLE_LEVEL(texture, sampler, coords, lod) (texture).SampleLevel(sampler, coords, lod)
+#endif
