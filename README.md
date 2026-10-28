@@ -341,7 +341,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--camera-zoom K` | 缩放自动取景距离，0.1–10，用于脚本化取景与部分剔除样本 |
 | `--screenshot FILE` | 离屏渲染一帧到 BMP 后退出 |
 | `--asset-root DIR` | 资产根，默认 exe 所在目录 |
-| `--driver NAME` | 指定 SDL_GPU 驱动，如 `direct3d12`、`vulkan` |
+| `--driver NAME` | 指定 SDL_GPU 驱动，如 `direct3d12`、`vulkan`；不传时 Windows 优先 `vulkan`、失败才回退 `direct3d12`（M4-09），显式指定时不做任何回退 |
 | `--gpu-debug` / `--no-gpu-debug` | 强制开启/关闭 GPU 验证层；Debug 默认开启 |
 | `--novsync` | 关闭垂直同步 |
 
@@ -614,7 +614,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 性能：`--benchmark` 的 GPU 数字是逐帧串行化的提交→fence 跨度，包含驱动/队列开销，不是流水线稳态的纯 GPU 时间，也没有逐 pass 数据（`--pass-timings` 只有 CPU 分段，GPU 侧因 SDL_GPU 无 timestamp query API 只留接口）；4K 墙钟受 CPU 提交与呈现影响、波动明显；基准夹具是合成场景；自动资源泄漏检测已由 GPU 资源账本提供并进了本机门禁，但 CI 性能门禁与 CI 化脚本仍未接（M4-05）。
 - 管线缓存只覆盖 `createScenePipeline`/`createShadowPipeline` 这两条创建路径（7 条命中缓存），天空、全屏与叠加管线仍各自直接创建；设备丢失与驱动错误策略、日志文件仍在 M4-07。
 - DXIL 只做构建期验证（37/37 容器过 `dxil.dll` 验证器 + 截断容器自检），**运行期签名在当前工具链不可得**（DXC 1.9/2026 的产物均无 `SIGN` part，见架构 §12 第 34 条），加载仍依赖 Windows 开发者模式，无开发者模式机器的验证留给 M4-04 发布包测试。
-- Vulkan 后端（M4-01）已在本机实测可用，不再是「未适配」：`--driver vulkan` 下 41 个臂全部退出码 0、`--gpu-debug` 校验层在 `leakprobe` 之外 0 条错误，同一编排连跑两次 33/33 张截图逐字节相同，对 D3D12 基线的跨后端差值已按实测冻结（`out/m4-01-cross-backend-thresholds.txt`，34 行，逐通道最大 196）。代价是 SDL_gpu 的 Vulkan 后端**不做 SPIR-V 反射**，布局完全由 `src/` 上报的资源计数推导（「计数即布局」），因此着色器必须用组合采样器 `Sampler2D<T>`/`SamplerCube<T>`，且这份计数错不了还能跑通；跨后端画面**不承诺逐字节相同**（DXIL 与 SPIR-V 是两条浮点管线），只由容差报告背书。默认驱动顺序未变：Windows 仍是 `direct3d12` 优先。已知限制：`--hidden` 下 Vulkan 拿不到交换链图像（呈现帧机器停摆，见构建文档 §8）、`--mip-probe` 有 3/6 个合成用例在 Vulkan 侧自跳过（某一级 framebuffer 尺寸为 0）、Linux/macOS 上的 Vulkan 仍留 M4-02，机制见架构 §5.30、数字见 §10.14、偏离见 §12 第 37 条。
+- Vulkan 后端（M4-01）已在本机实测可用，不再是「未适配」：`--driver vulkan` 下 41 个臂全部退出码 0、`--gpu-debug` 校验层在 `leakprobe` 之外 0 条错误，同一编排连跑两次 33/33 张截图逐字节相同，对 D3D12 基线的跨后端差值已按实测冻结（`out/m4-01-cross-backend-thresholds.txt`，34 行，逐通道最大 196）。代价是 SDL_gpu 的 Vulkan 后端**不做 SPIR-V 反射**，布局完全由 `src/` 上报的资源计数推导（「计数即布局」），因此着色器必须用组合采样器 `Sampler2D<T>`/`SamplerCube<T>`，且这份计数错不了还能跑通；跨后端画面**不承诺逐字节相同**（DXIL 与 SPIR-V 是两条浮点管线），只由容差报告背书。默认驱动顺序已被 M4-09 **有意改掉**：Windows 现在优先 `vulkan`、失败才回退 `direct3d12`（`src/gpu/device.cpp:148-156`），代价是「默认画面不变」这条从 M0 起成立的纪律在默认路径上不再成立；替代纪律是历史门禁的每一个启动点显式钉 `--driver direct3d12`（实测 `out/m4-09-pin.txt`：39 个文件 94 处），所以 D3D12 侧的逐字节回归网一分不丢，而 Vulkan 默认路径自己在可见窗口新录一份基线（`out/m4-09-pixel-baseline/`）。已知限制：`--hidden` 下 Vulkan 拿不到交换链图像（呈现帧机器停摆，见构建文档 §8）、`--mip-probe` 有 3/6 个合成用例在 Vulkan 侧自跳过（某一级 framebuffer 尺寸为 0）、Linux/macOS 上的 Vulkan 仍留 M4-02，机制见架构 §5.30、数字见 §10.14、偏离见 §12 第 37 条。
 - 第三方声明（M4-06）覆盖 vcpkg 安装闭包（14 端口）、静态链接闭包与 86 份自产资产，逐字许可文本在 `LICENSES/`、说明在[第三方许可与声明](docs/third-party-licenses.md)；它钉在安装树快照上，换 baseline、换三元组、加端口或往 `assets/` 放文件都必须重跑 `bash out/m4-06-verify.sh`。**`mr` 自有代码的许可证仍未选择**（选不选开源、加不加 SPDX 文件头是作者的决定），仓库因此没有根 `LICENSE`；运行期不打印声明（无 `--licenses`，保持零源码改动），也不产出 SPDX SBOM/CycloneDX。
 - 截图格式为 BMP；10/16 位 HDR 显示与色彩管理未做。
 

@@ -146,12 +146,12 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
             }
         } else {
 #ifdef _WIN32
-            device_ = createDevice(requestedFormats, debug, "direct3d12");
+            device_ = createDevice(requestedFormats, debug, "vulkan");
             if (!device_) {
-                logWarn("D3D12 device creation failed: %s", SDL_GetError());
-                device_ = createDevice(requestedFormats, debug, "vulkan");
+                logWarn("Vulkan device creation failed: %s", SDL_GetError());
+                device_ = createDevice(requestedFormats, debug, "direct3d12");
                 if (!device_) {
-                    logWarn("Vulkan device creation failed: %s", SDL_GetError());
+                    logWarn("D3D12 device creation failed: %s", SDL_GetError());
                 }
             }
 #else
