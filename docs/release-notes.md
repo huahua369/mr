@@ -1,6 +1,6 @@
 # mr 0.1.0 发布说明
 
-发布日期：2026-10-29。平台：Windows x64。本文件是 0.1.0 的**发布入口**：只放可核对的事实与指向权威章节的链接，不复制会随代码移动的细节。架构、构建与逐里程碑的验收数字仍是各自的权威来源。
+发布日期：2026-10-29。平台：0.1.0 发布包只有 Windows x64；同一棵源码自 M4-02（2026-10-29）起也支持 Linux x64 的编译、无头运行与 CI（机制见[架构](architecture.md) §5.34，验收见[实施清单](implementation-checklist.md)「M4-02 Linux 支持验收快照」），但 Linux 不产出发布包。本文件是 0.1.0 的**发布入口**：只放可核对的事实与指向权威章节的链接，不复制会随代码移动的细节。架构、构建与逐里程碑的验收数字仍是各自的权威来源。
 
 ## 发布物
 
@@ -53,7 +53,7 @@ mr.exe --model assets\models\scale_block.glb --benchmark --hidden --novsync
 - **M1 静态 glTF PBR 查看器**：`.glb/.gltf` 导入、金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放、阴影、HDR + ACES、截图、性能基线；补做项 M1-08 按路径键控的资产注册表（命中跳过解码与上传、跨模型共享图片视图、capacity/LRU 预算）。
 - **M2 十项**：方向光阴影与调试、IBL、天空盒、实例化合批、逐像素半透明 OIT、点光/聚光、材质扩展（`KHR_texture_transform`/`KHR_materials_emissive_strength`）、MSAA 离屏解析、性能与回归。
 - **M3 十一项**：节点动画、GPU 蒙皮、变形目标、异步加载与运行期替换、GPU mip 生成、KTX2/BasisU、Draco、Bloom + FXAA、多级 LOD/剔除、大场景基准/10 分钟长稳、调试可视化。
-- **M4 已落地**：Windows 上的 Vulkan 运行验证（M4-01）、Windows 默认优先 Vulkan（M4-09）、发布打包（M4-04）、CI 化（M4-05）、第三方声明（M4-06）、稳定性（M4-07）、文档与发布说明（M4-08，即本文件与 `tools/check_docs.py`）。Linux（M4-02）与 macOS/Metal（M4-03）未做。
+- **M4 已落地**：Windows 上的 Vulkan 运行验证（M4-01）、Windows 默认优先 Vulkan（M4-09）、Linux x64 编译/运行/CI（M4-02，只冻结 Linux 自己的基线）、发布打包（M4-04）、CI 化（M4-05）、第三方声明（M4-06）、稳定性（M4-07）、文档与发布说明（M4-08，即本文件与 `tools/check_docs.py`）。macOS/Metal（M4-03）未做。
 
 逐项机制与数字见架构 §5 与 §10；里程碑状态见[实施清单](implementation-checklist.md)。
 
@@ -73,7 +73,7 @@ ctest --preset x64-debug
 
 发布包：先有一次 Release 构建，再执行 `bash out/m4-04-package.sh`，产物落在 `out/dist/mr-0.1.0-windows-x64.zip`。
 
-CI（M4-05）：入口点 `tools/ci_windows.sh` 被 `.github/workflows/ci.yml` 与本机门禁以同一条命令行调用，判据只有 GPU-free 四项（两配置零警告构建、CTest 5/5、74 份着色器产物普查与 37 个 DXIL 容器当场复验、`mr.exe --help` 冒烟）。托管 runner 的首次运行尚未发生。
+CI（M4-05）：入口点 `tools/ci_windows.sh` 被 `.github/workflows/ci.yml` 与本机门禁以同一条命令行调用，判据只有 GPU-free 四项（两配置零警告构建、CTest 5/5、74 份着色器产物普查与 37 个 DXIL 容器当场复验、`mr.exe --help` 冒烟）。托管 runner 的首次运行尚未发生。〔M4-02（2026-10-29）起 workflow 多了 `linux` job（钉 `ubuntu-24.04`，入口 `tools/ci_linux.sh`，普查 `--no-stamp`），Windows job 的命令行不变，见架构 §5.34。〕
 
 vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工具链](build-and-toolchain.md) §2–§7。
 
@@ -87,6 +87,7 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 | `out/m1-08-verify.sh` | M1-08 注册表与历史像素链（M3-04 → M0 → M3-11 → M3-10） | `M1-08 verify: PASS` |
 | `out/m3-10-regress.sh` | 规模基准预算与同会话回退 | 31 条判据全过 |
 | `out/m4-01-verify.sh` | Vulkan 41 臂与两跑截图 | `M4-01 verify: PASS` |
+| `out/m4-02-verify.sh` | Linux 支持五段：静态不变量、Windows 干净重建、大小写臂、Linux 臂（WSL2 + lavapipe）、内嵌 M1-08 链 | `M4-02 verify: PASS` |
 | `out/m4-04-verify.sh` | PE 身份、打包两次、zip 确定性、干净环境、缺失输入、DXIL 普查 | `M4-04 verify: PASS` |
 | `out/m4-05-verify.sh` | CI 入口点、普查器/检查器负臂、着色器字节、内嵌链 | `M4-05 verify: PASS` |
 | `out/m4-06-verify.sh` | 许可文本逐字、依赖表、资产普查 | `M4-06 verify: PASS` |
@@ -137,16 +138,16 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 - DXIL 运行期签名不可得（0/37 带 `SIGN` part）：D3D12 可能需要开发者模式；默认 Vulkan 不受影响。
 - 没有安装器、Authenticode 签名与 SmartScreen 声誉；首次运行可能被拦截。`mr.exe` 是 console 子系统，双击会先出现控制台窗口。
 - **干净机器未验证**：只有「静态 CRT + 零 DLL + 系统 DLL 导入白名单 + 仓库外解压 + 清环境变量」的近似证据。
-- Linux 与 macOS 未支持（M4-02/M4-03）；Metal 后端未实现。
+- macOS 未支持、Metal 后端未实现（M4-03）。Linux x64 自 M4-02 起可编译、无头运行并经 CI 构建，但没有发布包，也不与 Windows 比像素：Linux 只冻结自己的 1280×720 基线（`out/m4-02-linux-baseline.txt`，lavapipe）。
 - `--hidden` 下 Vulkan 取不到交换链图像，只数已呈现帧的机器会停摆（截图仍走离屏目标）；`--mip-probe` 有 3/6 合成用例在 Vulkan 侧自跳过。
 - 没有 `--version`：版本只在启动行与 PE 资源里。
 - `mr` 自有代码的许可证尚未选择，仓库没有根 `LICENSE`；第三方文本见包内 `LICENSES/` 与 `third-party-licenses.md`。
-- CI 只在 Windows 托管 runner 上接线，且**首次运行尚未发生**。
+- CI 的两个 job（Windows 与 M4-02 起的 Linux `ubuntu-24.04`）都还没有在托管 runner 上首次运行过；Linux 一侧只有本机 WSL2 证据。
 - 渲染能力边界（无 TAA/CSM/间接绘制/材质级 LOD 等）与各子系统限制的全文见 README「已知限制」。
 
 ## 未做 / 下一步
 
-- M4-02 Linux（编译/运行、路径大小写、Vulkan 驱动、CI 构建）与 M4-03 macOS/Metal（MSL/metallib、真机验证）。
+- M4-03 macOS/Metal（MSL/metallib、真机验证）。M4-02 Linux 已于 2026-10-29 完成，剩余动作只是托管 runner 首跑。
 - DXIL 签名若工具链提供可用路径再评估；干净 Windows 机器实跑需要作者提供机器。
 - 安装器、代码签名、自动更新、SBOM 仍属范围外。
 - 托管 CI 首次推送与分支保护设置是作者动作。
