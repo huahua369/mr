@@ -1117,7 +1117,7 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 - [x] `P3` **M4-05 CI**：Windows 必过；Linux/macOS 分阶段；构建 + 单元测试 + 着色器编译校验。（已完成 2026-10-29：入口点 `tools/ci_windows.sh` 与 workflow 调的是**同一条命令行**——`x64-release`+`x64-debug` 经 presets 配置编译（警告 0）、两配置 `ctest` 5/5、着色器普查 74 = 37 `.dxil` + 37 `.spv` 全部存在非空且 `dxil-validated.stamp` 不早于任何 `.dxil`、再用 `mr_dxil_validate --dxil <dxil.dll> --selftest` 把 37 个容器当场复验、`mr.exe --help` 冒烟，末行 `ci: M4-05 CI: PASS`；`.github/workflows/ci.yml` 是仓库首个 `.github/` 目录，`windows-latest` 单 job，从 `vcpkg.json` 取 `builtin-baseline` clone/bootstrap vcpkg、`actions/cache@v4` 缓存二进制包、失败上传 `out/ci-logs`；`tools/check_ci_workflow.py` 用纯文本不变量守住 workflow 形状（35 条）与 `.gitattributes` 的 12 条行尾规则，并把 `--screenshot`/`m1-08-verify`/`ubuntu-`/`macos-`/`--driver` 列为禁止串；配置期派生 `shader-manifest.txt`/`ci-info.txt` 是产物清单与工具链路径的唯一真源。门禁 `out/m4-05-verify.sh` 六段全绿、末行 `M4-05 verify: PASS`（`out/m4-05-verify-run1-pass.log`，退出码 0），同一跑里 74 份登记产物对 `out/m4-07-shader-md5.txt` 0 变化、未登记产物只有 4 份退役 `ibl_env.*`、内嵌完整 M1-08 链 PASS。**托管 runner 仍未跑过**：本条目只证明「同一份脚本本机全绿 + workflow 结构自检 + 负臂真的会失败」，首推后可能出现环境修补；Linux/macOS 仍留给 M4-02/03。机制见架构 §5.32、偏离见 §12 第 41 条、验收见「M4-05 CI 化验收快照」）
 - [x] `P3` **M4-06 许可证与第三方声明**：SDL3（zlib 等）、GLM、tinygltf、stb、Slang（构建期工具）；样例模型许可证逐项记录。（已完成，2026-10-28：`docs/third-party-licenses.md` + 仓库根 `LICENSES/`，见「M4-06 第三方声明验收快照」。原条目那句「SDL3（zlib 等）、GLM、tinygltf、stb、Slang」只是当时列出的**部分**名单，实际按安装闭包逐端口登记（14 个端口，含 egl-registry/opengl-registry/vcpkg helper 这类只出现在构建期的端口）；「样例模型许可证逐项记录」按磁盘普查落实为 86 份资产逐名列来源，实测全部本项目自产、没有一份外部下载物。未决的仍是 `mr` **自有代码的许可证选择**（范围外行已写明属作者决定），因此仓库没有根 `LICENSE`）
 - [x] `P3` **M4-07 稳定性**：设备丢失/驱动错误处理策略；日志文件；崩溃最小化复现信息；长时间运行测试。已完成，2026-10-29：门禁 `out/m4-07-verify.sh` 九段全绿、末行 `M4-07 verify: PASS`（`out/m4-07-verify-run4-pass.log`，退出码 0）——四档失败分类与判定行、链式日志文件 sink（开关前后 62 种 stderr 行形状不变、带 sink 的 720p 截图与 M3-10 基线逐字节相同）、崩溃信息块（5/5 臂字段齐全且冻结顺序，Debug 退出码 3、Release `0xC0000409`）、五个注入阶段 × 两配置（`nulltexture` 退出 0，其余四臂退出 1）、13 次追加会话重启、660 s 请求下实跑 809 s / 44 次心跳的长稳（常驻 254.79 MiB 平直、提交字节 +0.09 %、0 校验错误）、同帧数无 sink A/B（799 s，只记录）、78/78 着色器产物不变、内嵌完整 M1-08 链 PASS。机制见架构 §5.29、数字见 §10.16、偏离见 §12 第 39 条，验收快照见本文件「M4-07 稳定性验收快照」。
-- [ ] `P3` **M4-08 文档与发布说明**：构建/运行/已知限制/性能基线/资产规范更新。
+- [x] `P3` **M4-08 文档与发布说明**：构建/运行/已知限制/性能基线/资产规范更新。
 - [x] `P3` **M4-09 Windows 默认优先 Vulkan**：默认驱动顺序改为 vulkan 优先、direct3d12 兜底；九个历史脚本的 46 处调用点显式钉 `--driver direct3d12` 以保住 D3D12 逐字节回归网；新增不传驱动的可见窗口 Vulkan 默认基线六臂。（2026-10-28 实施前冻结，见「M4-09 Windows 默认优先 Vulkan（实施前冻结）」；作者决定，取代 M4-01 期间被回退的那次实验——架构 §12 第 37 条 ⑨。钉驱动这一步已完成，实测范围是 **39 个文件 / 94 处启动点**（26 sh / 71、1 ps1 / 2、12 bat / 21，清单 `out/m4-09-pin.txt`，改前备份 `out/m4-09-pin-backup/`），原句「46 处」只数了 shell；`.bat` 批量编辑的第一版写坏过，处置与近失记录在冻结节的「实施期实测更正」两段）。已完成，2026-10-29：门禁 `out/m4-09-verify.sh --freeze` 十段全绿、末行 `M4-09 verify: PASS`（`out/m4-09-verify-run3-pass.log`），见「M4-09 Windows 默认优先 Vulkan 验收快照」；六臂默认路径 `GPU driver: vulkan` / SPIR-V / 账本 0 live 且两跑 6/6、默认与显式 `--driver vulkan` 6/6、六份默认基线 6/6 相同；钉驱动静态核对 PASS、运行期内嵌链 288 条 `direct3d12` / `vulkan` 0 条；两臂长稳各跑满 39,000 帧 / 651 s，数字见架构 §10.15、偏离见 §12 第 38 条
 
 ### M4 验收标准
@@ -1387,6 +1387,38 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 5. **入口点的日志目录有两层默认**：`--log-dir` 未给时取 `$MR_CI_LOG_DIR`，再缺省 `out/ci-logs`（workflow 失败上传的正是这个路径）；本机门禁显式传 `out/m4-05-ci-logs`，把 CI 证据与门禁证据分开放。
 6. **设计冻结时没有 `.github/`，现在有文件了但没推送**：首次 workflow 触发仍是作者动作；分支保护/必需检查属仓库设置，也在范围外。README 与 docs/README 因此只写「已接线、待首跑」。
 7. **结项复查撞见 M4-06 核对器被 vcpkg feature 块绊倒**（不是 M4-05 的交付物，但门禁链的邻居不能带着红叉结项）：`sdl3` 的 `vulkan` feature 让 `vcpkg status` 多出一个重复 `Package: sdl3` 的 `Feature:` 块，`tools/collect_licenses.py` 把它当成第二个端口（census 30→31），`tools/check_licenses.py` 报 `LICENSES census differs`。修 `parse_status()` 跳过带 `Feature:` 的块后复绿（`30 files pinned, 493986 bytes`、`0 failure(s)`）；`docs/third-party-licenses.md` 与 `LICENSES/` 未改，详见「M4-06 第三方声明验收快照」的后续修正行。
+
+## M4-08 文档与发布说明（2026-10-29，实施前冻结）
+
+目标：给 0.1.0 发布物补一份**发布说明**，并把「构建 / 运行 / 已知限制 / 性能基线 / 资产规范」五块从散落的章节收拢到一个可被机器核对的入口；不重测任何东西、不改任何源码或打包规则。
+
+实施前实测（不是设想）：① 发布物已冻结：`out/dist/mr-0.1.0-windows-x64.zip` 8,989,220 B、sha256 `345552fd255f6883c8fbfe0ffb91dd969eb3b603a48a9c866355300934d7b924`、134 份文件（M4-04 快照）；② 仓库不存在发布说明或 CHANGELOG，M4-04 的范围外行写明「发布说明与用户文档正文（M4-08），包内因此只有 `third-party-licenses.md` 一份文档」；③ 根 README 与 `docs/` 五份 Markdown 的相对链接实测 **0 断链**，这是把「链接必须解析」写成判据的前提；④ 性能基线在架构 §10.1–§10.16，资产规范在 §6.2 与构建文档 §6，已知限制在 README 末尾一段；⑤ `mr.exe --help` 在 `SDL_Init` 之前返回 0，是唯一 GPU-free 的 CLI 真源，当前 **70 个选项**；⑥ CTest 目标在根 `CMakeLists.txt` 有 **5 条 `add_test(`**，可不跑测试就静态核对份数。
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 发布说明 | 新 `docs/release-notes.md`：版本 0.1.0 / 2026-10-29；「发布物」表（版本、包名、字节、sha256、文件数、着色器、单元测试七个键，机器按行解析）；运行要求（Windows x64、Vulkan 或 D3D12、静态 CRT 零 DLL、DXIL 未签名 → D3D12 可能要求开发者模式、默认后端 Vulkan）；解压即跑与 `--help`；能力清单（M0–M4 各一句）；五块区域的摘要（各自指向权威章节，不复制易腐数字）；验证证据（门禁名与末行）；许可；未做/下一步 |
+| 数字真源与口径 | 发布说明只写可现场重算的数字：zip 名/字节数/sha256、包内 134 份（类别 1 exe + 1 map + 74 shader + 27 asset + 30 license + 1 声明）、着色器 74 = 37 `.dxil` + 37 `.spv`、单元测试 5（`add_test(` 计数）、版本 0.1.0（`project(mr VERSION 0.1.0)`）；性能数字**不重测**，只引用架构 §10 的实测值与日期（范围外：性能重跑） |
+| 资产规范 | 不新写规范：发布说明给「支持扩展 → 权威章节」表（核心 glTF 2.0 与 `KHR_texture_transform`/`KHR_materials_emissive_strength`/`KHR_lights_punctual`/`KHR_texture_basisu`/`KHR_draco_mesh_compression`/`MSFT_lod`），指向架构 §6.2 与构建文档 §6；资产根与包内布局沿用 M4-04 的冻结布局，不改 |
+| 一致性检查器 | 新 `tools/check_docs.py`（纯标准库）：① 六份 Markdown 的相对链接/图片全部解析到存在的文件（`http(s)`、纯锚点跳过）；② 根 README「文档」与 `docs/README.md`「文档索引」都必须链到发布说明（新文档不能只躺在磁盘上）；③ README「主要 CLI」表里每个 `--flag` 出现在 `mr.exe --help`；④「发布物」表七个键与现场重算一致（zip 用 `zipfile` 数类别、版本读 `CMakeLists.txt`、测试数读 `add_test(`）；⑤ 六份文档禁止 `TODO`/`TBD`/`待补` 与 `C:\`/`E:\` 绝对路径；⑥ 包内类别计数与 M4-04 冻结一致。`--selftest` 造临时夹具，四类失败必须被抓住：断链、错 sha256、CLI 表里不存在的 flag、禁串 |
+| 本地门禁 | 新 `out/m4-08-verify.sh`：① 增量构建 Release（`out/build-release.bat`，警告计数只打印不设判据——干净构建判据由末段承担）+ `mr.exe --help` 冒烟；② `python tools/check_docs.py` 真跑；③ 三个负臂（副本改错 sha、插断链、插不存在的 flag）各 exit 1；④ 内嵌完整 `out/m1-08-verify.sh`（零源码改动的常规背书）；末行 `M4-08 verify: PASS`，**没有 freeze 通道** |
+| 范围外 | 把发布说明/README 装进 zip（会改变 M4-04 冻结的 134 份与 zip 哈希，须重跑打包门禁；本里程碑**不动安装规则**）、重测性能/像素基线、重写历史快照、`--version` CLI、`mr` 自有许可证选择、Linux/macOS 文档（M4-02/03）、托管 CI 首跑 |
+| 文档同步 | checklist 勾选 M4-08 并补「M4-08 文档与发布说明验收快照」；架构新增 §5.33（发布说明与文档检查器的边界：检查器只核对「文档与磁盘一致」，不验证渲染）、§12 第 42 条、§13 行；构建文档 §7 加 `tools/check_docs.py` 与 `out/m4-08-verify.sh`；README 与 docs/README 加发布说明入口与状态 |
+| 风险与取舍 | ① 不把文档装包意味着解压后没有说明文件——这是 M4-04 已冻结的发布物形状，改它要重跑打包门禁并重冻 134/哈希，留给作者决定；② 链接检查只看「文件存在」，不校验锚点与语义；③ CLI 表核对只证明「README 提到的选项都存在」，不证明帮助文本每个选项都被文档覆盖；④ 性能数字引自不同日期的单机测量，发布说明必须带日期与「不构成跨机器预算」的限定 |
+
+> **实施期实测更正（2026-10-29，写 `tools/check_docs.py` 时当场数出来的，冻结段原文不改）**：① 冻结行 ⑤ 要求文档不得含机器绝对路径，但现有文档里**已经有 5 处有意的机器路径**，全部是记录而不是漏改：`docs/build-and-toolchain.md` 第 1 节「本机环境与实际状态」表与 §2 补充说明各一处（作者的 `VCPKG_ROOT` 与全局安装目录），`docs/implementation-checklist.md` 三处（M4-09 实测更正块里落在作者 Temp 目录的普查脚本、M4-05 实测块里的 `VCPKG_ROOT` 与 `vswhere` 解析出的 VS 安装路径前缀）。删掉它们等于改历史证据与「本机环境」的事实，因此实现改成**不新增机器路径**：`MACHINE_PATH_ALLOWED` 按「文件 → 字面路径 → 次数」钉住这 5 处，多一处、换一个路径、或在新文件（发布说明）里出现即失败。② 未完成标记的扫描口径：规则行本身必须写出三个标记词，因此「一行同时含三个词」被当作规则陈述跳过，只含其中一个即失败。③ 扫描面是 `docs/` 的 6 份 Markdown **加根 README** 共 7 份（冻结行说「六份」时只数了 `docs/`）。④ 冻结行 ③ 的 CLI 真源是 `mr.exe --help`（默认 `out/build/x64-release/bin/mr.exe`，可 `--mr` 覆盖）；实测 README 表 **69 个不同 flag** 全部命中，`--help` 输出共 70 个（多出的一个是 `--help` 自身，不在表里，这不是失败）。⑤ 冻结的六条判据全部落地，`--selftest` 四类失败（断链、错 sha256、不存在的 flag、禁串）逐一被抓住。
+
+## M4-08 文档与发布说明验收快照（2026-10-29）
+
+门禁 `bash out/m4-08-verify.sh` **四段全绿**，末行 `M4-08 verify: PASS`、退出码 0（`out/m4-08-verify-run1-pass.log`）。交付物是 `docs/release-notes.md`（「发布物」七键表、运行要求、构建与验证入口、能力清单、性能基线引用、资产规范、已知限制与许可去向）、`tools/check_docs.py`（纯标准库，六条判据 + `--selftest` 四类注入失败 + `--root`/`--mr` 覆盖）与门禁脚本；根 README 的「文档」与 `docs/README.md` 的「文档索引」都链到发布说明。零源码改动、零着色器改动、零安装规则改动（zip 仍是 134 份 / 8,989,220 B / `345552fd…`）。
+
+| 判据 | 结果（全部由 `out/m4-08-verify-run1-pass.log` 当场打印） |
+| --- | --- |
+| ① 构建与 `--help` 冒烟 | `bash -n` exit=0、Python ast 解析 exit=0；增量 Release 构建 exit=0（警告行只打印，干净构建的判据由段 ④ 承担）；`mr.exe --help` exit=0、`options=70`，发布说明里写的选项计数 `70` 与之相等 |
+| ② 真实文件上的检查器 | `docs check: exit=0 m4-08 docs check: 0 failure(s)`，六条判据各一行 `ok`：链接（7 份文档、0 断链；门禁跑时打印 68 个相对目标，此后新增的文档链接使重跑计数增长，判据仍是 0 断链）、索引（根 README 与 `docs/README.md` 都链到发布说明）、CLI（README 表 69 个不同 flag 全部出现在帮助里）、发布物（版本 0.1.0、包名、8,989,220 字节、sha256、134 份）、包内类别（1 exe + 1 map + 74 着色器 + 27 资产 + 30 许可 + 1 声明）、禁串与机器路径（7 份文档、0 未完成标记、5 处既有机器路径按名单钉住）；`--selftest` exit=0、`m4-08 docs selftest: PASS (4/4 arms caught)` |
+| ③ 三个外部负臂 | 干净副本 exit=0、0 failure；改错 sha256 → exit=1、恰好 1 条 `FAIL release sha256`；插入断链 → exit=1、恰好 1 条 `FAIL broken relative link`；插入不存在的 flag → exit=1、恰好 1 条 `FAIL README CLI flag … is not in mr.exe --help` |
+| ④ 内嵌历史链 | `M1-08 verify: exit=0` → `M1-08 verify: PASS`（链内 M3-04 稳定性、M0 收尾、M3-11、M3-10 全部通过） |
+
+**与冻结设计的偏离/实施期发现**：见上方「实施期实测更正」块（机器路径从「禁止」改为「不新增」并钉住 5 处既有记录、扫描面从 6 份扩到 7 份、CLI 真源 70 个选项对 README 表 69 个 flag）。补充两点：① 检查器默认读构建树的 `out/build/x64-release/bin/mr.exe`（冻结行没写路径，`out/build-release/` 并不存在），可 `--mr` 覆盖；② 三个负臂在 `--root` 指向的临时副本上跑（发布说明、README、CMakeLists、vcpkg.json、`docs/`、`src/core/failure.h` 与 zip 按原相对布局复制），每个臂只改一处、断言恰好 1 条失败——多于一条说明夹具复制不全、检查器在别处也红了，臂本身失去判据意义。**没有 freeze 通道**：本门禁不写任何基线，也不把发布说明装进 zip（那会改变 M4-04 冻结的 134 份与哈希，属作者决定）。
 
 ## 测试与质量门禁
 
