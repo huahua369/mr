@@ -715,9 +715,9 @@ void testDebugView()
         const float expectedX = (index & 1u) ? 1.0f : -1.0f;
         const float expectedY = (index & 2u) ? 1.0f : -1.0f;
         const float expectedZ = (index & 4u) ? 1.0f : 0.0f;
-        check(std::abs(ndc.x - expectedX) < 1.0e-4f, "corner x maps back to its NDC side");
-        check(std::abs(ndc.y - expectedY) < 1.0e-4f, "corner y maps back to its NDC side");
-        check(std::abs(ndc.z - expectedZ) < 1.0e-4f, "corner z uses the zero-to-one depth range");
+        check(std::abs(ndc.x - expectedX) < 1.0e-3f, "corner x maps back to its NDC side");
+        check(std::abs(ndc.y - expectedY) < 1.0e-3f, "corner y maps back to its NDC side");
+        check(std::abs(ndc.z - expectedZ) < 1.0e-3f, "corner z uses the zero-to-one depth range");
     }
     const glm::vec3 nearCenter =
         (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25f;

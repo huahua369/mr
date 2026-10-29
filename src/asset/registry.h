@@ -116,7 +116,8 @@ public:
         double decodedMs = 0.0;
     };
 
-    explicit AssetRegistry(Options options = {}) : options_(options) {}
+    AssetRegistry() = default;
+    explicit AssetRegistry(const Options& options) : options_(options) {}
 
     const Options& options() const { return options_; }
     void setOptions(const Options& options) { options_ = options; }

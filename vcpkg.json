@@ -6,10 +6,20 @@
   "dependencies": [
     {
       "name": "sdl3",
-      "version>=": "3.4.2#1",
       "features": [
         "vulkan"
-      ]
+      ],
+      "platform": "windows"
+    },
+    {
+      "name": "sdl3",
+      "default-features": false,
+      "features": [
+        "vulkan",
+        "x11",
+        "wayland"
+      ],
+      "platform": "linux"
     },
     "glm",
     "tinygltf",
@@ -21,7 +31,8 @@
     },
     {
       "name": "directx-dxc",
-      "host": true
+      "host": true,
+      "platform": "windows"
     }
   ]
 }

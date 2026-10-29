@@ -170,7 +170,11 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
     }
 
     if (!device_) {
+#if defined(_WIN32)
         error = "Could not create a GPU device. Update the graphics driver, install the D3D12 Graphics Tools optional feature, or try again outside a remote desktop session.";
+#else
+        error = "Could not create a GPU device. Update the Vulkan runtime and graphics driver, or point VK_ICD_FILENAMES at a working Vulkan ICD.";
+#endif
         return false;
     }
 

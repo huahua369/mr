@@ -12,6 +12,12 @@ formats, every product exists and is non-empty, and dxil-validated.stamp is not
 older than any .dxil container. The stamp depends only on the DXIL outputs, so
 a .spv compiled later in the same mr_shaders target is allowed to be newer.
 
+Linux builds register 37 SPIR-V products and no DXIL at all (slangc writes no
+DXIL container off Windows, so mr_dxil_validate and its stamp are WIN32-only).
+--no-stamp selects that shape: it requires --expect-dxil 0, skips the
+both-formats pairing check and skips the stamp, and still requires every
+registered product to exist and be non-empty.
+
 --selftest builds its own fixtures in a temp dir and requires every failure
 mode below to be caught, the same way dxil_validate --selftest proves its
 rejection path.
@@ -36,7 +42,15 @@ def read_manifest(path):
     return names
 
 
-def inspect(manifest_path, shader_dir, expect_products=74, expect_dxil=37, expect_spv=37, stamp_name=STAMP_NAME):
+def inspect(
+    manifest_path,
+    shader_dir,
+    expect_products=74,
+    expect_dxil=37,
+    expect_spv=37,
+    stamp_name=STAMP_NAME,
+    require_stamp=True,
+):
     problems = []
     stats = {
         "manifest": 0,
@@ -75,12 +89,13 @@ def inspect(manifest_path, shader_dir, expect_products=74, expect_dxil=37, expec
 
     variants_dxil = {n[: -len(".dxil")] for n in dxil}
     variants_spv = {n[: -len(".spv")] for n in spv}
-    only_dxil = sorted(variants_dxil - variants_spv)
-    only_spv = sorted(variants_spv - variants_dxil)
-    if only_dxil:
-        problems.append(f"{len(only_dxil)} variant(s) have .dxil but no .spv, e.g. {', '.join(only_dxil[:5])}")
-    if only_spv:
-        problems.append(f"{len(only_spv)} variant(s) have .spv but no .dxil, e.g. {', '.join(only_spv[:5])}")
+    if expect_dxil > 0:
+        only_dxil = sorted(variants_dxil - variants_spv)
+        only_spv = sorted(variants_spv - variants_dxil)
+        if only_dxil:
+            problems.append(f"{len(only_dxil)} variant(s) have .dxil but no .spv, e.g. {', '.join(only_dxil[:5])}")
+        if only_spv:
+            problems.append(f"{len(only_spv)} variant(s) have .spv but no .dxil, e.g. {', '.join(only_spv[:5])}")
 
     shader_dir = Path(shader_dir)
     missing = []
@@ -103,11 +118,12 @@ def inspect(manifest_path, shader_dir, expect_products=74, expect_dxil=37, expec
 
     stamp = shader_dir / stamp_name
     stale = False
-    if not stamp.is_file():
-        problems.append(f"{stamp_name} is missing (dxil.dll validation did not run)")
-    elif dxil_mtimes and stamp.stat().st_mtime_ns < max(dxil_mtimes):
-        stale = True
-        problems.append(f"{stamp_name} is older than a .dxil container (validation did not re-run)")
+    if require_stamp:
+        if not stamp.is_file():
+            problems.append(f"{stamp_name} is missing (dxil.dll validation did not run)")
+        elif dxil_mtimes and stamp.stat().st_mtime_ns < max(dxil_mtimes):
+            stale = True
+            problems.append(f"{stamp_name} is older than a .dxil container (validation did not re-run)")
 
     present = {
         path.name
@@ -120,7 +136,7 @@ def inspect(manifest_path, shader_dir, expect_products=74, expect_dxil=37, expec
         "manifest": len(names),
         "dxil": len(dxil),
         "spv": len(spv),
-        "variants": len(variants_dxil),
+        "variants": len(variants_dxil | variants_spv),
         "missing": len(missing),
         "empty": len(empty),
         "stale": int(stale),
@@ -206,6 +222,27 @@ def selftest():
         _, problems, extras = inspect(manifest, shaders)
         expect(not problems and extras == ["retired.frag.dxil"], "unregistered extra must be reported, not fatal")
 
+        # Linux shape: 37 SPIR-V products, no DXIL, no stamp.
+        spv_only = [n for n in names if n.endswith(".spv")]
+        linux_shaders = root / "linux" / "shaders"
+        linux_shaders.mkdir(parents=True)
+        for name in spv_only:
+            (linux_shaders / name).write_bytes(b"x")
+        linux_manifest = root / "linux" / "shader-manifest.txt"
+        linux_manifest.write_text("\n".join(spv_only) + "\n", encoding="utf-8")
+        stats, problems, _ = inspect(
+            linux_manifest, linux_shaders,
+            expect_products=37, expect_dxil=0, expect_spv=37, require_stamp=False,
+        )
+        expect(not problems, "spv-only fixture passes with --no-stamp")
+        expect(stats["variants"] == 37 and stats["stale"] == 0, "spv-only fixture counts")
+        (linux_shaders / spv_only[0]).unlink()
+        _, problems, _ = inspect(
+            linux_manifest, linux_shaders,
+            expect_products=37, expect_dxil=0, expect_spv=37, require_stamp=False,
+        )
+        expect(problems, "spv-only fixture still fails on a missing product")
+
     print("selftest: PASS")
     return 0
 
@@ -218,6 +255,11 @@ def main():
     parser.add_argument("--expect-products", type=int, default=74)
     parser.add_argument("--expect-dxil", type=int, default=37)
     parser.add_argument("--expect-spv", type=int, default=37)
+    parser.add_argument(
+        "--no-stamp",
+        action="store_true",
+        help="Linux shape: no DXIL products, no dxil-validated.stamp (requires --expect-dxil 0)",
+    )
     parser.add_argument("--selftest", action="store_true", help="prove the census catches its failure modes")
     args = parser.parse_args()
 
@@ -225,6 +267,8 @@ def main():
         return selftest()
     if not args.manifest or not args.shaders:
         parser.error("--manifest and --shaders are required unless --selftest is used")
+    if args.no_stamp and args.expect_dxil != 0:
+        parser.error("--no-stamp requires --expect-dxil 0")
 
     stats, problems, extras = inspect(
         args.manifest,
@@ -233,6 +277,7 @@ def main():
         args.expect_dxil,
         args.expect_spv,
         args.stamp,
+        require_stamp=not args.no_stamp,
     )
     print_report(stats, problems, extras)
     return 1 if problems else 0

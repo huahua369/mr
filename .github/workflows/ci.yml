@@ -3,6 +3,9 @@
 # census + a fresh dxil.dll validation of all 37 containers, and the `--help`
 # smoke. Pixel, performance, soak and packaging arms stay on the local gates:
 # hosted runners have no GPU (docs/implementation-checklist.md, M4-05 table).
+# M4-02: the same contract on a pinned ubuntu-24.04 runner -- configure/build
+# both presets with GCC, ctest, the 37 .spv census and the lavapipe Xvfb render
+# smoke. The Linux pixel baseline lives on the local gate too (table 3).
 name: CI M4-05
 
 on:
@@ -62,5 +65,65 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ci-logs
+          path: out/ci-logs
+          if-no-files-found: ignore
+
+  linux:
+    name: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_FORCE_SYSTEM_BINARIES: 1
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install the build and headless-render libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config python3 git curl zip unzip tar patchelf \
+            libx11-dev libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev \
+            libxss-dev libxfixes-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+            libdecor-0-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libvulkan-dev libdrm-dev libgbm-dev libgl-dev libegl-dev libgles-dev libopengl-dev xorgproto \
+            mesa-vulkan-drivers vulkan-validationlayers xvfb x11-xkb-utils xauth
+
+      - name: resolve the vcpkg baseline from vcpkg.json
+        run: |
+          baseline=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['builtin-baseline'])" vcpkg.json)
+          echo "VCPKG_BASELINE=$baseline" >> "$GITHUB_ENV"
+
+      - name: clone vcpkg at the baseline and bootstrap
+        run: |
+          git clone --no-checkout https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg checkout "$VCPKG_BASELINE"
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: restore the vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: check this workflow file
+        run: python3 tools/check_ci_workflow.py
+
+      - name: build + unit tests + shader census + render smoke
+        env:
+          VCPKG_BINARY_SOURCES: clear;filesystem,${{ github.workspace }}/vcpkg-cache,readwrite
+        run: bash tools/ci_linux.sh
+
+      - name: upload ci logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-linux
           path: out/ci-logs
           if-no-files-found: ignore
