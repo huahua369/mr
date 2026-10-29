@@ -398,14 +398,16 @@ python out/m4-04-pe-info.py mr.exe --ico packaging/mr.ico  # 独立 PE 解析（
 python out/m4-04-dxil-census.py out/m4-04-package/stage-a/mr-0.1.0-windows-x64/shaders --expect 37  # DXIL 普查：DXBC 魔数、声明尺寸等于文件大小、DXIL part 存在、SIGN 缺席、part 直方图
 python tools/generate_icon.py [输出.ico]  # 确定性生成 packaging/mr.ico（6 尺寸、32 位 BGRA DIB + AND mask、纯标准库），门禁重跑后 `cmp`
 bash tools/ci_windows.sh [--config release|debug|both] [--log-dir DIR]  # CI 入口点（workflow 与本机门禁共用）：两配置 presets 配置编译（警告 0）+ CTest 5/5 + 74 份产物普查 + 37 个 `.dxil` 当场复验 + `--help` 冒烟；stdout 只有 `ci: key=value` 汇总行，末行 `ci: M4-05 CI: PASS|FAIL`；不联网、不装依赖
-python tools/ci_shader_census.py --manifest <build>/shader-manifest.txt --shaders <build>/shaders  # 产物普查：74 行、37 `.dxil` + 37 `.spv`、存在且非空、stamp 不早于任何 `.dxil`；未登记产物只报告（`extra=<n>`）；`--selftest` 自带夹具
-python tools/check_ci_workflow.py  # workflow 结构自检（35 条文本不变量）+ `.gitattributes` 的 12 条行尾断言；不依赖 PyYAML，`--workflow` 可指向篡改副本做负臂
+bash tools/ci_linux.sh [--config release|debug|both] [--log-dir DIR]  # Linux CI 入口点（workflow 与本机门禁共用）：不联网、不装依赖，只断言 cmake/ctest/ninja/python3/pkg-config/slangc 可用并打印版本；两配置构建（警告 0）+ CTest 5/5 + 普查 `--no-stamp`（`manifest=37 dxil=0 spv=37`）+ `--help` 冒烟 + Xvfb/lavapipe 无头渲染冒烟；stdout 只有 `ci: key=value`，末行 `ci: M4-02 Linux CI: PASS|FAIL`
+python tools/ci_shader_census.py --manifest <build>/shader-manifest.txt --shaders <build>/shaders  # 产物普查：74 行、37 `.dxil` + 37 `.spv`、存在且非空、stamp 不早于任何 `.dxil`；未登记产物只报告（`extra=<n>`）；`--selftest` 自带夹具；`--no-stamp` 给 Linux（没有 DXIL 与验证器，`expect_dxil=0` 跳过 stamp）
+python tools/check_ci_workflow.py  # workflow 结构自检（M4-05 时 35 条、M4-02 双 job 后 60 条文本不变量）+ `.gitattributes` 的 12 条行尾断言；不依赖 PyYAML，`--workflow` 可指向篡改副本做负臂
 bash out/m4-05-verify.sh  # CI 门禁（六段，**没有 freeze 通道**）：静态/自检 → 入口点端到端（both 配置）→ 普查器三负臂 → 检查器三负臂 → 74 份产物对 M4-07 快照 → 内嵌完整 M1-08 链
+bash out/m4-02-verify.sh  # Linux 支持门禁（五段，**没有 freeze 通道**）：静态（7 处修复、两条 platform 限定 `sdl3`、60 条检查器、普查器 selftest）→ Windows 干净重建 + 74 份产物对 M4-07 快照 → Windows 大小写臂 → WSL Linux 臂（13 包闭包、两配置 CI、SPV 37/37、BMP 基线、两跑确定性、大小写文本判据、d3d12/offscreen 负臂）→ 内嵌完整 M1-08 链
 python tools/check_docs.py [--mr EXE] [--root DIR]  # 文档体检（不构建、不写文件）：7 份 Markdown 的相对链接、两份索引、README CLI 表对 mr.exe --help、发布物七键与 zip 真源、包内类别、禁串与机器路径；--selftest 四类注入失败；--root 指向副本做负臂
 bash out/m4-08-verify.sh  # 文档与发布说明门禁（四段，**没有 freeze 通道**）：静态 + 增量 Release 构建 + --help 冒烟 → 检查器真跑 + selftest → 三个外部负臂（改错 sha256 / 插断链 / 插不存在的 flag，各恰好 1 条失败）→ 内嵌完整 M1-08 链
 ```
 
-**CI（M4-05）里跑什么、不跑什么**：`.github/workflows/ci.yml` 只有一个 `windows-latest` job，步骤是 checkout → 从 `vcpkg.json` 取 `builtin-baseline` 并 clone/bootstrap vcpkg（托管镜像自带的 vcpkg 不保证含该 commit）→ `actions/cache@v4`（key 含 `hashFiles('vcpkg.json')`）恢复/保存 `vcpkg-cache` → `python tools/check_ci_workflow.py` → `bash tools/ci_windows.sh`（`VCPKG_ROOT` 经 job `env`）→ 失败时 `actions/upload-artifact@v4` 上传 `out/ci-logs`。CI 只跑**无 GPU** 的四类判据（两配置构建、CTest 5/5、着色器产物普查 + 37 个容器 `dxil.dll` 复验、`--help` 冒烟）；像素/性能/长稳/打包/声明门禁全部留在本机——托管 runner 没有 GPU，性能口径还要求同机同驱动。`tools/ci_windows.sh` 不联网、不装依赖，只要求 `VCPKG_ROOT` 与 `cmake/ctest/ninja/python` 在 PATH 上（VS 环境由 `MR_VSDEVCMD`/`vswhere`/Program Files 三种方式发现后用 `cmd` 重入）；首次全量构建（Slang/DXC/SDL3/KTX/Draco）在托管镜像上的耗时未实测，`timeout-minutes: 120` 是上限不是预期。**首次推送后的第一跑是作者动作**：`.github/` 在本里程碑才新建，仓库此前从未跑过托管 CI，文档只写「已接线、待首跑」。
+**CI（M4-05）里跑什么、不跑什么**：`.github/workflows/ci.yml` 在 M4-05 时只有一个 `windows-latest` job，步骤是 checkout → 从 `vcpkg.json` 取 `builtin-baseline` 并 clone/bootstrap vcpkg（托管镜像自带的 vcpkg 不保证含该 commit）→ `actions/cache@v4`（key 含 `hashFiles('vcpkg.json')`）恢复/保存 `vcpkg-cache` → `python tools/check_ci_workflow.py` → `bash tools/ci_windows.sh`（`VCPKG_ROOT` 经 job `env`）→ 失败时 `actions/upload-artifact@v4` 上传 `out/ci-logs`。CI 只跑**无 GPU** 的四类判据（两配置构建、CTest 5/5、着色器产物普查 + 37 个容器 `dxil.dll` 复验、`--help` 冒烟）；像素/性能/长稳/打包/声明门禁全部留在本机——托管 runner 没有 GPU，性能口径还要求同机同驱动。`tools/ci_windows.sh` 不联网、不装依赖，只要求 `VCPKG_ROOT` 与 `cmake/ctest/ninja/python` 在 PATH 上（VS 环境由 `MR_VSDEVCMD`/`vswhere`/Program Files 三种方式发现后用 `cmd` 重入）；首次全量构建（Slang/DXC/SDL3/KTX/Draco）在托管镜像上的耗时未实测，`timeout-minutes: 120` 是上限不是预期。**首次推送后的第一跑是作者动作**：`.github/` 在本里程碑才新建，仓库此前从未跑过托管 CI，文档只写「已接线、待首跑」。〔M4-02（2026-10-29）起是两个 job：`windows`（不变）+ `linux`（钉 `ubuntu-24.04`，apt 装依赖后跑 `bash tools/ci_linux.sh`，无 GPU 判据 + Xvfb/lavapipe 渲染冒烟），检查器升到 60 条且 `ubuntu-` 移出禁止串；macOS 仍留 M4-03。见 §11 与架构 §5.34。〕
 
 `out/m3-10-verify.sh`、`out/m3-10-regress.sh`、`out/m3-10-soak.sh` 支持 `MODEL=`/`POSES=`/`SIZE=`（regress 另有 `EXE`/`OUT`/`BASE`）换模型与口径，任何第三方 `.glb` 放进 `assets/models/external/` 后都用同一命令与同一预算表测量；默认资产与基线仍指向上表的 `scale_block*.glb`。
 
@@ -605,3 +607,22 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 - 功能与验收：见[实施清单](implementation-checklist.md)。
 - 模块边界、坐标/颜色约定、风险：见[架构分析](architecture.md)。
 - 依赖清单的最终事实来源：根目录 [vcpkg.json](../vcpkg.json)。
+
+## 11. Linux 构建、运行与 CI（M4-02）
+
+**前置**（本机实测环境：WSL2 Ubuntu 24.04，无 root）：GCC 13 的 C++23、CMake ≥ 3.31、Ninja、Python 3、pkg-config；无头渲染另需 Xvfb 与 Mesa lavapipe（ICD `/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`）。依赖仍由 vcpkg 提供，baseline 与 Windows 同为 `45f9f393…`，Linux 安装闭包 13 包（Windows 14 包减 `directx-dxc`，版本逐个相同）。
+
+**构建**：`CMakePresets.json` 的 `linux-base` 派生 `x64-linux-debug` / `x64-linux-release`，toolchain 仍取 `$env{VCPKG_ROOT}` 下的 `vcpkg.cmake`；native 构建的主机/目标三元组相同（本机 WSL 臂用 `VCPKG_HOST_TRIPLET`/`VCPKG_OVERLAY_TRIPLETS` 指 `x64-linux-mr` overlay）。Linux **不生成 DXIL**：`slangc -target dxil` 在非 Windows 上退出 0 但不写文件，所以构建图只有 37 份 `.spv`，普查口径是 `manifest=37 dxil=0 spv=37`。
+
+**运行**：默认驱动顺序与 Windows 一致（先 `vulkan`，失败才回退 `direct3d12`；Linux 上后者必然失败），所以 Linux 一律显式 `--driver vulkan`。无头一行：
+
+```
+xvfb-run -a -s "-screen 0 1280x720x24" out/build/x64-linux-release/bin/mr \
+    --driver vulkan --gpu-debug --screenshot shot.bmp --log-file mr.log
+```
+
+判据：`GPU driver: vulkan`、`Validation Error` 0 条、BMP 3,686,538 B 且 md5 `101ce95b37d1dc7d5b824375f79f121d`——只与 `out/m4-02-linux-baseline.txt` 自己比（同会话两跑也要逐字节相同），**不与 Windows 基线比**：DXIL 与 SPIR-V 是两条浮点管线。Mesa/LLVM 升级属重冻事件。
+
+**CI**：`.github/workflows/ci.yml` 两个 job（`windows-latest` + `ubuntu-24.04`），Linux job 只做无 GPU 判据（两配置构建警告 0、`ctest` 5/5、普查 `--no-stamp`、`--help` 冒烟）加一条无头渲染冒烟；`tools/ci_linux.sh` 与 workflow 调同一条命令行、不联网不装依赖，stdout 只有 `ci: key=value`，末行 `ci: M4-02 Linux CI: PASS`。本机门禁 `bash out/m4-02-verify.sh` 五段（静态 → Windows 干净重建 + 74 份产物 → Windows 大小写臂 → WSL Linux 臂 → 内嵌完整 M1-08 链），末行 `M4-02 verify: PASS`。
+
+**两个跨平台的坑**：① DrvFs（`/mnt/e`）折大小写，大小写夹具必须用 WSL 原生文件系统上的副本；② 日志文件行被 `kRecentLogLineSize=256`（`src/core/log.h:53`）截断、且 sink 跨会话追加——读数判据要读 stdout 的完整 `ERROR:` 行，并在每次跑前删日志，否则长 WSL 路径会切掉错误文本、计数会继承上一次会话。
