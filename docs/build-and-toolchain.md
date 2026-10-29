@@ -12,7 +12,7 @@
 | 依赖版本 | sdl3 3.4.14、glm 1.0.3、tinygltf 3.0.0、ktx 4.4.2、draco 1.5.7#1、shader-slang 2026.7.1#1（host）、directx-dxc 2025.03.25#3（host，由 shader-slang 传递安装） |
 | 安装位置 | `out/vcpkg_installed/x64-windows-static/`；host `slangc` 在 `out/vcpkg_installed/x64-windows/tools/shader-slang/slangc.exe`；构建期 DXIL 校验用的 `dxil.dll` 在 `out/vcpkg_installed/x64-windows/bin/dxil.dll`（DXC 1.9） |
 | 工程状态 | CMake 3.25、C++23、Ninja、`/W4 /permissive- /utf-8`、静态 CRT；目标 `mr_core` + `mr` + 五个测试可执行文件（`mr_tests`/`mr_asset_tests`/`mr_render_tests`/`mr_loader_tests`/`mr_registry_tests`） |
-| 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/`、`assets/`（含 `models/`）复制到 exe 旁 |
+| 运行产物 | `out/build/x64-debug/bin/mr.exe`、`out/build/x64-release/bin/mr.exe`；`shaders/`、`assets/`（含 `models/`）复制到 exe 旁；Release 另产出 `bin/mr.map`（链接器 `/MAP`，M4-07 崩溃信息块的离线符号化用） |
 | 实测 GPU | NVIDIA GeForce GTX 1650 4 GiB，驱动 32.0.16.2101；D3D12 后端 |
 | 参考 CPU / RAM | Intel Core i7-9750H（6C/12T）、23.9 GiB；M2-10 与 M3-10 的性能预算均以此组合冻结 |
 
@@ -147,7 +147,7 @@ slangc.exe -target spirv -profile sm_6_0 -entry VSMain -stage vertex \
 
 因此：
 
-- 在 Windows **开发者模式**下，D3D12/DXIL 加载器接受未签名产物；本机所有像素基线与门禁都在这一前提下取得，关闭开发者模式后的加载行为未验证，留给 M4-04 的发布包测试，不能把开发者模式当作发布方案。
+- 在 Windows **开发者模式**下，D3D12/DXIL 加载器接受未签名产物；本机所有像素基线与门禁都在这一前提下取得，关闭开发者模式后的加载行为仍未验证——M4-04 已用发布包做了一次可复现的重估（包内 37 个容器 0/37 带 `SIGN` part），结论是签名问题未解决，也不能把开发者模式当作发布方案。
 - 加载失败时 `Device::createShader` 会输出文件路径、stage/entry 与 SDL 错误，便于区分签名问题与绑定问题。
 
 SPIR-V 状态（M4-01，2026-10-28 起）：
@@ -254,7 +254,7 @@ tools/collect_licenses.py      # M4-06：从安装树逐字复制生成 LICENSES
 tools/check_licenses.py        # M4-06：把 docs/third-party-licenses.md 的每张表与每个数字从同一批真源重新派生并比对
 ```
 
-产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。`LICENSES/` 与 `docs/third-party-licenses.md` 是**源树里的声明工件**，既不复制进构建目录也不被运行期读取——它按 M4-04 的发布包要求随包交付（该文档 §6）。
+产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。`LICENSES/` 与 `docs/third-party-licenses.md` 是**源树里的声明工件**，不复制进构建目录、不被运行期读取——它们按 M4-04 的发布包要求随包交付（该文档 §6）。
 
 已实现的 glTF 路径规则：
 
@@ -264,6 +264,22 @@ tools/check_licenses.py        # M4-06：把 docs/third-party-licenses.md 的每
 - Windows 路径大小写不敏感；Linux 大小写敏感行为留到 M4 验证。
 
 运行根由 `SDL_GetBasePath` 得到，不依赖当前工作目录。注意：**`SDL_GetBasePath` 返回 SDL 内部缓存的字符串，不能 `SDL_free`**；本项目早期释放它导致 `SDL_Quit` 阶段 double free，现已修正。
+
+### 发布包布局（M4-04）
+
+`bash out/m4-04-package.sh` 出包（不构建），默认 stage 到 `out/m4-04-package/`、zip 落 `out/dist/mr-0.1.0-windows-x64.zip`：
+
+```text
+mr-0.1.0-windows-x64/
+├─ mr.exe                    # 静态 CRT，VERSIONINFO 0.1.0.0 + 6 尺寸图标，控制台子系统
+├─ mr.map                    # Release /MAP，崩溃信息块离线符号化用，不参与运行
+├─ third-party-licenses.md   # 放包根，文中 LICENSES/… 的路径在包内成立
+├─ LICENSES/                 # 30 份逐字许可文本（源树镜像，含 ktx/ 16 份）
+├─ assets/                   # 27 份（源树 28 份减 .gitkeep）
+└─ shaders/                  # 74 份产物 = 37 .dxil + 37 .spv
+```
+
+134 个文件来自六条**白名单**安装规则：exe、map、`${MR_SHADER_OUTPUTS}` 登记的 74 个着色器产物、`assets/`（排除 `.gitkeep`）、`LICENSES/`、包根声明。构建目录里 78 份产物中的 4 份退役 `ibl_env.*` 不进包（门禁同时断言它们不在包里）；zip 的条目排序、固定 1980-01-01 时间戳与固定压缩级别让**同一构建**两次打包逐字节相同，跨构建因 PE 链接时间戳不承诺。包内路径按 exe 所在目录（`SDL_GetBasePath`）解析，所以解压到哪、从哪个目录启动都成立。
 
 ## 7. 实际构建与验证
 
@@ -374,6 +390,12 @@ python out/m4-01-edge-diagnostic.py A.bmp B.bmp [阈值] # 诊断，不是门禁
 bash out/m4-01-arms.sh <driver> <out-dir> [额外 mr 参数] # 只跑 41 个臂的编排（被 m4-01-verify.sh 调三次：vulkan、vulkan 复跑、direct3d12）；任何臂非零即整体非零
 bash out/m4-09-verify.sh [--freeze] # 默认驱动门禁：两配置干净构建（警告 0）+ CTest 5/5 → 六臂可见窗口不传 `--driver`（逐臂硬断言 `GPU driver: vulkan` / `Shader format: SPIR-V` / 账本 `0 live` / 验证错误 0）→ 同编排两跑逐字节 + 与显式 `--driver vulkan` 逐字节相同 → `out/m4-09-pixel-baseline/` 六份默认基线比对（只在 `--freeze` 且**全部门禁通过之后**落盘）→ 静态钉驱动核对 → 长稳对照（可见窗口两臂 `不传驱动` vs `--driver direct3d12`，`SOAK_SECONDS` 默认 660，只出数不设预算）→ md5 两半（`.dxil` 等于 M4-07 快照、`.spv` 等于 M4-01 快照，两半都没有 freeze 通道）→ 内嵌完整 M1-08 门禁（→ M3-04 稳定性 → M0 收尾 → M3-11 → M3-10）+ 直接跑的 M3-09 门禁 → 末段运行期钉驱动证明：统计内嵌链自己日志里每个 `GPU driver:` 行必须是 `direct3d12`，逐目录计数等于 `out/m4-09-pin-runtime.txt`
 python out/m4-09-pin-check.py # 不必构建的静态核对（只读）：`out/` 下每个启动器的每个运行点是否显式 `--driver direct3d12`、逐文件计数是否等于 `out/m4-09-pin.txt`、四个只「引用镜像名」的文件是否仍等于 `out/m4-09-pin-backup/`
+bash out/m4-07-verify.sh  # 稳定性门禁（九段）：两配置干净构建（警告 0）+ CTest 5/5 → 分类器与信息块格式化单测 → 日志 sink（62 种 stderr 行形状开关前后逐行相同 + 720p 截图对 M3-10 基线逐字节不变）→ 5 个注入阶段 × 两配置（`nulltexture` 退出 0，其余退出 1、判定行与信息块各一行、账本 0 live）→ 5 个崩溃臂（Debug 3 / Release `0xC0000409`，字段冻结顺序、栈深 ≤24、stderr 与日志文件各恰好一块）→ 13 个进程落进同一追加日志（13 begin / 13 end）→ 带 sink 的 660 s 长稳（心跳/驻留平直/提交字节 ±5 %/0 校验错误）+ 同帧数无 sink A/B → 78 份着色器产物 0 变化 → 内嵌完整 M1-08 门禁；所有启动点显式 `--driver direct3d12`（M4-09 默认翻转后的纪律）
+bash out/m4-04-verify.sh  # 发布包门禁（九段，**没有 freeze 通道**）：两配置干净构建（警告 0）+ CTest 5/5 → PE 身份（`out/m4-04-pe-info.py`：版本 0.1.0.0、八个字符串、6 图图标组、11 个系统 DLL 导入、控制台子系统不变）+ 图标复跑 `cmp` + 两配置启动行 → 打包两次（stage 树逐字节、134 文件的类别分解、零 DLL/PDB/源、74/27/30/1 与各自真源 `cmp`、4 个退役产物缺席）→ 两个 zip 逐字节 + 解压树等于 stage 树 → 干净环境两后端各一对截图（仓库外解压、换工作目录、清 `SDL_*/VK_*/MR_*/VCPKG_*`；默认臂 vulkan/SPIR-V、显式臂 direct3d12/DXIL）→ 缺失 shaders/assets 两臂退出 1 → DXIL 普查（0/37 签名 + part 直方图）→ 74 份产物对 M4-07 快照按名字取交集 0 变化 → 内嵌完整 M1-08 门禁；全部通过后才把验证过的 zip 复制进 `out/dist/`
+bash out/m4-04-package.sh [--stage DIR] [--out DIR]  # 出包（不构建）：`out/m4-04-install.bat` 调 VS 自带 `cmake --install` 落 stage，再用 `out/m4-04-zip.py` 压确定性 zip（排序条目、固定 1980-01-01 时间戳、顶层目录 `mr-0.1.0-windows-x64/`）；默认 `--stage out/m4-04-package --out out/dist`，打印文件数与 exe/map/zip 三个 sha256
+python out/m4-04-pe-info.py mr.exe --ico packaging/mr.ico  # 独立 PE 解析（不用 dumpbin/PowerShell）：版本资源八个字段、图标组/图数对 ICO、导入白名单、子系统，末行 `pe-info: PASS`
+python out/m4-04-dxil-census.py out/m4-04-package/stage-a/mr-0.1.0-windows-x64/shaders --expect 37  # DXIL 普查：DXBC 魔数、声明尺寸等于文件大小、DXIL part 存在、SIGN 缺席、part 直方图
+python tools/generate_icon.py [输出.ico]  # 确定性生成 packaging/mr.ico（6 尺寸、32 位 BGRA DIB + AND mask、纯标准库），门禁重跑后 `cmp`
 ```
 
 `out/m3-10-verify.sh`、`out/m3-10-regress.sh`、`out/m3-10-soak.sh` 支持 `MODEL=`/`POSES=`/`SIZE=`（regress 另有 `EXE`/`OUT`/`BASE`）换模型与口径，任何第三方 `.glb` 放进 `assets/models/external/` 后都用同一命令与同一预算表测量；默认资产与基线仍指向上表的 `scale_block*.glb`。
@@ -451,7 +473,7 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 | 用脚本按目录数 DXIL 得到 78 而构建说 37 | `--clean-first` 不删退役产物，构建目录里留着 4 个 `ibl_env.*` | 以 `build.ninja` 中 `build shaders\dxil-validated.stamp` 行的输入表为准（`out/m0-close-verify.sh` 就是这么取清单的），不要 glob 目录计数 |
 | 传给校验器的路径全部 `cannot open file`，但文件确实存在 | 在 Windows 上用 Python `print()` 写路径清单会输出 CRLF，每行尾部带 `\r` | 写文件时显式 `newline="\n"`；用 `cat -A` 一眼能看出 `^M` |
 | `LINK : fatal error LNK1104: cannot open file 'bin\mr.exe'` | 上一次被杀死的后台 `mr.exe` 仍在运行并锁住二进制（Git Bash 的 `ps` 看不到它） | 构建前用 `powershell (Get-Process mr -ErrorAction SilentlyContinue).Count` 检查并关闭；`out/m0-close-verify.sh` 已把这一步做成拒绝启动的预检 |
-| DXIL 编译成功但 D3D12 加载失败 | 未签名且无开发者模式（本机 DXC 1.9/2026 都写不出 `SIGN` part，见 §5.3），或 shader model 不受支持 | 诊断时开启开发者模式；发布包需另找签名路径（M4-04 评估），不能把开发者模式当发布方案；对照 `Device::createShader` 打印的路径/stage/entry 与 SDL 错误 |
+| DXIL 编译成功但 D3D12 加载失败 | 未签名且无开发者模式（本机 DXC 1.9/2026 都写不出 `SIGN` part，见 §5.3），或 shader model 不受支持 | 诊断时开启开发者模式；M4-04 重估后**工具链仍无 DXIL 签名路径**（`out/m4-04-dxil-census.py` 普查包内 37 个容器 0 个带 `SIGN`），发布包已把默认路径定为 Vulkan/SPIR-V，不能把开发者模式当发布方案；对照 `Device::createShader` 打印的路径/stage/entry 与 SDL 错误 |
 | 管线创建 `E_INVALIDARG`（如 overlay 线框） | 顶点输入语义与 SDL_GPU 的 D3D12 布局不匹配 | Slang `VSInput` 使用 `TEXCOORDn` 语义并对应 SDL location；不要用 POSITION/COLOR 等自定义语义 |
 | 打开 MSAA 后管线创建或渲染通道绑定失败 | 管线的 `multisample_state.sample_count` 与颜色/深度附件的采样数不一致 | 每个顶点变体的 scene 4 条 + OIT 2 条、shadow 变体、sky、overlay line 都跟随 `sampleCount_`（M3-03 后变体数按场景惰性创建，1/2/4 个变体都会各自建一遍 scene 管线）；shadow/tonemap/shadow-map debug 固定 1×；附件由 `ensureTargets` 按同一配置创建 |
 | `--msaa 4`/`8` 启动日志显示回退到更低档 | 当前 GPU/格式不支持该采样数（如某些虚拟化或旧驱动对 `RGBA16F`/`D32_FLOAT` 的 MSAA 限制） | 启动期已用 `SDL_GPUTextureSupportsSampleCount` 逐级 8→4→2→1 回退并 warning；确认目标格式，必要时显式 `--msaa 2`；本机 GTX 1650 全档支持，未触发回退 |
@@ -555,6 +577,12 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 | Vulkan 下 `--benchmark` 打印 `Benchmark produced no samples (all frames were skipped)`、`--load-during` 连 `Load queued at frame` 都不打印、`--heartbeat` 一行不打印，可退出码仍是 0 | `--hidden` 窗口在 Vulkan 拿不到交换链纹理（`src/render/renderer.cpp:7167-7171` 取消命令缓冲并标记本帧 skipped），凡以**已呈现帧**为口径的计数与状态机都不动；D3D12 的 `--hidden` 照常出帧（实测同一 12 帧命令：Vulkan 隐藏 0 行心跳 / D3D12 隐藏 7 行 / Vulkan 可见 6 行，`out/m4-01-heartbeat-probe/`） | 这两个口径要在**可见窗口**测（去掉 `--hidden`）：`out/m4-01-arms.sh` 的 `registryvis`/`benchmarkvis` 就是为此，且脚本硬断言 `^Load queued at frame 8:`、`^Async decode ready: …` 与 `^Benchmark: frames ` 必须出现——「臂跑了」由它该做的事证明，不由退出码（`^Scene swap:` 不行：每臂的初始激活就有一行，见架构 §12 第 37 条 ⑪）。截图臂不受影响，它们取离屏 LDR 目标（`renderer.cpp:7293`）。M4-09 起 Vulkan 是 Windows 的默认后端，所以这条不对称的落点变成「任何不传 `--driver` 又带 `--hidden` 的运行」——历史门禁的 94 个启动点因此一律显式钉 `--driver direct3d12`（清单 `out/m4-09-pin.txt`），默认路径自己的长稳改在可见窗口测 |
 | `--mip-probe` 在 Vulkan 打印 `GPU case skipped: a level framebuffer would be zero-sized on Vulkan` | 1×N 的 level 会让 `SDL_BlitGPUTexture` 推出的默认 scissor 有一维为 0，而 Vulkan 不允许零尺寸帧缓冲；`--mip-probe` 的某些用例（1024×1）必然命中 | 建链前由 `chainIsRenderable()`（`src/render/mip.h:89-92`）判定并走显式 viewport/scissor 的拷贝 pass。这条打印是守卫在起作用、不是失败；该标志只在 `SDL_GetGPUDeviceDriver` 等于 `"vulkan"` 时置位，D3D12 臂不受这条约束 |
 | 跨后端截图不逐字节相同 | 两条浮点管线与光栅化/coverage 规则本就不同；实测形状是差值**集中在几何边缘**——`street` 臂 34.83 % 的像素有差，其中 98.9 % 落在边缘上、逐通道差 >8 的那些 99.8 % 落在边缘上，同图自配对为 0（`out/m4-01-edge-diagnostic.txt`） | 判据是逐臂实测阈值 `out/m4-01-cross-backend-thresholds.txt`（34 行）+ 上面那张诊断的形状；「差多少」由 `out/bmp_diff.py` 出数。不允许靠调后处理抹平，也不允许动 `.dxil` 字节（门禁的 `.dxil` 半没有 freeze 通道） |
+| 包里只有 74 个着色器产物，构建目录却有 78 个 | 4 个 `ibl_env.{frag,vert}.{dxil,spv}` 是无 `.slang` 源的退役遗留（架构 §12 第 34 条 ③），安装规则按**配置期登记表**（`MR_SHADER_OUTPUTS`）装 74 个，不 glob 目录 | 有意如此：历史证据留在构建目录，发布物只装登记过的产物。`out/m4-04-verify.sh` 的段 ③ 断言「74 份与构建产物逐字节相同」+「4 个孤儿不在包里」，段 ⑧ 再对 M4-07 的 78 行快照按名字取交集 |
+| 包里为什么要带 `mr.map` | Release 的 `/MAP` 产出，崩溃信息块的离线符号化（模块名+偏移 → 函数名）靠它，没有它只剩地址 | 它不参与运行、不被程序读取；`install(FILES … OPTIONAL)` 让 Debug 安装不因此失败，门禁断言 Release 包里有它且与构建树逐字节相同 |
+| 为什么没有安装器 / MSI / 卸载 / 自动更新 | 都是范围外（清单 M4-04 的范围外行）；交付形态就是「解压即用」的 zip，顶层目录带版本与平台（`mr-0.1.0-windows-x64/`） | 需要系统集成时另立里程碑；当前升级方式就是换目录（注册表、开始菜单、PATH 一概不碰，卸载=删目录） |
+| 两个 zip 文件名、大小都一样，sha256 却不同 | zip 的确定性只对**同一构建**承诺：PE 头带链接时间戳，重编一次就是另一份字节 | 门禁段 ④ 比的是同一次构建的两跑；要复现某个哈希就保留那份构建产物，不要指望重编后同哈希（实测两份都是 8,989,220 B，`0e31a1c0…` 对 `345552fd…`） |
+| 双击 `mr.exe` 窗口一闪而过，或快捷方式没有窗口 | 子系统是**控制台**（PE subsystem 3）而不是 GUI——门禁要抓 stdout，改子系统会动全部历史门禁的输出捕获方式 | 从终端启动，或给快捷方式保留控制台窗口；PE 身份门禁钉的就是「子系统不变」而不是钉 GUI |
+| 干净机器上提示缺 `vulkan-1.dll` | Vulkan loader 由显卡驱动/Windows 提供，静态 CRT 不覆盖它；包只保证不依赖**开发环境**里的二进制（零 DLL + 11 个系统 DLL 白名单） | 目标机装显卡驱动；没有 Vulkan 时应用按默认顺序回退 `direct3d12`（首行 `GPU driver:` 可证），显式 `--driver vulkan` 则报 `Configuration stage=device_create` 退出 1 |
 
 ## 9. 版本与升级策略
 
