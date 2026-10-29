@@ -153,7 +153,7 @@ void rememberLineLocked(const char* line, std::size_t size)
 void logOutput(void* userdata, int category, SDL_LogPriority priority, const char* message)
 {
     (void)userdata;
-    char clock[32];
+    char clock[80];
     formatClock(clock, sizeof(clock));
     char line[kRecentLogLineSize] = {};
     const bool application = category == SDL_LOG_CATEGORY_APPLICATION;
@@ -305,7 +305,7 @@ bool openLogFile(const char* path, int argc, char** argv, std::string& error)
         gLogFile = stream;
         gRecentFilled = 0;
         gRecentNext = 0;
-        char clock[32];
+        char clock[80];
         formatClock(clock, sizeof(clock));
         writeBannerLocked("=== mr session begin | %s ===\n", clock);
         for (int i = 0; i < argc; ++i) {

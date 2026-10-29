@@ -75,6 +75,7 @@ void buildBuildLine(char* buffer, std::size_t capacity)
 #else
     const char* const architecture = "unknown";
 #endif
+#if defined(_MSC_VER)
     (void)std::snprintf(
         buffer,
         capacity,
@@ -83,6 +84,16 @@ void buildBuildLine(char* buffer, std::size_t capacity)
         _MSC_VER,
         architecture,
         static_cast<long>(__cplusplus));
+#else
+    (void)std::snprintf(
+        buffer,
+        capacity,
+        "%s | %s | %s | __cplusplus %ld",
+        configuration,
+        __VERSION__,
+        architecture,
+        static_cast<long>(__cplusplus));
+#endif
 }
 
 void buildArgvLine(int argc, char** argv, char* buffer, std::size_t capacity)

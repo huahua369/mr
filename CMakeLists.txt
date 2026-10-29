@@ -26,7 +26,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
-find_package(ktx CONFIG REQUIRED)
+# vcpkg's package is KtxConfig.cmake; the import target is still KTX::ktx.
+find_package(Ktx CONFIG REQUIRED)
 find_package(draco CONFIG REQUIRED)
 
 # Offline DXIL products are checked by the DirectX validator at build time.
@@ -64,14 +65,21 @@ if(NOT MR_TINYGLTF_INCLUDE_DIR)
 endif()
 message(STATUS "mr: tinygltf headers = ${MR_TINYGLTF_INCLUDE_DIR}")
 
-# Slang is a host dependency and is only used at build time.
+# Slang is a host dependency and is only used at build time. Host tools land
+# under the host triplet, which is x64-windows on Windows and equals the target
+# triplet everywhere else.
+if(WIN32)
+  set(MR_HOST_TRIPLET "x64-windows")
+else()
+  set(MR_HOST_TRIPLET "${VCPKG_TARGET_TRIPLET}")
+endif()
 if(NOT SLANGC_EXECUTABLE)
   find_program(SLANGC_EXECUTABLE
     NAMES slangc slangc.exe
     HINTS
-      "${VCPKG_INSTALLED_DIR}/x64-windows/tools/shader-slang"
-      "$ENV{VCPKG_ROOT}/installed/x64-windows/tools/shader-slang"
-      "$ENV{VCPKG_ROOT}/packages/shader-slang_x64-windows/tools/shader-slang"
+      "${VCPKG_INSTALLED_DIR}/${MR_HOST_TRIPLET}/tools/shader-slang"
+      "$ENV{VCPKG_ROOT}/installed/${MR_HOST_TRIPLET}/tools/shader-slang"
+      "$ENV{VCPKG_ROOT}/packages/shader-slang_${MR_HOST_TRIPLET}/tools/shader-slang"
   )
 endif()
 if(NOT SLANGC_EXECUTABLE)
@@ -118,7 +126,13 @@ function(mr_add_shader_variant shader_name stage entry)
   else()
     set(stage_suffix "${stage}")
   endif()
-  foreach(target_format IN ITEMS dxil spv)
+  # slangc -target dxil exits 0 without writing a file off Windows, so the DXIL
+  # products and their build-time validator stay Windows-only.
+  set(format_targets spv)
+  if(WIN32)
+    set(format_targets dxil spv)
+  endif()
+  foreach(target_format IN ITEMS ${format_targets})
     if(target_format STREQUAL "dxil")
       set(slang_target dxil)
     else()
@@ -290,7 +304,9 @@ endif()
 # function name through the link map. Release carries no usable PDB next to the
 # shipped binary, so /MAP writes bin/mr.map; it adds a text file to bin/ and no
 # library to the link line, which is what the license census reads.
-target_link_options(mr PRIVATE $<$<CONFIG:Release>:/MAP>)
+if(MSVC)
+  target_link_options(mr PRIVATE $<$<CONFIG:Release>:/MAP>)
+endif()
 
 # Offline KTX2 fixture encoder; not linked into the runtime.
 add_executable(mr_ktx2_encode tools/ktx2_encode.cpp)
