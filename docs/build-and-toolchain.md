@@ -252,6 +252,7 @@ tools/generate_registry_assets.py # M1-08：生成 registry_shared_{a,b}.gltf �
 tools/dxil_validate.cpp        # mr_dxil_validate：构建期 DXIL 容器校验 + 截断自检（§5.3/§5.4）
 tools/collect_licenses.py      # M4-06：从安装树逐字复制生成 LICENSES/；--check 只核对不写入，--table 打印依赖表原样行
 tools/check_licenses.py        # M4-06：把 docs/third-party-licenses.md 的每张表与每个数字从同一批真源重新派生并比对
+tools/check_docs.py            # M4-08：发布说明与文档体检（相对链接、两份索引、CLI 表对 --help、发布物七键、包内类别、禁串），--selftest 自带四类注入失败
 ```
 
 产物仍只写构建目录。构建期把整个 `assets/` 与 `shaders/` 复制到 exe 旁；`--asset-root` 可覆盖资产根，缺省为 exe 所在目录，默认模型按 `<asset-root>/assets/models/pbr_showcase.glb` 解析。`--model` 的相对路径按**当前工作目录**解析（以便直接查看任意模型）；着色器目录固定为 exe 旁 `shaders/`。`LICENSES/` 与 `docs/third-party-licenses.md` 是**源树里的声明工件**，不复制进构建目录、不被运行期读取——它们按 M4-04 的发布包要求随包交付（该文档 §6）。
@@ -400,6 +401,8 @@ bash tools/ci_windows.sh [--config release|debug|both] [--log-dir DIR]  # CI 入
 python tools/ci_shader_census.py --manifest <build>/shader-manifest.txt --shaders <build>/shaders  # 产物普查：74 行、37 `.dxil` + 37 `.spv`、存在且非空、stamp 不早于任何 `.dxil`；未登记产物只报告（`extra=<n>`）；`--selftest` 自带夹具
 python tools/check_ci_workflow.py  # workflow 结构自检（35 条文本不变量）+ `.gitattributes` 的 12 条行尾断言；不依赖 PyYAML，`--workflow` 可指向篡改副本做负臂
 bash out/m4-05-verify.sh  # CI 门禁（六段，**没有 freeze 通道**）：静态/自检 → 入口点端到端（both 配置）→ 普查器三负臂 → 检查器三负臂 → 74 份产物对 M4-07 快照 → 内嵌完整 M1-08 链
+python tools/check_docs.py [--mr EXE] [--root DIR]  # 文档体检（不构建、不写文件）：7 份 Markdown 的相对链接、两份索引、README CLI 表对 mr.exe --help、发布物七键与 zip 真源、包内类别、禁串与机器路径；--selftest 四类注入失败；--root 指向副本做负臂
+bash out/m4-08-verify.sh  # 文档与发布说明门禁（四段，**没有 freeze 通道**）：静态 + 增量 Release 构建 + --help 冒烟 → 检查器真跑 + selftest → 三个外部负臂（改错 sha256 / 插断链 / 插不存在的 flag，各恰好 1 条失败）→ 内嵌完整 M1-08 链
 ```
 
 **CI（M4-05）里跑什么、不跑什么**：`.github/workflows/ci.yml` 只有一个 `windows-latest` job，步骤是 checkout → 从 `vcpkg.json` 取 `builtin-baseline` 并 clone/bootstrap vcpkg（托管镜像自带的 vcpkg 不保证含该 commit）→ `actions/cache@v4`（key 含 `hashFiles('vcpkg.json')`）恢复/保存 `vcpkg-cache` → `python tools/check_ci_workflow.py` → `bash tools/ci_windows.sh`（`VCPKG_ROOT` 经 job `env`）→ 失败时 `actions/upload-artifact@v4` 上传 `out/ci-logs`。CI 只跑**无 GPU** 的四类判据（两配置构建、CTest 5/5、着色器产物普查 + 37 个容器 `dxil.dll` 复验、`--help` 冒烟）；像素/性能/长稳/打包/声明门禁全部留在本机——托管 runner 没有 GPU，性能口径还要求同机同驱动。`tools/ci_windows.sh` 不联网、不装依赖，只要求 `VCPKG_ROOT` 与 `cmake/ctest/ninja/python` 在 PATH 上（VS 环境由 `MR_VSDEVCMD`/`vswhere`/Program Files 三种方式发现后用 `cmd` 重入）；首次全量构建（Slang/DXC/SDL3/KTX/Draco）在托管镜像上的耗时未实测，`timeout-minutes: 120` 是上限不是预期。**首次推送后的第一跑是作者动作**：`.github/` 在本里程碑才新建，仓库此前从未跑过托管 CI，文档只写「已接线、待首跑」。
