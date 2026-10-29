@@ -1,0 +1,66 @@
+# M4-05: the GPU-free half of the project on a hosted Windows runner.
+# Build (both presets, zero warnings), unit tests (ctest 5/5), shader product
+# census + a fresh dxil.dll validation of all 37 containers, and the `--help`
+# smoke. Pixel, performance, soak and packaging arms stay on the local gates:
+# hosted runners have no GPU (docs/implementation-checklist.md, M4-05 table).
+name: CI M4-05
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: windows
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: resolve the vcpkg baseline from vcpkg.json
+        run: |
+          baseline=$(python -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['builtin-baseline'])" vcpkg.json)
+          echo "VCPKG_BASELINE=$baseline" >> "$GITHUB_ENV"
+
+      - name: clone vcpkg at the baseline and bootstrap
+        run: |
+          git clone --no-checkout https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg checkout "$VCPKG_BASELINE"
+          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+
+      - name: restore the vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: check this workflow file
+        run: python tools/check_ci_workflow.py
+
+      - name: build + unit tests + shader validation + smoke
+        env:
+          VCPKG_BINARY_SOURCES: clear;filesystem,${{ github.workspace }}/vcpkg-cache,readwrite
+        run: bash tools/ci_windows.sh
+
+      - name: upload ci logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: out/ci-logs
+          if-no-files-found: ignore

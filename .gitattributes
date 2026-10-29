@@ -61,3 +61,16 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+###############################################################################
+# M4-05 CI: scripts must check out with the line endings their interpreter
+# expects. Without eol=lf a Windows checkout can hand CRLF to bash before the
+# first check runs; .bat/.cmd files need CRLF for cmd.
+# tools/check_ci_workflow.py asserts these rules stay in place.
+###############################################################################
+*.sh    text eol=lf
+*.py    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf

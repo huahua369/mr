@@ -46,7 +46,9 @@ def parse_status(path):
             key, sep, value = line.partition(":")
             if sep:
                 fields[key.strip()] = value.strip()
-        if fields.get("Package"):
+        # vcpkg writes every installed feature as its own block repeating the
+        # parent Package, so only blocks without Feature are ports.
+        if fields.get("Package") and not fields.get("Feature"):
             packages.append(fields)
     return packages
 

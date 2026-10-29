@@ -203,6 +203,20 @@ mr_add_shader_variant(bloom_upsample fragment PSMain)
 mr_add_shader_variant(fxaa vertex VSMain)
 mr_add_shader_variant(fxaa fragment PSMain)
 
+# CI (M4-05) reads the registered product list and the dxil.dll the build
+# validated with instead of globbing the shader dir or guessing vcpkg's layout;
+# the build dir also holds retired products with no .slang source.
+set(MR_SHADER_MANIFEST_TEXT "")
+foreach(shader_output IN LISTS MR_SHADER_OUTPUTS)
+  get_filename_component(shader_output_name "${shader_output}" NAME)
+  string(APPEND MR_SHADER_MANIFEST_TEXT "${shader_output_name}\n")
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/shader-manifest.txt" "${MR_SHADER_MANIFEST_TEXT}")
+if(WIN32)
+  file(WRITE "${CMAKE_BINARY_DIR}/ci-info.txt"
+    "slangc=${SLANGC_EXECUTABLE}\ndxil_dll=${MR_DXIL_DLL}\n")
+endif()
+
 if(WIN32)
   list(LENGTH MR_SHADER_DXIL_OUTPUTS MR_DXIL_COUNT)
   set(MR_DXIL_STAMP "${MR_SHADER_OUTPUT_DIR}/dxil-validated.stamp")
