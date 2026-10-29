@@ -11,7 +11,7 @@ if(MSVC)
 endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(mr LANGUAGES C CXX)
+project(mr VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -256,6 +256,22 @@ target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::gl
 
 add_executable(mr src/app/main.cpp)
 target_link_libraries(mr PRIVATE mr_core)
+# PROJECT_VERSION is the only hand-written version number in the tree; the log
+# line and the PE resource below both derive from it.
+target_compile_definitions(mr PRIVATE "MR_VERSION_STRING=\"${PROJECT_VERSION}\"")
+
+if(WIN32)
+  # rc.exe is only on PATH inside a Visual Studio environment (VsDevCmd or
+  # vcvars64); every build entry point in out/ already goes through one.
+  enable_language(RC)
+  set(MR_RC_FILEFLAGS "0x0L")
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(MR_RC_FILEFLAGS "VS_FF_DEBUG")
+  endif()
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/app/mr.rc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/mr.rc" @ONLY)
+  target_sources(mr PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mr.rc")
+endif()
 # The incident block records frames as mr.exe+0xoffset, which only becomes a
 # function name through the link map. Release carries no usable PDB next to the
 # shipped binary, so /MAP writes bin/mr.map; it adds a text file to bin/ and no
@@ -280,6 +296,21 @@ add_custom_target(mr_runtime_assets ALL
 )
 add_dependencies(mr_runtime_assets mr_shaders)
 add_dependencies(mr mr_runtime_assets)
+
+# ---------------------------------------------------------------------------
+# Release package layout (M4-04)
+# ---------------------------------------------------------------------------
+# Install rules are a whitelist, not a directory copy. The build shader dir
+# also holds four retired ibl_env.* products with no .slang source; packaging
+# MR_SHADER_OUTPUTS ships only the 74 registered products (37 variants x 2
+# formats) and leaves the orphans where they are.
+install(TARGETS mr RUNTIME DESTINATION .)
+install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mr.map" DESTINATION . OPTIONAL)
+install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/" DESTINATION assets
+  PATTERN ".gitkeep" EXCLUDE)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/" DESTINATION LICENSES)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md" DESTINATION .)
 
 # ---------------------------------------------------------------------------
 # Tests

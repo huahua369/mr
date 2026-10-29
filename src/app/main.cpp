@@ -847,7 +847,7 @@ int main(int argc, char** argv)
 
     int exitCode = 0;
     {
-        mr::logInfo("mr 0.1.0 | SDL %d.%d.%d (%s)",
+        mr::logInfo("mr " MR_VERSION_STRING " | SDL %d.%d.%d (%s)",
             SDL_MAJOR_VERSION,
             SDL_MINOR_VERSION,
             SDL_MICRO_VERSION,
