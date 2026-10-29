@@ -1497,7 +1497,7 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 ④ **`directx-dxc` 平台限定**是冻结之后才补的（表 2 已写明该形态）；Windows 14 包闭包不变由段②③⑤背书，Linux 闭包 13 包由段④的 `deps` 行钉住。
 ⑤ **失败加载的退出码**：冻结行写 Linux 上 `--screenshot` 失败也退出 0；实测失败臂退出 1（M3-04 的失败分类生效），判据以两行 `ERROR:` 文本为准，退出码按实测钉 1，见段④的 `case exit=1 errors=2`。
 ⑥ **日志 sink 的两个语义**：文件行被 `kRecentLogLineSize=256` 截断（WSL 路径比 Windows 长，`No such file or directory` 被切掉）→ 大小写臂改读 stdout 的完整 `ERROR:` 行；sink 跨会话追加 → 每个臂跑前删 `.bmp/.log/.stdout`，门禁段 3 同样先删，并把每跑的 registry 行数判据从 1 修正为 2（swap 提示 + 退出汇总）。
-⑦ **干净构建与退役产物**：段②的 `rm -rf out/build/x64-release out/build/x64-debug` 让 4 份无源的 `ibl_env.*` 不再出现在构建树，M3-10/M3-11 的历史产物判据按「只允许这 4 个名字缺席」放行（打印 `retired_removed:4`），其他新增/缺失/变化仍致命，两个历史快照文件一个字节未动；同形状的 `out/m3-09-verify.sh` 与 `out/m4-07-verify.sh` 的产物段不在本门禁链内，未改，登记为潜在脆弱点。
+⑦ **干净构建与退役产物**：段②的 `rm -rf out/build/x64-release out/build/x64-debug` 让 4 份无源的 `ibl_env.*` 不再出现在构建树，M3-10/M3-11 的历史产物判据按「只允许这 4 个名字缺席」放行（打印 `retired_removed:4`），其他新增/缺失/变化仍致命，两个历史快照文件一个字节未动；同形状的 `out/m3-09-verify.sh` 与 `out/m4-07-verify.sh` 的产物段不在本门禁链内，结项后补上同一放行谓词并整跑复绿：`out/m3-09-verify-2026-10-29.log` 退出码 0、打印 `retired_removed:4` 且末行 md5 与历史相同；`out/m4-07-verify-run5-pass.log` 末行 `M4-07 verify: PASS`、产物段打印 `retired : 4`，并明确 `snapshot not recorded`，78 行冻结快照未被 74 行树回写。
 ⑧ **WSL 资产传输**：`/mnt/e` 两侧目录可能被重置，`slangc` 等下载物改为 SHA512 校验的缓存种子（`out/m4-02-spike/slang-fetch.log`），臂内不联网重下。
 ⑨ **大小写夹具**：DrvFs 折大小写，`CASE_KEY.GLTf` 的 Linux 大小写臂必须在 WSL 原生文件系统上的副本里跑，仓库里的 `.GLTf` 原文件名不变。
 
