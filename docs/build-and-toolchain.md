@@ -396,7 +396,13 @@ bash out/m4-04-package.sh [--stage DIR] [--out DIR]  # 出包（不构建）：`
 python out/m4-04-pe-info.py mr.exe --ico packaging/mr.ico  # 独立 PE 解析（不用 dumpbin/PowerShell）：版本资源八个字段、图标组/图数对 ICO、导入白名单、子系统，末行 `pe-info: PASS`
 python out/m4-04-dxil-census.py out/m4-04-package/stage-a/mr-0.1.0-windows-x64/shaders --expect 37  # DXIL 普查：DXBC 魔数、声明尺寸等于文件大小、DXIL part 存在、SIGN 缺席、part 直方图
 python tools/generate_icon.py [输出.ico]  # 确定性生成 packaging/mr.ico（6 尺寸、32 位 BGRA DIB + AND mask、纯标准库），门禁重跑后 `cmp`
+bash tools/ci_windows.sh [--config release|debug|both] [--log-dir DIR]  # CI 入口点（workflow 与本机门禁共用）：两配置 presets 配置编译（警告 0）+ CTest 5/5 + 74 份产物普查 + 37 个 `.dxil` 当场复验 + `--help` 冒烟；stdout 只有 `ci: key=value` 汇总行，末行 `ci: M4-05 CI: PASS|FAIL`；不联网、不装依赖
+python tools/ci_shader_census.py --manifest <build>/shader-manifest.txt --shaders <build>/shaders  # 产物普查：74 行、37 `.dxil` + 37 `.spv`、存在且非空、stamp 不早于任何 `.dxil`；未登记产物只报告（`extra=<n>`）；`--selftest` 自带夹具
+python tools/check_ci_workflow.py  # workflow 结构自检（35 条文本不变量）+ `.gitattributes` 的 12 条行尾断言；不依赖 PyYAML，`--workflow` 可指向篡改副本做负臂
+bash out/m4-05-verify.sh  # CI 门禁（六段，**没有 freeze 通道**）：静态/自检 → 入口点端到端（both 配置）→ 普查器三负臂 → 检查器三负臂 → 74 份产物对 M4-07 快照 → 内嵌完整 M1-08 链
 ```
+
+**CI（M4-05）里跑什么、不跑什么**：`.github/workflows/ci.yml` 只有一个 `windows-latest` job，步骤是 checkout → 从 `vcpkg.json` 取 `builtin-baseline` 并 clone/bootstrap vcpkg（托管镜像自带的 vcpkg 不保证含该 commit）→ `actions/cache@v4`（key 含 `hashFiles('vcpkg.json')`）恢复/保存 `vcpkg-cache` → `python tools/check_ci_workflow.py` → `bash tools/ci_windows.sh`（`VCPKG_ROOT` 经 job `env`）→ 失败时 `actions/upload-artifact@v4` 上传 `out/ci-logs`。CI 只跑**无 GPU** 的四类判据（两配置构建、CTest 5/5、着色器产物普查 + 37 个容器 `dxil.dll` 复验、`--help` 冒烟）；像素/性能/长稳/打包/声明门禁全部留在本机——托管 runner 没有 GPU，性能口径还要求同机同驱动。`tools/ci_windows.sh` 不联网、不装依赖，只要求 `VCPKG_ROOT` 与 `cmake/ctest/ninja/python` 在 PATH 上（VS 环境由 `MR_VSDEVCMD`/`vswhere`/Program Files 三种方式发现后用 `cmd` 重入）；首次全量构建（Slang/DXC/SDL3/KTX/Draco）在托管镜像上的耗时未实测，`timeout-minutes: 120` 是上限不是预期。**首次推送后的第一跑是作者动作**：`.github/` 在本里程碑才新建，仓库此前从未跑过托管 CI，文档只写「已接线、待首跑」。
 
 `out/m3-10-verify.sh`、`out/m3-10-regress.sh`、`out/m3-10-soak.sh` 支持 `MODEL=`/`POSES=`/`SIZE=`（regress 另有 `EXE`/`OUT`/`BASE`）换模型与口径，任何第三方 `.glb` 放进 `assets/models/external/` 后都用同一命令与同一预算表测量；默认资产与基线仍指向上表的 `scale_block*.glb`。
 
