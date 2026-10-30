@@ -26,7 +26,7 @@ mr-0.1.0-windows-x64/
   LICENSES/                  30 份逐字许可文本
 ```
 
-包由 `out/m4-04-package.sh` 从一次 Release 构建经 `cmake --install` 白名单落盘，再用固定时间戳、条目排序的 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同（M4-04 验收快照）。本包冻结于 2026-10-29，**不随 M5-01/M5-02/M5-03/M5-04 重新打包**：四个里程碑共 44 份新自产资产（4 个 showcase 加 40 个正/负向夹具）与 8 份着色器产物差异（M5-01/M5-02 重切 scene/oit/shadow × DXIL/SPIR-V 共 6 份，M5-03 新增 `transmission.frag` × DXIL/SPIR-V 共 2 份，M5-04 不新增产物、只重钉 `transmission.frag` 两份）只在源码树与门禁里，包内仍是旧字节；未来按新资产表出包会从 134 份变成 140 份（31 份资产、76 份着色器产物）并换掉这 6 份产物。
+包由 `out/m4-04-package.sh` 从一次 Release 构建经 `cmake --install` 白名单落盘，再用固定时间戳、条目排序的 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同（M4-04 验收快照）。本包冻结于 2026-10-29，**不随 M5-01/M5-02/M5-03/M5-04/M5-05 重新打包**：五个里程碑共 58 份新自产资产（6 个 showcase 加 52 个正/负向夹具）与 8 份着色器产物差异（M5-01/M5-02 重切 scene/oit/shadow × DXIL/SPIR-V 共 6 份，M5-03 新增 `transmission.frag` × DXIL/SPIR-V 共 2 份，M5-04 不新增产物、只重钉 `transmission.frag` 两份，M5-05 不动任何着色器）只在源码树与门禁里，包内仍是旧字节；未来按新资产表出包会从 134 份变成 142 份（33 份资产、76 份着色器产物）并换掉这 6 份产物。
 
 ## 运行要求
 
@@ -58,6 +58,8 @@ mr.exe --model assets\models\scale_block.glb --benchmark --hidden --novsync
 - **M5-02 材质层扩展**（2026-10-30，源码后于本包）：`KHR_materials_clearcoat`、`KHR_materials_sheen`、`KHR_materials_anisotropy` 与 `KHR_materials_iridescence` 的导入校验与分层着色——材质贴图槽 7→12（新增 clearcoat、clearcoatNormal、sheenColor、anisotropy 与 iridescenceThickness）、`SceneMaterialPS` 320→544 B、scene/OIT 片元用满 SDL_gpu 的 16 个采样器上限；clearcoatRoughness/sheenRoughness/iridescence 三张贴图只解析校验、按因子回退并 warning。四层着色在独立 `shadeSceneLayered` 里，未启用扩展的资产保持历史基线逐字节一致；transmission/volume 系列由 M5-03 补齐。机制见[架构](architecture.md) §5.37、偏离见 §12 第 46 条。
 - **M5-03 透射材质扩展**（2026-10-30，源码后于本包）：`KHR_materials_transmission` 与 `KHR_materials_volume` 的导入校验与屏幕空间折射——`scene`/`oit` 的 16 个片元采样器已满，透射面因此走独立的仅 fragment `transmission.frag`（14 个采样器 + 4 个 UBO，`SceneMaterialPS` 保持 544 B，新增 176 B 的 `TransmissionPS`）；主通道改 `RESOLVE_AND_STORE` 后把 HDR 颜色拷进每帧槽的 `sceneColorCopy` 供折射采样，透射 pass 位于主通道与 OIT 之间、写深度、近→远不合并，`--no-transmission` 关闭整条通道且不分配拷贝。既有 74 份着色器产物逐字节不变、只新增 2 份，`material_transmission_showcase.glb`（9 材质、7 个透射）在两后端 1280×720 各出一份截图。机制见[架构](architecture.md) §5.38、偏离见 §12 第 47 条。
 - **M5-04 材质扩散透射与色散**（2026-10-30，源码后于本包）：`KHR_materials_diffuse_transmission` 与 `KHR_materials_dispersion` 的导入校验与着色——扩散透射复用 M5-03 的 `transmission.frag` 与透射批次（`TransmissionPS.diffuseParams.z` 模式位），透射片元采样器 14→16（新增扩散透射图与颜色图，恰好用满 SDL_gpu 上限）、`TransmissionPS` 176→272 B，`SceneMaterialPS` 保持 544 B，产物仍是 76 份、只有 `transmission.frag.{dxil,spv}` 重钉；扩散项用自身 UV 的 5 tap 背景混合替换基底权重，色散在「transmission + volume + dispersion > 0」时把 IOR 按 `±0.025·dispersion·(ior−1)` 采成三通道各折射一次；`material_diffuse_transmission_showcase.glb`（9 材质）在两后端 1280×720 各出一份截图。机制见[架构](architecture.md) §5.39、偏离见 §12 第 48 条。
+
+- **M5-05 KHR_mesh_quantization 量化网格导入**（2026-10-30，源码后于本包）：按规范接受量化属性——POSITION/TEXCOORD_0 的 BYTE/UBYTE/SHORT/USHORT（归一化与非归一化）、NORMAL/TANGENT 的归一化 BYTE/SHORT、量化 morph 增量——解码复用 `AccessorDecoder` 的四条规范公式，解量化交给节点变换/`inverseBindMatrices`/`KHR_texture_transform`，AABB 由解码后的 POSITION 计算。扩展进入 `extensionsRequired` 白名单；声明按 `extensionsUsed ∪ extensionsRequired` 判定，used-only 接受并 warning 一次（解释性偏离），完全未声明却出现量化基属性则失败并点名缺失扩展；非 FLOAT 属性的合法性收敛成一张表（COLOR_0/WEIGHTS_0/JOINTS_0 不扩），Draco 与量化 accessor 组合显式报错。纯导入项：不改 `shaders/`、不改 `src/render/`、无新 CLI，76 份着色器产物逐字节不变、管线槽仍 32；`quantized_showcase.glb`（59,520 B）与浮点孪生 `quantized_showcase_float.glb`（90,908 B）两后端 1280×720 逐字节相同，12 条历史像素臂逐字节一致，3 个正向夹具加载成功、9 个负向夹具逐一失败/回退。机制见[架构](architecture.md) §5.40、偏离见 §12 第 49 条、验收见[实施清单](implementation-checklist.md)「M5-05 量化网格导入验收快照」。
 
 逐项机制与数字见架构 §5 与 §10；里程碑状态见[实施清单](implementation-checklist.md)。
 
@@ -99,6 +101,7 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 | `out/m4-09-verify.sh` | 默认 Vulkan 顺序、历史启动点钉 D3D12、默认基线 | `M4-09 verify: PASS` |
 | `out/m4-08-verify.sh` | 本文件与文档一致性（链接/索引/CLI/发布物/包内类别）、三个负臂、内嵌链 | `M4-08 verify: PASS` |
 | `out/m5-04-verify.sh` | 扩散透射与色散（源码树，后于本包）：静态不变量、两配置构建 + CTest 5/5、76 份产物、SPIR-V 40 行普查、12 条历史像素臂、两后端 showcase + 七对单球 A/B、三个文档/许可/CI 检查器 | `M5-04 verify: PASS` |
+| `out/m5-05-verify.sh` | 量化网格导入（源码树，后于本包）：静态不变量、两配置构建 + CTest 5/5、76 份产物 0 变化、SPIR-V 40 行普查、12 条历史像素臂、量化 showcase 与浮点孪生两后端逐字节 + `--msaa 1` + 负向 CLI + `--help`、三个文档/许可/CI 检查器 | `M5-05 verify: PASS` |
 
 着色器字节由 `out/m4-07-shader-md5.txt`（78 行历史快照）与包内 74 份产物逐名核对，0 变化；默认画面由 M4-09 的六份 Vulkan 基线两跑 6/6 逐字节相同背书。M4-04 的干净环境近似是「解压到仓库之外 + 清掉 `SDL_*`/`VK_*`/`MR_*`/`VCPKG_*` + 换工作目录」，并与构建树截图逐字节比对；**没有在只装 Windows 的干净机器上验证过**。
 
@@ -143,6 +146,7 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 | `KHR_materials_volume` | 厚度（薄壁近似）与体积衰减；没有 transmission 时整段忽略并警告 | 架构 §5.38 |
 | `KHR_texture_basisu` | KTX2/BasisU → BC7；`--no-ktx2` 转 RGBA8 | 架构 §5.20 |
 | `KHR_draco_mesh_compression` | worker 内解码并注入 accessor；`--no-draco` 拒绝 | 架构 §5.21 |
+| `KHR_mesh_quantization` | 量化 POSITION/NORMAL/TANGENT/TEXCOORD_0 与量化 morph 增量（纯导入，8/16 位整型）；used-only 接受并 warning，未声明的量化基属性失败；Draco 组合不支持 | 架构 §5.40 |
 | `MSFT_lod` | node 级 LOD 链，最高 4 级；`--no-lod` 全画 LOD0 | 架构 §6.2 与 M3-09 节 |
 
 关键上限（超出即告警/丢弃或整链作废）：每顶点 4 个蒙皮影响、每图元 16 个 morph 目标与全场景 32 MiB 增量、每 skin 1024 关节、LOD 4 级、punctual 灯 8 个；透射片元 16 个采样器已在 M5-04 用满（新材质贴图必须先改通道设计）。完整清单见 README「已知限制」。
@@ -162,7 +166,7 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 ## 未做 / 下一步
 
 - M4-03 macOS/Metal（MSL/metallib、真机验证）。M4-02 Linux 已于 2026-10-29 完成，剩余动作只是托管 runner 首跑。
-- clearcoat/sheen/anisotropy/iridescence 已于 M5-02 实现，但 scene/OIT 的 16 个片元采样器已是 SDL_gpu 上限（clearcoatRoughness/sheenRoughness/iridescence 三张贴图按因子回退并 warning，各向异性只作用于直接光）；transmission/volume 已于 M5-03 实现为独立的单层屏幕空间折射通道（透射面之间不互相折射、被先画透射面遮挡的 OIT 混合面不再参与合成、没有背面厚度/焦散/多次散射，四层扩展不在透射面叠加）；`KHR_materials_diffuse_transmission` 与 `KHR_materials_dispersion` 已于 M5-04 实现，扩散透射只是自身 UV 上的屏幕空间背景混合（不折射、不乘 occlusion/体积衰减、被有效 transmission 覆盖时后者优先），色散是三通道 IOR 各折射一次而非光谱采样，且透射片元的 16 个采样器已用满——再加任何材质贴图都必须先改通道设计。M5-01～M5-04 都在 0.1.0 冻结包之外，包内仍是 M4-04 的旧字节。
+- clearcoat/sheen/anisotropy/iridescence 已于 M5-02 实现，但 scene/OIT 的 16 个片元采样器已是 SDL_gpu 上限（clearcoatRoughness/sheenRoughness/iridescence 三张贴图按因子回退并 warning，各向异性只作用于直接光）；transmission/volume 已于 M5-03 实现为独立的单层屏幕空间折射通道（透射面之间不互相折射、被先画透射面遮挡的 OIT 混合面不再参与合成、没有背面厚度/焦散/多次散射，四层扩展不在透射面叠加）；`KHR_materials_diffuse_transmission` 与 `KHR_materials_dispersion` 已于 M5-04 实现，扩散透射只是自身 UV 上的屏幕空间背景混合（不折射、不乘 occlusion/体积衰减、被有效 transmission 覆盖时后者优先），色散是三通道 IOR 各折射一次而非光谱采样，且透射片元的 16 个采样器已用满——再加任何材质贴图都必须先改通道设计。`KHR_mesh_quantization` 已于 M5-05 支持（纯导入项：量化 POSITION/NORMAL/TANGENT/TEXCOORD_0 与量化 morph 增量，解量化由资产用节点变换/`inverseBindMatrices`/`KHR_texture_transform` 表达，AABB 由解码后的 POSITION 计算），但 Draco 与量化 accessor 不组合、UV1 与 `EXT_meshopt_compression` 仍不支持、量化误差不补偿。M5-01～M5-05 都在 0.1.0 冻结包之外，包内仍是 M4-04 的旧字节（未来按新资产表出包是 142 份 / 33 份资产）。
 - DXIL 签名若工具链提供可用路径再评估；干净 Windows 机器实跑需要作者提供机器。
 - 安装器、代码签名、自动更新、SBOM 仍属范围外。
 - 托管 CI 首次推送与分支保护设置是作者动作。

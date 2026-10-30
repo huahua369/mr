@@ -427,6 +427,99 @@ bool isUnsignedIntegerType(int componentType)
         componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT;
 }
 
+// KHR_mesh_quantization widens the component types each attribute may use. The
+// core and extension tables live here so primitive validation and the morph
+// delta fallback cannot drift apart.
+enum class QuantizedAttribute
+{
+    Position,
+    NormalTangent,
+    TexCoord,
+    Color,
+    MorphPosition,
+    MorphNormalTangent,
+};
+
+enum class AttributeTypeStatus
+{
+    Allowed,
+    RequiresExtension,
+    Unsupported,
+};
+
+bool coreAttributeType(QuantizedAttribute attribute, int componentType, bool normalized)
+{
+    if (componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+        return !normalized;
+    }
+    const bool coreInteger =
+        componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE ||
+        componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT;
+    return coreInteger && normalized &&
+        (attribute == QuantizedAttribute::TexCoord || attribute == QuantizedAttribute::Color);
+}
+
+bool quantizedAttributeType(QuantizedAttribute attribute, int componentType, bool normalized)
+{
+    switch (attribute) {
+    case QuantizedAttribute::Position:
+    case QuantizedAttribute::TexCoord:
+        return componentType == TINYGLTF_COMPONENT_TYPE_BYTE ||
+            componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE ||
+            componentType == TINYGLTF_COMPONENT_TYPE_SHORT ||
+            componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT;
+    case QuantizedAttribute::MorphPosition:
+        return componentType == TINYGLTF_COMPONENT_TYPE_BYTE ||
+            componentType == TINYGLTF_COMPONENT_TYPE_SHORT;
+    case QuantizedAttribute::NormalTangent:
+    case QuantizedAttribute::MorphNormalTangent:
+        return normalized &&
+            (componentType == TINYGLTF_COMPONENT_TYPE_BYTE ||
+                componentType == TINYGLTF_COMPONENT_TYPE_SHORT);
+    case QuantizedAttribute::Color:
+        return false;
+    }
+    return false;
+}
+
+AttributeTypeStatus attributeTypeStatus(
+    QuantizedAttribute attribute,
+    int componentType,
+    bool normalized)
+{
+    if (coreAttributeType(attribute, componentType, normalized)) {
+        return AttributeTypeStatus::Allowed;
+    }
+    if (quantizedAttributeType(attribute, componentType, normalized)) {
+        return AttributeTypeStatus::RequiresExtension;
+    }
+    return AttributeTypeStatus::Unsupported;
+}
+
+struct QuantizationContext
+{
+    bool required = false;
+    bool declared = false;
+    bool usedOnlyWarned = false;
+    std::size_t primitives = 0;
+    std::size_t positions = 0;
+    std::size_t normals = 0;
+    std::size_t tangents = 0;
+    std::size_t texcoords = 0;
+    std::size_t morphDeltas = 0;
+
+    void noteUsedOnly()
+    {
+        if (!declared || required || usedOnlyWarned) {
+            return;
+        }
+        usedOnlyWarned = true;
+        logWarn("KHR_mesh_quantization is listed in extensionsUsed but not extensionsRequired; "
+                "quantized attributes are accepted, but the spec requires the extension to be required.");
+    }
+};
+
+
 double readRawComponent(const std::uint8_t* pointer, int componentType)
 {
     switch (componentType) {
@@ -1889,6 +1982,7 @@ bool supportedRequiredExtension(const std::string& extension)
         extension == "KHR_materials_dispersion" ||
         extension == "KHR_texture_basisu" ||
         extension == "KHR_draco_mesh_compression" ||
+        extension == "KHR_mesh_quantization" ||
         extension == "MSFT_lod";
 }
 
@@ -2136,17 +2230,30 @@ bool morphAttributeIsAbsolute(const tinygltf::Value& extras, const char* attribu
 bool morphAccessorUsable(
     const tinygltf::Model& model,
     int accessorIndex,
-    std::size_t expectedCount)
+    std::size_t expectedCount,
+    QuantizedAttribute attribute,
+    const QuantizationContext& quantization,
+    bool& quantized)
 {
+    quantized = false;
     if (accessorIndex < 0 ||
         static_cast<std::size_t>(accessorIndex) >= model.accessors.size()) {
         return false;
     }
     const tinygltf::Accessor& accessor = model.accessors[static_cast<std::size_t>(accessorIndex)];
-    return accessor.type == TINYGLTF_TYPE_VEC3 &&
-        accessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT &&
-        accessor.count == expectedCount &&
-        !accessor.normalized;
+    if (accessor.type != TINYGLTF_TYPE_VEC3 || accessor.count != expectedCount) {
+        return false;
+    }
+    const AttributeTypeStatus status =
+        attributeTypeStatus(attribute, accessor.componentType, accessor.normalized);
+    if (status == AttributeTypeStatus::Unsupported) {
+        return false;
+    }
+    if (status == AttributeTypeStatus::RequiresExtension && !quantization.declared) {
+        return false;
+    }
+    quantized = status == AttributeTypeStatus::RequiresExtension;
+    return true;
 }
 
 void analyzeMorphPrimitive(
@@ -2156,6 +2263,7 @@ void analyzeMorphPrimitive(
     const tinygltf::Primitive& primitive,
     const tinygltf::Value& meshExtras,
     std::size_t vertexCount,
+    QuantizationContext& quantization,
     PrimitiveMorphInfo& info)
 {
     const std::string label = "mesh[" + std::to_string(meshIndex) + "] primitive[" +
@@ -2211,10 +2319,19 @@ void analyzeMorphPrimitive(
 
         // A POSITION delta that does not match the primitive's vertex count makes
         // the whole target unusable; the weight slot is kept so the asset's
-        // weight vector still lines up.
+        // weight vector still lines up. Quantized deltas follow the same rule:
+        // an undeclared or illegal component type drops the target/attribute
+        // with a warning instead of failing the whole asset.
         bool dropTarget = false;
+        bool positionQuantized = false;
         if (accessorIndices[0] >= 0 &&
-            !morphAccessorUsable(model, accessorIndices[0], vertexCount)) {
+            !morphAccessorUsable(
+                model,
+                accessorIndices[0],
+                vertexCount,
+                QuantizedAttribute::MorphPosition,
+                quantization,
+                positionQuantized)) {
             logWarn("%s target %zu has an invalid POSITION delta accessor; the target is ignored.",
                 label.c_str(),
                 target);
@@ -2224,15 +2341,31 @@ void analyzeMorphPrimitive(
         if (dropTarget) {
             accessorIndices[0] = accessorIndices[1] = accessorIndices[2] = -1;
         } else {
+            if (positionQuantized) {
+                quantization.noteUsedOnly();
+                ++quantization.morphDeltas;
+            }
             for (int slot = 1; slot < 3; ++slot) {
-                if (accessorIndices[slot] >= 0 &&
-                    !morphAccessorUsable(model, accessorIndices[slot], vertexCount)) {
+                if (accessorIndices[slot] < 0) {
+                    continue;
+                }
+                bool quantized = false;
+                if (!morphAccessorUsable(
+                        model,
+                        accessorIndices[slot],
+                        vertexCount,
+                        QuantizedAttribute::MorphNormalTangent,
+                        quantization,
+                        quantized)) {
                     logWarn("%s target %zu has an invalid %s delta accessor; the attribute is skipped.",
                         label.c_str(),
                         target,
                         kAttributeNames[slot]);
                     accessorIndices[slot] = -1;
                     ++droppedAttributes;
+                } else if (quantized) {
+                    quantization.noteUsedOnly();
+                    ++quantization.morphDeltas;
                 }
             }
         }
@@ -2271,7 +2404,7 @@ void analyzeMorphPrimitive(
     }
 }
 
-MorphAnalysis buildMorphAnalysis(const tinygltf::Model& model)
+MorphAnalysis buildMorphAnalysis(const tinygltf::Model& model, QuantizationContext& quantization)
 {
     MorphAnalysis analysis(model.meshes.size());
     for (std::size_t meshIndex = 0; meshIndex < model.meshes.size(); ++meshIndex) {
@@ -2300,6 +2433,7 @@ MorphAnalysis buildMorphAnalysis(const tinygltf::Model& model)
                     primitive,
                     mesh.extras,
                     vertexCount,
+                    quantization,
                     info);
             }
 
@@ -2362,7 +2496,7 @@ bool appendMorphGeometry(
                 }
                 glm::vec4 delta(0.0f);
                 for (int component = 0; component < 3; ++component) {
-                    const float value = static_cast<float>(raw[component]);
+                    const float value = static_cast<float>(decoder.decode(raw[component]));
                     if (!std::isfinite(value)) {
                         ++nonFiniteValues;
                         continue;
@@ -2428,6 +2562,7 @@ bool traverseNode(
     std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
     DracoLoadContext& draco,
+    QuantizationContext& quantization,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::string& error);
@@ -2693,6 +2828,11 @@ bool prepareDracoPrimitive(
             error = "attribute '" + entry.first + "' is sparse; Draco accessors must not be.";
             return false;
         }
+        if (accessor.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT || accessor.normalized) {
+            error = "attribute '" + entry.first + "' must be an unnormalized FLOAT accessor; "
+                "KHR_draco_mesh_compression cannot be combined with quantized attributes.";
+            return false;
+        }
         const int components = componentCount(accessor.type);
         DracoComponentType componentType = DracoComponentType::Float32;
         if (components < 1 || components > 4 ||
@@ -2849,6 +2989,73 @@ bool prepareDracoPrimitive(
     return true;
 }
 
+struct QuantizedAttributes
+{
+    bool position = false;
+    bool normal = false;
+    bool tangent = false;
+    bool texcoord = false;
+};
+
+// Runs before the geometry cache lookup so a shared mesh whose second node hits
+// the cache still gets its accessor types checked.
+bool validatePrimitiveAttributeTypes(
+    const tinygltf::Model& model,
+    const tinygltf::Primitive& primitive,
+    QuantizationContext& quantization,
+    QuantizedAttributes& quantized,
+    std::string& error)
+{
+    static constexpr struct
+    {
+        const char* name;
+        QuantizedAttribute kind;
+        bool QuantizedAttributes::*flag;
+    } kAttributes[] = {
+        { "POSITION", QuantizedAttribute::Position, &QuantizedAttributes::position },
+        { "NORMAL", QuantizedAttribute::NormalTangent, &QuantizedAttributes::normal },
+        { "TANGENT", QuantizedAttribute::NormalTangent, &QuantizedAttributes::tangent },
+        { "TEXCOORD_0", QuantizedAttribute::TexCoord, &QuantizedAttributes::texcoord },
+        { "COLOR_0", QuantizedAttribute::Color, nullptr },
+    };
+
+    for (const auto& rule : kAttributes) {
+        const auto it = primitive.attributes.find(rule.name);
+        if (it == primitive.attributes.end() || it->second < 0) {
+            continue;
+        }
+        if (static_cast<std::size_t>(it->second) >= model.accessors.size()) {
+            error = std::string(rule.name) + " references accessor " +
+                std::to_string(it->second) + " which does not exist.";
+            return false;
+        }
+        const tinygltf::Accessor& accessor =
+            model.accessors[static_cast<std::size_t>(it->second)];
+        const AttributeTypeStatus status =
+            attributeTypeStatus(rule.kind, accessor.componentType, accessor.normalized);
+        if (status == AttributeTypeStatus::Unsupported) {
+            error = std::string(rule.name) + " uses an unsupported componentType " +
+                std::to_string(accessor.componentType) +
+                (accessor.normalized ? " (normalized)." : " (not normalized).");
+            return false;
+        }
+        if (status == AttributeTypeStatus::RequiresExtension) {
+            if (!quantization.declared) {
+                error = std::string(rule.name) + " uses a quantized componentType " +
+                    std::to_string(accessor.componentType) +
+                    (accessor.normalized ? " (normalized)" : " (not normalized)") +
+                    ", which requires KHR_mesh_quantization in extensionsRequired.";
+                return false;
+            }
+            quantization.noteUsedOnly();
+            if (rule.flag != nullptr) {
+                quantized.*(rule.flag) = true;
+            }
+        }
+    }
+    return true;
+}
+
 bool appendPrimitive(
     tinygltf::Model& model,
     const tinygltf::Primitive& primitive,
@@ -2864,6 +3071,7 @@ bool appendPrimitive(
     std::size_t& fallbackMaterialIndex,
     GeometryCache& geometry,
     DracoLoadContext& draco,
+    QuantizationContext& quantization,
     Scene& scene,
     std::string& error)
 {
@@ -2891,6 +3099,11 @@ bool appendPrimitive(
         return false;
     }
 
+    QuantizedAttributes quantized;
+    if (!validatePrimitiveAttributeTypes(model, primitive, quantization, quantized, error)) {
+        return false;
+    }
+
     AccessorDecoder positions;
     if (!positions.initialize(model, positionIt->second, error)) {
         error = "POSITION: " + error;
@@ -2898,10 +3111,6 @@ bool appendPrimitive(
     }
     if (positions.components() != 3) {
         error = "POSITION must be a VEC3 accessor.";
-        return false;
-    }
-    if (!isUnsignedIntegerType(positions.componentType()) && positions.componentType() != TINYGLTF_COMPONENT_TYPE_FLOAT) {
-        error = "POSITION uses an unsupported component type.";
         return false;
     }
 
@@ -2953,6 +3162,14 @@ bool appendPrimitive(
         scene.vertices.size() > kMaxVertices - vertexCountSize) {
         error = "the scene exceeds the vertex limit.";
         return false;
+    }
+
+    if (quantized.position || quantized.normal || quantized.tangent || quantized.texcoord) {
+        ++quantization.primitives;
+        quantization.positions += quantized.position ? 1 : 0;
+        quantization.normals += quantized.normal ? 1 : 0;
+        quantization.tangents += quantized.tangent ? 1 : 0;
+        quantization.texcoords += quantized.texcoord ? 1 : 0;
     }
 
     const std::uint32_t baseVertex = static_cast<std::uint32_t>(scene.vertices.size());
@@ -3495,6 +3712,7 @@ bool traverseNode(
     std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
     DracoLoadContext& draco,
+    QuantizationContext& quantization,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::string& error)
@@ -3607,6 +3825,7 @@ bool traverseNode(
                     fallbackMaterialIndex,
                     geometry,
                     draco,
+                    quantization,
                     scene,
                     error)) {
                 error = "mesh[" + std::to_string(node.mesh) + "] primitive[" +
@@ -3651,6 +3870,7 @@ bool traverseNode(
                 morphDeltaFloat4s,
                 geometry,
                 draco,
+                quantization,
                 scene,
                 fallbackMaterialIndex,
                 error)) {
@@ -3852,6 +4072,7 @@ bool loadLodChains(
     std::size_t& morphDeltaFloat4s,
     GeometryCache& geometry,
     DracoLoadContext& draco,
+    QuantizationContext& quantization,
     Scene& scene,
     std::size_t& fallbackMaterialIndex,
     std::vector<std::uint8_t>& nodeState,
@@ -3902,6 +4123,7 @@ bool loadLodChains(
                     morphDeltaFloat4s,
                     geometry,
                     draco,
+                    quantization,
                     scene,
                     fallbackMaterialIndex,
                     error)) {
@@ -4706,6 +4928,14 @@ bool loadGltf(
         }
     }
 
+    QuantizationContext quantization;
+    quantization.required =
+        std::find(model.extensionsRequired.begin(), model.extensionsRequired.end(),
+            "KHR_mesh_quantization") != model.extensionsRequired.end();
+    quantization.declared = quantization.required ||
+        std::find(model.extensionsUsed.begin(), model.extensionsUsed.end(),
+            "KHR_mesh_quantization") != model.extensionsUsed.end();
+
     std::vector<std::string> imageErrors;
     if (!loadImages(model, decode, absolutePath, modelDirectory, scene, imageErrors, error)) {
         error = absolutePath + ": " + error;
@@ -4808,7 +5038,7 @@ bool loadGltf(
 
     loadSkins(model, scene);
 
-    const MorphAnalysis morphs = buildMorphAnalysis(model);
+    const MorphAnalysis morphs = buildMorphAnalysis(model, quantization);
     std::size_t morphDeltaFloat4s = 0;
     std::size_t fallbackMaterialIndex = kMissingMaterial;
     std::vector<std::uint8_t> nodeState(model.nodes.size(), 0);
@@ -4834,6 +5064,7 @@ bool loadGltf(
                 morphDeltaFloat4s,
                 geometry,
                 draco,
+                quantization,
                 scene,
                 fallbackMaterialIndex,
                 error)) {
@@ -4854,12 +5085,23 @@ bool loadGltf(
             morphDeltaFloat4s,
             geometry,
             draco,
+            quantization,
             scene,
             fallbackMaterialIndex,
             nodeState,
             error)) {
         error = absolutePath + ": " + error;
         return false;
+    }
+    if (quantization.primitives != 0 || quantization.morphDeltas != 0) {
+        logInfo("KHR_mesh_quantization: %zu primitive(s) | POSITION %zu, NORMAL %zu, TANGENT %zu, "
+                "TEXCOORD_0 %zu | morph deltas %zu",
+            quantization.primitives,
+            quantization.positions,
+            quantization.normals,
+            quantization.tangents,
+            quantization.texcoords,
+            quantization.morphDeltas);
     }
     finalizeSkinning(scene);
     logMorphStats(scene, morphDeltaFloat4s);
