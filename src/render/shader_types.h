@@ -52,10 +52,17 @@ struct SceneFramePS
 };
 
 // Texture slots follow the bind order in scene_shade.slang: baseColor,
-// metallicRoughness, normal, occlusion, emissive. uvTransformA holds
-// (m00, m01, m10, m11) and uvTransformB holds (offset.x, offset.y). Identity
-// transforms are written explicitly so the shader never branches on presence.
-inline constexpr std::size_t kMaterialTextureSlots = 5;
+// metallicRoughness, normal, occlusion, emissive, specular, specularColor.
+// uvTransformA holds (m00, m01, m10, m11) and uvTransformB holds
+// (offset.x, offset.y). Identity transforms are written explicitly so the
+// shader never branches on presence.
+inline constexpr std::size_t kMaterialTextureSlots = 7;
+
+// extensionParams.z bit set. The shader reads it once and keeps the original
+// lighting path for materials that do not opt into an extension.
+inline constexpr std::uint32_t kMaterialFlagUnlit = 1u << 0;
+inline constexpr std::uint32_t kMaterialFlagIor = 1u << 1;
+inline constexpr std::uint32_t kMaterialFlagSpecular = 1u << 2;
 
 struct SceneMaterialPS
 {
@@ -63,6 +70,10 @@ struct SceneMaterialPS
     glm::vec4 emissiveFactor;
     glm::vec4 factors;
     glm::vec4 textureParams;
+    // rgb: KHR_materials_specular color factor, a unused.
+    glm::vec4 specularColorFactor;
+    // x: KHR_materials_ior, y: KHR_materials_specular factor, z: kMaterialFlag* bits.
+    glm::vec4 extensionParams;
     glm::vec4 uvTransformA[kMaterialTextureSlots];
     glm::vec4 uvTransformB[kMaterialTextureSlots];
 };
@@ -164,9 +175,11 @@ static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(offsetof(SceneFramePS, oitParams) == 192);
 static_assert(offsetof(SceneFramePS, debugParams) == 208);
-static_assert(sizeof(SceneMaterialPS) == 224);
-static_assert(offsetof(SceneMaterialPS, uvTransformA) == 64);
-static_assert(offsetof(SceneMaterialPS, uvTransformB) == 144);
+static_assert(sizeof(SceneMaterialPS) == 320);
+static_assert(offsetof(SceneMaterialPS, specularColorFactor) == 64);
+static_assert(offsetof(SceneMaterialPS, extensionParams) == 80);
+static_assert(offsetof(SceneMaterialPS, uvTransformA) == 96);
+static_assert(offsetof(SceneMaterialPS, uvTransformB) == 208);
 static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);

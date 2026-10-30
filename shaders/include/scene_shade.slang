@@ -4,8 +4,8 @@
 
 // Shared between scene.slang (opaque/alpha-blended batch) and oit.slang
 // (per-triangle accumulation pass). Both declare the same resource bindings so
-// the renderer can bind nine sampler pairs and three fragment buffers once per
-// batch regardless of which pass draws.
+// the renderer can bind eleven sampler pairs and three fragment buffers once
+// per batch regardless of which pass draws.
 
 [[vk::binding(0, 3)]]
 ConstantBuffer<SceneFramePS> framePS : register(b0, space3);
@@ -17,8 +17,8 @@ ConstantBuffer<SceneMaterialPS> materialPS : register(b1, space3);
 ConstantBuffer<SceneLightsPS> lightsPS : register(b2, space3);
 
 // The Vulkan branch keeps one combined sampler per material slot, numbered in
-// the order src/render/renderer.cpp binds them (five material slots, then the
-// shadow map at base slot 5, then the three IBL cubes at 6..8).
+// the order src/render/renderer.cpp binds them (seven material slots, then the
+// shadow map at base slot 7, then the three IBL cubes at 8..10).
 #if defined(MR_VULKAN)
 [[vk::binding(0, 2)]]
 Sampler2D<float4> baseColorTexture;
@@ -31,12 +31,16 @@ Sampler2D<float4> occlusionTexture;
 [[vk::binding(4, 2)]]
 Sampler2D<float4> emissiveTexture;
 [[vk::binding(5, 2)]]
-Sampler2D<float> shadowMap;
+Sampler2D<float4> specularTexture;
 [[vk::binding(6, 2)]]
-SamplerCube<float4> irradianceCube;
+Sampler2D<float4> specularColorTexture;
 [[vk::binding(7, 2)]]
-SamplerCube<float4> prefilteredCube;
+Sampler2D<float> shadowMap;
 [[vk::binding(8, 2)]]
+SamplerCube<float4> irradianceCube;
+[[vk::binding(9, 2)]]
+SamplerCube<float4> prefilteredCube;
+[[vk::binding(10, 2)]]
 Sampler2D<float4> brdfLut;
 #else
 [[vk::binding(0, 2)]]
@@ -65,24 +69,34 @@ Texture2D<float4> emissiveTexture : register(t4, space2);
 SamplerState emissiveSampler : register(s4, space2);
 
 [[vk::binding(10, 2)]]
-Texture2D<float> shadowMap : register(t5, space2);
+Texture2D<float4> specularTexture : register(t5, space2);
 [[vk::binding(11, 2)]]
-SamplerState shadowSampler : register(s5, space2);
+SamplerState specularSampler : register(s5, space2);
 
 [[vk::binding(12, 2)]]
-TextureCube<float4> irradianceCube : register(t6, space2);
+Texture2D<float4> specularColorTexture : register(t6, space2);
 [[vk::binding(13, 2)]]
-SamplerState irradianceSampler : register(s6, space2);
+SamplerState specularColorSampler : register(s6, space2);
 
 [[vk::binding(14, 2)]]
-TextureCube<float4> prefilteredCube : register(t7, space2);
+Texture2D<float> shadowMap : register(t7, space2);
 [[vk::binding(15, 2)]]
-SamplerState prefilteredSampler : register(s7, space2);
+SamplerState shadowSampler : register(s7, space2);
 
 [[vk::binding(16, 2)]]
-Texture2D<float4> brdfLut : register(t8, space2);
+TextureCube<float4> irradianceCube : register(t8, space2);
 [[vk::binding(17, 2)]]
-SamplerState brdfLutSampler : register(s8, space2);
+SamplerState irradianceSampler : register(s8, space2);
+
+[[vk::binding(18, 2)]]
+TextureCube<float4> prefilteredCube : register(t9, space2);
+[[vk::binding(19, 2)]]
+SamplerState prefilteredSampler : register(s9, space2);
+
+[[vk::binding(20, 2)]]
+Texture2D<float4> brdfLut : register(t10, space2);
+[[vk::binding(21, 2)]]
+SamplerState brdfLutSampler : register(s10, space2);
 #endif
 
 struct PSInput
@@ -128,6 +142,25 @@ float3 fresnelSchlick(float cosTheta, float3 f0)
 float3 fresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
 {
     return f0 + (max(float3(1.0 - roughness), f0) - f0) * pow(1.0 - cosTheta, 5.0);
+}
+
+// KHR_materials_specular turns the grazing reflectance into a per-material
+// value and permits an RGB f0, so the Schlick tail uses f90 instead of 1.
+float3 fresnelSchlickF90(float cosTheta, float3 f0, float f90)
+{
+    return f0 + (f90 - f0) * pow(1.0 - cosTheta, 5.0);
+}
+
+float3 fresnelSchlickRoughnessF90(float cosTheta, float3 f0, float f90, float roughness)
+{
+    return f0 + (max(float3(f90 * (1.0 - roughness)), f0) - f0) *
+        pow(1.0 - cosTheta, 5.0);
+}
+
+// Energy conservation for an RGB Fresnel term uses the largest channel.
+float maxComponent(float3 value)
+{
+    return max(value.r, max(value.g, value.b));
 }
 
 // Reference copy of punctualDistanceAttenuation() in
@@ -178,6 +211,34 @@ float3 shadeDirectLight(
 
     float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
     float3 diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
+    return (diffuseWeight * baseColor / PI + specular) * radiance * nDotL * shadow;
+}
+
+// Same lobe as shadeDirectLight, but for materials that set KHR_materials_ior
+// and/or KHR_materials_specular. The diffuse weight uses the largest Fresnel
+// channel so an RGB f0 cannot add energy.
+float3 shadeDirectLightExtended(
+    float3 shadingNormal,
+    float3 toView,
+    float3 toLight,
+    float3 radiance,
+    float shadow,
+    float3 baseColor,
+    float metallic,
+    float roughness,
+    float3 f0,
+    float f90)
+{
+    float3 halfVector = normalize(toView + toLight);
+    float nDotL = saturate(dot(shadingNormal, toLight));
+    float nDotV = max(dot(shadingNormal, toView), 1.0e-5);
+
+    float3 fresnel = fresnelSchlickF90(saturate(dot(halfVector, toView)), f0, f90);
+    float ndf = distributionGGX(shadingNormal, halfVector, roughness);
+    float geometry = geometrySmith(shadingNormal, toView, toLight, roughness);
+
+    float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
+    float diffuseWeight = (1.0 - maxComponent(fresnel)) * (1.0 - metallic);
     return (diffuseWeight * baseColor / PI + specular) * radiance * nDotL * shadow;
 }
 
@@ -310,6 +371,8 @@ float4 shadeScene(PSInput input)
         discard;
     }
 
+    uint extensionFlags = uint(materialPS.extensionParams.z + 0.5);
+
     float3 metallicRoughness =
         MR_SAMPLE(metallicRoughnessTexture, metallicRoughnessSampler, metallicRoughnessUv).rgb;
     float metallic = saturate(metallicRoughness.b * materialPS.factors.x);
@@ -357,14 +420,74 @@ float4 shadeScene(PSInput input)
         return float4(baseColor.rgb, 1.0);
     }
 
+    // KHR_materials_unlit: base color and coverage only. Lighting, emissive and
+    // every other PBR property are ignored. Debug views above still resolve.
+    if ((extensionFlags & kMaterialFlagUnlit) != 0)
+    {
+        return float4(baseColor.rgb, baseColor.a);
+    }
+
     float3 toView = normalize(framePS.cameraPosition.xyz - input.worldPosition);
     float3 toLight = normalize(-framePS.lightDirectionIntensity.xyz);
     float3 halfVector = normalize(toView + toLight);
     float nDotL = saturate(dot(shadingNormal, toLight));
     float nDotV = max(dot(shadingNormal, toView), 1.0e-5);
 
+    // The default metallic-roughness dielectric keeps f0 = 0.04 and f90 = 1.
+    // KHR_materials_ior replaces f0, and KHR_materials_specular scales both
+    // ends of the Fresnel curve (and may tint f0). Metals keep their own f0
+    // and f90 = 1, so neither extension changes the metal BRDF.
+    bool extendedShading =
+        (extensionFlags & (kMaterialFlagIor | kMaterialFlagSpecular)) != 0;
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), baseColor.rgb, metallic);
-    float3 fresnel = fresnelSchlick(saturate(dot(halfVector, toView)), f0);
+    float f90 = 1.0;
+    if (extendedShading)
+    {
+        float dielectricIor = 0.04;
+        if ((extensionFlags & kMaterialFlagIor) != 0)
+        {
+            // ior = 0 is the legacy specular-glossiness mode: the ratio is -1,
+            // so the square below evaluates to 1 as the spec requires.
+            float ior = max(materialPS.extensionParams.x, 0.0);
+            float ratio = (ior - 1.0) / (ior + 1.0);
+            dielectricIor = ratio * ratio;
+        }
+
+        float3 dielectricF0 = float3(dielectricIor, dielectricIor, dielectricIor);
+        float dielectricF90 = 1.0;
+        if ((extensionFlags & kMaterialFlagSpecular) != 0)
+        {
+            float2 specularUv = applyMaterialUvTransform(
+                input.uv, materialPS.uvTransformA[5], materialPS.uvTransformB[5]);
+            float2 specularColorUv = applyMaterialUvTransform(
+                input.uv, materialPS.uvTransformA[6], materialPS.uvTransformB[6]);
+            float specularStrength = materialPS.extensionParams.y *
+                MR_SAMPLE(specularTexture, specularSampler, specularUv).a;
+            float3 specularColor = materialPS.specularColorFactor.rgb *
+                MR_SAMPLE(specularColorTexture, specularColorSampler, specularColorUv).rgb;
+            // The clamp precedes the strength multiply so specularColorFactor
+            // above one cannot reflect more than the incident light.
+            dielectricF0 = min(dielectricF0 * specularColor, float3(1.0)) *
+                specularStrength;
+            dielectricF90 = specularStrength;
+        }
+
+        f0 = lerp(dielectricF0, baseColor.rgb, metallic);
+        f90 = lerp(dielectricF90, 1.0, metallic);
+    }
+
+    float3 fresnel;
+    float3 diffuseWeight;
+    if (extendedShading)
+    {
+        fresnel = fresnelSchlickF90(saturate(dot(halfVector, toView)), f0, f90);
+        diffuseWeight = (1.0 - maxComponent(fresnel)) * (1.0 - metallic);
+    }
+    else
+    {
+        fresnel = fresnelSchlick(saturate(dot(halfVector, toView)), f0);
+        diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
+    }
     float ndf = distributionGGX(shadingNormal, halfVector, roughness);
     float geometry = geometrySmith(shadingNormal, toView, toLight, roughness);
 
@@ -376,7 +499,6 @@ float4 shadeScene(PSInput input)
 
     float3 radiance = framePS.lightColor.rgb * framePS.lightDirectionIntensity.w;
     float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
-    float3 diffuseWeight = (1.0 - fresnel) * (1.0 - metallic);
     float3 direct = (diffuseWeight * baseColor.rgb / PI + specular) * radiance * nDotL * shadow;
 
     // Imported point/spot lights are unshadowed for now; the key directional
@@ -408,9 +530,18 @@ float4 shadeScene(PSInput input)
                     light.cone.y);
             }
         }
-        direct += shadeDirectLight(
-            shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
-            baseColor.rgb, metallic, roughness, f0);
+        if (extendedShading)
+        {
+            direct += shadeDirectLightExtended(
+                shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                baseColor.rgb, metallic, roughness, f0, f90);
+        }
+        else
+        {
+            direct += shadeDirectLight(
+                shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                baseColor.rgb, metallic, roughness, f0);
+        }
     }
 
     float3 ambientDiffuse;
@@ -422,15 +553,27 @@ float4 shadeScene(PSInput input)
         // the residual GGX/Smith Fresnel integral in the BRDF LUT.
         float viewCosine = saturate(dot(shadingNormal, toView));
         float3 irradiance = MR_SAMPLE(irradianceCube, irradianceSampler, shadingNormal).rgb;
-        float3 ambientFresnel = fresnelSchlickRoughness(viewCosine, f0, roughness);
         float3 reflection = reflect(-toView, shadingNormal);
         float3 prefiltered = MR_SAMPLE_LEVEL(
             prefilteredCube, prefilteredSampler, reflection,
             roughness * framePS.iblParams.y).rgb;
         float2 brdf = MR_SAMPLE(brdfLut, brdfLutSampler, float2(viewCosine, roughness)).rg;
 
-        ambientDiffuse = (1.0 - ambientFresnel) * (1.0 - metallic) * baseColor.rgb * irradiance;
-        ambientSpecular = prefiltered * (f0 * brdf.x + brdf.y);
+        if (extendedShading)
+        {
+            float3 ambientFresnel =
+                fresnelSchlickRoughnessF90(viewCosine, f0, f90, roughness);
+            ambientDiffuse = (1.0 - maxComponent(ambientFresnel)) * (1.0 - metallic) *
+                baseColor.rgb * irradiance;
+            ambientSpecular = prefiltered * (f0 * brdf.x + f90 * brdf.y);
+        }
+        else
+        {
+            float3 ambientFresnel = fresnelSchlickRoughness(viewCosine, f0, roughness);
+            ambientDiffuse = (1.0 - ambientFresnel) * (1.0 - metallic) *
+                baseColor.rgb * irradiance;
+            ambientSpecular = prefiltered * (f0 * brdf.x + brdf.y);
+        }
     }
     else
     {

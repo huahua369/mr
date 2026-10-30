@@ -1081,6 +1081,67 @@ bool textureRefFromInfo(
     return true;
 }
 
+// Material extensions carry textureInfo objects as raw JSON values, so the
+// core typed path above cannot be used directly. Only KHR_texture_transform is
+// forwarded; other textureInfo extensions are irrelevant to these slots.
+bool textureRefFromExtensionValue(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Value& info,
+    const std::string& materialName,
+    const char* slot,
+    TextureRef& reference,
+    std::string& error)
+{
+    reference = TextureRef{};
+    if (!info.IsObject()) {
+        error = "material '" + materialName + "' " + slot + " must be a textureInfo object.";
+        return false;
+    }
+    if (!info.Has("index")) {
+        error = "material '" + materialName + "' " + slot + " is missing its texture index.";
+        return false;
+    }
+
+    const tinygltf::Value& index = info.Get("index");
+    if (!index.IsInt() || index.GetNumberAsInt() < 0) {
+        error = "material '" + materialName + "' " + slot +
+            ".index must be a non-negative integer.";
+        return false;
+    }
+
+    int texCoord = 0;
+    if (info.Has("texCoord")) {
+        const tinygltf::Value& value = info.Get("texCoord");
+        if (!value.IsInt() || value.GetNumberAsInt() < 0) {
+            error = "material '" + materialName + "' " + slot +
+                ".texCoord must be a non-negative integer.";
+            return false;
+        }
+        texCoord = value.GetNumberAsInt();
+    }
+
+    tinygltf::ExtensionMap transformExtensions;
+    if (info.Has("extensions")) {
+        const tinygltf::Value& extensions = info.Get("extensions");
+        if (!extensions.IsObject()) {
+            error = "material '" + materialName + "' " + slot +
+                ".extensions must be an object.";
+            return false;
+        }
+        const tinygltf::Value::Object object =
+            extensions.Get<tinygltf::Value::Object>();
+        const auto found = object.find("KHR_texture_transform");
+        if (found != object.end()) {
+            transformExtensions.emplace(found->first, found->second);
+        }
+    }
+
+    return textureRefFromInfo(model, images, imageErrors, transformExtensions,
+        index.GetNumberAsInt(), texCoord, materialName, slot, reference, error);
+}
+
 bool readEmissiveStrength(
     const tinygltf::Material& source,
     float& strength,
@@ -1113,6 +1174,130 @@ bool readEmissiveStrength(
         return false;
     }
     strength = parsed;
+    return true;
+}
+
+bool readUnlit(const tinygltf::Material& source, Material& material, std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_unlit");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_unlit must be an object.";
+        return false;
+    }
+    material.unlit = true;
+    return true;
+}
+
+bool readIor(const tinygltf::Material& source, Material& material, std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_ior");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_ior must be an object.";
+        return false;
+    }
+    material.hasIor = true;
+    if (!found->second.Has("ior")) {
+        return true;
+    }
+
+    const tinygltf::Value& value = found->second.Get("ior");
+    if (!value.IsNumber()) {
+        error = "material '" + source.name + "' KHR_materials_ior.ior must be a number.";
+        return false;
+    }
+    const float parsed = static_cast<float>(value.GetNumberAsDouble());
+    // Zero selects the legacy specular-glossiness compatibility mode; every
+    // other valid IOR is at least air.
+    if (!std::isfinite(parsed) || (parsed != 0.0f && parsed < 1.0f)) {
+        error = "material '" + source.name +
+            "' KHR_materials_ior.ior must be finite and either 0 or at least 1.";
+        return false;
+    }
+    material.ior = parsed;
+    return true;
+}
+
+bool readSpecular(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_specular");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_specular must be an object.";
+        return false;
+    }
+    material.hasSpecular = true;
+    const tinygltf::Value& extension = found->second;
+
+    if (extension.Has("specularFactor")) {
+        const tinygltf::Value& value = extension.Get("specularFactor");
+        if (!value.IsNumber()) {
+            error = "material '" + source.name +
+                "' KHR_materials_specular.specularFactor must be a number.";
+            return false;
+        }
+        const float parsed = static_cast<float>(value.GetNumberAsDouble());
+        if (!std::isfinite(parsed) || parsed < 0.0f || parsed > 1.0f) {
+            error = "material '" + source.name +
+                "' KHR_materials_specular.specularFactor must be finite and in [0, 1].";
+            return false;
+        }
+        material.specularFactor = parsed;
+    }
+
+    if (extension.Has("specularColorFactor")) {
+        const tinygltf::Value& value = extension.Get("specularColorFactor");
+        if (!value.IsArray() || value.ArrayLen() != 3) {
+            error = "material '" + source.name +
+                "' KHR_materials_specular.specularColorFactor must be an array of three numbers.";
+            return false;
+        }
+        glm::vec3 color(1.0f);
+        for (std::size_t index = 0; index < 3; ++index) {
+            const tinygltf::Value& component = value.Get(static_cast<int>(index));
+            if (!component.IsNumber()) {
+                error = "material '" + source.name +
+                    "' KHR_materials_specular.specularColorFactor must be an array of three numbers.";
+                return false;
+            }
+            const float parsed = static_cast<float>(component.GetNumberAsDouble());
+            if (!std::isfinite(parsed) || parsed < 0.0f) {
+                error = "material '" + source.name +
+                    "' KHR_materials_specular.specularColorFactor must be finite and non-negative.";
+                return false;
+            }
+            color[static_cast<glm::length_t>(index)] = parsed;
+        }
+        material.specularColorFactor = color;
+    }
+
+    if (extension.Has("specularTexture")) {
+        if (!textureRefFromExtensionValue(model, images, imageErrors,
+                extension.Get("specularTexture"), source.name, "specularTexture",
+                material.specularTexture, error)) {
+            return false;
+        }
+    }
+    if (extension.Has("specularColorTexture")) {
+        if (!textureRefFromExtensionValue(model, images, imageErrors,
+                extension.Get("specularColorTexture"), source.name, "specularColorTexture",
+                material.specularColorTexture, error)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1168,6 +1353,17 @@ bool convertMaterial(
         material.alphaMode = AlphaMode::Opaque;
     }
 
+    if (!readUnlit(source, material, error) ||
+        !readIor(source, material, error) ||
+        !readSpecular(model, images, imageErrors, source, material, error)) {
+        return false;
+    }
+    if (material.unlit && (material.hasIor || material.hasSpecular)) {
+        logWarn("material '%s' combines KHR_materials_unlit with IOR/specular; "
+                "unlit takes precedence.",
+            source.name.c_str());
+    }
+
     const auto& pbr = source.pbrMetallicRoughness;
     if (!textureRefFromInfo(model, images, imageErrors, pbr.baseColorTexture.extensions,
             pbr.baseColorTexture.index, pbr.baseColorTexture.texCoord,
@@ -1203,6 +1399,9 @@ bool supportedRequiredExtension(const std::string& extension)
     return extension == "KHR_lights_punctual" ||
         extension == "KHR_texture_transform" ||
         extension == "KHR_materials_emissive_strength" ||
+        extension == "KHR_materials_unlit" ||
+        extension == "KHR_materials_ior" ||
+        extension == "KHR_materials_specular" ||
         extension == "KHR_texture_basisu" ||
         extension == "KHR_draco_mesh_compression" ||
         extension == "MSFT_lod";

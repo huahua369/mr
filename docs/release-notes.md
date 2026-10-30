@@ -26,7 +26,7 @@ mr-0.1.0-windows-x64/
   LICENSES/                  30 份逐字许可文本
 ```
 
-包由 `out/m4-04-package.sh` 从一次 Release 构建经 `cmake --install` 白名单落盘，再用固定时间戳、条目排序的 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同（M4-04 验收快照）。
+包由 `out/m4-04-package.sh` 从一次 Release 构建经 `cmake --install` 白名单落盘，再用固定时间戳、条目排序的 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同（M4-04 验收快照）。本包冻结于 2026-10-29，**不随 M5-01 重新打包**：M5-01 的 8 份自产资产与 6 份重切着色器产物（scene/oit/shadow × DXIL/SPIR-V）只在源码树与门禁里，包内仍是旧字节；未来按新资产表出包会从 134 份变成 135 份（28 份资产）并换掉这 6 份产物。
 
 ## 运行要求
 
@@ -54,6 +54,7 @@ mr.exe --model assets\models\scale_block.glb --benchmark --hidden --novsync
 - **M2 十项**：方向光阴影与调试、IBL、天空盒、实例化合批、逐像素半透明 OIT、点光/聚光、材质扩展（`KHR_texture_transform`/`KHR_materials_emissive_strength`）、MSAA 离屏解析、性能与回归。
 - **M3 十一项**：节点动画、GPU 蒙皮、变形目标、异步加载与运行期替换、GPU mip 生成、KTX2/BasisU、Draco、Bloom + FXAA、多级 LOD/剔除、大场景基准/10 分钟长稳、调试可视化。
 - **M4 已落地**：Windows 上的 Vulkan 运行验证（M4-01）、Windows 默认优先 Vulkan（M4-09）、Linux x64 编译/运行/CI（M4-02，只冻结 Linux 自己的基线）、发布打包（M4-04）、CI 化（M4-05）、第三方声明（M4-06）、稳定性（M4-07）、文档与发布说明（M4-08，即本文件与 `tools/check_docs.py`）。macOS/Metal（M4-03）未做。
+- **M5-01 材质着色扩展**（2026-10-30，源码后于本包）：`KHR_materials_unlit`、`KHR_materials_ior` 与 `KHR_materials_specular` 的导入校验与着色——材质贴图槽 5→7（新增 specular 与 specularColor，共 11 个片元采样器）、`SceneMaterialPS` 224→320 B，三个扩展以位域开关驱动，未使用扩展的资产走原路径并保持历史基线逐字节一致。clearcoat/sheen/anisotropy/iridescence 与透射系列仍未实现，机制见[架构](architecture.md) §5.36、偏离见 §12 第 45 条。
 
 逐项机制与数字见架构 §5 与 §10；里程碑状态见[实施清单](implementation-checklist.md)。
 
@@ -125,8 +126,11 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 | 扩展 | 用途 | 权威章节 |
 | --- | --- | --- |
 | `KHR_lights_punctual` | 点光/聚光，第一个 directional 接管关键光，最多 8 个 punctual | 架构 §5.12 |
-| `KHR_texture_transform` | 五类贴图槽各自 UV offset/rotation/scale | 架构 §5.13 |
+| `KHR_texture_transform` | 七类贴图槽各自 UV offset/rotation/scale（M2-08 为五槽，M5-01 起含 specular/specularColor） | 架构 §5.13、§5.36 |
 | `KHR_materials_emissive_strength` | 导入时乘进 emissiveFactor | 架构 §5.13 |
+| `KHR_materials_unlit` | 不参与光照，直接输出 baseColor；alphaMask 与 OIT 仍生效 | 架构 §5.36 |
+| `KHR_materials_ior` | 电介质 F0 由 `((ior−1)/(ior+1))²` 派生，金属不变 | 架构 §5.36 |
+| `KHR_materials_specular` | 缩放并着色电介质 F0、把 F90 设为 factor；两张贴图按 UV 变换采样 | 架构 §5.36 |
 | `KHR_texture_basisu` | KTX2/BasisU → BC7；`--no-ktx2` 转 RGBA8 | 架构 §5.20 |
 | `KHR_draco_mesh_compression` | worker 内解码并注入 accessor；`--no-draco` 拒绝 | 架构 §5.21 |
 | `MSFT_lod` | node 级 LOD 链，最高 4 级；`--no-lod` 全画 LOD0 | 架构 §6.2 与 M3-09 节 |
@@ -148,6 +152,7 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 ## 未做 / 下一步
 
 - M4-03 macOS/Metal（MSL/metallib、真机验证）。M4-02 Linux 已于 2026-10-29 完成，剩余动作只是托管 runner 首跑。
+- clearcoat/sheen/anisotropy/iridescence 与透射系列（`KHR_materials_transmission`/`volume`/`diffuse_transmission`/`dispersion`）未实现；M5-01 只覆盖 unlit/ior/specular。
 - DXIL 签名若工具链提供可用路径再评估；干净 Windows 机器实跑需要作者提供机器。
 - 安装器、代码签名、自动更新、SBOM 仍属范围外。
 - 托管 CI 首次推送与分支保护设置是作者动作。

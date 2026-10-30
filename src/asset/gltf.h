@@ -119,11 +119,20 @@ struct Material
     AlphaMode alphaMode = AlphaMode::Opaque;
     bool doubleSided = false;
 
+    bool unlit = false;
+    bool hasIor = false;
+    float ior = 1.5f;
+    bool hasSpecular = false;
+    float specularFactor = 1.0f;
+    glm::vec3 specularColorFactor{ 1.0f };
+
     TextureRef baseColorTexture;
     TextureRef metallicRoughnessTexture;
     TextureRef normalTexture;
     TextureRef occlusionTexture;
     TextureRef emissiveTexture;
+    TextureRef specularTexture;
+    TextureRef specularColorTexture;
 };
 
 struct Vertex
