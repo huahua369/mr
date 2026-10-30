@@ -1,12 +1,18 @@
 #include "mr_shared.slang"
 
-// Screen-space transmission (KHR_materials_transmission + KHR_materials_volume).
-// This fragment stage replaces the pixel with what the surface transmits: the
-// pre-transmission HDR colour refracted through the normal, faded by the
-// volume attenuation, plus the surface's own reflection and emission. It is a
-// separate file because the sixteen-sampler limit is already spent on
+// Screen-space transmission (KHR_materials_transmission, KHR_materials_volume,
+// KHR_materials_diffuse_transmission and KHR_materials_dispersion). This
+// fragment stage replaces the pixel with what the surface transmits: the
+// pre-transmission HDR colour refracted through the normal (split into three
+// per-channel IORs when dispersion is on), faded by the volume attenuation,
+// plus the surface's own reflection and emission. Materials with diffuse
+// transmission reuse the same pass in a second mode that samples the colour
+// straight behind the pixel instead of refracting.
+//
+// It is a separate file because the sixteen-sampler limit is already spent on
 // scene.frag / oit.frag: the transmission pass binds seven material maps, the
-// two extension maps, the colour copy, the shadow map and the three IBL cubes.
+// two specular-transmission maps, the two diffuse-transmission maps, the colour
+// copy, the shadow map and the three IBL cubes — exactly sixteen.
 //
 // SDL_GPU binding contract (D3D12 spaces):
 //   space1 = vertex uniform buffers, space2 = pixel textures/samplers,
@@ -27,6 +33,12 @@ struct TransmissionPS
     float4 transmissionUvB;
     float4 thicknessUvA;
     float4 thicknessUvB;
+    float4 diffuseParams;      // x: factor, y: dispersion, z: diffuse mode, w: dispersion active
+    float4 diffuseColor;       // rgb: diffuse transmission colour factor
+    float4 diffuseUvA;
+    float4 diffuseUvB;
+    float4 diffuseColorUvA;
+    float4 diffuseColorUvB;
 };
 
 [[vk::binding(0, 3)]]
@@ -43,7 +55,8 @@ ConstantBuffer<TransmissionPS> transmissionPS : register(b3, space3);
 
 // The Vulkan branch keeps one combined sampler per slot, numbered in the order
 // src/render/renderer.cpp binds them: seven material slots, then transmission,
-// thickness, the colour copy, the shadow map and the three IBL cubes.
+// thickness, the two diffuse-transmission maps, the colour copy, the shadow map
+// and the three IBL cubes.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 2)]]
 Sampler2D<float4> baseColorTexture;
@@ -64,14 +77,18 @@ Sampler2D<float4> transmissionTexture;
 [[vk::binding(8, 2)]]
 Sampler2D<float4> thicknessTexture;
 [[vk::binding(9, 2)]]
-Sampler2D<float4> sceneColorTexture;
+Sampler2D<float4> diffuseTransmissionTexture;
 [[vk::binding(10, 2)]]
-Sampler2D<float> shadowMap;
+Sampler2D<float4> diffuseTransmissionColorTexture;
 [[vk::binding(11, 2)]]
-SamplerCube<float4> irradianceCube;
+Sampler2D<float4> sceneColorTexture;
 [[vk::binding(12, 2)]]
-SamplerCube<float4> prefilteredCube;
+Sampler2D<float> shadowMap;
 [[vk::binding(13, 2)]]
+SamplerCube<float4> irradianceCube;
+[[vk::binding(14, 2)]]
+SamplerCube<float4> prefilteredCube;
+[[vk::binding(15, 2)]]
 Sampler2D<float4> brdfLut;
 #else
 [[vk::binding(0, 2)]]
@@ -120,29 +137,39 @@ Texture2D<float4> thicknessTexture : register(t8, space2);
 SamplerState thicknessSampler : register(s8, space2);
 
 [[vk::binding(18, 2)]]
-Texture2D<float4> sceneColorTexture : register(t9, space2);
+Texture2D<float4> diffuseTransmissionTexture : register(t9, space2);
 [[vk::binding(19, 2)]]
-SamplerState sceneColorSampler : register(s9, space2);
+SamplerState diffuseTransmissionSampler : register(s9, space2);
 
 [[vk::binding(20, 2)]]
-Texture2D<float> shadowMap : register(t10, space2);
+Texture2D<float4> diffuseTransmissionColorTexture : register(t10, space2);
 [[vk::binding(21, 2)]]
-SamplerState shadowSampler : register(s10, space2);
+SamplerState diffuseTransmissionColorSampler : register(s10, space2);
 
 [[vk::binding(22, 2)]]
-TextureCube<float4> irradianceCube : register(t11, space2);
+Texture2D<float4> sceneColorTexture : register(t11, space2);
 [[vk::binding(23, 2)]]
-SamplerState irradianceSampler : register(s11, space2);
+SamplerState sceneColorSampler : register(s11, space2);
 
 [[vk::binding(24, 2)]]
-TextureCube<float4> prefilteredCube : register(t12, space2);
+Texture2D<float> shadowMap : register(t12, space2);
 [[vk::binding(25, 2)]]
-SamplerState prefilteredSampler : register(s12, space2);
+SamplerState shadowSampler : register(s12, space2);
 
 [[vk::binding(26, 2)]]
-Texture2D<float4> brdfLut : register(t13, space2);
+TextureCube<float4> irradianceCube : register(t13, space2);
 [[vk::binding(27, 2)]]
-SamplerState brdfLutSampler : register(s13, space2);
+SamplerState irradianceSampler : register(s13, space2);
+
+[[vk::binding(28, 2)]]
+TextureCube<float4> prefilteredCube : register(t14, space2);
+[[vk::binding(29, 2)]]
+SamplerState prefilteredSampler : register(s14, space2);
+
+[[vk::binding(30, 2)]]
+Texture2D<float4> brdfLut : register(t15, space2);
+[[vk::binding(31, 2)]]
+SamplerState brdfLutSampler : register(s15, space2);
 #endif
 
 struct PSInput
@@ -390,10 +417,27 @@ float3 volumeAttenuation(float thickness)
     return exp2(log2(base) * exponent);
 }
 
+// Five-tap cross around the background uv; roughness turns the point sample
+// into frosted glass. Shared by the refracted and the diffuse backgrounds.
+float3 sampleBackgroundCross(float2 uv, float roughness)
+{
+    float2 radius = float2(
+        roughness * 8.0 * transmissionPS.screenParams.z,
+        roughness * 8.0 * transmissionPS.screenParams.w);
+    return MR_SAMPLE(sceneColorTexture, sceneColorSampler, uv).rgb * 0.4 +
+        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
+            uv + float2(radius.x, 0.0)).rgb * 0.15 +
+        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
+            uv - float2(radius.x, 0.0)).rgb * 0.15 +
+        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
+            uv + float2(0.0, radius.y)).rgb * 0.15 +
+        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
+            uv - float2(0.0, radius.y)).rgb * 0.15;
+}
+
 // Refracts the fragment position through the shading normal and projects the
 // hit into the pre-transmission colour copy. uv stays the current pixel when
-// the ray leaves the screen or lands behind the camera; the five-tap cross
-// around it turns roughness into frosted glass.
+// the ray leaves the screen or lands behind the camera.
 float3 sampleTransmitted(float3 worldPosition, float3 shadingNormal, float3 toView,
     float2 fallbackUv, float roughness, float thickness)
 {
@@ -421,18 +465,58 @@ float3 sampleTransmitted(float3 worldPosition, float3 shadingNormal, float3 toVi
         }
     }
 
-    float2 radius = float2(
-        roughness * 8.0 * transmissionPS.screenParams.z,
-        roughness * 8.0 * transmissionPS.screenParams.w);
-    return MR_SAMPLE(sceneColorTexture, sceneColorSampler, uv).rgb * 0.4 +
-        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
-            uv + float2(radius.x, 0.0)).rgb * 0.15 +
-        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
-            uv - float2(radius.x, 0.0)).rgb * 0.15 +
-        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
-            uv + float2(0.0, radius.y)).rgb * 0.15 +
-        MR_SAMPLE(sceneColorTexture, sceneColorSampler,
-            uv - float2(0.0, radius.y)).rgb * 0.15;
+    return sampleBackgroundCross(uv, roughness);
+}
+
+// KHR_materials_dispersion: the refracting IOR splits into three per-channel
+// values around the material IOR. Each channel re-projects the same thickness
+// offset, reads its own five-tap cross and keeps one component, so the
+// background is sampled fifteen times instead of five.
+float3 sampleTransmittedDispersed(float3 worldPosition, float3 shadingNormal,
+    float3 toView, float2 fallbackUv, float roughness, float thickness, float dispersion)
+{
+    float materialIor = transmissionPS.transmissionParams.w;
+    float halfSpread = (max(materialIor, 1.0) - 1.0) * 0.025 * dispersion;
+    float3 background = float3(0.0, 0.0, 0.0);
+    [unroll] for (int channel = 0; channel < 3; ++channel)
+    {
+        float channelIor = materialIor + (float(channel) - 1.0) * halfSpread;
+        float2 uv = fallbackUv;
+        float3 incident = -toView;
+        float3 refracted = refract(incident, shadingNormal, 1.0 / max(channelIor, 1.0e-3));
+        if (dot(refracted, refracted) < 1.0e-8)
+        {
+            refracted = incident;
+        }
+
+        float3 hit = worldPosition + refracted * thickness;
+        float4 clip = mul(transmissionPS.viewProjection, float4(hit, 1.0));
+        if (clip.w > 0.0)
+        {
+            float2 ndc = clip.xy / clip.w;
+            float2 candidate = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (candidate.x >= 0.0 && candidate.x <= 1.0 &&
+                candidate.y >= 0.0 && candidate.y <= 1.0)
+            {
+                uv = candidate;
+            }
+        }
+
+        float3 sampled = sampleBackgroundCross(uv, roughness);
+        if (channel == 0)
+        {
+            background.r = sampled.r;
+        }
+        else if (channel == 1)
+        {
+            background.g = sampled.g;
+        }
+        else
+        {
+            background.b = sampled.b;
+        }
+    }
+    return background;
 }
 
 [shader("fragment")]
@@ -538,20 +622,53 @@ float4 PSMain(PSInput input) : SV_Target
         f90 = lerp(dielectricF90, 1.0, metallic);
     }
 
-    // Transmission coverage and thin-wall thickness. Textures default to white,
-    // and the white map leaves the factors alone (R and G are 1).
-    float2 transmissionUv = applyMaterialUvTransform(
-        input.uv, transmissionPS.transmissionUvA, transmissionPS.transmissionUvB);
-    float2 thicknessUv = applyMaterialUvTransform(
-        input.uv, transmissionPS.thicknessUvA, transmissionPS.thicknessUvB);
-    float transmission = saturate(transmissionPS.transmissionParams.x *
-        MR_SAMPLE(transmissionTexture, transmissionSampler, transmissionUv).r);
-    float thickness = max(transmissionPS.transmissionParams.y *
-        MR_SAMPLE(thicknessTexture, thicknessSampler, thicknessUv).g, 0.0);
+    // Two shading modes share this pass. Specular transmission refracts the
+    // background through the normal; diffuse transmission samples the colour
+    // straight behind the pixel and tints it. They are exclusive, and the CPU
+    // classification writes the same predicate into diffuseParams.z.
+    bool diffuseMode = transmissionPS.diffuseParams.z > 0.5;
+    float transmission = 0.0;
+    float thickness = 0.0;
+    float diffuseTransmission = 0.0;
+    float3 diffuseTint = float3(1.0, 1.0, 1.0);
+    float3 background = float3(0.0, 0.0, 0.0);
+    if (diffuseMode)
+    {
+        float2 diffuseUv = applyMaterialUvTransform(
+            input.uv, transmissionPS.diffuseUvA, transmissionPS.diffuseUvB);
+        float2 diffuseColorUv = applyMaterialUvTransform(
+            input.uv, transmissionPS.diffuseColorUvA, transmissionPS.diffuseColorUvB);
+        // The mask reads alpha; the colour map reads RGB and is bound as sRGB.
+        diffuseTransmission = saturate(transmissionPS.diffuseParams.x *
+            MR_SAMPLE(diffuseTransmissionTexture, diffuseTransmissionSampler, diffuseUv).a);
+        diffuseTint = transmissionPS.diffuseColor.rgb *
+            MR_SAMPLE(diffuseTransmissionColorTexture, diffuseTransmissionColorSampler,
+                diffuseColorUv).rgb;
+        background = sampleBackgroundCross(input.uv, roughness);
+    }
+    else
+    {
+        // Transmission coverage and thin-wall thickness. Textures default to
+        // white, and the white map leaves the factors alone (R and G are 1).
+        float2 transmissionUv = applyMaterialUvTransform(
+            input.uv, transmissionPS.transmissionUvA, transmissionPS.transmissionUvB);
+        float2 thicknessUv = applyMaterialUvTransform(
+            input.uv, transmissionPS.thicknessUvA, transmissionPS.thicknessUvB);
+        transmission = saturate(transmissionPS.transmissionParams.x *
+            MR_SAMPLE(transmissionTexture, transmissionSampler, transmissionUv).r);
+        thickness = max(transmissionPS.transmissionParams.y *
+            MR_SAMPLE(thicknessTexture, thicknessSampler, thicknessUv).g, 0.0);
 
-    float3 background = sampleTransmitted(
-        input.worldPosition, shadingNormal, toView, input.uv, roughness, thickness);
+        background = transmissionPS.diffuseParams.w > 0.5
+            ? sampleTransmittedDispersed(input.worldPosition, shadingNormal, toView,
+                input.uv, roughness, thickness, transmissionPS.diffuseParams.y)
+            : sampleTransmitted(input.worldPosition, shadingNormal, toView,
+                input.uv, roughness, thickness);
+    }
     float3 attenuation = volumeAttenuation(thickness);
+    // Share of the diffuse lobe the surface keeps; the rest leaves as the
+    // transmitted term. Every direct/ambient diffuse factor below uses this.
+    float diffuseScale = 1.0 - (diffuseMode ? diffuseTransmission : transmission);
 
     float3 fresnel;
     float3 diffuseWeight;
@@ -571,9 +688,11 @@ float4 PSMain(PSInput input) : SV_Target
     float3 surfaceFresnel = extendedShading
         ? fresnelSchlickF90(nDotV, f0, f90)
         : fresnelSchlick(nDotV, f0);
-    float3 transmitted = background *
-        (transmission * (1.0 - maxComponent(surfaceFresnel))) *
-        baseColor.rgb * attenuation;
+    float3 transmitted = diffuseMode
+        ? background * (diffuseTransmission * (1.0 - maxComponent(surfaceFresnel))) *
+            diffuseTint * (1.0 - metallic)
+        : background * (transmission * (1.0 - maxComponent(surfaceFresnel))) *
+            baseColor.rgb * attenuation;
 
     float ndf = distributionGGX(shadingNormal, halfVector, roughness);
     float geometry = geometrySmith(shadingNormal, toView, toLight, roughness);
@@ -585,7 +704,7 @@ float4 PSMain(PSInput input) : SV_Target
 
     float3 radiance = framePS.lightColor.rgb * framePS.lightDirectionIntensity.w;
     float3 specular = (ndf * geometry * fresnel) / max(4.0 * nDotV * nDotL, 1.0e-4);
-    float3 diffuseColor = diffuseWeight * baseColor.rgb * (1.0 - transmission) / PI;
+    float3 diffuseColor = diffuseWeight * baseColor.rgb * diffuseScale / PI;
     float3 direct = (diffuseColor + specular) * radiance * nDotL * shadow;
 
     uint lightCount = uint(lightsPS.counts.x + 0.5);
@@ -618,13 +737,13 @@ float4 PSMain(PSInput input) : SV_Target
         {
             direct += shadeDirectLightExtended(
                 shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
-                baseColor.rgb * (1.0 - transmission), metallic, roughness, f0, f90);
+                baseColor.rgb * diffuseScale, metallic, roughness, f0, f90);
         }
         else
         {
             direct += shadeDirectLight(
                 shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
-                baseColor.rgb * (1.0 - transmission), metallic, roughness, f0);
+                baseColor.rgb * diffuseScale, metallic, roughness, f0);
         }
     }
 
@@ -645,14 +764,14 @@ float4 PSMain(PSInput input) : SV_Target
             float3 ambientFresnel =
                 fresnelSchlickRoughnessF90(viewCosine, f0, f90, roughness);
             ambientDiffuse = (1.0 - maxComponent(ambientFresnel)) * (1.0 - metallic) *
-                baseColor.rgb * (1.0 - transmission) * irradiance;
+                baseColor.rgb * diffuseScale * irradiance;
             ambientSpecular = prefiltered * (f0 * brdf.x + f90 * brdf.y);
         }
         else
         {
             float3 ambientFresnel = fresnelSchlickRoughness(viewCosine, f0, roughness);
             ambientDiffuse = (1.0 - ambientFresnel) * (1.0 - metallic) *
-                baseColor.rgb * (1.0 - transmission) * irradiance;
+                baseColor.rgb * diffuseScale * irradiance;
             ambientSpecular = prefiltered * (f0 * brdf.x + brdf.y);
         }
     }
@@ -660,7 +779,7 @@ float4 PSMain(PSInput input) : SV_Target
     {
         float3 ambientIrradiance = lerp(framePS.groundAmbient.rgb, framePS.skyAmbient.rgb,
             0.5 + 0.5 * shadingNormal.y);
-        ambientDiffuse = diffuseWeight * baseColor.rgb * (1.0 - transmission) *
+        ambientDiffuse = diffuseWeight * baseColor.rgb * diffuseScale *
             ambientIrradiance;
         ambientSpecular = f0 * ambientIrradiance * (1.0 - roughness) * (1.0 - roughness);
     }

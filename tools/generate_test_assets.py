@@ -921,6 +921,43 @@ def make_thickness_map() -> bytes:
     return buffer.getvalue()
 
 
+def make_diffuse_transmission_mask() -> bytes:
+    """Alpha ramp 0.15..1 with a soft tile pattern, read from the alpha channel."""
+    image = Image.new("RGBA", (128, 128))
+    pixels = image.load()
+    for y in range(128):
+        for x in range(128):
+            ramp = (x + 1) / 128.0
+            tile = 0.2 if (x // 16 + y // 16) % 2 == 0 else 0.0
+            alpha = int(max(0.15, min(1.0, ramp * 0.8 + tile)) * 255.0)
+            pixels[x, y] = (255, 255, 255, alpha)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_diffuse_transmission_color() -> bytes:
+    """Warm/cool colour grid for the diffuse transmission colour map."""
+    image = Image.new("RGB", (128, 128))
+    pixels = image.load()
+    for y in range(128):
+        for x in range(128):
+            warm = ((x // 32) + (y // 32)) % 2 == 0
+            ripple = 0.1 * math.sin((x + y) / 128.0 * math.pi * 4.0)
+            if warm:
+                color = (1.0, 0.55 + ripple, 0.35)
+            else:
+                color = (0.4, 0.75 + ripple, 1.0)
+            pixels[x, y] = tuple(int(max(0.0, min(1.0, c)) * 255.0) for c in color)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
 def make_stress_image(size: int, kind: str) -> bytes:
     """Deterministic texture at the sizes the async-load fixture needs.
 
@@ -4197,6 +4234,228 @@ def build_material_transmission_showcase() -> None:
     )
 
 
+def build_material_diffuse_transmission_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    diffuse_mask = builder.add_texture(
+        builder.add_image(make_diffuse_transmission_mask(), "diffuse transmission mask"),
+        repeat,
+    )
+    diffuse_color = builder.add_texture(
+        builder.add_image(make_diffuse_transmission_color(), "diffuse transmission colour"),
+        repeat,
+    )
+
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.32, 0.35, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    opaque_control = builder.add_material(
+        {
+            "name": "Opaque control",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+        }
+    )
+    frosted_panel = builder.add_material(
+        {
+            "name": "Frosted panel",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.93, 0.95, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.35,
+            },
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.9},
+            },
+        }
+    )
+    tinted_panel = builder.add_material(
+        {
+            "name": "Tinted panel",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.95, 0.9, 0.8, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.25,
+            },
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {
+                    "diffuseTransmissionFactor": 0.85,
+                    "diffuseTransmissionColorFactor": [1.0, 0.55, 0.35],
+                },
+            },
+        }
+    )
+    textured_diffuse = builder.add_material(
+        {
+            "name": "Textured diffuse",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.85, 0.9, 0.95, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {
+                    "diffuseTransmissionFactor": 0.9,
+                    "diffuseTransmissionTexture": material_texture_info(
+                        diffuse_mask, {"offset": [0.1, 0.2], "scale": [1.5, 1.0]}
+                    ),
+                    "diffuseTransmissionColorFactor": [0.7, 0.9, 1.0],
+                    "diffuseTransmissionColorTexture": material_texture_info(
+                        diffuse_color, {"offset": [-0.1, 0.05], "rotation": 0.2}
+                    ),
+                },
+            },
+        }
+    )
+    rough_diffuse = builder.add_material(
+        {
+            "name": "Rough diffuse",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.92, 0.92, 0.9, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.75,
+            },
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.8},
+            },
+        }
+    )
+    dispersion_glass = builder.add_material(
+        {
+            "name": "Dispersion glass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.95, 0.97, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.05,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.6},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.8,
+                    "attenuationColor": [0.95, 0.97, 1.0],
+                    "attenuationDistance": 6.0,
+                },
+                "KHR_materials_dispersion": {"dispersion": 0.9},
+            },
+        }
+    )
+    dispersion_off = builder.add_material(
+        {
+            "name": "Dispersion off",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.95, 0.97, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.05,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.6},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.8,
+                    "attenuationColor": [0.95, 0.97, 1.0],
+                    "attenuationDistance": 6.0,
+                },
+                "KHR_materials_dispersion": {"dispersion": 0.0},
+            },
+        }
+    )
+    overridden_diffuse = builder.add_material(
+        {
+            "name": "Transmission override",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.94, 0.96, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.1,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {"thicknessFactor": 0.5},
+                "KHR_materials_diffuse_transmission": {
+                    "diffuseTransmissionFactor": 0.8,
+                    "diffuseTransmissionColorFactor": [1.0, 0.3, 0.3],
+                },
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(7.5, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.8, segments=40, rings=20
+    )
+    sphere_tangents = uv_sphere_tangents(segments=40, rings=20)
+
+    roots = [builder.add_node("Ground node", mesh=ground_mesh)]
+    showcase_materials = (
+        ("Opaque control", opaque_control),
+        ("Frosted panel", frosted_panel),
+        ("Tinted panel", tinted_panel),
+        ("Textured diffuse", textured_diffuse),
+        ("Rough diffuse", rough_diffuse),
+        ("Dispersion glass", dispersion_glass),
+        ("Dispersion off", dispersion_off),
+        ("Transmission override", overridden_diffuse),
+    )
+    for index, (name, material) in enumerate(showcase_materials):
+        mesh = builder.add_mesh(
+            name,
+            sphere_positions,
+            sphere_normals,
+            sphere_uvs,
+            sphere_indices,
+            material,
+            tangents=sphere_tangents,
+        )
+        roots.append(
+            builder.add_node(
+                f"{name} node", mesh=mesh, translation=(-5.25 + index * 1.5, 1.0, 0.0)
+            )
+        )
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    add_punctual_lights(
+        builder,
+        [{"name": "Key sun", "type": "directional", "color": [1.0, 0.97, 0.92], "intensity": 2.2}],
+        [(0, sun_node, None, (0.4, -1.0, 0.3))],
+    )
+
+    document = builder.document(roots, "mr material diffuse transmission showcase")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_diffuse_transmission",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_ior",
+        "KHR_materials_dispersion",
+        "KHR_lights_punctual",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_diffuse_transmission",
+        "KHR_materials_dispersion",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(
+        document,
+        bytes(builder.binary),
+        MODEL_DIR / "material_diffuse_transmission_showcase.glb",
+    )
+
+
 def build_uv_transform_equivalence() -> None:
     """Same appearance twice: KHR_texture_transform + emissiveStrength vs baked UVs."""
     transform = {"offset": [0.25, -0.125], "rotation": 0.35, "scale": [1.75, 1.25]}
@@ -5145,6 +5404,279 @@ def build_material_transmission_extension_fixtures() -> None:
     write_transmission_failure(
         "material_bad_attenuation_color_range.glb",
         lambda texture: {"KHR_materials_volume": {"attenuationColor": [1.0, 0.5, 1.5]}},
+    )
+
+
+def build_material_diffuse_transmission_extension_fixtures() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    diffuse_mask = builder.add_texture(
+        builder.add_image(make_diffuse_transmission_mask(), "diffuse transmission mask"),
+        repeat,
+    )
+    diffuse_color = builder.add_texture(
+        builder.add_image(make_diffuse_transmission_color(), "diffuse transmission colour"),
+        repeat,
+    )
+
+    mask_transform = {
+        "offset": [0.15, 0.25],
+        "rotation": 0.35,
+        "scale": [1.5, 2.0],
+    }
+    color_transform = {
+        "offset": [-0.2, 0.1],
+        "rotation": -0.4,
+        "scale": [0.75, 1.25],
+    }
+
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.6},
+        }
+    )
+    diffuse = builder.add_material(
+        {
+            "name": "Diffuse",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.92, 0.95, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.4,
+            },
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.6},
+            },
+        }
+    )
+    textured_diffuse = builder.add_material(
+        {
+            "name": "Textured diffuse",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.85, 0.9, 0.95, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {
+                    "diffuseTransmissionFactor": 0.75,
+                    "diffuseTransmissionTexture": material_texture_info(
+                        diffuse_mask, mask_transform
+                    ),
+                    "diffuseTransmissionColorFactor": [0.8, 0.9, 1.0],
+                    "diffuseTransmissionColorTexture": material_texture_info(
+                        diffuse_color, color_transform
+                    ),
+                },
+            },
+        }
+    )
+    transmission_override = builder.add_material(
+        {
+            "name": "Transmission override",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.94, 0.96, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 0.7},
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.9},
+            },
+        }
+    )
+    zero_transmission = builder.add_material(
+        {
+            "name": "Diffuse with transmission 0",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.9, 0.9, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.35,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 0.0},
+                "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 0.5},
+            },
+        }
+    )
+    dispersion = builder.add_material(
+        {
+            "name": "Dispersion",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.95, 0.97, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.1,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.6},
+                "KHR_materials_volume": {"thicknessFactor": 0.7},
+                "KHR_materials_dispersion": {"dispersion": 0.8},
+            },
+        }
+    )
+    dispersion_without_volume = builder.add_material(
+        {
+            "name": "Dispersion without volume",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.95, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.15,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_dispersion": {"dispersion": 0.5},
+            },
+        }
+    )
+    empty_extensions = builder.add_material(
+        {
+            "name": "Empty extensions defaults",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.5},
+            "extensions": {
+                "KHR_materials_diffuse_transmission": {},
+                "KHR_materials_dispersion": {},
+            },
+        }
+    )
+
+    fixture_materials = (
+        plain,
+        diffuse,
+        textured_diffuse,
+        transmission_override,
+        zero_transmission,
+        dispersion,
+        dispersion_without_volume,
+        empty_extensions,
+    )
+    positions, normals, uvs, indices = box(0.5)
+    roots = []
+    for index, material in enumerate(fixture_materials):
+        mesh = builder.add_mesh(f"Box {index}", positions, normals, uvs, indices, material)
+        roots.append(
+            builder.add_node(f"Box {index}", mesh=mesh, translation=(index * 1.5, 0.0, 0.0))
+        )
+
+    document = builder.document(
+        roots, "mr material diffuse transmission extension fixtures"
+    )
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_diffuse_transmission",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_ior",
+        "KHR_materials_dispersion",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_diffuse_transmission",
+        "KHR_materials_dispersion",
+    ]
+    write_glb(
+        document,
+        bytes(builder.binary),
+        FIXTURE_DIR / "material_diffuse_transmission_extensions.glb",
+    )
+
+    def write_diffuse_failure(name: str, make_extension) -> None:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        texture = builder.add_texture(
+            builder.add_image(make_material_checker(), "checker"), repeat
+        )
+        material = builder.add_material(
+            {
+                "name": "Broken",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]},
+                "extensions": make_extension(texture),
+            }
+        )
+        positions, normals, uvs, indices = box(0.5)
+        mesh = builder.add_mesh("Box", positions, normals, uvs, indices, material)
+        root = builder.add_node("Box", mesh=mesh)
+        document = builder.document(
+            [root], "mr material diffuse transmission extension fixtures"
+        )
+        document["extensionsUsed"] = [
+            "KHR_texture_transform",
+            "KHR_materials_diffuse_transmission",
+            "KHR_materials_dispersion",
+        ]
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    write_diffuse_failure(
+        "material_bad_diffuse_transmission_factor.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": 1.5}
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_transmission_factor_type.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {"diffuseTransmissionFactor": "frosted"}
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_transmission_texture.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {
+                "diffuseTransmissionTexture": {"index": 99}
+            }
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_transmission_transform.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {
+                "diffuseTransmissionTexture": material_texture_info(
+                    texture, {"offset": [0.25]}
+                )
+            }
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_color_factor_shape.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {
+                "diffuseTransmissionColorFactor": [1.0, 0.5]
+            }
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_color_factor_range.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {
+                "diffuseTransmissionColorFactor": [1.0, 0.5, 1.5]
+            }
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_color_texture.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {
+                "diffuseTransmissionColorTexture": {"index": 99}
+            }
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_diffuse_color_transform.glb",
+        lambda texture: {
+            "KHR_materials_diffuse_transmission": {
+                "diffuseTransmissionColorTexture": material_texture_info(
+                    texture, {"scale": [1.0, "wide"]}
+                )
+            }
+        },
+    )
+    write_diffuse_failure(
+        "material_bad_dispersion_negative.glb",
+        lambda texture: {"KHR_materials_dispersion": {"dispersion": -0.5}},
+    )
+    write_diffuse_failure(
+        "material_bad_dispersion_type.glb",
+        lambda texture: {"KHR_materials_dispersion": {"dispersion": "rainbow"}},
     )
 
 
@@ -6425,11 +6957,13 @@ def main() -> None:
     build_material_shading_showcase()
     build_material_layers_showcase()
     build_material_transmission_showcase()
+    build_material_diffuse_transmission_showcase()
     build_uv_transform_equivalence()
     build_material_extension_fixtures()
     build_material_shading_extension_fixtures()
     build_material_layers_extension_fixtures()
     build_material_transmission_extension_fixtures()
+    build_material_diffuse_transmission_extension_fixtures()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

@@ -107,7 +107,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 
 ## 5. 样例资产逐项记录
 
-`assets/`（31 份）、`tests/fixtures/`（86 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 118 份、20,164,264 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（32 份）、`tests/fixtures/`（97 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 130 份、20,628,036 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -124,6 +124,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `assets/models/load_stress.glb` | 9129388 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/lod_showcase.glb` | 891056 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/lod_showcase_lod0.glb` | 889924 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/material_diffuse_transmission_showcase.glb` | 420964 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/material_extensions_showcase.glb` | 95568 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/material_layers_showcase.glb` | 460636 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/material_shading_showcase.glb` | 313544 | `tools/generate_test_assets.py` | 本项目 |
@@ -186,6 +187,16 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `tests/fixtures/material_bad_clearcoat_normal_scale.glb` | 2484 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_clearcoat_normal_transform.glb` | 2548 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_clearcoat_roughness.glb` | 2464 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_color_factor_range.glb` | 2564 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_color_factor_shape.glb` | 2560 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_color_texture.glb` | 2564 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_color_transform.glb` | 2624 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_transmission_factor.glb` | 2548 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_transmission_factor_type.glb` | 2556 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_transmission_texture.glb` | 2560 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_diffuse_transmission_transform.glb` | 2616 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_dispersion_negative.glb` | 2524 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_dispersion_type.glb` | 2532 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_emissive_strength.glb` | 2512 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_ior_type.glb` | 2432 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_ior_value.glb` | 2428 | `tools/generate_test_assets.py` | 本项目 |
@@ -207,6 +218,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `tests/fixtures/material_bad_transmission_factor_type.glb` | 2520 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_transmission_texture.glb` | 2524 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_transmission_transform.glb` | 2580 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_diffuse_transmission_extensions.glb` | 17160 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_extensions.glb` | 6736 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_layers_extensions.glb` | 54512 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_shading_extensions.glb` | 16444 | `tools/generate_test_assets.py` | 本项目 |

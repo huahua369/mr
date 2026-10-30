@@ -1655,6 +1655,75 @@ bool readVolume(
     return true;
 }
 
+bool readDiffuseTransmission(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_diffuse_transmission");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name +
+            "' KHR_materials_diffuse_transmission must be an object.";
+        return false;
+    }
+    material.hasDiffuseTransmission = true;
+    const tinygltf::Value& extension = found->second;
+
+    glm::vec3 color = material.diffuseTransmissionColorFactor;
+    if (!readOptionalExtensionNumber(extension, source.name,
+            "KHR_materials_diffuse_transmission", "diffuseTransmissionFactor",
+            "finite and in [0, 1]", 0.0f, 1.0f, material.diffuseTransmissionFactor, error) ||
+        !readOptionalExtensionColor(extension, source.name,
+            "KHR_materials_diffuse_transmission", "diffuseTransmissionColorFactor", color,
+            error) ||
+        !readExtensionTexture(model, images, imageErrors, extension,
+            "diffuseTransmissionTexture", source.name, material.diffuseTransmissionTexture,
+            error) ||
+        !readExtensionTexture(model, images, imageErrors, extension,
+            "diffuseTransmissionColorTexture", source.name,
+            material.diffuseTransmissionColorTexture, error)) {
+        return false;
+    }
+    if (color.r > 1.0f || color.g > 1.0f || color.b > 1.0f) {
+        error = "material '" + source.name + "' KHR_materials_diffuse_transmission." +
+            std::string("diffuseTransmissionColorFactor must be finite and in [0, 1].");
+        return false;
+    }
+    material.diffuseTransmissionColorFactor = color;
+    return true;
+}
+
+bool readDispersion(
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_dispersion");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_dispersion must be an object.";
+        return false;
+    }
+    material.hasDispersion = true;
+    // The schema only sets a minimum; [0, 1] is the physically realistic range
+    // the specification recommends, not a limit to clamp to.
+    constexpr float kUnbounded = std::numeric_limits<float>::max();
+    if (!readOptionalExtensionNumber(found->second, source.name, "KHR_materials_dispersion",
+            "dispersion", "finite and non-negative", 0.0f, kUnbounded, material.dispersion,
+            error)) {
+        return false;
+    }
+    return true;
+}
+
 bool convertMaterial(
     const tinygltf::Model& model,
     const std::vector<ImageData>& images,
@@ -1715,11 +1784,14 @@ bool convertMaterial(
         !readAnisotropy(model, images, imageErrors, source, material, error) ||
         !readIridescence(model, images, imageErrors, source, material, error) ||
         !readTransmission(model, images, imageErrors, source, material, error) ||
-        !readVolume(model, images, imageErrors, source, material, error)) {
+        !readVolume(model, images, imageErrors, source, material, error) ||
+        !readDiffuseTransmission(model, images, imageErrors, source, material, error) ||
+        !readDispersion(source, material, error)) {
         return false;
     }
     if (material.unlit &&
-        (material.hasIor || material.hasSpecular || material.hasTransmission)) {
+        (material.hasIor || material.hasSpecular || material.hasTransmission ||
+            material.hasDiffuseTransmission)) {
         logWarn("material '%s' combines KHR_materials_unlit with IOR/specular/transmission; "
                 "unlit takes precedence.",
             source.name.c_str());
@@ -1739,6 +1811,33 @@ bool convertMaterial(
             material.hasIridescence)) {
         logWarn("material '%s' combines KHR_materials_transmission with layered extensions; "
                 "clearcoat/sheen/anisotropy/iridescence are not shaded in the transmission pass.",
+            source.name.c_str());
+    }
+    // The specification says transmission overrides diffuse transmission
+    // whenever it is used; this importer reads "used" as an effective factor so
+    // a zero-factor transmission extension does not suppress a diffuse layer.
+    const bool transmissionEffective =
+        material.hasTransmission && material.transmissionFactor > 0.0f;
+    if (transmissionEffective && material.hasDiffuseTransmission) {
+        logWarn("material '%s' combines KHR_materials_transmission with "
+                "KHR_materials_diffuse_transmission; specular transmission takes precedence "
+                "and the diffuse layer is ignored.",
+            source.name.c_str());
+    }
+    if (material.hasDiffuseTransmission && material.alphaMode == AlphaMode::Blend) {
+        logWarn("material '%s' combines KHR_materials_diffuse_transmission with BLEND; "
+                "the OIT path handles it and diffuse transmission is ignored.",
+            source.name.c_str());
+    }
+    if (material.hasDispersion && (!transmissionEffective || !material.hasVolume)) {
+        logWarn("material '%s' declares KHR_materials_dispersion without an effective "
+                "KHR_materials_transmission and KHR_materials_volume; dispersion is ignored.",
+            source.name.c_str());
+    }
+    if (material.hasDispersion &&
+        (material.unlit || material.alphaMode == AlphaMode::Blend)) {
+        logWarn("material '%s' combines KHR_materials_dispersion with unlit/BLEND; "
+                "dispersion is ignored.",
             source.name.c_str());
     }
 
@@ -1786,6 +1885,8 @@ bool supportedRequiredExtension(const std::string& extension)
         extension == "KHR_materials_iridescence" ||
         extension == "KHR_materials_transmission" ||
         extension == "KHR_materials_volume" ||
+        extension == "KHR_materials_diffuse_transmission" ||
+        extension == "KHR_materials_dispersion" ||
         extension == "KHR_texture_basisu" ||
         extension == "KHR_draco_mesh_compression" ||
         extension == "MSFT_lod";
@@ -4639,6 +4740,8 @@ bool loadGltf(
     std::size_t emissiveStrengths = 0;
     std::size_t layeredMaterials = 0;
     std::size_t transmissiveMaterials = 0;
+    std::size_t diffuseTransmissiveMaterials = 0;
+    std::size_t dispersiveMaterials = 0;
     for (const Material& material : scene.materials) {
         for (const TextureRef* texture : { &material.baseColorTexture,
                  &material.metallicRoughnessTexture,
@@ -4659,6 +4762,12 @@ bool loadGltf(
         if (material.hasTransmission) {
             ++transmissiveMaterials;
         }
+        if (material.hasDiffuseTransmission) {
+            ++diffuseTransmissiveMaterials;
+        }
+        if (material.hasDispersion) {
+            ++dispersiveMaterials;
+        }
     }
     if (transformedSlots != 0 || emissiveStrengths != 0) {
         logInfo("KHR_texture_transform: %zu slot(s) | KHR_materials_emissive_strength: %zu material(s)",
@@ -4671,6 +4780,13 @@ bool loadGltf(
     }
     if (transmissiveMaterials != 0) {
         logInfo("KHR_materials_transmission: %zu material(s)", transmissiveMaterials);
+    }
+    if (diffuseTransmissiveMaterials != 0) {
+        logInfo("KHR_materials_diffuse_transmission: %zu material(s)",
+            diffuseTransmissiveMaterials);
+    }
+    if (dispersiveMaterials != 0) {
+        logInfo("KHR_materials_dispersion: %zu material(s)", dispersiveMaterials);
     }
 
     int sceneIndex = requestedScene;

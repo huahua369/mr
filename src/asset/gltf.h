@@ -151,6 +151,13 @@ struct Material
     float attenuationDistance = std::numeric_limits<float>::infinity();
     glm::vec3 attenuationColor{ 1.0f };
 
+    bool hasDiffuseTransmission = false;
+    float diffuseTransmissionFactor = 0.0f;
+    glm::vec3 diffuseTransmissionColorFactor{ 1.0f };
+    bool hasDispersion = false;
+    // Specification default is 0 (no dispersion); the schema has no upper bound.
+    float dispersion = 0.0f;
+
     TextureRef baseColorTexture;
     TextureRef metallicRoughnessTexture;
     TextureRef normalTexture;
@@ -172,6 +179,8 @@ struct Material
     TextureRef iridescenceThicknessTexture;
     TextureRef transmissionTexture;
     TextureRef thicknessTexture;
+    TextureRef diffuseTransmissionTexture;
+    TextureRef diffuseTransmissionColorTexture;
 };
 
 struct Vertex

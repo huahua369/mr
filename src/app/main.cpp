@@ -140,7 +140,7 @@ void printUsage()
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
-        "  --no-transmission    draw transmissive primitives as opaque instead of refracting\n"
+        "  --no-transmission    draw transmissive and diffuse-transmissive primitives as opaque\n"
         "  --no-skinning        render skinned meshes in bind pose through node transforms\n"
         "  --no-morph           ignore morph targets and draw the base geometry\n"
         "  --msaa N             offscreen MSAA samples: 1, 2, 4 or 8 (default 4)\n"
