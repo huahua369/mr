@@ -81,6 +81,9 @@ struct RendererConfig
     bool fxaa = true;
     bool instancing = true;
     bool oit = true;
+    // Screen-space transmission runs by default; false sends every transmissive
+    // primitive back to the opaque bucket, which is the A/B baseline.
+    bool transmission = true;
     bool skinning = true;
     bool morph = true;
     int msaa = 4;
@@ -354,7 +357,9 @@ private:
 
     struct MaterialBinding
     {
-        TextureSlot slots[shader::kMaterialTextureSlots];
+        // The scene and OIT pipelines bind only the first twelve slots; the
+        // transmission fragment adds transmission and thickness at 12 and 13.
+        TextureSlot slots[shader::kMaterialBindingSlots];
     };
 
     struct DrawItem
@@ -376,7 +381,8 @@ public:
     {
         Opaque,
         Blend,
-        Oit
+        Oit,
+        Transmission
     };
 
     // The vertex stage is selected by the two orthogonal features, so each
@@ -390,7 +396,10 @@ public:
     };
 
     static constexpr std::size_t kVertexVariants = 4;
-    static constexpr std::size_t kBatchPipelines = 3;
+    // Opaque, Blend and OIT form the original block whose indices the earlier
+    // milestones pinned; Transmission is appended after it.
+    static constexpr std::size_t kCoreBatchPipelines = 3;
+    static constexpr std::size_t kBatchPipelines = 4;
     static constexpr std::size_t kScenePipelineSlots =
         kVertexVariants * kBatchPipelines * 2;
     static constexpr std::uint8_t kNoVariantBound = 0xff;
@@ -414,7 +423,13 @@ public:
 
     static constexpr std::size_t scenePipelineSlot(VertexVariant variant, BatchPipeline kind)
     {
-        return (static_cast<std::size_t>(variant) * kBatchPipelines +
+        // The transmission block sits above the twenty-four original slots so
+        // every earlier index keeps its meaning.
+        if (kind == BatchPipeline::Transmission) {
+            return kVertexVariants * kCoreBatchPipelines * 2 +
+                static_cast<std::size_t>(variant) * 2;
+        }
+        return (static_cast<std::size_t>(variant) * kCoreBatchPipelines +
             static_cast<std::size_t>(kind)) * 2;
     }
 
@@ -431,14 +446,16 @@ public:
         return static_cast<std::uint8_t>(1u << static_cast<std::uint8_t>(variant));
     }
 
-    // One material state maps to exactly one of the three batch pipelines, and
-    // the two booleans below are the only reading of it: blended batches get
-    // SRC_ALPHA blending and no depth write, the OIT batch swaps in the additive
-    // two-target pass. The pipeline cache key has no blend-state fields, so the
-    // kind below is what keeps those states from sharing a compiled pipeline.
+    // One material state maps to exactly one of the four batch pipelines, and
+    // the helpers below are the only reading of it: only Blend gets SRC_ALPHA
+    // blending, only OIT swaps in the additive two-target pass, and only Opaque
+    // and Transmission write depth (the transmission pass keeps the opaque depth
+    // buffer so the nearest layer wins). The pipeline cache key has no
+    // blend-state fields, so the kind below is what keeps those states from
+    // sharing a compiled pipeline.
     static constexpr bool batchBlends(BatchPipeline kind)
     {
-        return kind != BatchPipeline::Opaque;
+        return kind == BatchPipeline::Blend;
     }
 
     static constexpr bool batchUsesOitTargets(BatchPipeline kind)
@@ -446,11 +463,24 @@ public:
         return kind == BatchPipeline::Oit;
     }
 
-    static constexpr gpu::PipelineKind pipelineKindFor(bool oitTargets, bool blend)
+    static constexpr bool batchWritesDepth(BatchPipeline kind)
     {
-        return oitTargets
-            ? gpu::PipelineKind::Oit
-            : (blend ? gpu::PipelineKind::Blend : gpu::PipelineKind::Opaque);
+        return kind == BatchPipeline::Opaque || kind == BatchPipeline::Transmission;
+    }
+
+    static constexpr gpu::PipelineKind pipelineKindFor(BatchPipeline kind)
+    {
+        switch (kind) {
+        case BatchPipeline::Opaque:
+            return gpu::PipelineKind::Opaque;
+        case BatchPipeline::Blend:
+            return gpu::PipelineKind::Blend;
+        case BatchPipeline::Oit:
+            return gpu::PipelineKind::Oit;
+        case BatchPipeline::Transmission:
+            return gpu::PipelineKind::Transmission;
+        }
+        return gpu::PipelineKind::Opaque;
     }
 
     // The decomposition of `variantFor`; the two together are what let the
@@ -488,6 +518,10 @@ private:
         // hdrColor is the 1x resolve target sampled by tonemap; msaaColor only
         // exists while MSAA is on. depth follows the same rule.
         gpu::Texture hdrColor;
+        // The resolved HDR colour as it stood before the transmission pass,
+        // which is what a transmissive surface refracts. Allocated only while
+        // the transmission channel is on.
+        gpu::Texture sceneColorCopy;
         gpu::Texture msaaColor;
         gpu::Texture depth;
         gpu::Fence fence;
@@ -550,6 +584,9 @@ private:
 
     bool loadScene(std::string& error);
     void selectVertexVariants();
+    // A scene needs the transmission pipelines only while the channel is on and
+    // some material actually refracts.
+    void selectTransmissionNeed();
     bool loadShaders(std::string& error);
     bool ensureSceneShaders(std::string& error);
     bool createPipelines(std::string& error);
@@ -559,9 +596,8 @@ private:
         std::uint32_t* createdShadow = nullptr);
     bool createScenePipeline(
         const char* debugName,
-        bool blend,
+        BatchPipeline kind,
         bool doubleSided,
-        bool oitTargets,
         VertexVariant variant,
         SDL_GPUGraphicsPipeline*& pipeline,
         std::string& error);
@@ -781,6 +817,8 @@ private:
     SDL_GPUGraphicsPipeline* pipelineFor(
         bool blend, bool doubleSided, VertexVariant variant) const;
     SDL_GPUGraphicsPipeline* pipelineForOit(bool doubleSided, VertexVariant variant) const;
+    SDL_GPUGraphicsPipeline* pipelineForTransmission(
+        bool doubleSided, VertexVariant variant) const;
     void bindVariantStorage(
         SDL_GPURenderPass* renderPass,
         const FrameResources& frame,
@@ -797,6 +835,24 @@ private:
     void renderOitPass(
         SDL_GPUCommandBuffer* command,
         FrameResources& frame,
+        const shader::SceneFrameVS& frameVS,
+        const shader::SceneFramePS& framePS);
+    // Refracts the copied pre-transmission colour through every transmissive
+    // surface and replaces those pixels. Runs between the main pass and OIT.
+    void renderTransmissionPass(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const shader::SceneFrameVS& frameVS,
+        const shader::SceneFramePS& framePS);
+    void drawTransmissionBatches(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass,
+        const FrameResources& frame,
+        const std::vector<InstanceBatch>& batches);
+    void bindTransmissionResources(
+        SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass,
+        const FrameResources& frame,
         const shader::SceneFrameVS& frameVS,
         const shader::SceneFramePS& framePS);
     void drawBatches(
@@ -913,6 +969,7 @@ private:
     std::array<gpu::Shader, kVertexVariants> shadowVertexShaders_;
     gpu::Shader sceneFragmentShader_;
     gpu::Shader oitFragmentShader_;
+    gpu::Shader transmissionFragmentShader_;
     gpu::Shader shadowFragmentShader_;
     gpu::Shader skyVertexShader_;
     gpu::Shader skyFragmentShader_;
@@ -1036,16 +1093,22 @@ private:
 
     std::vector<DrawItem> opaqueDraws_;
     std::vector<DrawItem> transparentDraws_;
+    std::vector<DrawItem> transmissionDraws_;
     std::vector<DrawItem> shadowDraws_;
     std::vector<InstanceBatch> opaqueBatches_;
     std::vector<InstanceBatch> transparentBatches_;
+    std::vector<InstanceBatch> transmissionBatches_;
     std::vector<InstanceBatch> shadowBatches_;
-    // Packed per frame as [opaque instances | transparent | shadow casters];
-    // every batch range above indexes into it.
+    // Packed per frame as [opaque instances | transparent | transmission |
+    // shadow casters]; every batch range above indexes into it.
     std::vector<shader::SceneDrawVS> instanceScratch_;
     std::uint32_t instanceCapacity_ = 0;
     bool instancingEnabled_ = true;
     bool oitEnabled_ = true;
+    // The channel flag from --no-transmission / --debug-view / --shadow-map-debug,
+    // and whether the adopted scene actually needs the transmission pipelines.
+    bool transmissionEnabled_ = true;
+    bool transmissionNeeded_ = false;
     bool skinningEnabled_ = true;
 
     struct SkinPaletteRange
@@ -1199,6 +1262,7 @@ private:
         PassTimingDrawList,
         PassTimingShadow,
         PassTimingScene,
+        PassTimingTransmission,
         PassTimingOit,
         PassTimingBloom,
         PassTimingTonemap,
@@ -1221,6 +1285,7 @@ private:
         { "draw list" },
         { "shadow" },
         { "scene" },
+        { "transmission" },
         { "OIT" },
         { "bloom" },
         { "tonemap" },

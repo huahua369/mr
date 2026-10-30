@@ -71,6 +71,22 @@ inline constexpr std::uint32_t kMaterialSlotIridescenceThickness = 11;
 inline constexpr std::uint32_t kShadowTextureSlot = 12;
 inline constexpr std::uint32_t kIblFirstTextureSlot = 13;
 
+// The transmission pass has its own fragment shader with a smaller material
+// set: the scene/OIT sixteen slots are full, so it keeps the five core maps
+// plus specular/specularColor and spends the rest on transmission, thickness,
+// the pre-transmission color copy, the shadow map and the three IBL views.
+inline constexpr std::uint32_t kTransmissionFragmentSamplers = 14;
+inline constexpr std::uint32_t kTransmissionSlotTransmission = 7;
+inline constexpr std::uint32_t kTransmissionSlotThickness = 8;
+inline constexpr std::uint32_t kTransmissionSlotSceneColor = 9;
+inline constexpr std::uint32_t kTransmissionSlotShadow = 10;
+inline constexpr std::uint32_t kTransmissionSlotIblFirst = 11;
+// The CPU-side binding array carries every material texture any pass can bind:
+// 0..11 for scene/OIT, 12/13 for the transmission pass.
+inline constexpr std::size_t kMaterialBindingSlots = kMaterialTextureSlots + 2;
+inline constexpr std::uint32_t kMaterialBindingTransmission = 12;
+inline constexpr std::uint32_t kMaterialBindingThickness = 13;
+
 // extensionParams.z bit set. The shader reads it once and keeps the original
 // lighting path for materials that do not opt into an extension.
 inline constexpr std::uint32_t kMaterialFlagUnlit = 1u << 0;
@@ -103,6 +119,22 @@ struct SceneMaterialPS
     glm::vec4 iridescenceParams;
     glm::vec4 uvTransformA[kMaterialTextureSlots];
     glm::vec4 uvTransformB[kMaterialTextureSlots];
+};
+
+// The transmission pass owns its UV transforms so SceneMaterialPS can stay at
+// 544 B and every pre-M5-03 shader product keep its bytes. transmissionParams
+// holds (factor, thickness, attenuationDistance, ior); attenuationColor.w is 1
+// when KHR_materials_volume is active.
+struct TransmissionPS
+{
+    glm::mat4 viewProjection;
+    glm::vec4 screenParams;
+    glm::vec4 transmissionParams;
+    glm::vec4 attenuationColor;
+    glm::vec4 transmissionUvA;
+    glm::vec4 transmissionUvB;
+    glm::vec4 thicknessUvA;
+    glm::vec4 thicknessUvB;
 };
 
 // Mirrors SceneLightPS/SceneLightsPS in mr_shared.slang. type: 0 directional,
@@ -180,6 +212,7 @@ static_assert(std::is_trivially_copyable_v<SceneFrameVS>);
 static_assert(std::is_trivially_copyable_v<SceneDrawVS>);
 static_assert(std::is_trivially_copyable_v<SceneFramePS>);
 static_assert(std::is_trivially_copyable_v<SceneMaterialPS>);
+static_assert(std::is_trivially_copyable_v<TransmissionPS>);
 static_assert(std::is_trivially_copyable_v<SceneLightsPS>);
 static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
 static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
@@ -204,6 +237,8 @@ static_assert(offsetof(SceneFramePS, oitParams) == 192);
 static_assert(offsetof(SceneFramePS, debugParams) == 208);
 static_assert(sizeof(SceneMaterialPS) == 544);
 static_assert(kSceneFragmentSamplers == kMaterialTextureSlots + 4);
+static_assert(kTransmissionFragmentSamplers == kTransmissionSlotIblFirst + 3);
+static_assert(kMaterialBindingSlots == 14);
 static_assert(offsetof(SceneMaterialPS, specularColorFactor) == 64);
 static_assert(offsetof(SceneMaterialPS, extensionParams) == 80);
 static_assert(offsetof(SceneMaterialPS, clearcoatParams) == 96);
@@ -212,6 +247,14 @@ static_assert(offsetof(SceneMaterialPS, anisotropyParams) == 128);
 static_assert(offsetof(SceneMaterialPS, iridescenceParams) == 144);
 static_assert(offsetof(SceneMaterialPS, uvTransformA) == 160);
 static_assert(offsetof(SceneMaterialPS, uvTransformB) == 352);
+static_assert(sizeof(TransmissionPS) == 176);
+static_assert(offsetof(TransmissionPS, screenParams) == 64);
+static_assert(offsetof(TransmissionPS, transmissionParams) == 80);
+static_assert(offsetof(TransmissionPS, attenuationColor) == 96);
+static_assert(offsetof(TransmissionPS, transmissionUvA) == 112);
+static_assert(offsetof(TransmissionPS, transmissionUvB) == 128);
+static_assert(offsetof(TransmissionPS, thicknessUvA) == 144);
+static_assert(offsetof(TransmissionPS, thicknessUvB) == 160);
 static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);

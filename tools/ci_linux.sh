@@ -6,7 +6,7 @@
 #
 # The contract is the GPU-free half of the project on Linux: configure + build
 # both presets with zero warnings, ctest 5/5 in both, the SPIR-V product census
-# against the configure-time manifest (37 products; Linux has no DXIL and no
+# against the configure-time manifest (38 products; Linux has no DXIL and no
 # validator, so --no-stamp), the `mr --help` smoke, and one headless render
 # through Xvfb on the software Vulkan driver plus a 60-frame hidden run. Pixel
 # comparison against a frozen baseline stays on the local gate: a hosted image's
@@ -194,7 +194,7 @@ run_config() {
 
     python3 "$ROOT/tools/ci_shader_census.py" \
         --manifest "$build/shader-manifest.txt" --shaders "$build/shaders" \
-        --expect-products 37 --expect-dxil 0 --expect-spv 37 --no-stamp \
+        --expect-products 38 --expect-dxil 0 --expect-spv 38 --no-stamp \
         > "$base-census.log" 2>&1
     code=$?
     echo "ci: shader census $cfg exit=$code $(grep -a '^shader census: manifest=' "$base-census.log" | tail -1)"

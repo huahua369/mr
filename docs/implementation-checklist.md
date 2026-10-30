@@ -1694,6 +1694,62 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 
 **文档收口后的复跑**：README 的 M5-02 节与截图、docs/README 的支持矩阵、release-notes 的扩展表与 build-and-toolchain 的门禁清单更新完后，两个检查器再跑一次——`check_docs.py` 打印 `80 relative target(s) in 7 document(s), 0 broken` 与 `m4-08 docs check: 0 failure(s)`（69 个 README flag、发布物七键与 134 文件包、禁串与 5 处机器路径全部照旧），`check_licenses.py` 打印 `asset table: 106 files, 19745336 bytes` 与 `m4-06 license census check: 0 failure(s)`。门禁段 ⑦ 存档日志里的 `78 relative target(s)` 是**补文档之前**当场打印的条数（新增的两条来自收口时补的 M5-02 内容），断链数两次都是 0。
 
+## M5-03 透射材质：transmission 与 volume（2026-10-30，实施前冻结）
+
+目标：把 `KHR_materials_transmission` 与 `KHR_materials_volume` 接进同一条前向管线——屏幕空间折射、厚度近似与体积衰减——并保持**不用透射的资产逐字节不变**。`KHR_materials_diffuse_transmission`、`KHR_materials_dispersion`、多次散射/焦散不在本项。
+
+**硬约束（实测）**：① SDL_gpu 的 16 采样器上限已被 scene/OIT 片元用满（12 材质 + shadow@12 + IBL@13..15）；透射着色还要背景色、透射图与厚度图，12 张材质全带会到 19。因此**新建独立的 `transmission.frag`**（14 采样器 + 4 UBO），材质只保留核心 5 张加 specular/specularColor：槽 0..6 材质、槽 7 transmission（线性，R）、槽 8 thickness（线性，G）、槽 9 sceneColor、槽 10 shadow、槽 11..13 IBL；clearcoat/sheen/anisotropy/iridescence 四层不在透射通道参与（warning 并登记为限制），scene/OIT 的 16 槽布局一个字节不动。② **`SceneMaterialPS` 冻结在 544 B**：`uvTransformA/B[12]` 已满，透射/厚度两张图的 UV 变换因此放进新的 `TransmissionPS`（176 B）；`mr_shared.slang` 与 `scene_shade.slang` 一字不改，本项的产物变化只有「新增 2 份」，现有 74 份逐字节不变——这是「默认画面不变」的最强形式。③ 透射要采样「透射前的颜色」：MSAA 主通道必须把解析后的颜色留在多采样目标上（`STOREOP_RESOLVE_AND_STORE`，`SDL_gpu.h:658`），深度在透射或 OIT 需要时 `STORE`；随后在**任何 pass 之外**用 `SDL_BlitGPUTexture`（`SDL_gpu.h:4051`，文档明写 "must not be called inside of any pass"）把 1× `hdrColor` 拷进每槽新的 `sceneColorCopy`，透射通道再渲染回 `msaaColor`（LOAD，`STOREOP_RESOLVE` 到 `hdrColor`）或 1× 的 `hdrColor`（LOAD）。`mip.cpp` 的「不可用」注释只针对 mip 级目标（默认 scissor 为 0），全尺寸同尺寸拷贝不受影响。
+
+**表 1：导入与数据布局**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 扩展策略 | 两者进入 `extensionsRequired` 白名单；used 不支持仍警告、required 不支持仍失败；`transmission` 与 alphaMode BLEND 并存 → warning 并按 OIT 处理（不进透射通道）；`volume` 无 `transmission` → warning 并忽略 volume；`unlit` 与 transmission 并存 → 以 unlit 为准并 warning；`--debug-view normals/material`、`--shadow-map-debug`、`--no-transmission` 任一成立时整条透射通道关闭，透射图元回落到不透明桶（A/B 的干净基线） |
+| 导入校验 | `transmissionFactor` 缺省 0、有限且 ∈[0,1]；`transmissionTexture` 沿用 textureInfo 的索引/texCoord/UV 变换校验；`thicknessFactor` 缺省 0、有限且 ≥0；`thicknessTexture` 同上；`attenuationDistance` 缺省 +∞，出现时必须有限且 >0；`attenuationColor` 缺省 (1,1,1)、三个有限值 ∈[0,1]；volume 的字段即使 `transmission` 缺失也先完成校验，再 warning 忽略 |
+| `Material` 字段 | `hasTransmission/transmissionFactor`、`hasVolume/thicknessFactor/attenuationDistance/attenuationColor`；`TextureRef transmissionTexture/thicknessTexture` |
+| CPU/GPU 布局 | `SceneMaterialPS` 不动（544 B）；新增 `TransmissionPS`：`viewProjection@0`(64 B)、`screenParams@64`=(w, h, 1/w, 1/h)、`transmissionParams@80`=(factor, thickness, attenuationDistance, ior)、`attenuationColor@96`=(rgb, volumeEnabled)、`transmissionUvA/B@112/128`、`thicknessUvA/B@144/160`，共 176 B；C++ 与 Slang 两侧各留大小/偏移断言 |
+| 开关传递 | `Config.transmission` 缺省 true，`--no-transmission` 关闭；逐图元分类在 CPU：`hasTransmission && transmissionFactor > 0 && alphaMode != Blend` 且通道开启 → 透射桶，否则按原规则进不透明/混合桶；纹理值不参与分类 |
+| 默认纹理 | 透射图与厚度图都用现有白线性 1×1（R/G = 1），不新建纹理对象 |
+| 渲染侧 | `MaterialBinding` 从 12 槽扩到 14 槽（12 = transmission、13 = thickness，scene/OIT/shadow 不绑）；`collectImageUsage` 标记两张线性图；`createMaterialBindings` 挂默认；`buildDrawList` 新增第四个相机桶（近→远），阴影列表照旧包含透射图元；每槽 `sceneColorCopy`（RGBA16F、`COLOR_TARGET\|SAMPLER`），`--no-transmission` 时不分配 |
+
+**表 2：透射通道与合成顺序**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| pass 顺序 | shadow → 主通道（sky → 不透明 → `--no-oit` 混合）→ **透射通道** → OIT → bloom → tonemap → FXAA |
+| 主通道出口 | 有透射批次时 MSAA 颜色用 `RESOLVE_AND_STORE`（否则维持 `RESOLVE`），深度 `STORE`（OIT 或透射任一需要）；1× 时颜色 `STORE` 不变 |
+| 背景拷贝 | `EndRenderPass` 之后、透射 pass 之前 `SDL_BlitGPUTexture`：`hdrColor` → `sceneColorCopy`，同尺寸、`FILTER_NEAREST`、`LOADOP_DONT_CARE`、`cycle=false` |
+| 透射 pass | 颜色目标：MSAA 时 `msaaColor`（LOAD）+ `resolve_texture = hdrColor`；1× 时 `hdrColor`（LOAD/STORE）。深度：`frame.depth`（LOAD、`COMPAREOP_LESS`、**写深度**），`store_op = oitEnabled_ ? STORE : DONT_CARE`。单颜色目标、**无混合**（整像素替换）；片元用 `transmission.frag`，顶点仍用四个 `scene*.slang` 变体 |
+| 管线与桶 | `BatchPipeline::Transmission` 追加在 `Oit` 之后（既有 24 个槽位索引不变），`kScenePipelineSlots` 24→32；`batchBlends` 只为 `Blend` 为真、`batchUsesOitTargets` 只为 `Oit` 为真，`pipelineKindFor` 改收 `BatchPipeline` 并新增 `gpu::PipelineKind::Transmission`；透射桶近→远排序且**不合并实例**（深度写 + LESS 让最近一层胜出），阴影桶仍可合并；仅当场景含透射材质才创建 8 条透射管线（4 变体 × 2 双面性） |
+| 绑定 | `bindTransmissionResources`：frameVS 到顶点槽 0、framePS 到片元槽 0、lightsPS 到 2、sceneColor@9、shadow@10、IBL@11..13、顶点/索引缓冲；每批次绑 9 个采样器（材质 0..6 + transmission/thickness 到槽 7/8）、`SceneMaterialPS` 到 UBO 1、`TransmissionPS`（viewProjection/screenParams 此处填）到 UBO 3 |
+| 折射 | `V = normalize(cameraPosition − P)`、`N` 为法线贴图后的世界法线、`eta = 1/max(ior, 1)`；`R = refract(−V, N, eta)`，全反射（`dot(R,R) == 0`）时 `R = −V`；`T = transmissionFactor × transmissionTexture.r`；`thickness = thicknessFactor × thicknessTexture.g`；`hit = P + R × thickness`，`ndc = viewProjection × hit` 做透视除法，`uv = (ndc.x, −ndc.y) × 0.5 + 0.5`（NDC +Y 上）；`uv` 出界或 `w ≤ 0` 回退本像素 `input.uv`。背景采样用 5 tap 十字核，半径 = `roughness × 8 px`（经 `screenParams` 换成 UV），采样器用现有 `post-linear-clamp` |
+| 体积 | 仅 `hasVolume && attenuationDistance 有限 && thickness > 0` 时生效：逐通道 `attenuation = attenuationColor^(thickness / attenuationDistance)`（log2/exp2 实现，底数先 clamp 到 ≥1e-4），乘在折射背景上。薄壁近似：同一 thickness 既做偏移又做衰减，没有反面厚度预通道 |
+| 着色与合成 | 基底沿用 M5-01 的 ior/specular 扩展（f0/f90）：`direct = Σ radiance·NdotL·shadow·(diffuseColor·(1−T) + specular)`；环境 = `(irradiance·baseColor·(1−T) + prefiltered·(f0·A + f90·B))·occlusion`；`transmitted = sceneColor·T·baseColor·(1−maxComponent(F))·attenuation`（不乘 occlusion）；输出 `direct + ambient + transmitted + emissive`，替换像素；MASK 先 `discard`，BLEND 不进本通道 |
+
+**表 3：资产、测试与像素判据**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| showcase | `assets/models/material_transmission_showcase.glb`：地面 + 8 个球/盒（Clear glass、Frosted glass、Tinted volume、Thick slab、Water 1.33、Diamond 2.42、Textured transmission、Transmission-off control），与 M5-01/M5-02 showcase 同机位/同灯光 |
+| 夹具 | `tests/fixtures/material_transmission_extensions.glb`：8 材质（Plain、Transmission、Textured transmission、Volume、Tinted volume、IOR 1.33、Defaults、Unlit+transmission），两扩展同写 `extensionsRequired`/`extensionsUsed`，两张图都带 `KHR_texture_transform`；10 个负向夹具覆盖 transmissionFactor 值域/类型、transmissionTexture 索引越界、transmissionTexture 畸形 UV 变换、thicknessFactor 负值、thicknessTexture 畸形 UV 变换、attenuationDistance 值域/类型、attenuationColor 形态/值域 |
+| 单元测试 | `tests/test_gltf.cpp` 的 `testMaterialTransmission`：8 材质逐字段核对（默认 +∞/颜色、因子、纹理引用、UV 变换）、required 接受、volume 无 transmission 的「加载成功但忽略」路径、10 个负向夹具逐条 `expectFailure` 点名材质/字段；注册进 `mr_gltf`/CTest |
+| 资产与许可 | 普查 106→118 份（1 showcase + 1 正夹具 + 10 负向）；exact bytes 在验收快照记录；`docs/third-party-licenses.md` 与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包不重打包，未来按新资产表出包 139 文件 / 30 资产 |
+| 像素判据 | 12 条历史臂逐字节不变（Vulkan 六 vs `out/m4-09-pixel-baseline`、D3D12 六 vs `out/m3-06-baseline`）；showcase 两后端截图人工确认；单球 A/B（D3D12、1280×720、40 帧、固定机位）：`--no-transmission` 与「通道开 + factor 0 + 全部贴图」都对 plain **0 像素**；on 对 plain **>0**；`ior 1.33 vs 1.5`、`thickness 0 vs 0.5`、`volume off/on`（同 attenuationColor）、`roughness 0 vs 0.2` 各 **>0**；`--msaa 1` 与 4× 各跑一臂（0 验证错误、截图非空，不与 4× 比字节） |
+
+**表 4：着色器重钉、普查与门禁**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 产物 | 现有 74 份**逐字节不变**（`mr_shared.slang`/`scene_shade.slang` 不动）；新增 `transmission.frag.dxil`/`.spv` 两份，共 76；新累积快照 `out/m5-03-shader-md5.txt`（80 行 = 76 现役 + 4 退役）与 `out/m5-03-shader-delta.txt`（2 行新增）；m5-01/m5-02 快照与 delta 保留为历史记录 |
+| 历史门禁 | 15 个脚本的产物查找改读 m5-03 快照：`m3-07`/`m3-08`/`m3-09`/`m3-10`/`m3-11`/`m4-01`/`m4-02`/`m4-02-linux-arm`/`m4-04`/`m4-05`/`m4-06`/`m4-07`/`m4-09`/`m5-01`/`m5-02`；`m5-01` 的 delta 段维持 m5-01→m5-02 历史对，`m5-02` 的 delta 段改为「74 个老名字在 m5-02 与 m5-03 快照里哈希相同，恰新增 transmission.frag 两份」；历史快照文件一个字节不动 |
+| SPIR-V 普查 | `out/m4-01-spv-expected.txt` 新增 `transmission.frag.spv` 一行（`2/0..2/13` 14 个 combined + `3/0..3/3` 4 个 uniform-buffer），39→40 行；两条退役 `ibl_env` 行不动；`tools/ci_shader_census.py` 默认 74/37/37→76/38/38 与 selftest 常量、`tools/ci_linux.sh` 的 `--expect-products 37`→38、`tools/ci_windows.sh` 头注释同批 |
+| 门禁 | 新 `out/m5-03-verify.sh` 七段：①静态不变量（32 槽、14 采样器/4 UBO、`SceneMaterialPS` 仍 544 B、`TransmissionPS` 176 B 与 8 个偏移、两扩展白名单、showcase/夹具/10 负向、SPIR-V 表 40 行）；②Release+Debug 干净构建（警告 0）、CTest 5/5 ×2、`mr_asset_tests`；③76 份现役产物对 m5-03 快照 0 变化、delta 恰 2 行新增、m5-02→m5-03 的 74 行逐字节相同；④SPIR-V 40 行普查 `--check`；⑤12 条历史像素臂；⑥showcase 两后端 + 单球 A/B（6 对）+ `--msaa 1` 臂；⑦`check_docs` + `check_licenses`。无 freeze 通道 |
+| 文档 | 实施开始时 checklist 本节 + 架构 §5.38（标注「设计冻结、实施待做」）；收尾时改 §5.38 为已实现、更新 §5.6 绑定表/§6.1 数据流/§6.2 材质表/§12 第 47 条/§13、README 与 docs/README 支持矩阵、release-notes、build-and-toolchain 门禁清单、实施清单验收快照 |
+
+**范围外**：`KHR_materials_diffuse_transmission`、`KHR_materials_dispersion`、多次散射/能量补偿、焦散与彩色阴影、背面厚度预通道（真实薄壁封闭体）、透射面之间的多层折射（每像素只保留最近一层）、混合（OIT）表面作为折射源或折射目标、M5-02 四层在透射面上的叠加、UV1、per-instance 材质覆盖、Metal/macOS（M4-03 仍冻结）。
+
+**风险与取舍**：① **16 采样器上限决定透射通道只能带 7 张材质图**：透射材质同时声明 clearcoat/sheen/anisotropy/iridescence 时四层不参与透射着色（warning 一次），这是能力边界而不是遗漏。② **屏幕空间折射是单层近似**：背景取自本帧透射前的 1× 颜色，折射到屏幕外回退本像素，没有背面厚度/焦散；厚度只影响偏移量与体积衰减。③ **默认不变的最强证明是「现有 74 份产物逐字节不变 + 单球 0 像素」**：`SceneMaterialPS` 与所有既有 shader 源文件都没动，D3D12 的指令序不可能漂移（M5-02 的 1 像素教训）。④ **每槽多一张全尺寸 `sceneColorCopy`**：720p 约 +7 MiB/槽、4K 约 +63 MiB/槽，账本的 created/released 与常驻数字会变，像素不变；`--no-transmission` 不分配。⑤ **深度写让透射面遮挡其后的 OIT 混合面**，同一像素多层玻璃只保留最近一层，两条都是单层模型的直接结果。⑥ `RESOLVE_AND_STORE` 与 `SDL_BlitGPUTexture` 的用法只有两后端 showcase 真跑才能证明，SPIR-V 普查证明不了 SDL 的 pass 组合。⑦ `ior = 0` 时 `eta = 1/max(ior,1) = 1`（规范允许 0 的兼容值），全反射走直通，不产生黑块。⑧ 透射通道不把背景项乘 `occlusion`：背景是「透过表面看到的东西」，不应被表面的 AO 压暗，这是有意的近似。
+
 ## 测试与质量门禁
 
 ### 单元测试

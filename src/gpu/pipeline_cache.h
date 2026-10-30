@@ -17,6 +17,7 @@ enum class PipelineKind : std::uint8_t
     Opaque,
     Blend,
     Oit,
+    Transmission,
     Shadow
 };
 

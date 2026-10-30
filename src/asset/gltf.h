@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -142,6 +143,14 @@ struct Material
     float iridescenceThicknessMinimum = 100.0f;
     float iridescenceThicknessMaximum = 400.0f;
 
+    bool hasTransmission = false;
+    float transmissionFactor = 0.0f;
+    bool hasVolume = false;
+    float thicknessFactor = 0.0f;
+    // Infinity is the specification default: no volumetric attenuation.
+    float attenuationDistance = std::numeric_limits<float>::infinity();
+    glm::vec3 attenuationColor{ 1.0f };
+
     TextureRef baseColorTexture;
     TextureRef metallicRoughnessTexture;
     TextureRef normalTexture;
@@ -161,6 +170,8 @@ struct Material
     TextureRef anisotropyTexture;
     TextureRef iridescenceTexture;
     TextureRef iridescenceThicknessTexture;
+    TextureRef transmissionTexture;
+    TextureRef thicknessTexture;
 };
 
 struct Vertex
