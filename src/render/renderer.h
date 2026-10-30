@@ -354,7 +354,7 @@ private:
 
     struct MaterialBinding
     {
-        TextureSlot slots[5];
+        TextureSlot slots[shader::kMaterialTextureSlots];
     };
 
     struct DrawItem

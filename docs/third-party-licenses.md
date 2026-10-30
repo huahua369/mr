@@ -107,7 +107,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 
 ## 5. 样例资产逐项记录
 
-`assets/`（28 份）、`tests/fixtures/`（57 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 86 份、18,860,736 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（29 份）、`tests/fixtures/`（64 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 94 份、19,205,496 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -125,6 +125,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `assets/models/lod_showcase.glb` | 891056 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/lod_showcase_lod0.glb` | 889924 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/material_extensions_showcase.glb` | 95568 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/material_shading_showcase.glb` | 313544 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/minimal_cube.glb` | 2004 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/morph_showcase.glb` | 312144 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/oit_layers_300.glb` | 23096 | `tools/generate_test_assets.py` | 本项目 |
@@ -174,11 +175,18 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `tests/fixtures/lod_invalid.gltf` | 3184 | 手写 JSON 夹具 | 本项目 |
 | `tests/fixtures/lod_levels.gltf` | 2268 | 手写 JSON 夹具 | 本项目 |
 | `tests/fixtures/material_bad_emissive_strength.glb` | 2512 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_ior_type.glb` | 2432 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_ior_value.glb` | 2428 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_specular_color.glb` | 2460 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_specular_factor.glb` | 2452 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_specular_texture.glb` | 2460 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_bad_specular_transform.glb` | 2540 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_transform_offset.glb` | 2464 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_transform_rotation.glb` | 2468 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_transform_scale.glb` | 2468 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_bad_transform_texcoord.glb` | 2464 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_extensions.glb` | 6736 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_shading_extensions.glb` | 16444 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_texcoord_override.glb` | 2492 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/minimal_cube.glb` | 1944 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/missing_image.gltf` | 1692 | `tools/generate_test_assets.py` | 本项目 |

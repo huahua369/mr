@@ -323,7 +323,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3（`mr_gltf` 新增扩展导入/畸形夹具，`mr_render` 新增 UV/切线参考数学）；Debug `--gpu-debug` 下 `material_extensions_showcase` 与 `uv_transform_extended` 各 120 帧、顶点切线资产 30 帧，均 0 验证错误 |
 | 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（4 个 1 秒 FPS 样本）：`pbr_showcase` 630.6 FPS（580.7–665.2）、`material_extensions_showcase` 631.8 FPS（611.3–658.3），与 M2-07 的 590–670 FPS 同量级；材质 uniform 每批次增加 160 B，未见可测回退 |
 | 截图 | `docs/images/m2-08-material-extensions.png`（贴图球 + 法线变换、MASK 板、strength 4 自发光球）与 `docs/images/m2-08-shadow-mask.png`（变换后 MASK 板的阴影图镂空轮廓） |
-| 遗留 | 仍只支持 UV0，扩展 `texCoord` 非 0 时警告并回退；非均匀缩放下切线帧是近似（按线性部分逆变换后逐轴正交化，不保证与 MikkTSpace 一致）；det <1e-8 时回退未变换切线帧并警告；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内 |
+| 遗留 | 仍只支持 UV0，扩展 `texCoord` 非 0 时警告并回退；非均匀缩放下切线帧是近似（按线性部分逆变换后逐轴正交化，不保证与 MikkTSpace 一致）；det <1e-8 时回退未变换切线帧并警告；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内。〔M5-01 起槽位扩到七个并实现 unlit/ior/specular，见「M5-01 材质着色扩展」；其余遗留仍成立。〕 |
 
 ### M2-09 MSAA 离屏解析设计（2026-10-25，实施前冻结）
 
@@ -1553,6 +1553,54 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 **范围外**：Intel Mac 与通用二进制；macOS 安装包/签名/公证/App bundle（M4-04 的 range-out 延伸）；MoltenVK/Vulkan-on-Metal（macOS 不提供 `--driver vulkan`）；macOS 性能与长稳预算（M3-10 口径仍是 Windows 同机）；与 Windows/Linux 逐字节像素相等；Metal 验证层的文本判据（SDL Metal 不产出 Vulkan 那样的 `Validation Error` 行，改用退出码、`ERROR:` 行与截图）；MSL-only 回退构建（会改变 37 份产物形状并让普查口径分叉）；托管 macOS runner 首跑（作者推送）。
 
 **风险与取舍**：① **本机无 Apple 硬件**——上表所有 macOS 行都是设计判据，一条都没跑过；MSL 文本能离线生成不等于 metal 编译器接受，更不等于 SDL Metal 管线能建。② **绑定布局是最大未知**：MSL 的 `[[buffer(0)]]`/`[[texture(0)]]`/`[[sampler(0)]]` 与 SDL Metal argument buffer 槽位是否一一对应，只有真机跑起来才知道；若不对，需给 Metal 单独的资源声明，属真机实施期决定。③ **metallib 依赖 Xcode**：`macos-14` 镜像自带 Xcode 全量工具链，但版本随镜像漂移；本机臂先查 `xcrun --find metal`，缺了就配置期失败并给安装指引；不做 MSL-only 回退。④ **BC7 回退的代价**：RGBA8 是 BC7 的 8 倍显存、加载更慢，只保证正确性与基线，不设 macOS 性能预算。⑤ **Retina 与呈现**：截图为离屏渲染，避开交换链回读；真机仍要看 `Swapchain format:` 与呈现模式退让行。⑥ **第三 job 同样没在托管 runner 上跑过**：macOS 镜像的 Xcode/CMake/Ninja 漂移风险比 Linux 更大，CI 只做构建/单测/普查/`--help`，不做渲染与像素，正是为了不把镜像更新变成红叉。⑦ **两半门禁不串联**：`out/m4-03-verify.sh` 不会调用 Mac 臂（没有 Mac 可调），一致性靠同一份判据表与两份日志，真机通过前不得勾选。⑧ **许可边界**：macOS 闭包预期是 Windows 闭包去掉 `directx-dxc` 的同版本子集、没有新端口；实施期必须在 Mac 上 dry-run/安装树核对并把结果登记进验收快照，`tools/check_licenses.py` 必须继续绿。
+
+## M5-01 材质着色扩展：unlit / IOR / specular（2026-10-30）
+
+目标：把 Khronos 的三个材质着色扩展接进现有前向管线——`KHR_materials_unlit`（只输出 baseColor）、`KHR_materials_ior`（替换电介质 f0）、`KHR_materials_specular`（缩放并染色 f0/f90）——并保持**未启用扩展的资产逐字节不变**。clearcoat/sheen/anisotropy/iridescence 与 transmission/volume 系列不在本项。
+
+| 决策点 | 内容 |
+| --- | --- |
+| 扩展策略 | 三者进入 `extensionsRequired` 白名单（used 不支持的仍警告、required 不支持的仍失败）；`unlit` 与 ior/specular 并存按规范以 unlit 为准并 warning |
+| 导入校验 | `unlit` 按对象存在性；`ior` 缺省 1.5、有限且为 0 或 ≥1；`specularFactor` 缺省 1、∈[0,1]；`specularColorFactor` 缺省 (1,1,1)、三个有限非负数（允许 >1）；两张纹理沿用核心 textureInfo 的 `texCoord`/`KHR_texture_transform`/索引校验；畸形输入点名材质失败 |
+| GPU 布局 | 材质纹理槽 5→7（5 = specular 线性取 A，6 = specularColor sRGB 取 RGB）；`SceneMaterialPS` 224→320 B（`uvTransformA/B[7]` + `specularColorFactor` + `extensionParams`）；scene/OIT 采样器 9→11，shadow 仍只绑 baseColor；C++/Slang 定义处各留大小/偏移断言 |
+| 开关传递 | 位域存 `extensionParams.z`（bit0 unlit、bit1 ior、bit2 specular），着色端 `uint(x+0.5)` 还原；关闭时不进入任何新分支，默认 metallic-roughness 指令序列与 M4 相同 |
+| 着色公式 | `dielectricIor=((ior−1)/(ior+1))²`；`F0=min(dielectricIor·specularColor,1)·specular`；`F90=specular`；`f0=lerp(F0,baseColor,metallic)`、`f90=lerp(F90,1,metallic)`；直接光/punctual 用 `fresnelSchlickF90`、漫反射权重 `(1−maxComponent(F))·(1−metallic)`；IBL 用 `fresnelSchlickRoughnessF90` 且镜面为 `prefiltered·(f0·A+f90·B)` |
+| unlit 语义 | alphaMask `discard` 之后、`--debug-view normals/material` 之后返回 baseColor；不采样 emissive、不参与直接光/IBL，但仍投射 MASK 阴影 |
+| 着色器重钉 | 六份产物变化（`scene`/`oit`/`shadow`.frag × dxil/spv；shadow 纯因 uniform 偏移）；新累积快照 `out/m5-01-shader-md5.txt`（78 行）+ `out/m5-01-shader-delta.txt`（六份旧→新哈希）；13 个历史门禁改读新快照，历史快照文件字节不动；`out/m4-07-smoke.sh` 不改 |
+| 资产与测试 | `assets/models/material_shading_showcase.glb`（地面 + 8 球）；`tests/fixtures/material_shading_extensions.glb`（7 材质、三种扩展同时 required）；六个 `material_bad_*` 负向夹具（ior 值域/类型、specularFactor、specularColorFactor 形态、纹理索引、UV 变换）；`mr_gltf::testMaterialShadingExtensions` + `expectFailure` 注册进 CTest |
+| 资产与许可 | 资产普查 86→94 份、18,860,736→19,205,496 B；`docs/third-party-licenses.md` 的逐文件表与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包不重打包 |
+| 像素判据 | 12 条历史臂逐字节不变：Vulkan 六臂（pbr / pbr-nooit / transp / transp-nooit / lights / probe）vs `out/m4-09-pixel-baseline`、D3D12 六臂 vs `out/m3-06-baseline`；showcase 在两后端截图人工确认 |
+| 门禁 | 新 `out/m5-01-verify.sh`：静态不变量、Release+Debug 干净构建（警告 0）、CTest 5/5 ×2、`mr_gltf` 新用例、SPIR-V 39 行普查 `--check`、74 份现役产物对 `out/m5-01-shader-md5.txt` 0 变化、六份 delta 复核、12 条像素臂、两后端 showcase 截图、`python tools/check_docs.py`；**无 freeze 通道** |
+| 范围外 | clearcoat/sheen/anisotropy/iridescence、transmission/volume/`KHR_materials_diffuse_transmission`、UV1、per-instance 材质覆盖、材质级 `MSFT_lod` |
+
+## M5-01 材质着色扩展验收快照（2026-10-30）
+
+门禁 `bash out/m5-01-verify.sh` **七段全绿**，末行 `M5-01 verify: PASS`、退出码 0（`out/m5-01-verify-run3-pass.log`；两次失败尝试保留为 `out/m5-01-verify-run1-fail.log` 与 `out/m5-01-verify-run2-fail.log`，均只失败在静态段的 renderer 字段名断言，构建、12 臂、showcase、A/B 与两个检查器当场已全绿）。交付物是 `src/asset/gltf.{h,cpp}` 的三扩展解析与值域校验、`src/render/shader_types.h` + `shaders/include/mr_shared.slang` 的 320 B 布局/7 槽/11 采样器、`src/render/renderer.{h,cpp}` 的两张默认纹理与绑定、`shaders/include/scene_shade.slang` 的 unlit/ior/specular 着色、`assets/models/material_shading_showcase.glb`、`tests/fixtures/material_shading_extensions.glb` 与六个 `material_bad_*` 负向夹具、`tests/test_gltf.cpp` 的 `testMaterialShadingExtensions`、新累积快照 `out/m5-01-shader-md5.txt`（78 行）与 `out/m5-01-shader-delta.txt`（六份旧→新哈希），以及本门禁。
+
+| 判据 | 结果（全部由 `out/m5-01-verify-run3-pass.log` 当场打印） |
+| --- | --- |
+| ① 静态不变量 | `static invariants: exit=0`：`kMaterialTextureSlots = 7`、三个 flag 位（unlit/ior/specular）、`specularColorFactor`/`extensionParams` 字段、`sizeof(SceneMaterialPS) == 320` 与偏移 64/80/96、Slang 侧同名定义、`renderer.cpp` 的 unlit/hasIor/hasSpecular 标志、ior/specularFactor/specularColorFactor、`uniforms.extensionParams` 与两张 specular 纹理绑定；showcase 9 材质、`material_shading_extensions.glb` 7 材质且三扩展同时在 `extensionsRequired`/`extensionsUsed`、六个负向夹具全部存在（`showcase: 9 materials, 7-material fixture, 6 negative fixtures`） |
+| ② 干净构建与测试 | `Release build: exit=0 warning lines=0`；`Debug build: exit=0 warning lines=0`；`release ctest: exit=0 100% tests passed, 0 tests failed out of 5`；`debug ctest: exit=0 100% tests passed, 0 tests failed out of 5`；`mr_asset_tests: exit=0 all glTF checks passed`（`testMaterialShadingExtensions` 在该二进制内） |
+| ③ 着色器产物 | `live products: 74 = 37 .dxil + 37 .spv`；两半均 `current 37, frozen 39, changed 0, retired 2, new 0, gone 0`（只允许 4 份退役 `ibl_env.*` 缺席）；`delta rows: 6, every new hash equals the product on disk`（scene/oit/shadow × dxil/spv，shadow 纯因 uniform 偏移） |
+| ④ SPIR-V 普查 | `checked modules: 37, orphans: 0`；`expected table rows: 39`；`retired rows: 2 absent (ibl_env.frag.spv, ibl_env.vert.spv)`；`entry points matched against src/: 6 by file name, 31 by stage class`；`census check: PASS` |
+| ⑤ 12 条历史像素臂 | Vulkan 六臂（不传 `--driver`，1280×720、40 帧、`--gpu-debug`、`--no-bloom --no-fxaa`）对 `out/m4-09-pixel-baseline` **6/6 identical**，每臂断言 `GPU driver: vulkan`、`Shader format: SPIR-V`、账本 `0 live`、0 条 `Validation Error`；D3D12 六臂（显式 `--driver direct3d12 --hidden --no-asset-registry`，M3-06 口径）对 `out/m3-06-baseline` **6/6 identical**，每臂断言 `Shader format: DXIL` 与账本 `0 live` |
+| ⑥ showcase 与 unlit A/B | `showcase-vulkan exit=0`（`GPU driver: vulkan`、`Shader format: SPIR-V`、1280×720 BMP、账本 0 live、0 验证错误）；`showcase-d3d12 exit=0`（`direct3d12`/`DXIL`，同上）；unlit A/B（`--no-bloom --no-fxaa`，lit vs `--light-scale 0`）：unlit 球 `0/1793 changed, maxd 0`，左邻 PBR `1680/1793, maxd 162`、右邻 `995/1793, maxd 114`，退出 0 |
+| ⑦ 文档与许可 | `check_docs: exit=0`、`m4-08 docs check: 0 failure(s)`（78 条相对链接 0 断链、69 个 README flag 全部在 `--help`、发布物七键与 134 文件包一致，细节在 `out/m5-01-verify/check-docs.log`）；`check_licenses: exit=0`、`m4-06 license census check: 0 failure(s)`（94 份资产 19,205,496 B、30 份许可文本 493,986 B） |
+
+**实测数字**（本机 Windows、GTX 1650 / 驱动 32.0.16.2101，取自门禁自己的 `out/m5-01-verify/showcase-vulkan.log` 与 `out/m5-01-ab-analysis.txt`、`out/m5-01-unlit-ab-analysis.txt`）：
+
+- **showcase 资产**：6,892 顶点 / 38,406 索引 / 9 图元 / 9 材质 / 2 图 / 10 节点 / 1 方向光 / 12,802 三角形；`Scene import: 4.33 ms, GPU upload 1.12 MiB`、`Scene swap: 15.01 ms`（6 个上传作业）、`Resident GPU memory: 238.32 MiB`（几何 0.63、索引 0.15、图像+mip 0.34、shadow 16.00、sky 16.00、IBL 1.30、targets×2 203.91；门禁的 showcase 臂带 `--no-bloom --no-fxaa`，所以 post 为 0.00）、账本 `0 live`（created 108 / released 108 / peak 98）。
+- **同位置单球 A/B**（D3D12、1280×720、`--hidden`、40 帧；每臂与 `plain` 比，差异全部落在球体包围盒 (613,330)–(666,383)）：`ior15` **0/921,600**（与旧 F0=0.04 精确等价）、`ior10` 2,124 px / maxd 51、`ior242` 2,216 / 22、`spec0` 2,183 / 55、`spec08` 2,151 / 30、`speccheck` 2,077 / 32、`unlit` 2,235 / 190；`spec08` vs `speccheck` 2,169 px / maxd 27，证明 specularColorTexture 被采样。
+- **unlit 光照无关性**（showcase、`--no-bloom --no-fxaa`、lit vs `--light-scale 0`）：半径 24 px 的圆盘 1,793 像素中 unlit 0 改变、maxd 0；左邻 Plain 1,680 改变 / maxd 162、右邻 Air 995 / 114（相机确定性，pitch 53 px）。开 bloom/FXAA 时 unlit 盘内仅有 ≤4/255 的邻球溢出（352/1793），属后处理邻域扩散，不是着色路径。
+
+**实施期发现与偏离**（全部登记在架构 §12 第 45 条）：
+
+① **两条「扩展值不是对象」的负向夹具被删**：tinygltf 在解析阶段就跳过非对象扩展值，夹具到不了导入器的类型校验分支，保留只会得到假绿；六个负向夹具全部改为值域、数组形态、纹理索引与 UV 变换。
+② **`shadow.frag` 也重编译**：阴影片元只读 baseColor，逻辑无变化，纯因 `SceneMaterialPS` 224→320 B 的字段偏移；md5 段的预期变化因此是六份（scene/oit/shadow × dxil/spv），任何第七份变化都算回归。
+③ **历史快门禁 supersession 扩到 13 个**：`out/m3-07`/`m3-08`/`m3-09`/`m3-10`/`m3-11`/`m4-01`/`m4-02`/`m4-02-linux-arm`/`m4-04`/`m4-05`/`m4-06`/`m4-07`/`m4-09` 的产物查找改读 `out/m5-01-shader-md5.txt`，历史快照文件一个字节不动；`m3-07` 的重钉名单同时从三份扩到四份（含 `tonemap`）；`out/m4-07-smoke.sh` 未改。
+④ **`material_shading_extensions.glb` 把三扩展同写 `extensionsRequired`**：它既测着色字段也测白名单；去掉白名单，夹具会按「必需扩展缺失」整份失败。
+⑤ **资产普查 86→94 份、18,860,736→19,205,496 B**：1 个 showcase + 7 个夹具；`docs/third-party-licenses.md` 与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包**不重打包**（作者决定），未来按新资产表出包会变成 135 份。
+⑥ **`unlit` 与 ior/specular 并存以 unlit 为准并 warning**，不是加载失败——与「required 不支持才失败」的政策一致；`--light-scale 0` 是唯一可靠的无灯臂（`--no-gltf-lights` 仍保留内置太阳）。
 
 ## 测试与质量门禁
 

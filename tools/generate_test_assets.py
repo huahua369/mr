@@ -3408,6 +3408,183 @@ def build_material_extensions_showcase() -> None:
     write_glb(document, bytes(builder.binary), MODEL_DIR / "material_extensions_showcase.glb")
 
 
+def build_material_shading_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    albedo = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    checker = builder.add_texture(
+        builder.add_image(make_material_checker(), "checker"), repeat
+    )
+
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.32, 0.35, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+        }
+    )
+    unlit = builder.add_material(
+        {
+            "name": "Unlit",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(albedo),
+                "baseColorFactor": [1.0, 0.92, 0.82, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.05,
+            },
+            "emissiveFactor": [0.4, 0.0, 0.0],
+            "extensions": {"KHR_materials_unlit": {}},
+        }
+    )
+    air = builder.add_material(
+        {
+            "name": "Air (ior 1)",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {"KHR_materials_ior": {"ior": 1.0}},
+        }
+    )
+    water = builder.add_material(
+        {
+            "name": "Water (ior 1.33)",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {"KHR_materials_ior": {"ior": 1.33}},
+        }
+    )
+    diamond = builder.add_material(
+        {
+            "name": "Diamond (ior 2.42)",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {"KHR_materials_ior": {"ior": 2.42}},
+        }
+    )
+    diffuse_only = builder.add_material(
+        {
+            "name": "No specular",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {"KHR_materials_specular": {"specularFactor": 0.0}},
+        }
+    )
+    ruby = builder.add_material(
+        {
+            "name": "Tinted specular",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {
+                "KHR_materials_specular": {
+                    "specularFactor": 0.8,
+                    "specularColorFactor": [1.0, 0.15, 0.1],
+                    "specularColorTexture": material_texture_info(
+                        checker, {"scale": [4.0, 4.0]}
+                    ),
+                }
+            },
+        }
+    )
+    combined = builder.add_material(
+        {
+            "name": "Combined",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {
+                "KHR_materials_ior": {"ior": 1.8},
+                "KHR_materials_specular": {"specularFactor": 0.6},
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(7.5, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.8, segments=40, rings=20
+    )
+
+    roots = [builder.add_node("Ground node", mesh=ground_mesh)]
+    shaded_materials = (
+        ("Plain", plain),
+        ("Unlit", unlit),
+        ("Air", air),
+        ("Water", water),
+        ("Diamond", diamond),
+        ("Diffuse", diffuse_only),
+        ("Ruby", ruby),
+        ("Combined", combined),
+    )
+    for index, (name, material) in enumerate(shaded_materials):
+        mesh = builder.add_mesh(
+            name, sphere_positions, sphere_normals, sphere_uvs, sphere_indices, material
+        )
+        roots.append(
+            builder.add_node(
+                f"{name} node", mesh=mesh, translation=(-5.25 + index * 1.5, 1.0, 0.0)
+            )
+        )
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    add_punctual_lights(
+        builder,
+        [{"name": "Key sun", "type": "directional", "color": [1.0, 0.97, 0.92], "intensity": 2.2}],
+        [(0, sun_node, None, (0.4, -1.0, 0.3))],
+    )
+
+    document = builder.document(roots, "mr material shading showcase")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_unlit",
+        "KHR_materials_ior",
+        "KHR_materials_specular",
+        "KHR_lights_punctual",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_unlit",
+        "KHR_materials_ior",
+        "KHR_materials_specular",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(
+        document,
+        bytes(builder.binary),
+        MODEL_DIR / "material_shading_showcase.glb",
+    )
+
+
 def build_uv_transform_equivalence() -> None:
     """Same appearance twice: KHR_texture_transform + emissiveStrength vs baked UVs."""
     transform = {"offset": [0.25, -0.125], "rotation": 0.35, "scale": [1.75, 1.25]}
@@ -3620,6 +3797,168 @@ def build_material_extension_fixtures() -> None:
             "extensions": {
                 "KHR_materials_emissive_strength": {"emissiveStrength": -1.0}
             },
+        },
+    )
+
+
+def build_material_shading_extension_fixtures() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+    checker = builder.add_texture(builder.add_image(make_material_checker(), "checker"), repeat)
+    alpha = builder.add_texture(builder.add_image(make_alpha(), "alpha"), clamp)
+
+    specular_transform = {"offset": [0.3, -0.2], "rotation": 0.4, "scale": [1.5, 2.0]}
+    specular_color_transform = {"offset": [-0.15, 0.45], "scale": [0.75, 1.25]}
+
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8},
+        }
+    )
+    unlit = builder.add_material(
+        {
+            "name": "Unlit",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.5, 0.2, 1.0],
+                "baseColorTexture": material_texture_info(checker, {"offset": [0.1, 0.2]}),
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.1,
+            },
+            "emissiveFactor": [1.0, 0.0, 0.0],
+            "extensions": {"KHR_materials_unlit": {}},
+        }
+    )
+    water = builder.add_material(
+        {
+            "name": "Water",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.4, 0.7, 0.9, 1.0]},
+            "extensions": {"KHR_materials_ior": {"ior": 1.33}},
+        }
+    )
+    glass = builder.add_material(
+        {
+            "name": "Glass",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.95, 0.9, 1.0]},
+            "extensions": {"KHR_materials_ior": {}},
+        }
+    )
+    legacy = builder.add_material(
+        {
+            "name": "Legacy",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.6, 0.6, 0.6, 1.0]},
+            "extensions": {"KHR_materials_ior": {"ior": 0.0}},
+        }
+    )
+    tinted = builder.add_material(
+        {
+            "name": "Tinted specular",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.2, 0.25, 0.3, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.35,
+            },
+            "extensions": {
+                "KHR_materials_specular": {
+                    "specularFactor": 0.25,
+                    "specularColorFactor": [0.5, 1.5, 2.0],
+                    "specularTexture": material_texture_info(alpha, specular_transform),
+                    "specularColorTexture": material_texture_info(
+                        checker, specular_color_transform
+                    ),
+                }
+            },
+        }
+    )
+    combined = builder.add_material(
+        {
+            "name": "Combined",
+            "pbrMetallicRoughness": {"metallicFactor": 0.2, "roughnessFactor": 0.5},
+            "extensions": {
+                "KHR_materials_ior": {"ior": 1.8},
+                "KHR_materials_specular": {"specularFactor": 0.75},
+            },
+        }
+    )
+
+    shading_materials = (plain, unlit, water, glass, legacy, tinted, combined)
+    positions, normals, uvs, indices = box(0.5)
+    roots = []
+    for index, material in enumerate(shading_materials):
+        mesh = builder.add_mesh(f"Box {index}", positions, normals, uvs, indices, material)
+        roots.append(
+            builder.add_node(f"Box {index}", mesh=mesh, translation=(index * 1.5, 0.0, 0.0))
+        )
+
+    document = builder.document(roots, "mr material shading extension fixtures")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_unlit",
+        "KHR_materials_ior",
+        "KHR_materials_specular",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_unlit",
+        "KHR_materials_ior",
+        "KHR_materials_specular",
+    ]
+    write_glb(
+        document,
+        bytes(builder.binary),
+        FIXTURE_DIR / "material_shading_extensions.glb",
+    )
+
+    def write_shading_failure(name: str, extensions_used: list[str], material_extension: dict) -> None:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        builder.add_texture(builder.add_image(make_material_checker(), "checker"), repeat)
+        material = builder.add_material(
+            {
+                "name": "Broken",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]},
+                "extensions": material_extension,
+            }
+        )
+        positions, normals, uvs, indices = box(0.5)
+        mesh = builder.add_mesh("Box", positions, normals, uvs, indices, material)
+        root = builder.add_node("Box", mesh=mesh)
+        document = builder.document([root], "mr material shading extension fixtures")
+        document["extensionsUsed"] = extensions_used
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    write_shading_failure(
+        "material_bad_ior_value.glb",
+        ["KHR_materials_ior"],
+        {"KHR_materials_ior": {"ior": 0.5}},
+    )
+    write_shading_failure(
+        "material_bad_ior_type.glb",
+        ["KHR_materials_ior"],
+        {"KHR_materials_ior": {"ior": "glass"}},
+    )
+    write_shading_failure(
+        "material_bad_specular_factor.glb",
+        ["KHR_materials_specular"],
+        {"KHR_materials_specular": {"specularFactor": 1.5}},
+    )
+    write_shading_failure(
+        "material_bad_specular_color.glb",
+        ["KHR_materials_specular"],
+        {"KHR_materials_specular": {"specularColorFactor": [1.0, 1.0]}},
+    )
+    write_shading_failure(
+        "material_bad_specular_texture.glb",
+        ["KHR_materials_specular"],
+        {"KHR_materials_specular": {"specularTexture": {"index": 99}}},
+    )
+    write_shading_failure(
+        "material_bad_specular_transform.glb",
+        ["KHR_texture_transform", "KHR_materials_specular"],
+        {
+            "KHR_materials_specular": {
+                "specularTexture": material_texture_info(0, {"offset": [0.5]})
+            }
         },
     )
 
@@ -4898,8 +5237,10 @@ def main() -> None:
     build_oit_layers_stress()
     build_load_stress()
     build_material_extensions_showcase()
+    build_material_shading_showcase()
     build_uv_transform_equivalence()
     build_material_extension_fixtures()
+    build_material_shading_extension_fixtures()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

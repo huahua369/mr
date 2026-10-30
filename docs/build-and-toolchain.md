@@ -177,7 +177,7 @@ SPIR-V 状态（M4-01，2026-10-28 起）：
 - **`instance_step_rate` 必须为 0**：SDL 3.4.14 的 `SDL_CreateGPUGraphicsPipeline` 对每个 vertex buffer description 做 release 断言 `instance_step_rate == 0`，且没有任何后端读取该字段——实例步进恒为 1，只能靠 `SDL_GPU_VERTEXINPUTRATE_INSTANCE` 表达分频需求。置 1 会让管线创建直接失败（实测报 `SDL_CreateGPUGraphicsPipeline failed for scene-opaque-cull-back`）。
 - **列主序与实例矩阵**：`-matrix-layout-column-major` 下每个 `float4` 属性是矩阵的一**列**，而 Slang 的 `float4x4(a,b,c,d)` 按**行**取参，因此 `mr_shared.slang` 的 `columnsToMatrix` 必须 `transpose` 才能还原合批前 UBO 携带的值。判据是像素级对比：`pbr_showcase.glb` 的 720p 截图与合批前基线逐字节一致。
 - M3-05 的 mip 着色器：`mip_filter` compute 用 `Texture2D t0, space0`（整条链 SRV，`Load` 由硬件解码 sRGB）+ 占位 `SamplerState s0, space0`（SDL 要求每个采样槽都有 sampler，即使 `Load` 不参与过滤）+ `RWTexture2D u0, space1`（scratch UAV）+ `ConstantBuffer<MipFilterParams> b0, space2`（32 B：目标/源宽高、`sourceLevel`、`normalMap`、`linearTarget`、padding）。`mip_copy` 顶点无资源，片元用 `t0/s0, space2`；目标格式 `R8G8B8A8_UNORM_SRGB`/`UNORM` 各一条管线，sRGB 编码由 RTV 完成。拷贝 pass 的 viewport/scissor 必须显式设置（见 §8 的 SDL 退化 mip 行）。
-- 颜色空间：颜色贴图（baseColor、emissive）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
+- 颜色空间：颜色贴图（baseColor、emissive、M5-01 的 specularColor）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion、specular）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
 - 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
 - scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 2 条 OIT 管线（背面剔除/双面，与 scene 共用顶点输入与实例流，两张 `FLOAT` 目标混合为 `ONE/ONE/ADD`、颜色写掩码全开、深度写入关闭、比较 `LESS`）、1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）、sky、2 条 tonemap、2 条 shadow-map debug 全屏管线（交换链/截图格式，无深度附件）、1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试/写入）、1 条天空立方图生成管线（`RGBA16F` 立方图颜色目标）与 2 条 IBL 预计算管线（滤波、BRDF LUT）。**M3-03 起管线按顶点变体惰性创建**：`selectVertexVariants()` 先按每个图元所需的变体（静态 / morph / skin / skin+morph，静态恒含）汇成位集，再只为集合内的变体建管线，每个变体 6 条 scene（不透明/混合 × 两剔除态 + OIT 两态，顶点文件按变体选 `scene`/`scene_morph`/`scene_skin`/`scene_skin_morph`）+ 1 条同族阴影管线，片元阶段四个变体完全共用，因此纯静态场景仍只建 6 条 scene + 1 条阴影（实测 `pbr_showcase.glb`），`skinning_showcase.glb` 为 12 + 2，含 morph 的 `morph_showcase.glb` 为 18 + 3（Static/Morph/SkinMorph），`--no-morph` 让它退回 12 + 2。OIT 打开时透明几何只用 OIT 管线，`--no-oit` 时只用 scene 的混合管线，两条路径各 2 条变体但同一帧不会同时提交。
 
@@ -195,6 +195,7 @@ assets/
 │  ├─ lights_showcase.glb      # directional + point + spot，验证导入与衰减
 │  ├─ light_probe.glb          # 等照度点位，核对能量/曝光
 │  ├─ material_extensions_showcase.glb # 五槽位 UV 变换 + strength 4 自发光 + MASK 阴影
+│  ├─ material_shading_showcase.glb # M5-01：unlit / IOR 阶梯 / specular 因子与贴图 + 组合材质
 │  ├─ benchmark_showcase.glb   # M2-10 性能与回归基准
 │  ├─ oit_layers_300.glb       # 300 层 OIT 压力用例
 │  ├─ animation_showcase.glb   # 节点 TRS 动画（showcase / idle）
@@ -280,7 +281,7 @@ mr-0.1.0-windows-x64/
 └─ shaders/                  # 74 份产物 = 37 .dxil + 37 .spv
 ```
 
-134 个文件来自六条**白名单**安装规则：exe、map、`${MR_SHADER_OUTPUTS}` 登记的 74 个着色器产物、`assets/`（排除 `.gitkeep`）、`LICENSES/`、包根声明。构建目录里 78 份产物中的 4 份退役 `ibl_env.*` 不进包（门禁同时断言它们不在包里）；zip 的条目排序、固定 1980-01-01 时间戳与固定压缩级别让**同一构建**两次打包逐字节相同，跨构建因 PE 链接时间戳不承诺。包内路径按 exe 所在目录（`SDL_GetBasePath`）解析，所以解压到哪、从哪个目录启动都成立。
+134 个文件来自六条**白名单**安装规则：exe、map、`${MR_SHADER_OUTPUTS}` 登记的 74 个着色器产物、`assets/`（排除 `.gitkeep`）、`LICENSES/`、包根声明。构建目录里 78 份产物中的 4 份退役 `ibl_env.*` 不进包（门禁同时断言它们不在包里）；zip 的条目排序、固定 1980-01-01 时间戳与固定压缩级别让**同一构建**两次打包逐字节相同，跨构建因 PE 链接时间戳不承诺。包内路径按 exe 所在目录（`SDL_GetBasePath`）解析，所以解压到哪、从哪个目录启动都成立。〔M5-01 起源树 `assets/` 是 29 份（新增 `material_shading_showcase.glb`）与 7 个夹具，`out/dist/` 里仍是 M4-04 冻结的 134 份包；重新出包会得到 28 份资产、135 个文件，并换掉 M5-01 重切的 6 份着色器产物。〕
 
 ## 7. 实际构建与验证
 

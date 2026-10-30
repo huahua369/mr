@@ -1637,6 +1637,108 @@ void expectFailure(const char* file, const char* message, const char* reason = n
     }
 }
 
+void testMaterialShadingExtensions()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/material_shading_extensions.glb",
+              scene, error),
+        "material shading extension fixture loads");
+    check(scene.materials.size() == 7, "material shading fixture has seven materials");
+    if (scene.materials.size() != 7) {
+        return;
+    }
+
+    const mr::asset::Material& plain = scene.materials[0];
+    check(!plain.unlit && !plain.hasIor && !plain.hasSpecular,
+        "a plain material opts into no shading extension");
+    check(plain.ior == 1.5f, "ior defaults to 1.5");
+    check(plain.specularFactor == 1.0f, "specularFactor defaults to one");
+    check(plain.specularColorFactor == glm::vec3(1.0f),
+        "specularColorFactor defaults to white");
+    check(!plain.specularTexture && !plain.specularColorTexture,
+        "a plain material binds no specular textures");
+
+    const mr::asset::Material& unlit = scene.materials[1];
+    check(unlit.unlit, "KHR_materials_unlit is imported");
+    check(unlit.baseColorFactor == glm::vec4(0.8f, 0.5f, 0.2f, 1.0f),
+        "an unlit material keeps its base color factor");
+    check(unlit.baseColorTexture.hasTransform &&
+            std::abs(unlit.baseColorTexture.transform.offset.x - 0.1f) < 1.0e-6f &&
+            std::abs(unlit.baseColorTexture.transform.offset.y - 0.2f) < 1.0e-6f,
+        "an unlit material keeps its base color UV transform");
+    check(unlit.metallicFactor == 1.0f && unlit.roughnessFactor == 0.1f,
+        "an unlit material still imports the PBR factors it ignores");
+    check(unlit.emissiveFactor == glm::vec3(1.0f, 0.0f, 0.0f),
+        "an unlit material still imports the emissive factor it ignores");
+
+    const mr::asset::Material& water = scene.materials[2];
+    check(water.hasIor && std::abs(water.ior - 1.33f) < 1.0e-6f,
+        "KHR_materials_ior imports the index of refraction");
+    check(!water.unlit && !water.hasSpecular,
+        "an ior-only material leaves the other extension flags clear");
+
+    const mr::asset::Material& glass = scene.materials[3];
+    check(glass.hasIor && glass.ior == 1.5f,
+        "an empty KHR_materials_ior keeps the default 1.5");
+
+    const mr::asset::Material& legacy = scene.materials[4];
+    check(legacy.hasIor && legacy.ior == 0.0f,
+        "ior zero is kept as the legacy specular-glossiness mode");
+
+    const mr::asset::Material& tinted = scene.materials[5];
+    check(tinted.hasSpecular, "KHR_materials_specular is imported");
+    check(std::abs(tinted.specularFactor - 0.25f) < 1.0e-6f,
+        "specularFactor is imported");
+    check(tinted.specularColorFactor == glm::vec3(0.5f, 1.5f, 2.0f),
+        "specularColorFactor above one is kept for the shader to clamp");
+    check(tinted.specularTexture && tinted.specularTexture.image >= 0,
+        "specularTexture resolves to an image");
+    check(tinted.specularTexture.hasTransform &&
+            std::abs(tinted.specularTexture.transform.offset.x - 0.3f) < 1.0e-6f &&
+            std::abs(tinted.specularTexture.transform.offset.y + 0.2f) < 1.0e-6f &&
+            std::abs(tinted.specularTexture.transform.rotation - 0.4f) < 1.0e-6f &&
+            std::abs(tinted.specularTexture.transform.scale.x - 1.5f) < 1.0e-6f &&
+            std::abs(tinted.specularTexture.transform.scale.y - 2.0f) < 1.0e-6f,
+        "specularTexture keeps its KHR_texture_transform");
+    check(tinted.specularColorTexture && tinted.specularColorTexture.hasTransform &&
+            std::abs(tinted.specularColorTexture.transform.offset.x + 0.15f) < 1.0e-6f &&
+            std::abs(tinted.specularColorTexture.transform.offset.y - 0.45f) < 1.0e-6f &&
+            tinted.specularColorTexture.transform.rotation == 0.0f &&
+            std::abs(tinted.specularColorTexture.transform.scale.x - 0.75f) < 1.0e-6f &&
+            std::abs(tinted.specularColorTexture.transform.scale.y - 1.25f) < 1.0e-6f,
+        "specularColorTexture keeps its KHR_texture_transform");
+    check(tinted.specularTexture.image != tinted.specularColorTexture.image,
+        "the two specular slots keep distinct images");
+
+    const mr::asset::Material& combined = scene.materials[6];
+    check(combined.hasIor && std::abs(combined.ior - 1.8f) < 1.0e-6f,
+        "ior and specular can be combined on one material");
+    check(combined.hasSpecular && std::abs(combined.specularFactor - 0.75f) < 1.0e-6f,
+        "a combined material keeps its specular factor");
+    check(combined.specularColorFactor == glm::vec3(1.0f),
+        "an absent specularColorFactor stays white next to an ior");
+
+    // These three extensions are in the fixture's extensionsRequired list.
+    check(scene.materials[1].unlit && scene.materials[2].hasIor &&
+            scene.materials[5].hasSpecular,
+        "unlit, ior and specular are accepted as required extensions");
+
+    expectFailure("material_bad_ior_value.glb",
+        "an ior below one is rejected", "either 0 or at least 1.");
+    expectFailure("material_bad_ior_type.glb",
+        "a non-numeric ior is rejected", "KHR_materials_ior.ior must be a number.");
+    expectFailure("material_bad_specular_factor.glb",
+        "a specularFactor above one is rejected", "finite and in [0, 1].");
+    expectFailure("material_bad_specular_color.glb",
+        "a short specularColorFactor is rejected", "array of three numbers.");
+    expectFailure("material_bad_specular_texture.glb",
+        "an out-of-range specular texture is rejected", "specularTexture references texture");
+    expectFailure("material_bad_specular_transform.glb",
+        "a malformed specular UV transform is rejected",
+        "KHR_texture_transform.offset must be an array of two numbers.");
+}
+
 void testDraco()
 {
     const std::string fixture = MR_FIXTURE_DIR;
@@ -2069,6 +2171,7 @@ int main()
     testKtx2Textures();
     testImageSourceKeys();
     testMaterialExtensions();
+    testMaterialShadingExtensions();
     testDraco();
     testLodChains();
     testLodLevelCap();
