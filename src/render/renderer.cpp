@@ -246,6 +246,57 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
     return uniforms;
 }
 
+// Unlit and BLEND keep their existing paths and never refract; the caller ANDs
+// in the channel switch so --no-transmission sends these primitives to the
+// opaque bucket.
+bool materialTransmissive(const asset::Material& material)
+{
+    return material.hasTransmission && material.transmissionFactor > 0.0f &&
+        !material.unlit && material.alphaMode != asset::AlphaMode::Blend;
+}
+
+shader::TransmissionPS makeTransmissionUniform(
+    const asset::Material& material,
+    const glm::mat4& viewProjection,
+    const glm::vec4& screenParams)
+{
+    shader::TransmissionPS uniforms{};
+    uniforms.viewProjection = viewProjection;
+    uniforms.screenParams = screenParams;
+    // Infinity is the importer's "no volume" default; the uniform stores 0 and
+    // the shader gates on volumeEnabled, so no infinity ever reaches the GPU.
+    const float attenuationDistance = material.hasVolume
+        ? material.attenuationDistance
+        : 0.0f;
+    uniforms.transmissionParams = glm::vec4(
+        material.transmissionFactor,
+        material.thicknessFactor,
+        attenuationDistance,
+        material.hasIor ? material.ior : 1.5f);
+    uniforms.attenuationColor = glm::vec4(
+        material.attenuationColor,
+        material.hasVolume ? 1.0f : 0.0f);
+
+    const auto packUv = [](
+                            const asset::TextureTransform& transform,
+                            glm::vec4& transformA,
+                            glm::vec4& transformB) {
+        const glm::mat2 matrix = asset::textureTransformMatrix(transform);
+        transformA = glm::vec4(
+            matrix[0][0], matrix[1][0], matrix[0][1], matrix[1][1]);
+        transformB = glm::vec4(transform.offset, 0.0f, 0.0f);
+    };
+    packUv(
+        material.transmissionTexture.transform,
+        uniforms.transmissionUvA,
+        uniforms.transmissionUvB);
+    packUv(
+        material.thicknessTexture.transform,
+        uniforms.thicknessUvA,
+        uniforms.thicknessUvB);
+    return uniforms;
+}
+
 gpu::Texture createTexture(
     gpu::Device& device,
     SDL_GPUTextureType type,
@@ -601,6 +652,7 @@ bool Renderer::initialize(
     shadowPcfRadius_ = std::max(config.shadowPcfRadius, 0.0f);
     instancingEnabled_ = config.instancing;
     oitEnabled_ = config.oit;
+    transmissionEnabled_ = config.transmission;
     bloomEnabled_ = config.bloom;
     bloomThreshold_ = std::max(config.bloomThreshold, 0.0f);
     bloomIntensity_ = std::max(config.bloomIntensity, 0.0f);
@@ -633,6 +685,13 @@ bool Renderer::initialize(
         fxaaEnabled_ = false;
     } else if (config.debugView != DebugView::None) {
         logInfo("Debug view: %s (startup-only overlay)", debugViewName(config.debugView));
+    }
+
+    // The transmission channel replaces whole pixels with a refracted copy of
+    // the frame, so the views that bypass shading or display the shadow map keep
+    // it out of the frame entirely.
+    if (debugShading(config.debugView) || config.shadowMapDebug) {
+        transmissionEnabled_ = false;
     }
 
     const int requestedMsaa = std::clamp(config.msaa, 1, 8);
@@ -761,6 +820,7 @@ bool Renderer::initialize(
     captureDebugFrustum();
 
     selectVertexVariants();
+    selectTransmissionNeed();
     if (!loadShaders(error) ||
         !createPipelines(error) ||
         !uploadGeometry(error) ||
@@ -808,6 +868,7 @@ bool Renderer::initialize(
 
     opaqueDraws_.reserve(scene_.primitives.size());
     transparentDraws_.reserve(scene_.primitives.size());
+    transmissionDraws_.reserve(scene_.primitives.size());
     shadowDraws_.reserve(scene_.primitives.size());
     instanceScratch_.reserve(instanceCapacity_);
 
@@ -1098,6 +1159,7 @@ void Renderer::shutdown()
     retiredTargets_.clear();
     for (FrameResources& frame : frames_) {
         frame.hdrColor.reset();
+        frame.sceneColorCopy.reset();
         frame.msaaColor.reset();
         frame.depth.reset();
         frame.oitAccum.reset();
@@ -1195,6 +1257,7 @@ void Renderer::shutdown()
     shadowFragmentShader_.reset();
     sceneFragmentShader_.reset();
     oitFragmentShader_.reset();
+    transmissionFragmentShader_.reset();
     for (gpu::Shader& shader : sceneVertexShaders_) {
         shader.reset();
     }
@@ -1206,9 +1269,11 @@ void Renderer::shutdown()
     overlayLineVertexCount_ = 0;
     opaqueDraws_.clear();
     transparentDraws_.clear();
+    transmissionDraws_.clear();
     shadowDraws_.clear();
     opaqueBatches_.clear();
     transparentBatches_.clear();
+    transmissionBatches_.clear();
     shadowBatches_.clear();
     instanceScratch_.clear();
     instanceCapacity_ = 0;
@@ -1260,6 +1325,8 @@ void Renderer::shutdown()
     shadowPcfRadius_ = 1.0f;
     instancingEnabled_ = true;
     oitEnabled_ = true;
+    transmissionEnabled_ = true;
+    transmissionNeeded_ = false;
     bloomEnabled_ = true;
     bloomThreshold_ = 1.0f;
     bloomIntensity_ = 0.10f;
@@ -1947,6 +2014,20 @@ void Renderer::selectVertexVariants()
     }
 }
 
+void Renderer::selectTransmissionNeed()
+{
+    transmissionNeeded_ = false;
+    if (!transmissionEnabled_) {
+        return;
+    }
+    for (const asset::Material& material : scene_.materials) {
+        if (materialTransmissive(material)) {
+            transmissionNeeded_ = true;
+            return;
+        }
+    }
+}
+
 bool Renderer::initializeAnimation(std::string& error)
 {
     animationIndex_ = -1;
@@ -2424,6 +2505,16 @@ bool Renderer::ensureSceneShaders(std::string& error)
         error)) {
         return false;
     }
+    if (transmissionNeeded_ && !transmissionFragmentShader_ && !device_->createShader(
+        joinPath(config_.shaderDir, "transmission.frag." + extension),
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        "PSMain",
+        shader::kTransmissionFragmentSamplers,
+        4,
+        transmissionFragmentShader_,
+        error)) {
+        return false;
+    }
     if (!shadowFragmentShader_ && !device_->createShader(
         joinPath(config_.shaderDir, "shadow.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
@@ -2674,7 +2765,7 @@ bool Renderer::ensureVariantPipelines(
     std::uint32_t* createdShadow)
 {
     static constexpr std::array<const char*, kBatchPipelines> kBatchNames = {
-        "opaque", "blend", "oit" };
+        "opaque", "blend", "oit", "transmission" };
 
     Uint32 scenePipelineCount = 0;
     Uint32 shadowPipelineCount = 0;
@@ -2697,6 +2788,9 @@ bool Renderer::ensureVariantPipelines(
 
         for (std::size_t kind = 0; kind < kBatchPipelines; ++kind) {
             const BatchPipeline batch = static_cast<BatchPipeline>(kind);
+            if (batch == BatchPipeline::Transmission && !transmissionNeeded_) {
+                continue;
+            }
             for (Uint32 side = 0; side < 2; ++side) {
                 SDL_GPUGraphicsPipeline*& slot =
                     scenePipelines_[scenePipelineSlot(variant, batch) + side];
@@ -2708,9 +2802,8 @@ bool Renderer::ensureVariantPipelines(
                     (side ? "-cull-none" : "-cull-back") + suffix;
                 if (!createScenePipeline(
                         debugName.c_str(),
-                        batchBlends(batch),
+                        batch,
                         side != 0,
-                        batchUsesOitTargets(batch),
                         variant,
                         slot,
                         error)) {
@@ -2820,15 +2913,16 @@ bool Renderer::createPipelines(std::string& error)
 
 bool Renderer::createScenePipeline(
     const char* debugName,
-    bool blend,
+    BatchPipeline kind,
     bool doubleSided,
-    bool oitTargets,
     VertexVariant variant,
     SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
     const bool skinned = variantSkinned(variant);
     const bool morphed = variantMorphed(variant);
+    const bool blend = batchBlends(kind);
+    const bool oitTargets = batchUsesOitTargets(kind);
 
     SDL_GPUVertexBufferDescription vertexBuffers[2]{};
     vertexBuffers[0].slot = 0;
@@ -2966,8 +3060,11 @@ bool Renderer::createScenePipeline(
 
     SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.vertex_shader = sceneVertexShaders_[static_cast<std::size_t>(variant)].get();
-    pipelineInfo.fragment_shader =
-        oitTargets ? oitFragmentShader_.get() : sceneFragmentShader_.get();
+    pipelineInfo.fragment_shader = oitTargets
+        ? oitFragmentShader_.get()
+        : (kind == BatchPipeline::Transmission
+                ? transmissionFragmentShader_.get()
+                : sceneFragmentShader_.get());
     pipelineInfo.vertex_input_state = vertexInputState;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
@@ -2978,7 +3075,7 @@ bool Renderer::createScenePipeline(
     pipelineInfo.multisample_state.sample_count = sampleCount_;
     pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
     pipelineInfo.depth_stencil_state.enable_depth_test = true;
-    pipelineInfo.depth_stencil_state.enable_depth_write = !blend;
+    pipelineInfo.depth_stencil_state.enable_depth_write = batchWritesDepth(kind);
     pipelineInfo.target_info = targetInfo;
 
     SDL_PropertiesID properties = createPipelineProperties(debugName);
@@ -2988,7 +3085,7 @@ bool Renderer::createScenePipeline(
     key.vertexShader = pipelineInfo.vertex_shader;
     key.fragmentShader = pipelineInfo.fragment_shader;
     key.vertexLayout = static_cast<std::uint8_t>(variant);
-    key.kind = pipelineKindFor(oitTargets, blend);
+    key.kind = pipelineKindFor(kind);
     key.doubleSided =
         pipelineInfo.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE;
     key.colorTargetCount = static_cast<std::uint8_t>(numColorTargets);
@@ -3842,6 +3939,8 @@ void Renderer::collectImageUsage(
         markRef(material.sheenColorTexture, 1);
         markRef(material.anisotropyTexture, 2);
         markRef(material.iridescenceThicknessTexture, 2);
+        markRef(material.transmissionTexture, 2);
+        markRef(material.thicknessTexture, 2);
     }
 }
 
@@ -4107,6 +4206,16 @@ bool Renderer::createMaterialBindings(std::string& error)
             resolveTexture(
                 material.iridescenceThicknessTexture, false, defaultWhiteLinear_.get()),
             resolveSampler(material.iridescenceThicknessTexture),
+        };
+        // White linear 1x1 keeps the shader's factor-only semantics when the
+        // material declares no mask: transmission reads .r and thickness .g.
+        binding.slots[shader::kMaterialBindingTransmission] = TextureSlot{
+            resolveTexture(material.transmissionTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.transmissionTexture),
+        };
+        binding.slots[shader::kMaterialBindingThickness] = TextureSlot{
+            resolveTexture(material.thicknessTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.thicknessTexture),
         };
     }
     return true;
@@ -5384,6 +5493,7 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     const double derivedMs = elapsedMilliseconds(tailStart);
 
     selectVertexVariants();
+    selectTransmissionNeed();
     if (!ensureSceneShaders(error) ||
         !ensureVariantPipelines(error) ||
         !createInstanceBuffers(error) ||
@@ -5403,6 +5513,7 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
 
     opaqueDraws_.reserve(scene_.primitives.size());
     transparentDraws_.reserve(scene_.primitives.size());
+    transmissionDraws_.reserve(scene_.primitives.size());
     shadowDraws_.reserve(scene_.primitives.size());
     instanceScratch_.reserve(instanceCapacity_);
 
@@ -6892,6 +7003,9 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     bool targetsReady = true;
     for (const FrameResources& frame : frames_) {
         targetsReady = targetsReady && frame.hdrColor && frame.depth;
+        if (transmissionEnabled_) {
+            targetsReady = targetsReady && frame.sceneColorCopy;
+        }
         if (msaaEnabled()) {
             targetsReady = targetsReady && frame.msaaColor;
         }
@@ -6915,9 +7029,10 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     }
 
     std::vector<gpu::Texture> oldTargets;
-    oldTargets.reserve(kFramesInFlight * (7 + kBloomLevelCount + 1) + 1);
+    oldTargets.reserve(kFramesInFlight * (8 + kBloomLevelCount + 1) + 1);
     for (FrameResources& frame : frames_) {
         oldTargets.push_back(std::move(frame.hdrColor));
+        oldTargets.push_back(std::move(frame.sceneColorCopy));
         oldTargets.push_back(std::move(frame.msaaColor));
         oldTargets.push_back(std::move(frame.depth));
         oldTargets.push_back(std::move(frame.oitAccum));
@@ -6954,6 +7069,24 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             error);
         if (!frame.hdrColor) {
             return false;
+        }
+
+        if (transmissionEnabled_) {
+            const std::string copyName =
+                "scene-color-copy-" + std::to_string(slot);
+            frame.sceneColorCopy = createTexture(
+                *device_,
+                kHdrFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                copyName.c_str(),
+                error);
+            if (!frame.sceneColorCopy) {
+                return false;
+            }
         }
 
         if (msaaEnabled()) {
@@ -7467,6 +7600,7 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
 {
     opaqueDraws_.clear();
     transparentDraws_.clear();
+    transmissionDraws_.clear();
     shadowDraws_.clear();
     lastCulledPrimitives_ = 0;
     lastLodCulledPrimitives_ = 0;
@@ -7523,6 +7657,11 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
 
         if (primitive.alphaMode == asset::AlphaMode::Blend) {
             transparentDraws_.push_back(item);
+        } else if (transmissionEnabled_ && primitive.material >= 0 &&
+            static_cast<std::size_t>(primitive.material) < scene_.materials.size() &&
+            materialTransmissive(
+                scene_.materials[static_cast<std::size_t>(primitive.material)])) {
+            transmissionDraws_.push_back(item);
         } else {
             opaqueDraws_.push_back(item);
         }
@@ -7552,6 +7691,15 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
             return left.depthSquared > right.depthSquared;
         });
 
+    // Near to far: every transmission draw writes depth, so the first surface
+    // at a pixel wins and layers behind it fail the less test.
+    std::sort(
+        transmissionDraws_.begin(),
+        transmissionDraws_.end(),
+        [](const DrawItem& left, const DrawItem& right) {
+            return left.depthSquared < right.depthSquared;
+        });
+
     std::sort(
         shadowDraws_.begin(),
         shadowDraws_.end(),
@@ -7567,13 +7715,16 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
         });
 
     lastVisiblePrimitives_ =
-        static_cast<std::uint32_t>(opaqueDraws_.size() + transparentDraws_.size());
+        static_cast<std::uint32_t>(opaqueDraws_.size() + transparentDraws_.size() +
+            transmissionDraws_.size());
     lastShadowCasters_ = static_cast<std::uint32_t>(shadowDraws_.size());
 
-    // Three regions share one instance buffer: opaque, then transparent, then
-    // shadow casters. Without OIT, blended draws never merge because their
-    // far-to-near order is the only thing keeping the transparent stack correct;
-    // additive accumulation is order-free, so OIT may batch them like opaques.
+    // Four regions share one instance buffer: opaque, then transparent, then
+    // transmission, then shadow casters. Without OIT, blended draws never merge
+    // because their far-to-near order is the only thing keeping the transparent
+    // stack correct; additive accumulation is order-free, so OIT may batch them
+    // like opaques. Transmission never merges either: depth writes plus LESS
+    // make the nearest layer the only one that lands.
     instanceScratch_.clear();
     auto appendRegion = [&](
         const std::vector<DrawItem>& draws,
@@ -7619,6 +7770,7 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
         instancingEnabled_ && oitEnabled_,
         true,
         transparentBatches_);
+    appendRegion(transmissionDraws_, false, true, transmissionBatches_);
     appendRegion(shadowDraws_, instancingEnabled_, false, shadowBatches_);
 }
 
@@ -7637,6 +7789,14 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
 {
     return scenePipelines_[
         scenePipelineSlot(variant, BatchPipeline::Oit) + (doubleSided ? 1u : 0u)];
+}
+
+SDL_GPUGraphicsPipeline* Renderer::pipelineForTransmission(
+    bool doubleSided,
+    VertexVariant variant) const
+{
+    return scenePipelines_[scenePipelineSlot(variant, BatchPipeline::Transmission) +
+        (doubleSided ? 1u : 0u)];
 }
 
 void Renderer::bindVariantStorage(
@@ -7758,6 +7918,11 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
             0.0f);
     }
 
+    // The transmission pass reads back the resolved colour and keeps depth
+    // testing against the opaque buffer, so both survive this pass when it runs.
+    const bool hasTransmission =
+        hasScene && transmissionEnabled_ && !transmissionBatches_.empty();
+
     SDL_GPUColorTargetInfo colorTarget{};
     colorTarget.texture =
         msaaEnabled() ? frame.msaaColor.get() : frame.hdrColor.get();
@@ -7765,8 +7930,12 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     if (msaaEnabled()) {
         // The resolve happens at EndRenderPass, after the sky and every opaque
-        // or blended draw has landed in the multisample target.
-        colorTarget.store_op = SDL_GPU_STOREOP_RESOLVE;
+        // or blended draw has landed in the multisample target. When the
+        // transmission pass follows, the multisample content is kept so the
+        // second pass can draw into it and resolve again.
+        colorTarget.store_op = hasTransmission
+            ? SDL_GPU_STOREOP_RESOLVE_AND_STORE
+            : SDL_GPU_STOREOP_RESOLVE;
         colorTarget.resolve_texture = frame.hdrColor.get();
     } else {
         colorTarget.store_op = SDL_GPU_STOREOP_STORE;
@@ -7776,9 +7945,11 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     depthTarget.texture = frame.depth.get();
     depthTarget.clear_depth = 1.0f;
     depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    // The accumulation pass reads the opaque depth buffer, so it has to survive
-    // this pass when OIT is on.
-    depthTarget.store_op = oitEnabled_ ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE;
+    // The accumulation and transmission passes read the opaque depth buffer, so
+    // it has to survive this pass when either one runs.
+    depthTarget.store_op = (oitEnabled_ || hasTransmission)
+        ? SDL_GPU_STOREOP_STORE
+        : SDL_GPU_STOREOP_DONT_CARE;
     depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 
@@ -7797,8 +7968,9 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     if (hasScene) {
         bindSceneResources(command, renderPass, frame, frameVS, framePS);
 
-        lastBatches_ =
-            static_cast<std::uint32_t>(opaqueBatches_.size() + transparentBatches_.size());
+        lastBatches_ = static_cast<std::uint32_t>(
+            opaqueBatches_.size() + transparentBatches_.size() +
+            transmissionBatches_.size());
 
         drawBatches(command, renderPass, frame, opaqueBatches_, BatchPipeline::Opaque);
 
@@ -7851,6 +8023,37 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
 
     SDL_EndGPURenderPass(renderPass);
     recordPassTiming(PassTimingScene, elapsedMilliseconds(sceneStart));
+
+    if (hasTransmission) {
+        const auto transmissionStart = std::chrono::steady_clock::now();
+        // The transmission pass samples the colour as it stood before any
+        // transmissive surface was shaded, so the resolved HDR target is copied
+        // outside every pass first; the copy is also the only read the pass
+        // performs, which keeps hdrColor itself write-only.
+        SDL_GPUBlitInfo blit{};
+        blit.source.texture = frame.hdrColor.get();
+        blit.source.mip_level = 0;
+        blit.source.layer_or_depth_plane = 0;
+        blit.source.x = 0;
+        blit.source.y = 0;
+        blit.source.w = static_cast<Uint32>(targetWidth_);
+        blit.source.h = static_cast<Uint32>(targetHeight_);
+        blit.destination.texture = frame.sceneColorCopy.get();
+        blit.destination.mip_level = 0;
+        blit.destination.layer_or_depth_plane = 0;
+        blit.destination.x = 0;
+        blit.destination.y = 0;
+        blit.destination.w = static_cast<Uint32>(targetWidth_);
+        blit.destination.h = static_cast<Uint32>(targetHeight_);
+        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        blit.filter = SDL_GPU_FILTER_NEAREST;
+        blit.flip_mode = SDL_FLIP_NONE;
+        blit.cycle = false;
+        SDL_BlitGPUTexture(command, &blit);
+
+        renderTransmissionPass(command, frame, frameVS, framePS);
+        recordPassTiming(PassTimingTransmission, elapsedMilliseconds(transmissionStart));
+    }
 
     if (hasScene && oitEnabled_ && !transparentBatches_.empty()) {
         oitFrameRecorded_ = true;
@@ -7999,6 +8202,159 @@ void Renderer::renderOitPass(
     bindSceneResources(command, renderPass, frame, frameVS, framePS);
     drawBatches(command, renderPass, frame, transparentBatches_, BatchPipeline::Oit);
     SDL_EndGPURenderPass(renderPass);
+}
+
+void Renderer::renderTransmissionPass(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const shader::SceneFrameVS& frameVS,
+    const shader::SceneFramePS& framePS)
+{
+    if (transmissionBatches_.empty() || !frame.sceneColorCopy || !frame.depth) {
+        return;
+    }
+
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = msaaEnabled() ? frame.msaaColor.get() : frame.hdrColor.get();
+    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
+    if (msaaEnabled()) {
+        // The opaque content is already resolved into hdrColor; this second
+        // resolve rewrites it with the transmissive pixels replacing the ones
+        // they cover.
+        colorTarget.store_op = SDL_GPU_STOREOP_RESOLVE;
+        colorTarget.resolve_texture = frame.hdrColor.get();
+    } else {
+        colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+    }
+
+    SDL_GPUDepthStencilTargetInfo depthTarget{};
+    depthTarget.texture = frame.depth.get();
+    depthTarget.load_op = SDL_GPU_LOADOP_LOAD;
+    // Depth writes stay on: the per-pixel front-most transmissive layer wins
+    // through LESS, which is why the bucket never batches and sorts near->far.
+    depthTarget.store_op =
+        oitEnabled_ ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE;
+    depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
+    if (!renderPass) {
+        return;
+    }
+
+    bindTransmissionResources(command, renderPass, frame, frameVS, framePS);
+    drawTransmissionBatches(command, renderPass, frame, transmissionBatches_);
+    SDL_EndGPURenderPass(renderPass);
+}
+
+void Renderer::bindTransmissionResources(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPURenderPass* renderPass,
+    const FrameResources& frame,
+    const shader::SceneFrameVS& frameVS,
+    const shader::SceneFramePS& framePS)
+{
+    SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+    SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
+    SDL_PushGPUFragmentUniformData(command, 2, &lightsPS_, sizeof(lightsPS_));
+
+    // sceneColor sits right below the shadow map so the five bindings upload in
+    // one call: 9 = pre-transmission colour, 10 = shadow, 11..13 = IBL.
+    static_assert(
+        shader::kTransmissionSlotSceneColor + 1 == shader::kTransmissionSlotShadow,
+        "sceneColor and shadowMap must be adjacent");
+    static_assert(
+        shader::kTransmissionSlotShadow + 1 == shader::kTransmissionSlotIblFirst,
+        "shadowMap and the IBL block must be adjacent");
+    SDL_GPUTextureSamplerBinding tailBindings[5]{};
+    tailBindings[0].texture = frame.sceneColorCopy.get();
+    tailBindings[0].sampler = postSampler_.get();
+    tailBindings[1].texture = shadowMap_.get();
+    tailBindings[1].sampler = shadowSampler_.get();
+    tailBindings[2].texture = irradianceCube_.get();
+    tailBindings[3].texture = prefilteredCube_.get();
+    tailBindings[4].texture = brdfLut_.get();
+    for (std::size_t index = 2; index < 5; ++index) {
+        tailBindings[index].sampler = cubeSampler_.get();
+    }
+    SDL_BindGPUFragmentSamplers(
+        renderPass, shader::kTransmissionSlotSceneColor, tailBindings, 5);
+
+    SDL_GPUBufferBinding vertexBindings[2]{};
+    vertexBindings[0].buffer = vertexBuffer_;
+    vertexBindings[1].buffer = frame.instanceBuffer.get();
+    SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
+
+    SDL_GPUBufferBinding indexBinding{};
+    indexBinding.buffer = indexBuffer_;
+    indexBinding.offset = 0;
+    SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+}
+
+void Renderer::drawTransmissionBatches(
+    SDL_GPUCommandBuffer* command,
+    SDL_GPURenderPass* renderPass,
+    const FrameResources& frame,
+    const std::vector<InstanceBatch>& batches)
+{
+    const float aspect =
+        static_cast<float>(targetWidth_) / static_cast<float>(targetHeight_);
+    const glm::mat4 viewProjection =
+        camera_.projectionMatrix(aspect) * camera_.viewMatrix();
+    const glm::vec4 screenParams(
+        static_cast<float>(targetWidth_),
+        static_cast<float>(targetHeight_),
+        1.0f / static_cast<float>(targetWidth_),
+        1.0f / static_cast<float>(targetHeight_));
+
+    SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
+    std::uint8_t boundVariant = kNoVariantBound;
+    for (const InstanceBatch& batch : batches) {
+        const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
+        SDL_GPUGraphicsPipeline* pipeline =
+            pipelineForTransmission(batch.key.doubleSided, variant);
+        if (pipeline != currentPipeline) {
+            SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+            currentPipeline = pipeline;
+        }
+        bindVariantStorage(renderPass, frame, variant, boundVariant);
+
+        // Slots 0..6 match the scene pass; 7/8 carry transmission and thickness.
+        const MaterialBinding& binding = materialBindings_[batch.key.material];
+        SDL_GPUTextureSamplerBinding textureBindings[9]{};
+        for (std::size_t slot = 0; slot < 7; ++slot) {
+            textureBindings[slot].texture = binding.slots[slot].texture;
+            textureBindings[slot].sampler = binding.slots[slot].sampler;
+        }
+        textureBindings[shader::kTransmissionSlotTransmission].texture =
+            binding.slots[shader::kMaterialBindingTransmission].texture;
+        textureBindings[shader::kTransmissionSlotTransmission].sampler =
+            binding.slots[shader::kMaterialBindingTransmission].sampler;
+        textureBindings[shader::kTransmissionSlotThickness].texture =
+            binding.slots[shader::kMaterialBindingThickness].texture;
+        textureBindings[shader::kTransmissionSlotThickness].sampler =
+            binding.slots[shader::kMaterialBindingThickness].sampler;
+        SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 9);
+
+        const shader::SceneMaterialPS materialPS =
+            makeMaterialUniform(scene_.materials[batch.key.material]);
+        SDL_PushGPUFragmentUniformData(command, 1, &materialPS, sizeof(materialPS));
+
+        const shader::TransmissionPS transmissionPS = makeTransmissionUniform(
+            scene_.materials[batch.key.material], viewProjection, screenParams);
+        SDL_PushGPUFragmentUniformData(command, 3, &transmissionPS, sizeof(transmissionPS));
+
+        SDL_DrawGPUIndexedPrimitives(
+            renderPass,
+            batch.key.indexCount,
+            batch.instanceCount,
+            batch.key.firstIndex,
+            0,
+            batch.firstInstance);
+        ++lastDrawCalls_;
+        lastInstances_ += batch.instanceCount;
+    }
 }
 
 void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& frame)

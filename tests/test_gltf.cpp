@@ -1943,6 +1943,143 @@ void testMaterialLayers()
         "KHR_materials_iridescence.iridescenceThicknessMinimum must be finite and non-negative.");
 }
 
+void testMaterialTransmission()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/material_transmission_extensions.glb",
+              scene, error),
+        "material transmission fixture loads");
+    check(scene.materials.size() == 8, "material transmission fixture has eight materials");
+    if (scene.materials.size() != 8) {
+        return;
+    }
+
+    const mr::asset::Material& plain = scene.materials[0];
+    check(!plain.hasTransmission && !plain.hasVolume,
+        "a plain material opts into neither transmission nor volume");
+    check(plain.transmissionFactor == 0.0f && plain.thicknessFactor == 0.0f,
+        "a plain material keeps zero transmission and thickness");
+    check(std::isinf(plain.attenuationDistance) && plain.attenuationDistance > 0.0f,
+        "a plain material keeps the infinite attenuation distance");
+    check(plain.attenuationColor == glm::vec3(1.0f),
+        "a plain material keeps a white attenuation color");
+    check(!plain.transmissionTexture && !plain.thicknessTexture,
+        "a plain material binds no transmission textures");
+
+    const mr::asset::Material& transmission = scene.materials[1];
+    check(transmission.hasTransmission && !transmission.hasVolume,
+        "KHR_materials_transmission is imported without volume");
+    check(std::abs(transmission.transmissionFactor - 0.7f) < 1.0e-6f,
+        "transmissionFactor is imported");
+    check(!transmission.transmissionTexture && !transmission.thicknessTexture,
+        "a factor-only material binds no transmission textures");
+    check(std::isinf(transmission.attenuationDistance),
+        "a transmission-only material keeps the infinite attenuation distance");
+
+    const mr::asset::Material& textured = scene.materials[2];
+    check(textured.hasTransmission && textured.hasVolume &&
+            std::abs(textured.transmissionFactor - 0.9f) < 1.0e-6f &&
+            std::abs(textured.thicknessFactor - 0.8f) < 1.0e-6f,
+        "transmission and volume combine on one material");
+    check(textured.transmissionTexture && textured.transmissionTexture.image >= 0 &&
+            textured.transmissionTexture.hasTransform &&
+            std::abs(textured.transmissionTexture.transform.offset.x - 0.15f) < 1.0e-6f &&
+            std::abs(textured.transmissionTexture.transform.offset.y - 0.25f) < 1.0e-6f &&
+            std::abs(textured.transmissionTexture.transform.rotation - 0.35f) < 1.0e-6f &&
+            std::abs(textured.transmissionTexture.transform.scale.x - 1.5f) < 1.0e-6f &&
+            std::abs(textured.transmissionTexture.transform.scale.y - 2.0f) < 1.0e-6f,
+        "transmissionTexture keeps its KHR_texture_transform");
+    check(textured.thicknessTexture && textured.thicknessTexture.image >= 0 &&
+            textured.thicknessTexture.hasTransform &&
+            std::abs(textured.thicknessTexture.transform.offset.x + 0.2f) < 1.0e-6f &&
+            std::abs(textured.thicknessTexture.transform.offset.y - 0.1f) < 1.0e-6f &&
+            std::abs(textured.thicknessTexture.transform.rotation + 0.4f) < 1.0e-6f &&
+            std::abs(textured.thicknessTexture.transform.scale.x - 0.75f) < 1.0e-6f &&
+            std::abs(textured.thicknessTexture.transform.scale.y - 1.25f) < 1.0e-6f,
+        "thicknessTexture keeps its KHR_texture_transform");
+    check(textured.transmissionTexture.image != textured.thicknessTexture.image,
+        "the transmission and thickness slots keep distinct images");
+    check(std::isinf(textured.attenuationDistance) &&
+            textured.attenuationColor == glm::vec3(1.0f),
+        "an absent attenuation keeps the infinite distance and white color");
+
+    const mr::asset::Material& volume = scene.materials[3];
+    check(volume.hasVolume, "a volume-only material still records KHR_materials_volume");
+    check(!volume.hasTransmission && volume.transmissionFactor == 0.0f,
+        "volume without transmission loads but stays non-transmissive");
+    check(std::abs(volume.thicknessFactor - 0.75f) < 1.0e-6f &&
+            std::abs(volume.attenuationDistance - 2.5f) < 1.0e-6f &&
+            volume.attenuationColor == glm::vec3(0.8f, 0.9f, 0.95f),
+        "an ignored volume still imports its fields");
+
+    const mr::asset::Material& tinted = scene.materials[4];
+    check(tinted.hasTransmission && tinted.hasVolume &&
+            std::abs(tinted.transmissionFactor - 0.5f) < 1.0e-6f,
+        "a tinted volume combines both extensions");
+    check(std::abs(tinted.thicknessFactor - 1.25f) < 1.0e-6f &&
+            std::abs(tinted.attenuationDistance - 0.75f) < 1.0e-6f &&
+            tinted.attenuationColor == glm::vec3(0.9f, 0.3f, 0.2f),
+        "a tinted volume imports thickness, distance and color");
+
+    const mr::asset::Material& water = scene.materials[5];
+    check(water.hasTransmission && std::abs(water.transmissionFactor - 1.0f) < 1.0e-6f,
+        "a full transmission factor is imported");
+    check(water.hasIor && std::abs(water.ior - 1.33f) < 1.0e-6f && !water.hasVolume,
+        "transmission combines with a custom index of refraction");
+    check(std::isinf(water.attenuationDistance),
+        "an ior-only transmissive material keeps the infinite attenuation distance");
+
+    const mr::asset::Material& defaults = scene.materials[6];
+    check(defaults.hasTransmission && defaults.transmissionFactor == 0.0f,
+        "an empty KHR_materials_transmission opts in with a zero factor");
+    check(!defaults.hasVolume && std::isinf(defaults.attenuationDistance) &&
+            defaults.attenuationColor == glm::vec3(1.0f),
+        "an empty transmission extension keeps the volume defaults");
+    check(!defaults.transmissionTexture && !defaults.thicknessTexture,
+        "an empty transmission extension binds no textures");
+
+    const mr::asset::Material& unlit = scene.materials[7];
+    check(unlit.unlit && unlit.hasTransmission &&
+            std::abs(unlit.transmissionFactor - 1.0f) < 1.0e-6f,
+        "unlit and transmission both import; the renderer prefers unlit");
+
+    // Both names sit in the fixture's extensionsRequired list.
+    check(transmission.hasTransmission && textured.hasVolume,
+        "transmission and volume are accepted as required extensions");
+
+    expectFailure("material_bad_transmission_factor.glb",
+        "a transmissionFactor above one is rejected",
+        "KHR_materials_transmission.transmissionFactor must be finite and in [0, 1].");
+    expectFailure("material_bad_transmission_factor_type.glb",
+        "a non-numeric transmissionFactor is rejected",
+        "KHR_materials_transmission.transmissionFactor must be a number.");
+    expectFailure("material_bad_transmission_texture.glb",
+        "an out-of-range transmission texture is rejected",
+        "transmissionTexture references texture 99");
+    expectFailure("material_bad_transmission_transform.glb",
+        "a malformed transmission UV transform is rejected",
+        "KHR_texture_transform.offset must be an array of two numbers.");
+    expectFailure("material_bad_thickness_factor.glb",
+        "a negative thicknessFactor is rejected",
+        "KHR_materials_volume.thicknessFactor must be finite and non-negative.");
+    expectFailure("material_bad_thickness_transform.glb",
+        "a malformed thickness UV transform is rejected",
+        "KHR_texture_transform.scale must be an array of two numbers.");
+    expectFailure("material_bad_attenuation_distance.glb",
+        "a zero attenuationDistance is rejected",
+        "KHR_materials_volume.attenuationDistance must be finite and greater than 0.");
+    expectFailure("material_bad_attenuation_distance_type.glb",
+        "a non-numeric attenuationDistance is rejected",
+        "KHR_materials_volume.attenuationDistance must be a number.");
+    expectFailure("material_bad_attenuation_color_shape.glb",
+        "a short attenuationColor is rejected",
+        "KHR_materials_volume.attenuationColor must be an array of three numbers.");
+    expectFailure("material_bad_attenuation_color_range.glb",
+        "an attenuationColor above one is rejected",
+        "KHR_materials_volume.attenuationColor must be finite and in [0, 1].");
+}
+
 void testDraco()
 {
     const std::string fixture = MR_FIXTURE_DIR;
@@ -2377,6 +2514,7 @@ int main()
     testMaterialExtensions();
     testMaterialShadingExtensions();
     testMaterialLayers();
+    testMaterialTransmission();
     testDraco();
     testLodChains();
     testLodLevelCap();

@@ -5,8 +5,8 @@
 #
 # The contract here is the GPU-free half of the project: configure + build both
 # presets with zero warnings, ctest 5/5 in both, the shader product census
-# against the configure-time manifest (74 = 37 .dxil + 37 .spv, stamp fresh),
-# a fresh dxil.dll validation of all 37 containers, and the `mr.exe --help`
+# against the configure-time manifest (76 = 38 .dxil + 38 .spv, stamp fresh),
+# a fresh dxil.dll validation of all 38 containers, and the `mr.exe --help`
 # smoke (returns before SDL_Init, so no device is needed). Pixel, performance,
 # soak and packaging arms stay on the local gates: hosted runners have no GPU.
 #

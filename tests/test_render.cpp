@@ -836,6 +836,7 @@ void testMaterialVariants()
     using mr::gpu::GraphicsPipelineKey;
     using mr::gpu::GraphicsPipelineKeyHash;
     using mr::gpu::KeyedCache;
+    using mr::gpu::PipelineKind;
 
     check(Renderer::variantFor(false, false) == Variant::Static,
         "an ordinary primitive takes the static vertex stage");
@@ -887,7 +888,7 @@ void testMaterialVariants()
             std::string_view(Renderer::variantSuffix(Variant::SkinMorph)) == "-skin-morph",
         "every other variant gets its own debug-name suffix");
 
-    // 4 variants x 3 batch pipelines x 2 sidedness is the whole scene pipeline
+    // 4 variants x 4 batch pipelines x 2 sidedness is the whole scene pipeline
     // array; a collision here would bind the wrong blend or cull mode.
     check(Renderer::kScenePipelineSlots ==
             Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u,
@@ -912,31 +913,41 @@ void testMaterialVariants()
     }
 
     check(!Renderer::batchBlends(Batch::Opaque) && Renderer::batchBlends(Batch::Blend) &&
-            Renderer::batchBlends(Batch::Oit),
-        "only the two transparent batches blend");
+            !Renderer::batchBlends(Batch::Oit) &&
+            !Renderer::batchBlends(Batch::Transmission),
+        "only the blended batch uses alpha blending");
     check(Renderer::batchUsesOitTargets(Batch::Oit) &&
             !Renderer::batchUsesOitTargets(Batch::Opaque) &&
-            !Renderer::batchUsesOitTargets(Batch::Blend),
+            !Renderer::batchUsesOitTargets(Batch::Blend) &&
+            !Renderer::batchUsesOitTargets(Batch::Transmission),
         "only the OIT batch writes the accumulation targets");
-    check(Renderer::pipelineKindFor(false, false) == mr::gpu::PipelineKind::Opaque &&
-            Renderer::pipelineKindFor(false, true) == mr::gpu::PipelineKind::Blend &&
-            Renderer::pipelineKindFor(true, true) == mr::gpu::PipelineKind::Oit,
-        "the three blend states get three distinct cache kinds");
-    check(Renderer::pipelineKindFor(true, false) == mr::gpu::PipelineKind::Oit,
-        "the OIT kind wins over the blend flag");
+    check(Renderer::batchWritesDepth(Batch::Opaque) &&
+            !Renderer::batchWritesDepth(Batch::Blend) &&
+            !Renderer::batchWritesDepth(Batch::Oit) &&
+            Renderer::batchWritesDepth(Batch::Transmission),
+        "opaque and transmission batches keep depth writes");
+    for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines; ++kindIndex) {
+        const Batch kind = static_cast<Batch>(kindIndex);
+        check(Renderer::pipelineKindFor(kind) == static_cast<PipelineKind>(kindIndex),
+            "every batch kind maps to its own pipeline cache kind");
+    }
+    check(Renderer::pipelineKindFor(Batch::Oit) !=
+            Renderer::pipelineKindFor(Batch::Transmission),
+        "the transmission kind is distinct from every earlier kind");
 
     // One key per pipeline the creation loop can actually request, built the way
     // createScenePipeline builds it, so the cache is exercised on real states.
     const auto keyFor = [](Variant variant, Batch batch, bool doubleSided) {
-        const bool blend = Renderer::batchBlends(batch);
         const bool oit = Renderer::batchUsesOitTargets(batch);
         GraphicsPipelineKey key;
         key.vertexShader =
             reinterpret_cast<SDL_GPUShader*>(0x1000 + static_cast<std::uintptr_t>(variant));
-        key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(
-            static_cast<std::uintptr_t>(oit ? 0x2001 : 0x2000));
+        const std::uintptr_t fragmentBase = batch == Batch::Oit
+            ? 0x2001
+            : (batch == Batch::Transmission ? 0x2002 : 0x2000);
+        key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(fragmentBase);
         key.vertexLayout = static_cast<std::uint8_t>(variant);
-        key.kind = Renderer::pipelineKindFor(oit, blend);
+        key.kind = Renderer::pipelineKindFor(batch);
         key.doubleSided = doubleSided;
         key.colorTargetCount = oit ? 2 : 1;
         key.colorFormats[0] = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
@@ -944,7 +955,7 @@ void testMaterialVariants()
                                   : SDL_GPU_TEXTUREFORMAT_INVALID;
         key.depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
         key.depthCompare = SDL_GPU_COMPAREOP_LESS;
-        key.depthWrite = !blend;
+        key.depthWrite = Renderer::batchWritesDepth(batch);
         key.depthTest = true;
         key.sampleCount = SDL_GPU_SAMPLECOUNT_4;
         return key;

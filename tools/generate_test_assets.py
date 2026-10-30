@@ -888,6 +888,39 @@ def make_film_thickness() -> bytes:
     return buffer.getvalue()
 
 
+def make_transmission_map() -> bytes:
+    """R ramp 0.15..1 with a soft diagonal band, read from the red channel."""
+    image = Image.new("RGB", (128, 128))
+    pixels = image.load()
+    for y in range(128):
+        for x in range(128):
+            ramp = (x + y + 1) / 256.0
+            band = 0.15 * math.sin(ramp * math.pi * 4.0)
+            value = int(max(0.15, min(1.0, ramp + band)) * 255.0)
+            pixels[x, y] = (value, value, value)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_thickness_map() -> bytes:
+    """Green vertical ramp 0.05..1, read from the green channel."""
+    image = Image.new("RGB", (128, 128))
+    pixels = image.load()
+    for y in range(128):
+        for x in range(128):
+            ramp = (y + 1) / 128.0
+            value = int((0.05 + 0.95 * ramp) * 255.0)
+            pixels[x, y] = (value, value, value)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
 def make_stress_image(size: int, kind: str) -> bytes:
     """Deterministic texture at the sizes the async-load fixture needs.
 
@@ -3923,6 +3956,247 @@ def build_material_layers_showcase() -> None:
     )
 
 
+def build_material_transmission_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    transmission_map = builder.add_texture(
+        builder.add_image(make_transmission_map(), "transmission map"), repeat
+    )
+    thickness_map = builder.add_texture(
+        builder.add_image(make_thickness_map(), "thickness map"), repeat
+    )
+    normal = builder.add_texture(builder.add_image(make_normal(), "normal"), repeat)
+
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.32, 0.35, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    clear_glass = builder.add_material(
+        {
+            "name": "Clear glass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.92, 0.96, 0.97, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.05,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.6,
+                    "attenuationColor": [0.95, 0.98, 1.0],
+                    "attenuationDistance": 5.0,
+                },
+            },
+        }
+    )
+    frosted_glass = builder.add_material(
+        {
+            "name": "Frosted glass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.93, 0.95, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.45,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {"thicknessFactor": 0.5},
+            },
+        }
+    )
+    tinted_volume = builder.add_material(
+        {
+            "name": "Tinted volume",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.92, 0.85, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.1,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 1.2,
+                    "attenuationColor": [0.95, 0.55, 0.25],
+                    "attenuationDistance": 1.5,
+                },
+            },
+        }
+    )
+    thick_slab = builder.add_material(
+        {
+            "name": "Thick slab",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.88, 0.93, 0.98, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.08,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 3.0,
+                    "attenuationColor": [0.55, 0.75, 0.9],
+                    "attenuationDistance": 3.0,
+                },
+            },
+        }
+    )
+    water = builder.add_material(
+        {
+            "name": "Water 1.33",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.95, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.05,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.33},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.6,
+                    "attenuationColor": [0.6, 0.85, 1.0],
+                    "attenuationDistance": 2.5,
+                },
+            },
+        }
+    )
+    diamond = builder.add_material(
+        {
+            "name": "Diamond 2.42",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.98, 0.98, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.02,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 2.42},
+                "KHR_materials_volume": {"thicknessFactor": 0.35},
+            },
+        }
+    )
+    textured = builder.add_material(
+        {
+            "name": "Textured transmission",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.95, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+            "normalTexture": material_texture_info(normal),
+            "extensions": {
+                "KHR_materials_transmission": {
+                    "transmissionFactor": 0.9,
+                    "transmissionTexture": material_texture_info(
+                        transmission_map, {"offset": [0.1, 0.2], "scale": [1.5, 1.0]}
+                    ),
+                },
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 1.0,
+                    "thicknessTexture": material_texture_info(
+                        thickness_map, {"offset": [-0.1, 0.05], "rotation": 0.2}
+                    ),
+                    "attenuationColor": [0.8, 0.9, 1.0],
+                    "attenuationDistance": 4.0,
+                },
+            },
+        }
+    )
+    opaque_control = builder.add_material(
+        {
+            "name": "Transmission-off control",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(7.5, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.8, segments=40, rings=20
+    )
+    sphere_tangents = uv_sphere_tangents(segments=40, rings=20)
+    slab_positions, slab_normals, slab_uvs, slab_indices = box(0.75)
+
+    roots = [builder.add_node("Ground node", mesh=ground_mesh)]
+    glass_materials = (
+        ("Clear glass", clear_glass),
+        ("Frosted glass", frosted_glass),
+        ("Tinted volume", tinted_volume),
+        ("Thick slab", thick_slab),
+        ("Water 1.33", water),
+        ("Diamond 2.42", diamond),
+        ("Textured transmission", textured),
+        ("Transmission-off control", opaque_control),
+    )
+    for index, (name, material) in enumerate(glass_materials):
+        if material == thick_slab:
+            mesh = builder.add_mesh(
+                name, slab_positions, slab_normals, slab_uvs, slab_indices, material
+            )
+            roots.append(
+                builder.add_node(
+                    f"{name} node", mesh=mesh, translation=(-5.25 + index * 1.5, 0.75, 0.0)
+                )
+            )
+            continue
+        mesh = builder.add_mesh(
+            name,
+            sphere_positions,
+            sphere_normals,
+            sphere_uvs,
+            sphere_indices,
+            material,
+            tangents=sphere_tangents,
+        )
+        roots.append(
+            builder.add_node(
+                f"{name} node", mesh=mesh, translation=(-5.25 + index * 1.5, 1.0, 0.0)
+            )
+        )
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    add_punctual_lights(
+        builder,
+        [{"name": "Key sun", "type": "directional", "color": [1.0, 0.97, 0.92], "intensity": 2.2}],
+        [(0, sun_node, None, (0.4, -1.0, 0.3))],
+    )
+
+    document = builder.document(roots, "mr material transmission showcase")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_ior",
+        "KHR_lights_punctual",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(
+        document,
+        bytes(builder.binary),
+        MODEL_DIR / "material_transmission_showcase.glb",
+    )
+
+
 def build_uv_transform_equivalence() -> None:
     """Same appearance twice: KHR_texture_transform + emissiveStrength vs baked UVs."""
     transform = {"offset": [0.25, -0.125], "rotation": 0.35, "scale": [1.75, 1.25]}
@@ -4622,6 +4896,255 @@ def build_material_layers_extension_fixtures() -> None:
         lambda texture: {
             "KHR_materials_iridescence": {"iridescenceThicknessMinimum": -25.0}
         },
+    )
+
+
+def build_material_transmission_extension_fixtures() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    transmission_map = builder.add_texture(
+        builder.add_image(make_transmission_map(), "transmission map"), repeat
+    )
+    thickness_map = builder.add_texture(
+        builder.add_image(make_thickness_map(), "thickness map"), repeat
+    )
+
+    transmission_transform = {
+        "offset": [0.15, 0.25],
+        "rotation": 0.35,
+        "scale": [1.5, 2.0],
+    }
+    thickness_transform = {
+        "offset": [-0.2, 0.1],
+        "rotation": -0.4,
+        "scale": [0.75, 1.25],
+    }
+
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.6},
+        }
+    )
+    transmission = builder.add_material(
+        {
+            "name": "Transmission",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.94, 0.96, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.1,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 0.7},
+            },
+        }
+    )
+    textured = builder.add_material(
+        {
+            "name": "Textured transmission",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.85, 0.9, 0.95, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.25,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {
+                    "transmissionFactor": 0.9,
+                    "transmissionTexture": material_texture_info(
+                        transmission_map, transmission_transform
+                    ),
+                },
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.8,
+                    "thicknessTexture": material_texture_info(
+                        thickness_map, thickness_transform
+                    ),
+                },
+            },
+        }
+    )
+    volume = builder.add_material(
+        {
+            "name": "Volume",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.4},
+            "extensions": {
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.75,
+                    "attenuationDistance": 2.5,
+                    "attenuationColor": [0.8, 0.9, 0.95],
+                },
+            },
+        }
+    )
+    tinted_volume = builder.add_material(
+        {
+            "name": "Tinted volume",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 0.9, 0.85, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.15,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 0.5},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 1.25,
+                    "attenuationDistance": 0.75,
+                    "attenuationColor": [0.9, 0.3, 0.2],
+                },
+            },
+        }
+    )
+    water_ior = builder.add_material(
+        {
+            "name": "IOR 1.33",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.95, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.05,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.33},
+            },
+        }
+    )
+    defaults = builder.add_material(
+        {
+            "name": "Defaults",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.5},
+            "extensions": {"KHR_materials_transmission": {}},
+        }
+    )
+    unlit_transmission = builder.add_material(
+        {
+            "name": "Unlit transmission",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.5, 0.2, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {
+                "KHR_materials_unlit": {},
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+            },
+        }
+    )
+
+    fixture_materials = (
+        plain,
+        transmission,
+        textured,
+        volume,
+        tinted_volume,
+        water_ior,
+        defaults,
+        unlit_transmission,
+    )
+    positions, normals, uvs, indices = box(0.5)
+    roots = []
+    for index, material in enumerate(fixture_materials):
+        mesh = builder.add_mesh(f"Box {index}", positions, normals, uvs, indices, material)
+        roots.append(
+            builder.add_node(f"Box {index}", mesh=mesh, translation=(index * 1.5, 0.0, 0.0))
+        )
+
+    document = builder.document(roots, "mr material transmission extension fixtures")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_ior",
+        "KHR_materials_unlit",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_ior",
+        "KHR_materials_unlit",
+    ]
+    write_glb(
+        document,
+        bytes(builder.binary),
+        FIXTURE_DIR / "material_transmission_extensions.glb",
+    )
+
+    def write_transmission_failure(name: str, make_extension) -> None:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        texture = builder.add_texture(
+            builder.add_image(make_material_checker(), "checker"), repeat
+        )
+        material = builder.add_material(
+            {
+                "name": "Broken",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]},
+                "extensions": make_extension(texture),
+            }
+        )
+        positions, normals, uvs, indices = box(0.5)
+        mesh = builder.add_mesh("Box", positions, normals, uvs, indices, material)
+        root = builder.add_node("Box", mesh=mesh)
+        document = builder.document([root], "mr material transmission extension fixtures")
+        document["extensionsUsed"] = [
+            "KHR_texture_transform",
+            "KHR_materials_transmission",
+            "KHR_materials_volume",
+        ]
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    write_transmission_failure(
+        "material_bad_transmission_factor.glb",
+        lambda texture: {"KHR_materials_transmission": {"transmissionFactor": 1.5}},
+    )
+    write_transmission_failure(
+        "material_bad_transmission_factor_type.glb",
+        lambda texture: {"KHR_materials_transmission": {"transmissionFactor": "clear"}},
+    )
+    write_transmission_failure(
+        "material_bad_transmission_texture.glb",
+        lambda texture: {
+            "KHR_materials_transmission": {"transmissionTexture": {"index": 99}}
+        },
+    )
+    write_transmission_failure(
+        "material_bad_transmission_transform.glb",
+        lambda texture: {
+            "KHR_materials_transmission": {
+                "transmissionTexture": material_texture_info(
+                    texture, {"offset": [0.25]}
+                )
+            }
+        },
+    )
+    write_transmission_failure(
+        "material_bad_thickness_factor.glb",
+        lambda texture: {"KHR_materials_volume": {"thicknessFactor": -0.5}},
+    )
+    write_transmission_failure(
+        "material_bad_thickness_transform.glb",
+        lambda texture: {
+            "KHR_materials_volume": {
+                "thicknessTexture": material_texture_info(
+                    texture, {"scale": [1.0, "wide"]}
+                )
+            }
+        },
+    )
+    write_transmission_failure(
+        "material_bad_attenuation_distance.glb",
+        lambda texture: {"KHR_materials_volume": {"attenuationDistance": 0.0}},
+    )
+    write_transmission_failure(
+        "material_bad_attenuation_distance_type.glb",
+        lambda texture: {"KHR_materials_volume": {"attenuationDistance": "far"}},
+    )
+    write_transmission_failure(
+        "material_bad_attenuation_color_shape.glb",
+        lambda texture: {"KHR_materials_volume": {"attenuationColor": [1.0, 0.5]}},
+    )
+    write_transmission_failure(
+        "material_bad_attenuation_color_range.glb",
+        lambda texture: {"KHR_materials_volume": {"attenuationColor": [1.0, 0.5, 1.5]}},
     )
 
 
@@ -5901,10 +6424,12 @@ def main() -> None:
     build_material_extensions_showcase()
     build_material_shading_showcase()
     build_material_layers_showcase()
+    build_material_transmission_showcase()
     build_uv_transform_equivalence()
     build_material_extension_fixtures()
     build_material_shading_extension_fixtures()
     build_material_layers_extension_fixtures()
+    build_material_transmission_extension_fixtures()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

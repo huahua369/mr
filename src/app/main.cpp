@@ -47,6 +47,7 @@ struct Options
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    bool transmission = true;
     bool skinning = true;
     bool morph = true;
     int msaa = 4;
@@ -139,6 +140,7 @@ void printUsage()
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
+        "  --no-transmission    draw transmissive primitives as opaque instead of refracting\n"
         "  --no-skinning        render skinned meshes in bind pose through node transforms\n"
         "  --no-morph           ignore morph targets and draw the base geometry\n"
         "  --msaa N             offscreen MSAA samples: 1, 2, 4 or 8 (default 4)\n"
@@ -318,6 +320,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.instancing = false;
         } else if (argument == "--no-oit") {
             options.oit = false;
+        } else if (argument == "--no-transmission") {
+            options.transmission = false;
         } else if (argument == "--no-skinning") {
             options.skinning = false;
         } else if (argument == "--no-morph") {
@@ -984,6 +988,7 @@ int main(int argc, char** argv)
         rendererConfig.ibl = options.ibl;
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;
+        rendererConfig.transmission = options.transmission;
         rendererConfig.skinning = options.skinning;
         rendererConfig.morph = options.morph;
         rendererConfig.msaa = options.msaa;
