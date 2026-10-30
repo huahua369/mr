@@ -2232,6 +2232,360 @@ void testMaterialDiffuseTransmission()
         "KHR_materials_dispersion.dispersion must be a number.");
 }
 
+void testMeshQuantization()
+{
+    const std::string fixture = MR_FIXTURE_DIR;
+    std::string error;
+
+    // Both declaration styles import: the required file is the spec path, the
+    // used-only file exercises the registered lenient deviation.
+    mr::asset::Scene required;
+    check(load(fixture + "/quantized_required.glb", required, error),
+        "a required KHR_mesh_quantization asset loads");
+    check(required.vertices.size() == 3,
+        "the required fixture imports its three quantized vertices");
+    if (required.vertices.size() == 3) {
+        check(vecNearly(required.vertices[0].position, glm::vec3(-1.0f, 0.0f, 0.0f)) &&
+                vecNearly(required.vertices[1].position, glm::vec3(1.0f, 0.0f, 0.0f)) &&
+                vecNearly(required.vertices[2].position, glm::vec3(0.0f, 1.0f, 0.0f)),
+            "SHORT-normalized positions decode across the full [-1, 1] range");
+    }
+
+    mr::asset::Scene usedOnly;
+    check(load(fixture + "/quantized_used_only.glb", usedOnly, error),
+        "a used-only KHR_mesh_quantization asset loads");
+    check(usedOnly.vertices.size() == 3 &&
+            vecNearly(usedOnly.vertices[1].position, glm::vec3(1.0f, 0.0f, 0.0f)),
+        "the used-only fixture decodes the same quantized positions");
+
+    mr::asset::Scene scene;
+    check(load(fixture + "/quantized_attributes.glb", scene, error),
+        "the KHR_mesh_quantization attribute fixture loads");
+    check(scene.vertices.size() == 15, "the attribute fixture imports fifteen vertices");
+    check(scene.primitives.size() == 5, "the attribute fixture draws five primitives");
+
+    // Every widened base attribute in one primitive.
+    const mr::asset::Primitive* attributes = primitiveFor(scene, "Quantized attributes node");
+    check(attributes != nullptr, "the quantized attribute node is drawn");
+    if (attributes != nullptr && attributes->baseVertex + 3 <= scene.vertices.size()) {
+        const mr::asset::Vertex& v0 = scene.vertices[attributes->baseVertex];
+        const mr::asset::Vertex& v1 = scene.vertices[attributes->baseVertex + 1];
+        const mr::asset::Vertex& v2 = scene.vertices[attributes->baseVertex + 2];
+
+        check(vecNearly(v0.position, glm::vec3(-0.50001526f, 0.25000763f, 0.0f)) &&
+                vecNearly(v1.position, glm::vec3(0.50001526f, 0.25000763f, 0.0f)) &&
+                vecNearly(v2.position, glm::vec3(0.0f, -0.50001526f, 0.25000763f)),
+            "SHORT-normalized positions divide by 32767");
+        check(vecNearly(v0.normal, glm::vec3(0.0f, 0.0f, 1.0f)) &&
+                vecNearly(v1.normal, glm::vec3(1.0f, 0.0f, 0.0f)) &&
+                vecNearly(v2.normal, glm::vec3(0.0f, -1.0f, 0.0f)),
+            "BYTE-normalized normals divide by 127");
+        check(v0.tangent == glm::vec4(1.0f, 0.0f, 0.0f, 1.0f) &&
+                v1.tangent == glm::vec4(0.0f, 1.0f, 0.0f, -1.0f) &&
+                v2.tangent == glm::vec4(0.0f, 0.0f, 1.0f, 1.0f),
+            "BYTE-normalized tangents keep the raw w sign");
+        check(nearly(v0.uv.x, 0.0f) && nearly(v0.uv.y, 0.0f) &&
+                nearly(v1.uv.x, 1.0f) && nearly(v1.uv.y, 0.0f) &&
+                nearly(v2.uv.x, 0.50000763f) && nearly(v2.uv.y, 1.0f),
+            "USHORT-normalized UVs divide by 65535");
+        check(vecNearly(glm::vec3(v0.color), glm::vec3(1.0f, 0.50196078f, 0.0f)) &&
+                nearly(v0.color.a, 1.0f) &&
+                vecNearly(glm::vec3(v1.color), glm::vec3(0.0f, 1.0f, 0.50196078f)) &&
+                vecNearly(glm::vec3(v2.color), glm::vec3(0.50196078f, 0.0f, 1.0f)) &&
+                nearly(v2.color.a, 0.50196078f),
+            "UBYTE-normalized vertex colours divide by 255");
+        check(vecNearly(attributes->localBoundsMin,
+                  glm::vec3(-0.50001526f, -0.50001526f, 0.0f)) &&
+                vecNearly(attributes->localBoundsMax,
+                    glm::vec3(0.50001526f, 0.25000763f, 0.25000763f)),
+            "the local AABB is decoded, not read from the accessor min/max");
+        check(vecNearly(attributes->boundsMin,
+                  glm::vec3(-0.25000763f, -0.25000763f, 0.0f)) &&
+                vecNearly(attributes->boundsMax,
+                    glm::vec3(0.25000763f, 0.12500381f, 0.12500381f)),
+            "the node scale dequantizes the world AABB");
+    }
+
+    // Non-normalized integers keep their numeric value, which is what lets a
+    // node transform do the dequantization.
+    const mr::asset::Primitive* raw = primitiveFor(scene, "Unnormalized node");
+    check(raw != nullptr, "the unnormalized attribute node is drawn");
+    if (raw != nullptr && raw->baseVertex + 3 <= scene.vertices.size()) {
+        check(vecNearly(scene.vertices[raw->baseVertex].position,
+                  glm::vec3(100.0f, 0.0f, -100.0f)) &&
+                vecNearly(scene.vertices[raw->baseVertex + 1].position,
+                    glm::vec3(300.0f, 0.0f, 0.0f)) &&
+                vecNearly(scene.vertices[raw->baseVertex + 2].position,
+                    glm::vec3(100.0f, 200.0f, 0.0f)),
+            "non-normalized integer positions decode to their numeric value");
+        check(nearly(scene.vertices[raw->baseVertex + 1].uv.x, 2.0f) &&
+                nearly(scene.vertices[raw->baseVertex + 2].uv.y, 2.0f),
+            "non-normalized integer UVs decode to their numeric value");
+        check(vecNearly(raw->localBoundsMin, glm::vec3(100.0f, 0.0f, -100.0f)) &&
+                vecNearly(raw->localBoundsMax, glm::vec3(300.0f, 200.0f, 0.0f)),
+            "the raw node's local bounds are in decoded units");
+        check(vecNearly(raw->boundsMin, glm::vec3(51.0f, 0.0f, -50.0f)) &&
+                vecNearly(raw->boundsMax, glm::vec3(151.0f, 100.0f, 0.0f)),
+            "the node transform dequantizes the raw node into world space");
+    }
+
+    // Sparse quantized accessor over an absent base bufferView.
+    const mr::asset::Primitive* sparse = primitiveFor(scene, "Sparse quantized node");
+    check(sparse != nullptr, "the sparse quantized node is drawn");
+    if (sparse != nullptr && sparse->baseVertex + 3 <= scene.vertices.size()) {
+        check(vecNearly(scene.vertices[sparse->baseVertex].position,
+                  glm::vec3(0.0f, 0.49999237f, 0.0f)) &&
+                vecNearly(scene.vertices[sparse->baseVertex + 1].position, glm::vec3(0.0f)) &&
+                vecNearly(scene.vertices[sparse->baseVertex + 2].position,
+                    glm::vec3(0.49999237f, 0.49999237f, 0.0f)),
+            "sparse quantized values decode over a zero base");
+        check(vecNearly(sparse->localBoundsMin, glm::vec3(0.0f)) &&
+                vecNearly(sparse->localBoundsMax,
+                    glm::vec3(0.49999237f, 0.49999237f, 0.0f)),
+            "accessor min/max in quantized units are ignored");
+    }
+
+    // Quantized morph deltas, including a non-normalized target.
+    const mr::asset::Primitive* morphPrimitive = primitiveFor(scene, "Quantized morph node");
+    const mr::asset::MorphGeometry* morph = morphFor(scene, morphPrimitive);
+    check(morph != nullptr, "the quantized morph node keeps its morph block");
+    if (morph != nullptr) {
+        check(morph->declaredTargetCount == 2 && morph->targetCount == 2 &&
+                morph->layout == mr::asset::MorphLayout::PositionNormal,
+            "both quantized morph targets survive with a position+normal layout");
+        check(deltasNearly(*morph, 0, 0, 0, glm::vec3(-0.50001526f, 0.0f, 0.0f)) &&
+                deltasNearly(*morph, 1, 0, 0, glm::vec3(0.0f, 0.50001526f, 0.0f)) &&
+                deltasNearly(*morph, 2, 0, 0, glm::vec3(0.0f, 0.0f, -0.50001526f)),
+            "quantized SHORT morph position deltas decode like base positions");
+        check(deltasNearly(*morph, 0, 0, 1, glm::vec3(0.0f, 1.0f, 0.0f)) &&
+                deltasNearly(*morph, 1, 0, 1, glm::vec3(0.0f, 0.0f, 1.0f)) &&
+                deltasNearly(*morph, 2, 0, 1, glm::vec3(-1.0f, 0.0f, 0.0f)),
+            "quantized BYTE morph normal deltas decode like normals");
+        check(deltasNearly(*morph, 0, 1, 0, glm::vec3(100.0f, 0.0f, 0.0f)) &&
+                deltasNearly(*morph, 1, 1, 0, glm::vec3(0.0f, -200.0f, 0.0f)) &&
+                deltasNearly(*morph, 2, 1, 0, glm::vec3(0.0f, 0.0f, 300.0f)) &&
+                storedDelta(*morph, 0, 1, 1) == glm::vec4(0.0f),
+            "a non-normalized morph target keeps raw deltas and a zero normal slot");
+    }
+    check(sliceNearly(scene, weightRangeFor(scene, "Quantized morph node"), 0, 0.25f) &&
+            sliceNearly(scene, weightRangeFor(scene, "Quantized morph node"), 1, 0.5f),
+        "the mesh weights line up with the quantized morph targets");
+
+    // Quantized skin: dequantization lives in the inverse bind matrices.
+    const mr::asset::Primitive* skinned = primitiveFor(scene, "Quantized skin node");
+    check(skinned != nullptr && skinned->skin >= 0 &&
+            static_cast<std::size_t>(skinned->skin) < scene.skins.size(),
+        "the quantized skin node binds a skin");
+    if (skinned != nullptr && skinned->skin >= 0 &&
+        static_cast<std::size_t>(skinned->skin) < scene.skins.size()) {
+        const mr::asset::Skin& skin = scene.skins[static_cast<std::size_t>(skinned->skin)];
+        check(skin.joints.size() == 2 && skin.inverseBindMatrices.size() == 2,
+            "the skin keeps two joints and their inverse bind matrices");
+        if (skin.joints.size() == 2 && skin.inverseBindMatrices.size() == 2) {
+            check(scene.nodes[skin.joints[0]].name == "Skin joint 0" &&
+                    scene.nodes[skin.joints[1]].name == "Skin joint 1",
+                "the skin joints resolve to the fixture nodes");
+            check(matNearly(skin.inverseBindMatrices[0], glm::mat4(1.0f)) &&
+                    matNearly(skin.inverseBindMatrices[1],
+                        glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -1.0f, 0.0f))),
+                "the inverse bind matrices carry the asset-side dequantization");
+        }
+    }
+    if (skinned != nullptr && skinned->baseVertex + 3 <= scene.vertices.size()) {
+        const mr::asset::Vertex& v0 = scene.vertices[skinned->baseVertex];
+        const mr::asset::Vertex& v1 = scene.vertices[skinned->baseVertex + 1];
+        const mr::asset::Vertex& v2 = scene.vertices[skinned->baseVertex + 2];
+        check(vecNearly(v0.position, glm::vec3(-0.25000763f, 0.0f, 0.0f)) &&
+                vecNearly(v1.position, glm::vec3(0.25000763f, 0.0f, 0.0f)) &&
+                vecNearly(v2.position, glm::vec3(0.0f, 0.50001526f, 0.0f)),
+            "the skinned positions decode in bind space");
+        check(v0.joints == glm::uvec4(0u, 1u, 0u, 0u) &&
+                v1.joints == glm::uvec4(1u, 0u, 0u, 0u) &&
+                v2.joints == glm::uvec4(0u, 0u, 0u, 0u),
+            "integer JOINTS_0 values stay unnormalized");
+        check(nearly(v0.weights.x, 0.50196078f) && nearly(v0.weights.y, 0.49803922f) &&
+                nearly(v0.weights.z, 0.0f) && nearly(v0.weights.w, 0.0f) &&
+                nearly(v1.weights.x, 1.0f) && nearly(v2.weights.y, 1.0f),
+            "normalized UBYTE skin weights divide by 255");
+        check(nearly(v0.weights.x + v0.weights.y + v0.weights.z + v0.weights.w, 1.0f) &&
+                nearly(v1.weights.x + v1.weights.y + v1.weights.z + v1.weights.w, 1.0f) &&
+                nearly(v2.weights.x + v2.weights.y + v2.weights.z + v2.weights.w, 1.0f),
+            "imported skin weights stay normalized");
+    }
+
+    // Hard negatives: base attributes fail the asset and name the attribute.
+    expectFailure("quantized_bad_position_type.glb",
+        "an INT32 POSITION is rejected with the extension required",
+        "POSITION uses an unsupported componentType 5124 (not normalized).");
+    expectFailure("quantized_missing_declaration.glb",
+        "a quantized attribute without the extension declaration is rejected",
+        "POSITION uses a quantized componentType 5122 (normalized), which requires KHR_mesh_quantization in extensionsRequired.");
+    expectFailure("quantized_bad_normal.glb",
+        "a non-normalized SHORT NORMAL is rejected",
+        "NORMAL uses an unsupported componentType 5122 (not normalized).");
+    expectFailure("quantized_bad_tangent.glb",
+        "a normalized USHORT TANGENT is rejected",
+        "TANGENT uses an unsupported componentType 5123 (normalized).");
+    expectFailure("quantized_bad_texcoord.glb",
+        "an INT32 TEXCOORD is rejected",
+        "TEXCOORD_0 uses an unsupported componentType 5124 (not normalized).");
+    expectFailure("quantized_bad_color.glb",
+        "a normalized BYTE COLOR is rejected; the extension does not widen COLOR",
+        "COLOR_0 uses an unsupported componentType 5120 (normalized).");
+    expectFailure("quantized_draco.glb",
+        "Draco cannot be combined with quantized attributes",
+        "KHR_draco_mesh_compression cannot be combined with quantized attributes.");
+
+    // Morph negatives keep the lenient fallback: the asset loads, only the
+    // offending target or attribute is dropped, and the weight slot stays.
+    mr::asset::Scene badMorphPosition;
+    check(load(fixture + "/quantized_bad_morph_position.glb", badMorphPosition, error),
+        "an illegal quantized morph POSITION does not fail the asset");
+    const mr::asset::MorphGeometry* droppedPosition = morphFor(
+        badMorphPosition, primitiveFor(badMorphPosition, "Bad morph position node"));
+    check(droppedPosition != nullptr && droppedPosition->targetCount == 1 &&
+            droppedPosition->layout == mr::asset::MorphLayout::Position,
+        "the rejected morph target keeps its slot");
+    if (droppedPosition != nullptr) {
+        bool zero = true;
+        for (const glm::vec4& delta : droppedPosition->deltas) {
+            zero = zero && delta == glm::vec4(0.0f);
+        }
+        check(zero, "the rejected morph target stores zero deltas");
+    }
+    check(sliceNearly(badMorphPosition,
+              weightRangeFor(badMorphPosition, "Bad morph position node"), 0, 0.5f),
+        "the rejected morph target keeps its weight slot");
+
+    mr::asset::Scene badMorphNormal;
+    check(load(fixture + "/quantized_bad_morph_normal.glb", badMorphNormal, error),
+        "an illegal quantized morph NORMAL only drops that attribute");
+    const mr::asset::MorphGeometry* droppedNormal = morphFor(
+        badMorphNormal, primitiveFor(badMorphNormal, "Bad morph normal node"));
+    check(droppedNormal != nullptr && droppedNormal->targetCount == 1 &&
+            droppedNormal->layout == mr::asset::MorphLayout::Position &&
+            droppedNormal->deltas.size() == 3u,
+        "the surviving morph target drops back to a position-only layout");
+    if (droppedNormal != nullptr) {
+        check(deltasNearly(*droppedNormal, 0, 0, 0, glm::vec3(-0.50001526f, 0.0f, 0.0f)),
+            "the surviving quantized position delta still decodes");
+    }
+
+    // The showcase twin stores the exact floats the quantized integers decode
+    // to, so both files must produce bit-identical shader inputs.
+    mr::asset::Scene quantizedShowcase;
+    mr::asset::Scene floatShowcase;
+    check(load(std::string(MR_ASSET_DIR) + "/models/quantized_showcase.glb",
+              quantizedShowcase, error),
+        "the quantized showcase loads");
+    check(load(std::string(MR_ASSET_DIR) + "/models/quantized_showcase_float.glb",
+              floatShowcase, error),
+        "the float twin loads");
+
+    check(quantizedShowcase.vertices.size() == floatShowcase.vertices.size() &&
+            quantizedShowcase.vertices.size() > 1000,
+        "the twins import the same non-trivial vertex count");
+    check(quantizedShowcase.primitives.size() == 4 &&
+            floatShowcase.primitives.size() == 4,
+        "the twins draw the same four primitives");
+    check(quantizedShowcase.indices == floatShowcase.indices,
+        "the twins share the index stream");
+
+    bool verticesIdentical =
+        quantizedShowcase.vertices.size() == floatShowcase.vertices.size();
+    for (std::size_t i = 0; verticesIdentical && i < quantizedShowcase.vertices.size(); ++i) {
+        const mr::asset::Vertex& quantizedVertex = quantizedShowcase.vertices[i];
+        const mr::asset::Vertex& floatVertex = floatShowcase.vertices[i];
+        verticesIdentical =
+            quantizedVertex.position == floatVertex.position &&
+            quantizedVertex.normal == floatVertex.normal &&
+            quantizedVertex.uv == floatVertex.uv &&
+            quantizedVertex.tangent == floatVertex.tangent &&
+            quantizedVertex.color == floatVertex.color &&
+            quantizedVertex.joints == floatVertex.joints &&
+            quantizedVertex.weights == floatVertex.weights;
+    }
+    check(verticesIdentical,
+        "quantized and float twins produce bit-identical vertex data");
+
+    bool primitivesIdentical =
+        quantizedShowcase.primitives.size() == floatShowcase.primitives.size();
+    for (std::size_t i = 0; primitivesIdentical && i < quantizedShowcase.primitives.size(); ++i) {
+        const mr::asset::Primitive& a = quantizedShowcase.primitives[i];
+        const mr::asset::Primitive& b = floatShowcase.primitives[i];
+        primitivesIdentical =
+            a.firstIndex == b.firstIndex &&
+            a.indexCount == b.indexCount &&
+            a.baseVertex == b.baseVertex &&
+            a.vertexCount == b.vertexCount &&
+            a.material == b.material &&
+            a.node == b.node &&
+            a.skin == b.skin &&
+            a.morph == b.morph &&
+            a.morphWeightBase == b.morphWeightBase &&
+            a.morphWeightCount == b.morphWeightCount &&
+            a.boundsMin == b.boundsMin && a.boundsMax == b.boundsMax &&
+            a.localBoundsMin == b.localBoundsMin && a.localBoundsMax == b.localBoundsMax;
+    }
+    check(primitivesIdentical,
+        "the twins resolve identical primitive ranges and bounds");
+
+    bool morphsIdentical =
+        quantizedShowcase.morphs.size() == floatShowcase.morphs.size();
+    for (std::size_t i = 0; morphsIdentical && i < quantizedShowcase.morphs.size(); ++i) {
+        const mr::asset::MorphGeometry& a = quantizedShowcase.morphs[i];
+        const mr::asset::MorphGeometry& b = floatShowcase.morphs[i];
+        morphsIdentical =
+            a.vertexBase == b.vertexBase && a.vertexCount == b.vertexCount &&
+            a.declaredTargetCount == b.declaredTargetCount &&
+            a.targetCount == b.targetCount && a.layout == b.layout &&
+            a.deltas == b.deltas;
+    }
+    check(quantizedShowcase.morphs.size() == 1 && morphsIdentical,
+        "the twins store bit-identical morph deltas");
+
+    check(quantizedShowcase.boundsMin == floatShowcase.boundsMin &&
+            quantizedShowcase.boundsMax == floatShowcase.boundsMax,
+        "the twins report identical scene bounds");
+
+    bool nodesIdentical = quantizedShowcase.nodes.size() == floatShowcase.nodes.size();
+    for (std::size_t i = 0; nodesIdentical && i < quantizedShowcase.nodes.size(); ++i) {
+        nodesIdentical =
+            quantizedShowcase.nodes[i].name == floatShowcase.nodes[i].name &&
+            quantizedShowcase.nodes[i].worldTransform == floatShowcase.nodes[i].worldTransform;
+    }
+    check(nodesIdentical, "the twins resolve identical node transforms");
+
+    bool lightsIdentical =
+        quantizedShowcase.lights.size() == floatShowcase.lights.size();
+    for (std::size_t i = 0; lightsIdentical && i < quantizedShowcase.lights.size(); ++i) {
+        const mr::asset::PunctualLight& a = quantizedShowcase.lights[i];
+        const mr::asset::PunctualLight& b = floatShowcase.lights[i];
+        lightsIdentical =
+            a.type == b.type && a.color == b.color && a.intensity == b.intensity &&
+            a.direction == b.direction && a.position == b.position;
+    }
+    check(lightsIdentical && quantizedShowcase.lights.size() == 1,
+        "the twins share the key light");
+
+    bool materialsIdentical =
+        quantizedShowcase.materials.size() == floatShowcase.materials.size();
+    for (std::size_t i = 0;
+         materialsIdentical && i < quantizedShowcase.materials.size(); ++i) {
+        const mr::asset::Material& a = quantizedShowcase.materials[i];
+        const mr::asset::Material& b = floatShowcase.materials[i];
+        materialsIdentical =
+            a.baseColorFactor == b.baseColorFactor &&
+            a.emissiveFactor == b.emissiveFactor &&
+            a.metallicFactor == b.metallicFactor &&
+            a.roughnessFactor == b.roughnessFactor &&
+            a.normalTexture.image == b.normalTexture.image &&
+            a.baseColorTexture.image == b.baseColorTexture.image &&
+            a.metallicRoughnessTexture.image == b.metallicRoughnessTexture.image;
+    }
+    check(materialsIdentical, "the twins resolve identical material inputs");
+}
+
 void testDraco()
 {
     const std::string fixture = MR_FIXTURE_DIR;
@@ -2668,6 +3022,7 @@ int main()
     testMaterialLayers();
     testMaterialTransmission();
     testMaterialDiffuseTransmission();
+    testMeshQuantization();
     testDraco();
     testLodChains();
     testLodLevelCap();

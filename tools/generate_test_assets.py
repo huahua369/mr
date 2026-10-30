@@ -16,12 +16,25 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "assets" / "models"
 FIXTURE_DIR = ROOT / "tests" / "fixtures"
 
-COMPONENT_FLOAT = 5126
+COMPONENT_INT8 = 5120
 COMPONENT_UINT8 = 5121
+COMPONENT_INT16 = 5122
 COMPONENT_UINT16 = 5123
+COMPONENT_INT32 = 5124
 COMPONENT_UINT32 = 5125
+COMPONENT_FLOAT = 5126
 TARGET_ARRAY_BUFFER = 34962
 TARGET_ELEMENT_ARRAY_BUFFER = 34963
+
+STRUCT_CODES = {
+    COMPONENT_INT8: "b",
+    COMPONENT_UINT8: "B",
+    COMPONENT_INT16: "h",
+    COMPONENT_UINT16: "H",
+    COMPONENT_INT32: "i",
+    COMPONENT_UINT32: "I",
+    COMPONENT_FLOAT: "f",
+}
 
 
 class GltfBuilder:
@@ -375,6 +388,121 @@ def write_glb(document: dict, binary: bytes, path: Path) -> None:
     payload += struct.pack("<I4s", len(binary_chunk), b"BIN\x00") + binary_chunk
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
+
+
+def component_count(type_name: str) -> int:
+    return {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[type_name]
+
+
+def typed_buffer_view(
+    builder: GltfBuilder,
+    rows,
+    type_name: str,
+    component_type: int,
+    *,
+    target: int | None = TARGET_ARRAY_BUFFER,
+) -> int:
+    """Packs typed rows into a bufferView. Elements are padded to the four byte
+    vertex alignment the spec asks for and byteStride records the padding."""
+    components = component_count(type_name)
+    code = STRUCT_CODES[component_type]
+    element = struct.calcsize("<" + code * components)
+    stride = (element + 3) // 4 * 4
+    data = bytearray()
+    for row in rows:
+        values = [
+            float(value) if component_type == COMPONENT_FLOAT else int(value)
+            for value in row
+        ]
+        data.extend(struct.pack("<" + code * components, *values))
+        data.extend(b"\x00" * (stride - element))
+    return builder.add_view(
+        bytes(data), target, byte_stride=(stride if stride != element else None)
+    )
+
+
+def typed_accessor(
+    builder: GltfBuilder,
+    rows,
+    type_name: str,
+    component_type: int,
+    *,
+    normalized: bool = False,
+    bounds: bool = False,
+) -> int:
+    view = typed_buffer_view(builder, rows, type_name, component_type)
+    minimum = maximum = None
+    if bounds:
+        # The spec stores min/max in the accessor's own (quantized) units; the
+        # importer ignores them and computes the AABB from decoded positions.
+        components = component_count(type_name)
+        minimum = [min(row[i] for row in rows) for i in range(components)]
+        maximum = [max(row[i] for row in rows) for i in range(components)]
+    return builder.add_accessor(
+        view,
+        component_type,
+        len(rows),
+        type_name,
+        normalized=normalized,
+        minimum=minimum,
+        maximum=maximum,
+    )
+
+
+def add_index_accessor(builder: GltfBuilder, indices: list[int]) -> int:
+    if max(indices) < 65536:
+        data = b"".join(struct.pack("<H", index) for index in indices)
+        component_type = COMPONENT_UINT16
+    else:
+        data = b"".join(struct.pack("<I", index) for index in indices)
+        component_type = COMPONENT_UINT32
+    view = builder.add_view(data, TARGET_ELEMENT_ARRAY_BUFFER)
+    return builder.add_accessor(view, component_type, len(indices), "SCALAR")
+
+
+def round_half_away(value: float) -> int:
+    return (
+        int(math.floor(value + 0.5))
+        if value >= 0.0
+        else -int(math.floor(-value + 0.5))
+    )
+
+
+def quantize_component(value: float, component_type: int, normalized: bool = True) -> int:
+    if not normalized:
+        return round_half_away(value)
+    if component_type == COMPONENT_INT8:
+        return max(-127, min(127, round_half_away(value * 127.0)))
+    if component_type == COMPONENT_UINT8:
+        return max(0, min(255, round_half_away(value * 255.0)))
+    if component_type == COMPONENT_INT16:
+        return max(-32767, min(32767, round_half_away(value * 32767.0)))
+    if component_type == COMPONENT_UINT16:
+        return max(0, min(65535, round_half_away(value * 65535.0)))
+    raise ValueError(f"component type {component_type} does not normalize")
+
+
+def decode_component(value: int, component_type: int, normalized: bool) -> float:
+    """The importer's decode, mirrored so the float twins can store exactly the
+    values the renderer will see."""
+    if not normalized:
+        return float(value)
+    if component_type == COMPONENT_INT8:
+        return max(value / 127.0, -1.0)
+    if component_type == COMPONENT_UINT8:
+        return value / 255.0
+    if component_type == COMPONENT_INT16:
+        return max(value / 32767.0, -1.0)
+    if component_type == COMPONENT_UINT16:
+        return value / 65535.0
+    if component_type == COMPONENT_UINT32:
+        return value / 4294967295.0
+    raise ValueError(f"component type {component_type} does not normalize")
+
+
+def float32(value: float) -> float:
+    """Rounds a Python double to the float the importer stores after decode."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
 def uv_sphere(radius: float, segments: int = 48, rings: int = 24):
@@ -5745,6 +5873,840 @@ def data_uri(data: bytes) -> str:
     return "data:application/octet-stream;base64," + base64.b64encode(data).decode("ascii")
 
 
+def build_quantized_showcase() -> None:
+    """M5-05: one scene twice. The quantized file stores KHR_mesh_quantization
+    integers; the float twin stores exactly the floats those integers decode to,
+    so the pair has to render byte-identically on both backends."""
+    albedo_png = make_albedo()
+    normal_png = make_normal()
+    orm_png = make_orm()
+    ground_png = make_ground_albedo()
+
+    def decoded_rows(rows, component_type, normalized):
+        return [
+            [float32(decode_component(value, component_type, normalized)) for value in row]
+            for row in rows
+        ]
+
+    def quantized_rows(rows, component_type, normalized=True):
+        return [
+            [quantize_component(value, component_type, normalized) for value in row]
+            for row in rows
+        ]
+
+    def build(quantized: bool) -> tuple[dict, bytes]:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        albedo = builder.add_texture(builder.add_image(albedo_png, "albedo"), repeat)
+        normal = builder.add_texture(builder.add_image(normal_png, "normal"), repeat)
+        orm = builder.add_texture(builder.add_image(orm_png, "orm"), repeat)
+        ground_texture = builder.add_texture(
+            builder.add_image(ground_png, "ground"), repeat
+        )
+
+        ground_material = builder.add_material(
+            {
+                "name": "Ground",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": material_texture_info(ground_texture),
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.9,
+                },
+            }
+        )
+        sphere_material = builder.add_material(
+            {
+                "name": "Quantized sphere",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": material_texture_info(albedo),
+                    "metallicFactor": 0.05,
+                    "roughnessFactor": 0.55,
+                    "metallicRoughnessTexture": material_texture_info(orm),
+                },
+                "normalTexture": material_texture_info(normal),
+            }
+        )
+        column_material = builder.add_material(
+            {
+                "name": "Quantized column",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.16, 0.5, 0.52, 1.0],
+                    "metallicFactor": 0.05,
+                    "roughnessFactor": 0.42,
+                },
+            }
+        )
+        blob_material = builder.add_material(
+            {
+                "name": "Quantized blob",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.75, 0.42, 0.2, 1.0],
+                    "metallicFactor": 0.05,
+                    "roughnessFactor": 0.35,
+                },
+                "emissiveFactor": [0.08, 0.03, 0.0],
+            }
+        )
+
+        def emit(attribute, rows, type_name, component_type, normalized, *, bounds=False):
+            if quantized or attribute == "JOINTS_0":
+                # JOINTS_0 stays integer in both files; everything else becomes
+                # the float the quantized file decodes to.
+                return typed_accessor(
+                    builder,
+                    rows,
+                    type_name,
+                    component_type,
+                    normalized=normalized,
+                    bounds=bounds,
+                )
+            return typed_accessor(
+                builder,
+                decoded_rows(rows, component_type, normalized),
+                type_name,
+                COMPONENT_FLOAT,
+            )
+
+        def add_primitive_mesh(
+            name, attributes, indices, material, *, targets=None, weights=None
+        ):
+            primitive = {
+                "attributes": {
+                    attribute: emit(
+                        attribute,
+                        rows,
+                        type_name,
+                        component_type,
+                        normalized,
+                        bounds=attribute == "POSITION",
+                    )
+                    for attribute, (
+                        rows,
+                        type_name,
+                        component_type,
+                        normalized,
+                    ) in attributes.items()
+                },
+                "indices": add_index_accessor(builder, indices),
+                "material": material,
+                "mode": 4,
+            }
+            if targets is not None:
+                primitive["targets"] = [
+                    {
+                        attribute: emit(
+                            attribute, rows, type_name, component_type, normalized
+                        )
+                        for attribute, (
+                            rows,
+                            type_name,
+                            component_type,
+                            normalized,
+                        ) in target.items()
+                    }
+                    for target in targets
+                ]
+            mesh = {"name": name, "primitives": [primitive]}
+            if weights is not None:
+                mesh["weights"] = weights
+            builder.meshes.append(mesh)
+            return len(builder.meshes) - 1
+
+        # Ground: the unit quad is scaled by the node, so quantization stores the
+        # full SHORT range; UVs and vertex colours are quantized too.
+        ground_mesh = add_primitive_mesh(
+            "Ground",
+            {
+                "POSITION": (
+                    [(-32767, 0, -32767), (-32767, 0, 32767), (32767, 0, 32767), (32767, 0, -32767)],
+                    "VEC3",
+                    COMPONENT_INT16,
+                    True,
+                ),
+                "NORMAL": ([(0, 127, 0)] * 4, "VEC3", COMPONENT_INT8, True),
+                "TEXCOORD_0": (
+                    [(0, 0), (0, 65535), (65535, 65535), (65535, 0)],
+                    "VEC2",
+                    COMPONENT_UINT16,
+                    True,
+                ),
+                "COLOR_0": ([(210, 214, 222, 255)] * 4, "VEC4", COMPONENT_UINT8, True),
+            },
+            [0, 1, 2, 0, 2, 3],
+            ground_material,
+        )
+
+        # Sphere: radius one with a 0.5 node scale standing in for the
+        # dequantization transform an exporter would bake.
+        sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+            1.0, segments=32, rings=16
+        )
+        sphere_tangents = uv_sphere_tangents(segments=32, rings=16)
+        sphere_mesh = add_primitive_mesh(
+            "Sphere",
+            {
+                "POSITION": (
+                    quantized_rows(sphere_positions, COMPONENT_INT16),
+                    "VEC3",
+                    COMPONENT_INT16,
+                    True,
+                ),
+                "NORMAL": (
+                    quantized_rows(sphere_normals, COMPONENT_INT8),
+                    "VEC3",
+                    COMPONENT_INT8,
+                    True,
+                ),
+                "TANGENT": (
+                    quantized_rows(sphere_tangents, COMPONENT_INT8),
+                    "VEC4",
+                    COMPONENT_INT8,
+                    True,
+                ),
+                "TEXCOORD_0": (
+                    quantized_rows(sphere_uvs, COMPONENT_UINT16),
+                    "VEC2",
+                    COMPONENT_UINT16,
+                    True,
+                ),
+            },
+            sphere_indices,
+            sphere_material,
+        )
+
+        # Column: bind-space positions live in [0, 0.6]; the inverse bind
+        # matrices carry the 2x dequantization scale, so skinning stays
+        # asset-side exactly like a node transform.
+        (
+            column_positions,
+            column_normals,
+            column_uvs,
+            column_indices,
+            column_joints,
+            column_weights,
+        ) = skinned_column(
+            0.0, 0.6, [0.0, 0.2, 0.4, 0.6], base_radius=0.16, segments=16, rings_per_joint=4
+        )
+        column_mesh = add_primitive_mesh(
+            "Column",
+            {
+                "POSITION": (
+                    quantized_rows(column_positions, COMPONENT_INT16),
+                    "VEC3",
+                    COMPONENT_INT16,
+                    True,
+                ),
+                "NORMAL": (
+                    quantized_rows(column_normals, COMPONENT_INT8),
+                    "VEC3",
+                    COMPONENT_INT8,
+                    True,
+                ),
+                "TEXCOORD_0": (
+                    quantized_rows(column_uvs, COMPONENT_UINT16),
+                    "VEC2",
+                    COMPONENT_UINT16,
+                    True,
+                ),
+                "JOINTS_0": (column_joints, "VEC4", COMPONENT_UINT8, False),
+                "WEIGHTS_0": (column_weights, "VEC4", COMPONENT_UINT8, True),
+            },
+            column_indices,
+            column_material,
+        )
+
+        # Blob: quantized morph deltas on top of quantized base attributes.
+        blob_positions, blob_normals, blob_uvs, blob_indices = uv_sphere(
+            0.5, segments=24, rings=12
+        )
+        blob_delta_positions = [
+            (0.35 * normal[0], 0.35 * normal[1], 0.35 * normal[2])
+            for normal in blob_normals
+        ]
+        blob_delta_normals = [
+            (0.3 * normal[2], 0.2, -0.3 * normal[0]) for normal in blob_normals
+        ]
+        blob_mesh = add_primitive_mesh(
+            "Morphing blob",
+            {
+                "POSITION": (
+                    quantized_rows(blob_positions, COMPONENT_INT16),
+                    "VEC3",
+                    COMPONENT_INT16,
+                    True,
+                ),
+                "NORMAL": (
+                    quantized_rows(blob_normals, COMPONENT_INT8),
+                    "VEC3",
+                    COMPONENT_INT8,
+                    True,
+                ),
+                "TEXCOORD_0": (
+                    quantized_rows(blob_uvs, COMPONENT_UINT16),
+                    "VEC2",
+                    COMPONENT_UINT16,
+                    True,
+                ),
+            },
+            blob_indices,
+            blob_material,
+            targets=[
+                {
+                    "POSITION": (
+                        quantized_rows(blob_delta_positions, COMPONENT_INT16),
+                        "VEC3",
+                        COMPONENT_INT16,
+                        True,
+                    ),
+                    "NORMAL": (
+                        quantized_rows(blob_delta_normals, COMPONENT_INT8),
+                        "VEC3",
+                        COMPONENT_INT8,
+                        True,
+                    ),
+                }
+            ],
+            weights=[0.6],
+        )
+
+        roots: list[int] = [
+            builder.add_node("Ground node", mesh=ground_mesh, scale=(6.0, 1.0, 6.0)),
+            builder.add_node(
+                "Quantized sphere node",
+                mesh=sphere_mesh,
+                translation=(-1.4, 0.5, 0.0),
+                scale=(0.5, 0.5, 0.5),
+            ),
+        ]
+
+        joint_heights = [0.0, 0.4, 0.8, 1.2]
+        root_joint = builder.add_node("Column root joint")
+        chain = [root_joint]
+        for joint_index in range(1, len(joint_heights)):
+            builder.nodes[chain[-1]]["children"] = [len(builder.nodes)]
+            chain.append(
+                builder.add_node(
+                    f"Column joint {joint_index}",
+                    translation=(
+                        0.0,
+                        joint_heights[joint_index] - joint_heights[joint_index - 1],
+                        0.0,
+                    ),
+                )
+            )
+        inverse_binds = [
+            [
+                2.0, 0.0, 0.0, 0.0,
+                0.0, 2.0, 0.0, 0.0,
+                0.0, 0.0, 2.0, 0.0,
+                0.0, -joint_height, 0.0, 1.0,
+            ]
+            for joint_height in joint_heights
+        ]
+        skin = builder.add_skin(chain, inverse_binds)
+        roots.append(builder.add_node("Quantized column node", mesh=column_mesh, skin=skin))
+        # Only the chain root is a scene root; the joints below it stay children.
+        roots.append(root_joint)
+        roots.append(
+            builder.add_node(
+                "Quantized blob node", mesh=blob_mesh, translation=(1.4, 0.75, 0.0)
+            )
+        )
+
+        sun_node = builder.add_node("Sun node")
+        roots.append(sun_node)
+        add_punctual_lights(
+            builder,
+            [
+                {
+                    "name": "Key sun",
+                    "type": "directional",
+                    "color": [1.0, 0.97, 0.92],
+                    "intensity": 2.4,
+                }
+            ],
+            [(0, sun_node, None, (0.4, -1.0, 0.35))],
+        )
+
+        document = builder.document(roots, "mr quantized mesh showcase")
+        document["extensionsUsed"] = ["KHR_lights_punctual"]
+        if quantized:
+            document["extensionsUsed"] = [
+                "KHR_mesh_quantization",
+                "KHR_lights_punctual",
+            ]
+            document["extensionsRequired"] = ["KHR_mesh_quantization"]
+        document["extensions"] = builder.document_extensions
+        return document, bytes(builder.binary)
+
+    quantized_document, quantized_binary = build(True)
+    write_glb(
+        quantized_document, quantized_binary, MODEL_DIR / "quantized_showcase.glb"
+    )
+    float_document, float_binary = build(False)
+    write_glb(float_document, float_binary, MODEL_DIR / "quantized_showcase_float.glb")
+
+
+def build_quantized_fixtures() -> None:
+    FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
+    extension = ["KHR_mesh_quantization"]
+
+    def write(name, builder, roots, *, used=None, required=None):
+        document = builder.document(roots, "mr fixtures")
+        if used is not None:
+            document["extensionsUsed"] = used
+        if required is not None:
+            document["extensionsRequired"] = required
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    def simple_builder():
+        builder = GltfBuilder()
+        material = builder.add_material(
+            {
+                "name": "Default",
+                "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8},
+            }
+        )
+        return builder, material
+
+    def add_triangle(builder, material, attributes, indices=None):
+        primitive = {
+            "attributes": attributes,
+            "indices": add_index_accessor(builder, indices or [0, 1, 2]),
+            "material": material,
+            "mode": 4,
+        }
+        builder.meshes.append(
+            {"name": "Quantized triangle", "primitives": [primitive]}
+        )
+        return len(builder.meshes) - 1
+
+    triangle_positions = [(-16384, 0, 0), (16384, 0, 0), (0, 16384, 0)]
+
+    def negative_triangle(name, attributes, *, declared=True):
+        builder, material = simple_builder()
+        accessors = {
+            attribute: typed_accessor(
+                builder,
+                rows,
+                type_name,
+                component_type,
+                normalized=normalized,
+                bounds=attribute == "POSITION",
+            )
+            for attribute, (
+                rows,
+                type_name,
+                component_type,
+                normalized,
+            ) in attributes.items()
+        }
+        mesh = add_triangle(builder, material, accessors)
+        node = builder.add_node("Quantized triangle node", mesh=mesh)
+        write(
+            name,
+            builder,
+            [node],
+            used=extension if declared else None,
+            required=extension if declared else None,
+        )
+
+    # quantized_attributes.glb: every widened attribute kind at once, plus a
+    # raw-integer mesh, a sparse accessor, quantized morph deltas and a skin.
+    builder, material = simple_builder()
+    attribute_mesh = add_triangle(
+        builder,
+        material,
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(-16384, 8192, 0), (16384, 8192, 0), (0, -16384, 8192)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=True,
+                bounds=True,
+            ),
+            "NORMAL": typed_accessor(
+                builder,
+                [(0, 0, 127), (127, 0, 0), (0, -127, 0)],
+                "VEC3",
+                COMPONENT_INT8,
+                normalized=True,
+            ),
+            "TANGENT": typed_accessor(
+                builder,
+                [(127, 0, 0, 127), (0, 127, 0, -127), (0, 0, 127, 127)],
+                "VEC4",
+                COMPONENT_INT8,
+                normalized=True,
+            ),
+            "TEXCOORD_0": typed_accessor(
+                builder,
+                [(0, 0), (65535, 0), (32768, 65535)],
+                "VEC2",
+                COMPONENT_UINT16,
+                normalized=True,
+            ),
+            "COLOR_0": typed_accessor(
+                builder,
+                [(255, 128, 0, 255), (0, 255, 128, 255), (128, 0, 255, 128)],
+                "VEC4",
+                COMPONENT_UINT8,
+                normalized=True,
+            ),
+        },
+    )
+    attribute_node = builder.add_node(
+        "Quantized attributes node", mesh=attribute_mesh, scale=(0.5, 0.5, 0.5)
+    )
+
+    raw_mesh = add_triangle(
+        builder,
+        material,
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(100, 0, -100), (300, 0, 0), (100, 200, 0)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=False,
+                bounds=True,
+            ),
+            "TEXCOORD_0": typed_accessor(
+                builder, [(0, 0), (2, 0), (1, 2)], "VEC2", COMPONENT_UINT16
+            ),
+        },
+    )
+    raw_node = builder.add_node(
+        "Unnormalized node",
+        mesh=raw_mesh,
+        translation=(1.0, 0.0, 0.0),
+        scale=(0.5, 0.5, 0.5),
+    )
+
+    # Sparse quantized accessor with no base bufferView: the base is zeros and
+    # the min/max stay in quantized units for the importer to ignore.
+    sparse_index_view = builder.add_view(struct.pack("<2H", 0, 2))
+    sparse_value_view = builder.add_view(
+        b"".join(struct.pack("<3H", *row) for row in [(0, 32767, 0), (32767, 32767, 0)])
+    )
+    builder.accessors.append(
+        {
+            "componentType": COMPONENT_UINT16,
+            "count": 3,
+            "type": "VEC3",
+            "normalized": True,
+            "min": [0, 0, 0],
+            "max": [32767, 32767, 0],
+            "sparse": {
+                "count": 2,
+                "indices": {
+                    "bufferView": sparse_index_view,
+                    "componentType": COMPONENT_UINT16,
+                },
+                "values": {"bufferView": sparse_value_view},
+            },
+        }
+    )
+    sparse_mesh = add_triangle(
+        builder, material, {"POSITION": len(builder.accessors) - 1}
+    )
+    sparse_node = builder.add_node("Sparse quantized node", mesh=sparse_mesh)
+
+    morph_mesh = add_triangle(
+        builder,
+        material,
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+                "VEC3",
+                COMPONENT_FLOAT,
+                bounds=True,
+            ),
+            "NORMAL": typed_accessor(
+                builder, [(0.0, 0.0, 1.0)] * 3, "VEC3", COMPONENT_FLOAT
+            ),
+        },
+    )
+    builder.meshes[morph_mesh]["primitives"][0]["targets"] = [
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(-16384, 0, 0), (0, 16384, 0), (0, 0, -16384)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=True,
+            ),
+            "NORMAL": typed_accessor(
+                builder,
+                [(0, 127, 0), (0, 0, 127), (-127, 0, 0)],
+                "VEC3",
+                COMPONENT_INT8,
+                normalized=True,
+            ),
+        },
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(100, 0, 0), (0, -200, 0), (0, 0, 300)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=False,
+            ),
+        },
+    ]
+    builder.meshes[morph_mesh]["weights"] = [0.25, 0.5]
+    morph_node = builder.add_node("Quantized morph node", mesh=morph_mesh)
+
+    skin_mesh = add_triangle(
+        builder,
+        material,
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(-8192, 0, 0), (8192, 0, 0), (0, 16384, 0)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=True,
+                bounds=True,
+            ),
+            "JOINTS_0": typed_accessor(
+                builder,
+                [(0, 1, 0, 0), (1, 0, 0, 0), (0, 0, 0, 0)],
+                "VEC4",
+                COMPONENT_UINT8,
+            ),
+            "WEIGHTS_0": typed_accessor(
+                builder,
+                [(128, 127, 0, 0), (255, 0, 0, 0), (0, 255, 0, 0)],
+                "VEC4",
+                COMPONENT_UINT8,
+                normalized=True,
+            ),
+        },
+    )
+    joint0 = builder.add_node("Skin joint 0")
+    joint1 = builder.add_node("Skin joint 1", translation=(0.0, 1.0, 0.0))
+    skin = builder.add_skin(
+        [joint0, joint1],
+        [
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0],
+        ],
+    )
+    skin_node = builder.add_node("Quantized skin node", mesh=skin_mesh, skin=skin)
+    write(
+        "quantized_attributes.glb",
+        builder,
+        [attribute_node, raw_node, sparse_node, morph_node, joint0, joint1, skin_node],
+        used=extension,
+        required=extension,
+    )
+
+    for name, required in (
+        ("quantized_required.glb", True),
+        ("quantized_used_only.glb", False),
+    ):
+        builder, material = simple_builder()
+        mesh = add_triangle(
+            builder,
+            material,
+            {
+                "POSITION": typed_accessor(
+                    builder,
+                    [(-32767, 0, 0), (32767, 0, 0), (0, 32767, 0)],
+                    "VEC3",
+                    COMPONENT_INT16,
+                    normalized=True,
+                    bounds=True,
+                )
+            },
+        )
+        node = builder.add_node("Quantized triangle node", mesh=mesh)
+        write(
+            name,
+            builder,
+            [node],
+            used=extension,
+            required=extension if required else None,
+        )
+
+    # Base-attribute rejections: each names the offending attribute.
+    negative_triangle(
+        "quantized_bad_position_type.glb",
+        {"POSITION": (triangle_positions, "VEC3", COMPONENT_INT32, False)},
+    )
+    negative_triangle(
+        "quantized_missing_declaration.glb",
+        {"POSITION": (triangle_positions, "VEC3", COMPONENT_INT16, True)},
+        declared=False,
+    )
+    negative_triangle(
+        "quantized_bad_normal.glb",
+        {
+            "POSITION": (triangle_positions, "VEC3", COMPONENT_INT16, True),
+            "NORMAL": (
+                [(0, 0, 32767), (32767, 0, 0), (0, -32767, 0)],
+                "VEC3",
+                COMPONENT_INT16,
+                False,
+            ),
+        },
+    )
+    negative_triangle(
+        "quantized_bad_tangent.glb",
+        {
+            "POSITION": (triangle_positions, "VEC3", COMPONENT_INT16, True),
+            "TANGENT": (
+                [(32767, 0, 0, 32767), (0, 32767, 0, 0), (0, 0, 32767, 32767)],
+                "VEC4",
+                COMPONENT_UINT16,
+                True,
+            ),
+        },
+    )
+    negative_triangle(
+        "quantized_bad_texcoord.glb",
+        {
+            "POSITION": (triangle_positions, "VEC3", COMPONENT_INT16, True),
+            "TEXCOORD_0": ([(0, 0), (1, 0), (0, 1)], "VEC2", COMPONENT_INT32, False),
+        },
+    )
+    negative_triangle(
+        "quantized_bad_color.glb",
+        {
+            "POSITION": (triangle_positions, "VEC3", COMPONENT_INT16, True),
+            "COLOR_0": (
+                [(127, 0, 0, 127), (0, 127, 0, 127), (0, 0, 127, 127)],
+                "VEC4",
+                COMPONENT_INT8,
+                True,
+            ),
+        },
+    )
+
+    # Draco owns its buffers; a quantized accessor in the mapping is rejected
+    # before any bitstream is read.
+    builder, material = simple_builder()
+    position = typed_accessor(
+        builder, triangle_positions, "VEC3", COMPONENT_INT16, normalized=True, bounds=True
+    )
+    compressed_view = builder.add_view(bytes(16))
+    builder.meshes.append(
+        {
+            "name": "Draco quantized triangle",
+            "primitives": [
+                {
+                    "attributes": {"POSITION": position},
+                    "indices": add_index_accessor(builder, [0, 1, 2]),
+                    "material": material,
+                    "mode": 4,
+                    "extensions": {
+                        "KHR_draco_mesh_compression": {
+                            "bufferView": compressed_view,
+                            "attributes": {"POSITION": 0},
+                        }
+                    },
+                }
+            ],
+        }
+    )
+    node = builder.add_node("Draco quantized node", mesh=0)
+    document = builder.document([node], "mr fixtures")
+    document["extensionsUsed"] = ["KHR_mesh_quantization", "KHR_draco_mesh_compression"]
+    document["extensionsRequired"] = [
+        "KHR_mesh_quantization",
+        "KHR_draco_mesh_compression",
+    ]
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "quantized_draco.glb")
+
+    # Morph deltas keep the lenient fallback: the asset loads and only the
+    # offending target/attribute is dropped.
+    builder, material = simple_builder()
+    mesh = add_triangle(
+        builder,
+        material,
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+                "VEC3",
+                COMPONENT_FLOAT,
+                bounds=True,
+            ),
+            "NORMAL": typed_accessor(
+                builder, [(0.0, 0.0, 1.0)] * 3, "VEC3", COMPONENT_FLOAT
+            ),
+        },
+    )
+    builder.meshes[mesh]["primitives"][0]["targets"] = [
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(0, 16384, 0), (16384, 0, 0), (0, 0, 16384)],
+                "VEC3",
+                COMPONENT_UINT16,
+                normalized=True,
+            )
+        }
+    ]
+    builder.meshes[mesh]["weights"] = [0.5]
+    node = builder.add_node("Bad morph position node", mesh=mesh)
+    write(
+        "quantized_bad_morph_position.glb",
+        builder,
+        [node],
+        used=extension,
+        required=extension,
+    )
+
+    builder, material = simple_builder()
+    mesh = add_triangle(
+        builder,
+        material,
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+                "VEC3",
+                COMPONENT_FLOAT,
+                bounds=True,
+            ),
+            "NORMAL": typed_accessor(
+                builder, [(0.0, 0.0, 1.0)] * 3, "VEC3", COMPONENT_FLOAT
+            ),
+        },
+    )
+    builder.meshes[mesh]["primitives"][0]["targets"] = [
+        {
+            "POSITION": typed_accessor(
+                builder,
+                [(-16384, 0, 0), (0, 16384, 0), (0, 0, -16384)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=True,
+            ),
+            "NORMAL": typed_accessor(
+                builder,
+                [(0, 32767, 0), (0, 0, 32767), (-32767, 0, 0)],
+                "VEC3",
+                COMPONENT_INT16,
+                normalized=False,
+            ),
+        }
+    ]
+    builder.meshes[mesh]["weights"] = [0.5]
+    node = builder.add_node("Bad morph normal node", mesh=mesh)
+    write(
+        "quantized_bad_morph_normal.glb",
+        builder,
+        [node],
+        used=extension,
+        required=extension,
+    )
+
+
 def build_fixtures() -> None:
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -6959,6 +7921,7 @@ def main() -> None:
     build_material_transmission_showcase()
     build_material_diffuse_transmission_showcase()
     build_uv_transform_equivalence()
+    build_quantized_showcase()
     build_material_extension_fixtures()
     build_material_shading_extension_fixtures()
     build_material_layers_extension_fixtures()
@@ -6967,6 +7930,7 @@ def main() -> None:
     build_minimal_cube()
     build_external_asset()
     build_fixtures()
+    build_quantized_fixtures()
     build_animation_sampling()
     build_skinning_sampling()
     build_morph_sampling()

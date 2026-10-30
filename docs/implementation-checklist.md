@@ -131,7 +131,7 @@ M0 遗留缺口现状：默认纹理、mip 链、2 帧在飞/fence 回收与运�
 | `KHR_lights_punctual` | 支持 | 顶层灯定义 + 节点实例；第一个 directional 作为关键光接管太阳/阴影，其余灯按重要性最多保留 8 个（M2-07，见架构 §5.12） |
 | `KHR_texture_basisu` / KTX2 | 支持（M3-06） | 只接受 2D/单层/非立方图/非数组；UASTC/ETC1S→BC7、原生 BC7 直传、原生 RGBA8 取 level 0，其它格式报错；扩展 `source` 优先、核心 `texture.source` 回退；缺级与 `--no-ktx2` 退回 RGBA8 + mip 生成链（见架构 §5.20） |
 | `KHR_draco_mesh_compression` | 支持（M3-07） | 自有解码模块按 uniqueId 解出三角形网格并注入 accessor，支持无损/有损编码的 POSITION/NORMAL/TEXCOORD_0 等映射属性；要求 indices、禁止 morph targets 与 sparse 属性；坏位流/越界/非三角形报错；`--no-draco` 对压缩资产直接失败（见架构 §5.21） |
-| `KHR_mesh_quantization` | 未支持 | required 时失败；M3 评估 |
+| `KHR_mesh_quantization` | 支持（M5-05） | 按规范接受 POSITION/TEXCOORD_0 的 BYTE/UBYTE/SHORT/USHORT（归一化与非归一化）与 NORMAL/TANGENT 的归一化 BYTE/SHORT、morph 增量的同表组合；COLOR_0/WEIGHTS_0/JOINTS_0 不扩（规范未扩展）。声明按 `extensionsUsed ∪ extensionsRequired` 判定，used-only 接受并 warning 一次、完全未声明却出现量化基属性则失败并点名扩展；解量化由节点变换/`inverseBindMatrices`/`KHR_texture_transform` 表达，AABB 由解码后的 POSITION 计算；Draco 组合不支持（见架构 §5.40） |
 
 ### M1 验收标准
 
@@ -1867,12 +1867,92 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 - **A/B 配置**：固定机位 `--camera-yaw 0 --camera-pitch -10 --camera-zoom 0.6`，`--driver direct3d12 --hidden --novsync --no-bloom --no-fxaa --no-asset-registry`，1280×720、40 帧；11 份临时 GLB 在 `out/m5-04-verify/ab-assets`（不进仓库）；`plain-noT` 是 `plain` 加 `--no-transmission`，`diffuse-0` 是通道开 + factor 0 + 两张扩散图都挂，`override-diffuse` 是 transmission 1 + 扩散 1 + 染色（与同参数 `override-plain` 对照）。
 - **产物与普查**：76 份现役产物对 `out/m5-04-shader-md5.txt` 0 变化；`transmission.frag.dxil` 与 `.spv` 由 m5-03 哈希重钉为 `f356272529a1a8b636806f7bcc6c208e` / `d692e2bd852013b91ba73188ede263c9`；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席。
 
+## M5-05 KHR_mesh_quantization 量化网格导入：quantized attributes（2026-10-30，已实现）
+
+目标：让导入器按规范接受 `KHR_mesh_quantization` 量化网格——POSITION/NORMAL/TANGENT/TEXCOORD_n 的 8/16 位整型（归一化与非归一化）与量化 morph 增量——复用既有的归一化解码，把解量化变换留给资产用节点变换、`inverseBindMatrices` 与 `KHR_texture_transform` 表达；渲染器不新增着色器、管线或 CLI。另一半是收紧校验：非 FLOAT 属性类型从此只在扩展声明时合法，畸形组合给出可执行错误。
+
+**硬约束（实测）**：① 纯导入项：不改 `shaders/`、不改 `src/render/`，76 份着色器产物逐字节不变（0 重钉），管线槽 32 不变，无新 CLI。② `AccessorDecoder::decode()` 已实现规范的四条归一化公式（`max(c/127,−1)`、`c/255`、`max(c/32767,−1)`、`c/65535`），本项不重写解码，只补「允许哪些类型」与「morph 增量也走 decode」。③ 现状类型校验不一致：POSITION 只接受无符号整型或 FLOAT，NORMAL/TANGENT/TEXCOORD_0/COLOR_0 完全不校验，morph 增量强制 FLOAT——所以本项一半是能力、一半是收紧。④ 规范原文要求用量化属性的文件必须把扩展放进 `extensionsRequired`（「the extension is not optional」），且 accessor 的 `min`/`max` 也是量化值；本项目不读 min/max、AABB 由解码后的 POSITION 计算，因此不受后者影响。
+
+**表 1：扩展接受与属性校验**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 白名单 | `KHR_mesh_quantization` 进入 `supportedRequiredExtension`；其它未支持扩展语义不变（used 警告、required 失败）。 |
+| 声明检测 | `declared = extensionsUsed ∪ extensionsRequired`；只在 used 但确实用到量化 accessor → 导入成功并 warning 一次（宽松解释，登记偏离）；未声明却出现量化类型 → 失败并点名缺失扩展（**基属性**；morph 增量维持既有「不合格只丢该目标/属性并 warning」的回退，见下行）。 |
+| 基属性类型表 | POSITION：FLOAT（非归一化）或 BYTE/UBYTE/SHORT/USHORT ×（归一化/非归一化）；NORMAL/TANGENT：FLOAT（非归一化）或 BYTE/SHORT + 归一化；TEXCOORD_0：FLOAT（非归一化）或 UBYTE/USHORT + 归一化（核心）或 BYTE/UBYTE/SHORT/USHORT ×（归一化/非归一化，扩展）；COLOR_0：FLOAT（非归一化）或 UBYTE/USHORT + 归一化（核心；扩展不扩 COLOR）；JOINTS_0/WEIGHTS_0 规则不变（无符号整型/归一化无符号整型）。 |
+| 校验位置 | 五类属性在几何缓存命中**之前**统一校验（同一 mesh 的多节点不会跳过）；共享辅助函数按（属性种类, componentType, normalized, declared）判真，错误点名属性与缺失扩展。 |
+| morph 增量 | POSITION：FLOAT（非归一化）或 BYTE/SHORT ×（归一化/非归一化）；NORMAL/TANGENT：FLOAT（非归一化）或 BYTE/SHORT + 归一化；仍是 VEC3 + 计数等于顶点数；不合格（含未声明扩展的整型）只丢该目标/属性并 warning 的既有回退不变——`morph_sampling.glb` 的 UINT8 归一化坏法线属性就是这条回退的既有夹具。 |
+| Draco 组合 | `KHR_draco_mesh_compression` 映射到的 accessor 必须是 FLOAT 且非归一化，否则整份失败并说明「Draco 属性必须 FLOAT，量化 accessor 不与 Draco 组合」——与 README/清单既有范围外声明一致。 |
+| 摘要与警告 | 导入后一行 `KHR_mesh_quantization: N primitive(s) | POSITION a, NORMAL b, TANGENT c, TEXCOORD_0 d | morph deltas m`；used-only 一次 warning；未用量化属性时无输出。 |
+
+**表 2：解码、变换与边界**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 解码公式 | 复用 `AccessorDecoder::decode()` 的四条公式，不新增归一化实现；非归一化整型按「原始整数即数值」返回（UV 2 → 2.0、POSITION 由节点变换解量化）。 |
+| morph 增量 | `appendMorphGeometry` 从 `raw` 改为 `decode(raw)`；既有 FLOAT 非归一化增量的 decode 是恒等，因此逐字节中性。 |
+| POSITION 解量化 | 非蒙皮用节点变换（可加叶子节点）、蒙皮用 `inverseBindMatrices`——都由资产表达，导入器只按既有路径应用世界矩阵/调色板；不新增变换代码。 |
+| TEXCOORD 解量化 | 由 `KHR_texture_transform` 的 offset/scale 表达，材质侧逐槽 UV 变换已支持；导入器不做额外合并。 |
+| 法线/切线 | 解码后按既有逻辑重归一化（规范明确量化后不必是单位长）；TANGENT 的 w 用解码后符号。 |
+| 包围盒 | 局部 AABB 由解码后的 POSITION 计算；accessor 的 `min`/`max`（规范说它们也是量化值）不参与——现状已如此，本项测试钉住。 |
+| 缓存 | `GeometryKey` 不含 accessor 类型，无需变化；量化与浮点孪生是两份资产，各自独立几何。 |
+
+**表 3：资产、夹具与像素判据**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| showcase | `assets/models/quantized_showcase.glb` + `quantized_showcase_float.glb`：地面 + 法线贴图球 + 蒙皮柱 + 变形网格；量化为 POSITION SHORT 归一化（某节点带 0.5 的 2 的幂解量化缩放）、NORMAL/TANGENT BYTE 归一化、TEXCOORD_0 USHORT 归一化、COLOR_0 UBYTE 归一化、WEIGHTS_0 UBYTE 归一化；孪生资产写入「解码后的浮点值」，两者渲染必须逐字节相同。 |
+| 正夹具 | `tests/fixtures/quantized_attributes.glb`（SHORT 归一化位置 + 节点缩放、BYTE 归一化法线/切线、USHORT 归一化 UV、UBYTE 归一化颜色/权重、JOINTS UBYTE、非归一化 SHORT 位置 + 节点 scale/translate、量化 sparse accessor、量化 morph 增量）；`quantized_required.glb`（extensionsRequired 接受）；`quantized_used_only.glb`（只在 used，加载成功 + warning）。 |
+| 负夹具 | `quantized_bad_position_type.glb`（POSITION INT）、`quantized_missing_declaration.glb`（SHORT 位置但未声明扩展）、`quantized_bad_normal.glb`（SHORT 非归一化法线）、`quantized_bad_tangent.glb`（USHORT 归一化切线）、`quantized_bad_texcoord.glb`（INT UV）、`quantized_bad_color.glb`（BYTE 归一化颜色，扩展不扩）、`quantized_bad_morph_position.glb`（USHORT 归一化 morph 位置）、`quantized_bad_morph_normal.glb`（SHORT 非归一化 morph 法线）、`quantized_draco.glb`（Draco + SHORT 位置）。 |
+| 单元测试 | `tests/test_gltf.cpp` 新增 `testMeshQuantization`：逐值核对解码（位置/法线/切线/UV/颜色/权重/关节）、节点缩放后的 AABB、量化 morph 增量、required/used-only 两条接受路径；7 个基属性/Draco 负向夹具逐条 `expectFailure` 点名原因，2 个 morph 负向夹具加载成功且对应目标/属性被丢弃（与既有回退一致）；注册进 `mr_gltf`/CTest（目标数不变，仍 5）。 |
+| 像素判据 | 12 条历史臂逐字节不变；showcase 与孪生在两后端各 1280×720、40 帧、`--no-bloom --no-fxaa --no-asset-registry` 下**逐字节相同**（孪生写的就是解码值，2 的幂缩放保证乘法精确）；`--msaa 1` 臂一张（不与 4× 比字节）；负向夹具 CLI 臂退出码 1 且错误可读；`mr.exe --help` 冒烟。 |
+
+**表 4：产物、普查与门禁**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 产物 | 不改 `shaders/`：76 份现役产物（38 DXIL + 38 SPIR-V）对 `out/m5-04-shader-md5.txt` 0 变化；不新增快照/delta，历史门禁无需改读。 |
+| SPIR-V | `out/m4-01-spv-expected.txt` 40 行不变；`tools/ci_shader_census.py --check` PASS。 |
+| 门禁 | 新 `out/m5-05-verify.sh` 六段：①静态不变量（白名单/类型表/五处属性调用点/morph 规则/Draco 拒绝/资产存在/SPIR-V 表 40 行）；②Release+Debug 干净构建 0 警告、CTest 5/5 ×2、`mr_asset_tests`；③76 产物对 m5-04 快照 0 变化 + SPIR-V 普查；④12 条历史像素臂；⑤showcase 两后端与孪生逐字节 + `--msaa 1` + 负向 CLI + `--help`；⑥三个检查器。无 freeze 通道。 |
+| 文档 | 实施开始时本节 + 架构 §5.40（标注设计冻结）、§6.2 扩展策略与属性规则；收尾时改 §5.40 为已实现、更新 §6.2/§13/§12 条目、README 与 docs/README 支持矩阵、release-notes、build-and-toolchain、本清单验收快照。 |
+
+**范围外**：UV1、`EXT_meshopt_compression`、Draco 与量化 accessor 的组合、量化 COLOR（规范未扩展）、量化 WEIGHTS（规范未扩展）、`KHR_mesh_quantization` 的编码端（渲染器只读）、自定义属性（`_CUSTOM`）的量化、非 4 字节对齐的紧凑布局（规范要求 4 字节对齐，实现不额外校验）。
+
+**风险与取舍**：① **收紧校验会让过去「碰巧能加载」的非法资产失败**（NORMAL/TANGENT/TEXCOORD/COLOR 之前完全不校验），这是有意为之，错误信息点名属性与缺失扩展；② 规范要求用量化必须列入 `extensionsRequired`，本项对 used-only 选择「接受 + warning」而不是失败（宽松解释，登记为偏离）；③ 孪生逐字节判据依赖 2 的幂节点缩放与「孪生写解码值」的生成策略，任意量化误差不能作为像素判据；④ Draco+量化维持不支持并显式报错，与既有文档一致；⑤ 不承诺量化资产的可见误差——那是导出端量化位宽的函数，渲染器不补偿。
+
+**实施期发现与偏离**（全部登记在架构 §12 第 49 条）：
+
+① **used-only 是解释性偏离**：规范原文要求用量化属性的文件必须列进 `extensionsRequired`，实现按 `declared = used ∪ required` 接受 used-only 并 warning 一次；完全未声明却在基属性出现量化类型仍失败并点名缺失扩展。
+② **基属性硬失败、morph 增量软回退**：`quantized_bad_morph_position`/`quantized_bad_morph_normal` 两个夹具加载成功且只丢目标/属性（保留权重槽），其余 7 个基属性/Draco 负向夹具硬失败并点名属性与原类型。
+③ **零着色器改动**：76 份产物对 m5-04 快照 0 变化、SPIR-V 40 行不变、管线槽 32、38 个顶点变体、无新 CLI；门禁静态段断言 `src/render`/`shaders`/`main.cpp` 不出现 quantization 字样。
+④ **资产与包**：普查 130→144 份、20,628,036→20,796,676 B（+2 showcase、+3 正向、+9 负向）；M4-04 的 134 文件冻结包不重打包（作者决定），未来按新资产表出包 142 文件 / 33 份资产。
+⑤ **只重本机两后端**：12 条历史像素臂逐字节不变；孪生两后端逐字节相同；Linux（WSL2）未重跑、macOS/Metal 仍无硬件（M4-03 冻结）。
+
+## M5-05 量化网格导入验收快照（2026-10-30）
+
+门禁 `bash out/m5-05-verify.sh` **六段全绿**，末行 `M5-05 verify: PASS`、退出码 0（存档日志 `out/m5-05-verify/console.log` 与 `console.exit`，逐段原始日志 `static.log`、`build-{release,debug}.log`、`ctest-{release,debug}.log`、`shader-snapshot.log`、`census.log`、`negative.log`、`help.log`、三个 `check-*.log` 与 `twin/` 各臂日志同目录）。交付物是 `src/asset/gltf.{h,cpp}` 的 `KHR_mesh_quantization` 白名单、`QuantizationContext`（`declared = extensionsUsed ∪ extensionsRequired`）、按（属性, componentType, normalized, declared）判真的类型表与 `validatePrimitiveAttributeTypes`（五类基属性在几何缓存命中之前校验）、morph 增量的 `decode(raw)` 化与 `morphAccessorUsable` 的量化分支、Draco 的 FLOAT-only 守卫、导入摘要一行、`assets/models/quantized_showcase.glb` 与浮点孪生 `quantized_showcase_float.glb`、三个正向夹具（`quantized_{attributes,required,used_only}.glb`）、九个负向夹具（`quantized_bad_{position_type,normal,tangent,texcoord,color,morph_position,morph_normal}.glb` + `quantized_missing_declaration.glb` + `quantized_draco.glb`）、`tests/test_gltf.cpp` 的 `testMeshQuantization`，以及本门禁。
+
+| 判据 | 结果（全部由 `out/m5-05-verify/console.log` 当场打印） |
+| --- | --- |
+| ① 静态不变量 | `static invariants: ok`：`whitelist: KHR_mesh_quantization accepted in extensionsRequired`；`type table: POSITION/TEXCOORD BYTE..USHORT, morph POSITION BYTE/SHORT, NORMAL/TANGENT BYTE/SHORT normalized, COLOR not widened`；`validation: five attribute rows before the geometry cache lookup; used-only accepts with one warning`；`morph: deltas decode through AccessorDecoder::decode, drop-target/drop-attribute fallback kept`；`draco: FLOAT unnormalized guard names the incompatibility`；`showcase: 4 materials / 4 meshes / 9 nodes / 1 skin, twin all-FLOAT except JOINTS_0, 9 negative fixtures`；`pipeline: 32 slots unchanged, 38 shader variants, no renderer/shader/CLI reference to quantization`；`spir-v table: 40 rows unchanged` |
+| ② 干净构建与测试 | `Release build: exit=0 warning lines=0`；`Debug build: exit=0 warning lines=0`；两配置均 `100% tests passed, 0 tests failed out of 5`；`mr_asset_tests: exit=0 all glTF checks passed`（`testMeshQuantization` 在该二进制内） |
+| ③ 着色器产物与 SPIR-V 普查 | `live products: 76 = 38 .dxil + 38 .spv`；两半均 `current 38, frozen 40, changed 0, retired 2, new 0, gone 0`；`M5-04 -> M5-05: 0 products moved, 76 live rows byte-identical`；`checked modules: 38, orphans: 0`；`expected table rows: 40`；`retired rows: 2 absent (ibl_env.frag.spv, ibl_env.vert.spv)`；`census check: PASS` |
+| ④ 12 条历史像素臂 | Vulkan 六臂（不传 `--driver`，1280×720、40 帧、`--gpu-debug`、`--no-bloom --no-fxaa`）对 `out/m4-09-pixel-baseline` **6/6 identical**；D3D12 六臂（显式 `--driver direct3d12 --hidden --no-asset-registry`，M3-06 口径）对 `out/m3-06-baseline` **6/6 identical** |
+| ⑤ 孪生、`--msaa 1`、负向与冒烟 | 四条臂各 `exit=0`、`1280x720`：`vulkan twin: byte-identical`、`d3d12 twin: byte-identical`（量化与浮点孪生各 3,686,538 B）；`msaa1 arm: 1280x720, 3686538 bytes (no byte comparison)`；负向臂 `exit=1` 且日志 `ERROR: Async load failed: tests/fixtures/quantized_bad_position_type.glb | mesh[0] primitive[0]: POSITION uses an unsupported componentType 5124 (not normalized).`，账本 `0 live … created 86, released 86, peak 84`；`help: exit=0` |
+| ⑥ 文档、许可与 CI | `check_docs: exit=0`、`m4-08 docs check: 0 failure(s)`（85 条相对链接 0 断链、70 个 README flag 全部在 `--help`、发布物七键与 134 文件包一致）；`check_licenses: exit=0`、`m4-06 license census check: 0 failure(s)`（144 份资产 20,796,676 B、30 份许可 493,986 B）；`check_ci_workflow: exit=0 workflow: PASS` |
+
+**实测数字**（本机 Windows、GTX 1650 / 驱动 32.0.16.2101；取自 `out/m5-05-verify/twin/*.log` 与收口后的三个检查器）：
+
+- **showcase 资产**：9 节点 / 4 图元 / 4 材质 / 4 图 / 4 实例 / 4 阴影实例 / 2,018 三角形 / 1 skin；量化版 59,520 B、浮点孪生 90,908 B；导入摘要 `KHR_mesh_quantization: 4 primitive(s) | POSITION 4, NORMAL 4, TANGENT 1, TEXCOORD_0 0 | morph deltas 2`（TEXCOORD_0 为 0：USHORT 归一化 UV 是核心合法类型，不构成扩展使用）；`Scene import: 6.49 ms`（Vulkan 量化）/ `6.72 ms`（Vulkan 孪生）/ `13.95 ms`（D3D12 量化）/ `5.98 ms`（D3D12 孪生）；`GPU upload 1.47 MiB`；`Scene swap: 27.14 / 22.72 / 34.36 / 29.10 ms | 11 upload job(s), 1.47 MiB`；`Upload window: 2–3 frame(s), 0.67–1.00 MiB`；换入后 `Resident GPU memory: 238.68 MiB`（几何 0.11、索引 0.02、图像+mip 1.33、morph 0.01、shadow 16.00、sky 16.00、IBL 1.30、targets×2 203.91）；`--msaa 1` 臂 targets×2 42.19、总量 76.96 MiB。
+- **像素判据**：两后端孪生对逐字节相同（量化 3,686,538 B == 浮点 3,686,538 B）；12 条历史臂逐字节不变；`--msaa 1` 臂单独一张、不与 4× 比字节。
+- **产物与普查**：76 份现役产物对 `out/m5-04-shader-md5.txt` 0 变化（无新快照、无 delta，历史门禁无需改读）；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席；资产普查 144 份 / 20,796,676 B（较 M5-04 的 130 份 / 20,628,036 B 增加 2 个 showcase、3 个正向与 9 个负向夹具）。
+
 ## 测试与质量门禁
 
 ### 单元测试
 
 - [x] `P2` 数学：RH/ZO 投影深度、视图方向、TRS/世界矩阵、视锥/AABB、负缩放 determinant。（投影/视图/列主序/绕序在 `mr_math`；相机取景、视锥剔除在 `mr_render`；世界矩阵与负缩放由 `mr_gltf` 的镜像节点与 AABB 校验覆盖）
-- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展；M3-03 的 `testMorph` 覆盖 morph 增量三档 stride 打包、16 目标截断、坏 accessor/非 FLOAT/绝对目标/未知属性/非有限值六类回退、`mesh.weights` 拼接与缺省，`testMorphShowcase` 逐值核对展示资产的 6 个几何块 / 15 目标 / 13,264 delta float4 与逐图元权重切片；M3-07 的 `testDraco` 覆盖无损解码逐三角形等价、bounds/布局一致、共享 mesh 只解一次、`--no-draco` 与坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝）
+- [x] `P2` 导入器：accessor stride/offset/normalized/sparse、索引转换、缺属性、坏资产、材质槽色彩空间。（`tests/test_gltf.cpp` 覆盖 sparse、interleaved/normalized、uint8 索引、缺法线生成、缺图片、损坏 accessor、非三角形、required 扩展，以及 M2-08 的五槽位 UV 变换、`texCoord` 回退、emissiveStrength 缺省/乘算与五类畸形扩展；M3-03 的 `testMorph` 覆盖 morph 增量三档 stride 打包、16 目标截断、坏 accessor/非 FLOAT/绝对目标/未知属性/非有限值六类回退、`mesh.weights` 拼接与缺省，`testMorphShowcase` 逐值核对展示资产的 6 个几何块 / 15 目标 / 13,264 delta float4 与逐图元权重切片；M3-07 的 `testDraco` 覆盖无损解码逐三角形等价、bounds/布局一致、共享 mesh 只解一次、`--no-draco` 与坏位流/越界 bufferView/缺属性/非三角形/morph 拒绝；M5-05 的 `testMeshQuantization` 覆盖量化基属性逐值解码（位置/法线/切线/UV/颜色/权重/关节）、节点缩放后的 AABB、量化 sparse accessor、量化 morph 增量、required/used-only 两条接受路径，7 个基属性/Draco 负向夹具逐条 `expectFailure` 点名原因，2 个 morph 负向夹具加载成功且对应目标/属性被丢弃）
 - [x] `P2` 资产路径：相对 URI、空格/中文、大小写、资产根逃逸。（已完成：空格/中文路径与外部 URI 由 `testGltf` 覆盖；M1-08 补 `tests/fixtures/escape_root.gltf`（引用 `../outside.png`，必须因资产根守卫失败而非解码失败）与 `case_key.gltf` + `case_key_image.png`（两种大小写拼写折叠成同一个 `AssetKey`，且打开仍用原始路径），路径工具本身由 `mr_registry` 的 `testNormalizePath`/`testUnderRoot` 钉住；Linux 的真实大小写敏感文件系统仍只能在 M4-02 验证，本项只保证键折叠与打开路径解耦）
 - [x] `P3` 动画采样：step/linear/cubic、循环边界、骨骼矩阵合成。（M3-01 覆盖 STEP/LINEAR/CUBICSPLINE、首尾钳制、四元数最短路径、循环/非循环时间推进与父子节点矩阵合成，见 `tests/test_gltf.cpp` 的 `testAnimationSampling`/`testAnimationShowcase` 与 `tests/test_render.cpp` 的 `testAnimationTime`；M3-02 的 `testSkinning` 覆盖 joint 世界矩阵 + inverse bind 调色板、LBS 顶点/法线参考值、逐关节包围盒与回退；M3-03 的 `testMorph` 覆盖 weights 通道三种插值逐 target 采样、通道形状/无 morph 节点拒绝、权重钳制与整片归一化、`applyMorph{Position,Normal,Tangent}` 参考值与基址无关性）
 - [x] `P2` 资产加载队列：顺序、取消、失败与线程交接。（M3-04 的第 4 个测试目标 `mr_loader`：FIFO 顺序与载荷逐字段、解码前取消为 `Cancelled`、解码中取消为 `Discarded` 且不泄漏、未知/已收集 id 的取消被拒、失败任务 message 非空且绝不产生 `Ready`、worker 内异常转成失败、真实资产异步结果与同步 `loadGltf` 逐字段等值、并发入队不丢任务、`stop()` 等完当前解码后拒绝新请求、析构停止空闲 worker）
@@ -1882,7 +1962,7 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 
 - [x] `P1` 纹理/UV/法线/绕序测试场景截图。（checker、法线贴图球、负缩放节点与双面卡片均出现在 showcase 截图；无单独法线可视化模式）
 - [x] `P1` sRGB/灰阶/高光测试图，确认色调映射与交换链输出。（checker 灰阶、金属高光与自发光截图确认单次 sRGB 编码；无专门灰阶梯图）
-- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`animation_showcase.glb`（TRS/STEP/CUBICSPLINE 与动画灯）、`skinning_showcase.glb`（双 skin 关节柱 + 非蒙皮标记）、`morph_showcase.glb`（6 段 morph 几何 + 蒙皮变形叠加柱 + 一个应回退的坏目标 + weights clip）、`load_stress.glb`（M3-04 压力资产：20.5 万顶点 + 五张大图，用于加载/替换量化而非外观）、`draco_showcase.glb`（M3-07：高模球 + 共享球节点 + 立方体 + 地面，3 个 Draco primitive）与同数据未压缩孪生 `draco_showcase_raw.glb`、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
+- [x] `P1` 样例模型回归（至少 3 个：纯色、贴图、完整 PBR）。（`minimal_cube.glb`、`pbr_showcase.glb`、`外部 资产/外部场景.gltf`、`instance_showcase.glb`（共享几何 + 镜像/双面/MASK/BLEND 分组）、`transparency_showcase.glb`（自相交 + 多层堆叠 + 穿插 + MASK/双面帘布）、`lights_showcase.glb`（directional + point + spot）、`light_probe.glb`（等照度点位）、`material_extensions_showcase.glb`（五槽位变换 + strength 4 自发光 + MASK 阴影）、`animation_showcase.glb`（TRS/STEP/CUBICSPLINE 与动画灯）、`skinning_showcase.glb`（双 skin 关节柱 + 非蒙皮标记）、`morph_showcase.glb`（6 段 morph 几何 + 蒙皮变形叠加柱 + 一个应回退的坏目标 + weights clip）、`load_stress.glb`（M3-04 压力资产：20.5 万顶点 + 五张大图，用于加载/替换量化而非外观）、`draco_showcase.glb`（M3-07：高模球 + 共享球节点 + 立方体 + 地面，3 个 Draco primitive）与同数据未压缩孪生 `draco_showcase_raw.glb`、`quantized_showcase.glb`（M5-05：地面 + 法线贴图球 + 蒙皮柱 + 变形网格的量化版本，59,520 B）与其浮点孪生 `quantized_showcase_float.glb`（90,908 B，孪生写解码后的 FLOAT 值，两后端 1280×720 截图逐字节相同）、`tests/fixtures/uv_transform_{extended,baked}.glb` 与 `uv_transform_tangents_{extended,baked}.glb`（扩展 vs 烘焙 UV 等价））
 - [x] `P2` 阴影/IBL/透明/实例化/材质扩展场景截图与已知限制记录。（BLEND 透明在 M2-06 后有两套像素级验证：`--no-oit` 回退与 M2-04/M2-05 基线逐字节一致，OIT 与基线仅 315 px ≤1 LSB；无阴影对比为全帧 2625 个像素差异（2622 个通道和 >8）；IBL 与 `--no-ibl` 截图对比；实例化以 `instance_showcase.glb` 的合批/逐绘制两张截图逐字节一致验证；材质扩展以 `material_extensions_showcase.glb` 截图、MASK 阴影图与「扩展 vs 烘焙 UV」等价资产验证；限制分别记录在 M2-05、M2-06 与 M2-08 快照）
 - [x] `P3` 异步加载与同步路径的像素等价。（M3-04 的 `out/m3-04-verify.sh`：23 个用例各截「异步」与 `--no-async-load` 两张并逐字节比对，23/23 一致；其中 `load_stress.glb` 用 145.98 MiB 上传 / 97 个作业真正跨越了分帧窗口。同时对照六份冻结 720p 基线与 M3-01/02/03 夹具截图，均逐字节不变（口径：基线是 M3-05 时代截的，复验要按产生时的配置测量，即 M3-08 起带 `--no-bloom --no-fxaa`、M1-08 起再加 `--no-asset-registry`；判据与逐条复跑见构建文档 §7 的脚本清单与 §8）。M3-07 再次验证 Draco 资产的异步与 `--no-async-load` 截图逐字节一致，见 `out/m3-07-verify.sh`）
 - [x] `P3` mip 链质量与异步/同步一致。（M3-05：`--mip-probe` 六用例逐级对照 CPU `buildMipChain`，max ≤2、mean ≤0.10，重复生成逐字节一致；23 用例的 GPU mip 异步与 `--no-async-load` 截图逐字节一致。GPU 与 CPU 链的差异 16 例为零、其余均值最大 0.0109，六份 720p 基线以 GPU mip 重新冻结）

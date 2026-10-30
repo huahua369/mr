@@ -107,7 +107,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 
 ## 5. 样例资产逐项记录
 
-`assets/`（32 份）、`tests/fixtures/`（97 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 130 份、20,628,036 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（34 份）、`tests/fixtures/`（109 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 144 份、20,796,676 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -133,6 +133,8 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `assets/models/morph_showcase.glb` | 312144 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/oit_layers_300.glb` | 23096 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/pbr_showcase.glb` | 190504 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/quantized_showcase.glb` | 59520 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/quantized_showcase_float.glb` | 90908 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/scale_block.glb` | 1202284 | `tools/generate_scale_assets.py` | 本项目 |
 | `assets/models/scale_block_lod0.glb` | 1150532 | `tools/generate_scale_assets.py` | 本项目 |
 | `assets/models/scale_block_small.glb` | 868164 | `tools/generate_scale_assets.py` | 本项目 |
@@ -228,6 +230,18 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `tests/fixtures/missing_image.gltf` | 1692 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/missing_normals.gltf` | 1199 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/morph_sampling.glb` | 28872 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_attributes.glb` | 5692 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_color.glb` | 1156 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_morph_normal.glb` | 1564 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_morph_position.glb` | 1376 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_normal.glb` | 1164 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_position_type.glb` | 956 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_tangent.glb` | 1168 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_bad_texcoord.glb` | 1152 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_draco.glb` | 1188 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_missing_declaration.glb` | 888 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_required.glb` | 976 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/quantized_used_only.glb` | 932 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/registry_shared_a.gltf` | 35044 | `tools/generate_registry_assets.py` | 本项目 |
 | `tests/fixtures/registry_shared_b.gltf` | 4012 | `tools/generate_registry_assets.py` | 本项目 |
 | `tests/fixtures/registry_shared_basecolor.png` | 5993 | `tools/generate_registry_assets.py` | 本项目 |
