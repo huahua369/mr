@@ -34,14 +34,19 @@ struct SceneFramePS
 
 // Keep in sync with mr::shader::kMaterialTextureSlots. Slots follow the
 // scene_shade.slang binding order: baseColor, metallicRoughness, normal,
-// occlusion, emissive, specular, specularColor. A holds (m00, m01, m10, m11)
+// occlusion, emissive, specular, specularColor, clearcoat, clearcoatNormal,
+// sheenColor, anisotropy, iridescenceThickness. A holds (m00, m01, m10, m11)
 // for uv' = A.xy * uv.x + A.zw * uv.y + offset, B holds the offset in xy.
-static const uint kMaterialTextureSlots = 7;
+static const uint kMaterialTextureSlots = 12;
 
 // Mirrors mr::shader::kMaterialFlag* in src/render/shader_types.h.
 static const uint kMaterialFlagUnlit = 1u << 0;
 static const uint kMaterialFlagIor = 1u << 1;
 static const uint kMaterialFlagSpecular = 1u << 2;
+static const uint kMaterialFlagClearcoat = 1u << 3;
+static const uint kMaterialFlagSheen = 1u << 4;
+static const uint kMaterialFlagAnisotropy = 1u << 5;
+static const uint kMaterialFlagIridescence = 1u << 6;
 
 struct SceneMaterialPS
 {
@@ -51,6 +56,10 @@ struct SceneMaterialPS
     float4 textureParams;           // x: normal scale, y: occlusion strength, z: 1 when the normal UV transform is non-identity
     float4 specularColorFactor;     // rgb: KHR_materials_specular color factor
     float4 extensionParams;         // x: ior, y: specular factor, z: kMaterialFlag* bits
+    float4 clearcoatParams;         // x: factor, y: roughness, z: normal scale, w: coat-normal UV transform
+    float4 sheenParams;             // rgb: color factor, a: roughness
+    float4 anisotropyParams;        // x: strength, y: rotation, z: has direction map, w: direction-map UV transform
+    float4 iridescenceParams;       // x: factor, y: film ior, z/w: thickness min/max (nm)
     float4 uvTransformA[kMaterialTextureSlots];
     float4 uvTransformB[kMaterialTextureSlots];
 };

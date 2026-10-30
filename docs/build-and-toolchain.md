@@ -177,7 +177,7 @@ SPIR-V 状态（M4-01，2026-10-28 起）：
 - **`instance_step_rate` 必须为 0**：SDL 3.4.14 的 `SDL_CreateGPUGraphicsPipeline` 对每个 vertex buffer description 做 release 断言 `instance_step_rate == 0`，且没有任何后端读取该字段——实例步进恒为 1，只能靠 `SDL_GPU_VERTEXINPUTRATE_INSTANCE` 表达分频需求。置 1 会让管线创建直接失败（实测报 `SDL_CreateGPUGraphicsPipeline failed for scene-opaque-cull-back`）。
 - **列主序与实例矩阵**：`-matrix-layout-column-major` 下每个 `float4` 属性是矩阵的一**列**，而 Slang 的 `float4x4(a,b,c,d)` 按**行**取参，因此 `mr_shared.slang` 的 `columnsToMatrix` 必须 `transpose` 才能还原合批前 UBO 携带的值。判据是像素级对比：`pbr_showcase.glb` 的 720p 截图与合批前基线逐字节一致。
 - M3-05 的 mip 着色器：`mip_filter` compute 用 `Texture2D t0, space0`（整条链 SRV，`Load` 由硬件解码 sRGB）+ 占位 `SamplerState s0, space0`（SDL 要求每个采样槽都有 sampler，即使 `Load` 不参与过滤）+ `RWTexture2D u0, space1`（scratch UAV）+ `ConstantBuffer<MipFilterParams> b0, space2`（32 B：目标/源宽高、`sourceLevel`、`normalMap`、`linearTarget`、padding）。`mip_copy` 顶点无资源，片元用 `t0/s0, space2`；目标格式 `R8G8B8A8_UNORM_SRGB`/`UNORM` 各一条管线，sRGB 编码由 RTV 完成。拷贝 pass 的 viewport/scissor 必须显式设置（见 §8 的 SDL 退化 mip 行）。
-- 颜色空间：颜色贴图（baseColor、emissive、M5-01 的 specularColor）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion、specular）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
+- 颜色空间：颜色贴图（baseColor、emissive、M5-01 的 specularColor、M5-02 的 sheenColor）用 `R8G8B8A8_UNORM_SRGB`，数据贴图（MR、normal、occlusion、specular、clearcoat、clearcoatNormal、anisotropy、iridescenceThickness）用 `UNORM`；HDR 目标线性；交换链为 UNORM 时在 tonemap 里手动做一次精确 sRGB 编码，并由 `outputSrgb` 选择 2 条 tonemap 管线之一。
 - 默认纹理已实现：sRGB 白/黑、线性白/平坦法线各 1×1，材质缺图按槽位回退，shader 不做缺图分支。
 - scene 管线共 4 条：不透明/混合 × 背面剔除/双面；alphaMask 在片元 `discard`，不单独建管线。另有 2 条 OIT 管线（背面剔除/双面，与 scene 共用顶点输入与实例流，两张 `FLOAT` 目标混合为 `ONE/ONE/ADD`、颜色写掩码全开、深度写入关闭、比较 `LESS`）、1 条 depth-only 阴影管线（D32、CULL_NONE、alphaMask discard）、sky、2 条 tonemap、2 条 shadow-map debug 全屏管线（交换链/截图格式，无深度附件）、1 条线框叠加管线（HDR + 深度附件、`LINELIST`、alpha 混合、关闭深度测试/写入）、1 条天空立方图生成管线（`RGBA16F` 立方图颜色目标）与 2 条 IBL 预计算管线（滤波、BRDF LUT）。**M3-03 起管线按顶点变体惰性创建**：`selectVertexVariants()` 先按每个图元所需的变体（静态 / morph / skin / skin+morph，静态恒含）汇成位集，再只为集合内的变体建管线，每个变体 6 条 scene（不透明/混合 × 两剔除态 + OIT 两态，顶点文件按变体选 `scene`/`scene_morph`/`scene_skin`/`scene_skin_morph`）+ 1 条同族阴影管线，片元阶段四个变体完全共用，因此纯静态场景仍只建 6 条 scene + 1 条阴影（实测 `pbr_showcase.glb`），`skinning_showcase.glb` 为 12 + 2，含 morph 的 `morph_showcase.glb` 为 18 + 3（Static/Morph/SkinMorph），`--no-morph` 让它退回 12 + 2。OIT 打开时透明几何只用 OIT 管线，`--no-oit` 时只用 scene 的混合管线，两条路径各 2 条变体但同一帧不会同时提交。
 
@@ -196,6 +196,7 @@ assets/
 │  ├─ light_probe.glb          # 等照度点位，核对能量/曝光
 │  ├─ material_extensions_showcase.glb # 五槽位 UV 变换 + strength 4 自发光 + MASK 阴影
 │  ├─ material_shading_showcase.glb # M5-01：unlit / IOR 阶梯 / specular 因子与贴图 + 组合材质
+│  ├─ material_layers_showcase.glb # M5-02：clearcoat / sheen / anisotropy / iridescence 八球阶梯（显式切线）
 │  ├─ benchmark_showcase.glb   # M2-10 性能与回归基准
 │  ├─ oit_layers_300.glb       # 300 层 OIT 压力用例
 │  ├─ animation_showcase.glb   # 节点 TRS 动画（showcase / idle）
@@ -281,7 +282,7 @@ mr-0.1.0-windows-x64/
 └─ shaders/                  # 74 份产物 = 37 .dxil + 37 .spv
 ```
 
-134 个文件来自六条**白名单**安装规则：exe、map、`${MR_SHADER_OUTPUTS}` 登记的 74 个着色器产物、`assets/`（排除 `.gitkeep`）、`LICENSES/`、包根声明。构建目录里 78 份产物中的 4 份退役 `ibl_env.*` 不进包（门禁同时断言它们不在包里）；zip 的条目排序、固定 1980-01-01 时间戳与固定压缩级别让**同一构建**两次打包逐字节相同，跨构建因 PE 链接时间戳不承诺。包内路径按 exe 所在目录（`SDL_GetBasePath`）解析，所以解压到哪、从哪个目录启动都成立。〔M5-01 起源树 `assets/` 是 29 份（新增 `material_shading_showcase.glb`）与 7 个夹具，`out/dist/` 里仍是 M4-04 冻结的 134 份包；重新出包会得到 28 份资产、135 个文件，并换掉 M5-01 重切的 6 份着色器产物。〕
+134 个文件来自六条**白名单**安装规则：exe、map、`${MR_SHADER_OUTPUTS}` 登记的 74 个着色器产物、`assets/`（排除 `.gitkeep`）、`LICENSES/`、包根声明。构建目录里 78 份产物中的 4 份退役 `ibl_env.*` 不进包（门禁同时断言它们不在包里）；zip 的条目排序、固定 1980-01-01 时间戳与固定压缩级别让**同一构建**两次打包逐字节相同，跨构建因 PE 链接时间戳不承诺。包内路径按 exe 所在目录（`SDL_GetBasePath`）解析，所以解压到哪、从哪个目录启动都成立。〔M5-01/M5-02 起源树 `assets/` 是 30 份（M5-01 新增 `material_shading_showcase.glb`、M5-02 新增 `material_layers_showcase.glb`），`out/dist/` 里仍是 M4-04 冻结的 134 份包；重新出包会得到 29 份资产、136 个文件，并换掉 M5-01/M5-02 重切的 6 份着色器产物。〕
 
 ## 7. 实际构建与验证
 
@@ -406,6 +407,8 @@ bash out/m4-05-verify.sh  # CI 门禁（六段，**没有 freeze 通道**）：�
 bash out/m4-02-verify.sh  # Linux 支持门禁（五段，**没有 freeze 通道**）：静态（7 处修复、两条 platform 限定 `sdl3`、60 条检查器、普查器 selftest）→ Windows 干净重建 + 74 份产物对 M4-07 快照 → Windows 大小写臂 → WSL Linux 臂（13 包闭包、两配置 CI、SPV 37/37、BMP 基线、两跑确定性、大小写文本判据、d3d12/offscreen 负臂）→ 内嵌完整 M1-08 链
 python tools/check_docs.py [--mr EXE] [--root DIR]  # 文档体检（不构建、不写文件）：7 份 Markdown 的相对链接、两份索引、README CLI 表对 mr.exe --help、发布物七键与 zip 真源、包内类别、禁串与机器路径；--selftest 四类注入失败；--root 指向副本做负臂
 bash out/m4-08-verify.sh  # 文档与发布说明门禁（四段，**没有 freeze 通道**）：静态 + 增量 Release 构建 + --help 冒烟 → 检查器真跑 + selftest → 三个外部负臂（改错 sha256 / 插断链 / 插不存在的 flag，各恰好 1 条失败）→ 内嵌完整 M1-08 链
+bash out/m5-01-verify.sh  # 材质着色扩展门禁（七段，**没有 freeze 通道**）：静态不变量（7 槽 / 320 B / 11 采样器 / bit0..2 / 三扩展白名单 / 夹具清单）→ 两配置干净构建 + CTest 5/5 ×2 + `mr_asset_tests` → 74 份产物对 `out/m5-01-shader-md5.txt` 与六份 delta → SPIR-V 普查 → 12 条历史像素臂 → 两后端 showcase + unlit 光照无关 A/B → `check_docs.py` + `check_licenses.py`
+bash out/m5-02-verify.sh  # 材质层扩展门禁（七段，**没有 freeze 通道**）：静态不变量（12 槽 / 544 B / 偏移 96/112/128/144/160/352 / bit3..6 / 16 采样器 / shadow@12 / IBL@13..15 / 四扩展白名单 / showcase、8 材质夹具与 10 个负向 / m4-01 表 16 行）→ 两配置干净构建 + CTest 5/5 ×2 + `mr_asset_tests` → 74 份产物对 `out/m5-02-shader-md5.txt`、六份 delta 与 M5-01→M5-02 恰六行 → SPIR-V 39 行普查 → 12 条历史像素臂 → 两后端 showcase + 九对单球 A/B → `check_docs.py` + `check_licenses.py`
 ```
 
 **CI（M4-05）里跑什么、不跑什么**：`.github/workflows/ci.yml` 在 M4-05 时只有一个 `windows-latest` job，步骤是 checkout → 从 `vcpkg.json` 取 `builtin-baseline` 并 clone/bootstrap vcpkg（托管镜像自带的 vcpkg 不保证含该 commit）→ `actions/cache@v4`（key 含 `hashFiles('vcpkg.json')`）恢复/保存 `vcpkg-cache` → `python tools/check_ci_workflow.py` → `bash tools/ci_windows.sh`（`VCPKG_ROOT` 经 job `env`）→ 失败时 `actions/upload-artifact@v4` 上传 `out/ci-logs`。CI 只跑**无 GPU** 的四类判据（两配置构建、CTest 5/5、着色器产物普查 + 37 个容器 `dxil.dll` 复验、`--help` 冒烟）；像素/性能/长稳/打包/声明门禁全部留在本机——托管 runner 没有 GPU，性能口径还要求同机同驱动。`tools/ci_windows.sh` 不联网、不装依赖，只要求 `VCPKG_ROOT` 与 `cmake/ctest/ninja/python` 在 PATH 上（VS 环境由 `MR_VSDEVCMD`/`vswhere`/Program Files 三种方式发现后用 `cmd` 重入）；首次全量构建（Slang/DXC/SDL3/KTX/Draco）在托管镜像上的耗时未实测，`timeout-minutes: 120` 是上限不是预期。**首次推送后的第一跑是作者动作**：`.github/` 在本里程碑才新建，仓库此前从未跑过托管 CI，文档只写「已接线、待首跑」。〔M4-02（2026-10-29）起是两个 job：`windows`（不变）+ `linux`（钉 `ubuntu-24.04`，apt 装依赖后跑 `bash tools/ci_linux.sh`，无 GPU 判据 + Xvfb/lavapipe 渲染冒烟），检查器升到 60 条且 `ubuntu-` 移出禁止串；macOS 仍留 M4-03。见 §11 与架构 §5.34。〕

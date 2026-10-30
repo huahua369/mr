@@ -126,6 +126,22 @@ struct Material
     float specularFactor = 1.0f;
     glm::vec3 specularColorFactor{ 1.0f };
 
+    bool hasClearcoat = false;
+    float clearcoatFactor = 0.0f;
+    float clearcoatRoughnessFactor = 0.0f;
+    float clearcoatNormalScale = 1.0f;
+    bool hasSheen = false;
+    glm::vec3 sheenColorFactor{ 0.0f };
+    float sheenRoughnessFactor = 0.0f;
+    bool hasAnisotropy = false;
+    float anisotropyStrength = 0.0f;
+    float anisotropyRotation = 0.0f;
+    bool hasIridescence = false;
+    float iridescenceFactor = 0.0f;
+    float iridescenceIor = 1.3f;
+    float iridescenceThicknessMinimum = 100.0f;
+    float iridescenceThicknessMaximum = 400.0f;
+
     TextureRef baseColorTexture;
     TextureRef metallicRoughnessTexture;
     TextureRef normalTexture;
@@ -133,6 +149,18 @@ struct Material
     TextureRef emissiveTexture;
     TextureRef specularTexture;
     TextureRef specularColorTexture;
+    // The five maps the renderer binds (slots 7..11). The three below them are
+    // parsed and validated but not uploaded: their same-channel second
+    // multiplier falls back to the extension factor, which is the texture-absent
+    // semantics the specification defines.
+    TextureRef clearcoatTexture;
+    TextureRef clearcoatRoughnessTexture;
+    TextureRef clearcoatNormalTexture;
+    TextureRef sheenColorTexture;
+    TextureRef sheenRoughnessTexture;
+    TextureRef anisotropyTexture;
+    TextureRef iridescenceTexture;
+    TextureRef iridescenceThicknessTexture;
 };
 
 struct Vertex

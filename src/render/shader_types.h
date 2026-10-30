@@ -52,17 +52,34 @@ struct SceneFramePS
 };
 
 // Texture slots follow the bind order in scene_shade.slang: baseColor,
-// metallicRoughness, normal, occlusion, emissive, specular, specularColor.
+// metallicRoughness, normal, occlusion, emissive, specular, specularColor,
+// clearcoat, clearcoatNormal, sheenColor, anisotropy, iridescenceThickness.
 // uvTransformA holds (m00, m01, m10, m11) and uvTransformB holds
 // (offset.x, offset.y). Identity transforms are written explicitly so the
 // shader never branches on presence.
-inline constexpr std::size_t kMaterialTextureSlots = 7;
+//
+// The stage has sixteen sampler slots and the shadow map plus the three IBL
+// views own the last four, which is why only five of the eight layered-material
+// maps fit: the other three fall back to their extension factors.
+inline constexpr std::size_t kMaterialTextureSlots = 12;
+inline constexpr std::uint32_t kSceneFragmentSamplers = 16;
+inline constexpr std::uint32_t kMaterialSlotClearcoat = 7;
+inline constexpr std::uint32_t kMaterialSlotClearcoatNormal = 8;
+inline constexpr std::uint32_t kMaterialSlotSheenColor = 9;
+inline constexpr std::uint32_t kMaterialSlotAnisotropy = 10;
+inline constexpr std::uint32_t kMaterialSlotIridescenceThickness = 11;
+inline constexpr std::uint32_t kShadowTextureSlot = 12;
+inline constexpr std::uint32_t kIblFirstTextureSlot = 13;
 
 // extensionParams.z bit set. The shader reads it once and keeps the original
 // lighting path for materials that do not opt into an extension.
 inline constexpr std::uint32_t kMaterialFlagUnlit = 1u << 0;
 inline constexpr std::uint32_t kMaterialFlagIor = 1u << 1;
 inline constexpr std::uint32_t kMaterialFlagSpecular = 1u << 2;
+inline constexpr std::uint32_t kMaterialFlagClearcoat = 1u << 3;
+inline constexpr std::uint32_t kMaterialFlagSheen = 1u << 4;
+inline constexpr std::uint32_t kMaterialFlagAnisotropy = 1u << 5;
+inline constexpr std::uint32_t kMaterialFlagIridescence = 1u << 6;
 
 struct SceneMaterialPS
 {
@@ -74,6 +91,16 @@ struct SceneMaterialPS
     glm::vec4 specularColorFactor;
     // x: KHR_materials_ior, y: KHR_materials_specular factor, z: kMaterialFlag* bits.
     glm::vec4 extensionParams;
+    // x: clearcoat factor, y: clearcoat roughness, z: coat normal scale,
+    // w: 1 when the coat-normal UV transform is non-identity.
+    glm::vec4 clearcoatParams;
+    // rgb: sheen color factor, a: sheen roughness.
+    glm::vec4 sheenParams;
+    // x: anisotropy strength, y: rotation (radians), z: 1 when a direction map
+    // is bound, w: 1 when its UV transform is non-identity.
+    glm::vec4 anisotropyParams;
+    // x: iridescence factor, y: film IOR, z/w: thickness min/max in nanometres.
+    glm::vec4 iridescenceParams;
     glm::vec4 uvTransformA[kMaterialTextureSlots];
     glm::vec4 uvTransformB[kMaterialTextureSlots];
 };
@@ -175,11 +202,16 @@ static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
 static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(offsetof(SceneFramePS, oitParams) == 192);
 static_assert(offsetof(SceneFramePS, debugParams) == 208);
-static_assert(sizeof(SceneMaterialPS) == 320);
+static_assert(sizeof(SceneMaterialPS) == 544);
+static_assert(kSceneFragmentSamplers == kMaterialTextureSlots + 4);
 static_assert(offsetof(SceneMaterialPS, specularColorFactor) == 64);
 static_assert(offsetof(SceneMaterialPS, extensionParams) == 80);
-static_assert(offsetof(SceneMaterialPS, uvTransformA) == 96);
-static_assert(offsetof(SceneMaterialPS, uvTransformB) == 208);
+static_assert(offsetof(SceneMaterialPS, clearcoatParams) == 96);
+static_assert(offsetof(SceneMaterialPS, sheenParams) == 112);
+static_assert(offsetof(SceneMaterialPS, anisotropyParams) == 128);
+static_assert(offsetof(SceneMaterialPS, iridescenceParams) == 144);
+static_assert(offsetof(SceneMaterialPS, uvTransformA) == 160);
+static_assert(offsetof(SceneMaterialPS, uvTransformB) == 352);
 static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);

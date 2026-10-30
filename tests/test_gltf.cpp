@@ -1739,6 +1739,210 @@ void testMaterialShadingExtensions()
         "KHR_texture_transform.offset must be an array of two numbers.");
 }
 
+void testMaterialLayers()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) + "/material_layers_extensions.glb",
+              scene, error),
+        "material layers fixture loads");
+    check(scene.materials.size() == 8, "material layers fixture has eight materials");
+    if (scene.materials.size() != 8) {
+        return;
+    }
+
+    const mr::asset::Material& plain = scene.materials[0];
+    check(!plain.hasClearcoat && !plain.hasSheen && !plain.hasAnisotropy &&
+            !plain.hasIridescence,
+        "a plain material opts into no layer extension");
+    check(plain.clearcoatFactor == 0.0f && plain.sheenColorFactor == glm::vec3(0.0f) &&
+            plain.anisotropyStrength == 0.0f && plain.iridescenceFactor == 0.0f,
+        "a plain material keeps zero layer factors");
+    check(!plain.clearcoatTexture && !plain.sheenColorTexture &&
+            !plain.anisotropyTexture && !plain.iridescenceThicknessTexture,
+        "a plain material binds no layer textures");
+
+    const mr::asset::Material& clearcoat = scene.materials[1];
+    check(clearcoat.hasClearcoat, "KHR_materials_clearcoat is imported");
+    check(std::abs(clearcoat.clearcoatFactor - 0.8f) < 1.0e-6f,
+        "clearcoatFactor is imported");
+    check(std::abs(clearcoat.clearcoatRoughnessFactor - 0.25f) < 1.0e-6f,
+        "clearcoatRoughnessFactor is imported");
+    check(std::abs(clearcoat.clearcoatNormalScale - 0.5f) < 1.0e-6f,
+        "clearcoatNormalTexture.scale is imported");
+    check(clearcoat.clearcoatTexture && clearcoat.clearcoatTexture.hasTransform &&
+            std::abs(clearcoat.clearcoatTexture.transform.offset.x - 0.1f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatTexture.transform.offset.y - 0.2f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatTexture.transform.rotation - 0.3f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatTexture.transform.scale.x - 1.5f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatTexture.transform.scale.y - 2.0f) < 1.0e-6f,
+        "clearcoatTexture keeps its KHR_texture_transform");
+    check(clearcoat.clearcoatRoughnessTexture &&
+            clearcoat.clearcoatRoughnessTexture.hasTransform &&
+            std::abs(clearcoat.clearcoatRoughnessTexture.transform.offset.x + 0.2f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatRoughnessTexture.transform.scale.x - 0.5f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatRoughnessTexture.transform.scale.y - 1.5f) < 1.0e-6f,
+        "the unbound clearcoatRoughnessTexture is still parsed with its transform");
+    check(clearcoat.clearcoatNormalTexture &&
+            clearcoat.clearcoatNormalTexture.hasTransform &&
+            std::abs(clearcoat.clearcoatNormalTexture.transform.rotation + 0.15f) < 1.0e-6f &&
+            std::abs(clearcoat.clearcoatNormalTexture.transform.scale.y - 1.5f) < 1.0e-6f,
+        "clearcoatNormalTexture keeps its transform next to the scale");
+    check(!clearcoat.hasSheen && !clearcoat.hasAnisotropy && !clearcoat.hasIridescence,
+        "a clearcoat-only material leaves the other layer flags clear");
+
+    const mr::asset::Material& sheen = scene.materials[2];
+    check(sheen.hasSheen, "KHR_materials_sheen is imported");
+    check(sheen.sheenColorFactor == glm::vec3(0.9f, 0.4f, 0.2f),
+        "sheenColorFactor is imported");
+    check(std::abs(sheen.sheenRoughnessFactor - 0.35f) < 1.0e-6f,
+        "sheenRoughnessFactor is imported");
+    check(sheen.sheenColorTexture && sheen.sheenColorTexture.hasTransform &&
+            std::abs(sheen.sheenColorTexture.transform.offset.x - 0.3f) < 1.0e-6f &&
+            std::abs(sheen.sheenColorTexture.transform.offset.y + 0.2f) < 1.0e-6f &&
+            std::abs(sheen.sheenColorTexture.transform.scale.x - 2.0f) < 1.0e-6f &&
+            std::abs(sheen.sheenColorTexture.transform.scale.y - 1.5f) < 1.0e-6f,
+        "sheenColorTexture keeps its KHR_texture_transform");
+    check(sheen.sheenRoughnessTexture && sheen.sheenRoughnessTexture.hasTransform &&
+            std::abs(sheen.sheenRoughnessTexture.transform.offset.x - 0.05f) < 1.0e-6f &&
+            std::abs(sheen.sheenRoughnessTexture.transform.rotation - 0.1f) < 1.0e-6f,
+        "the unbound sheenRoughnessTexture is still parsed with its transform");
+    check(!sheen.hasClearcoat && !sheen.hasAnisotropy && !sheen.hasIridescence,
+        "a sheen-only material leaves the other layer flags clear");
+
+    const mr::asset::Material& anisotropy = scene.materials[3];
+    check(anisotropy.hasAnisotropy, "KHR_materials_anisotropy is imported");
+    check(std::abs(anisotropy.anisotropyStrength - 0.7f) < 1.0e-6f,
+        "anisotropyStrength is imported");
+    check(std::abs(anisotropy.anisotropyRotation - 0.9f) < 1.0e-6f,
+        "anisotropyRotation is imported");
+    check(anisotropy.anisotropyTexture && anisotropy.anisotropyTexture.hasTransform &&
+            std::abs(anisotropy.anisotropyTexture.transform.offset.x - 0.4f) < 1.0e-6f &&
+            std::abs(anisotropy.anisotropyTexture.transform.offset.y - 0.1f) < 1.0e-6f &&
+            std::abs(anisotropy.anisotropyTexture.transform.rotation - 0.2f) < 1.0e-6f &&
+            std::abs(anisotropy.anisotropyTexture.transform.scale.x - 1.5f) < 1.0e-6f,
+        "anisotropyTexture keeps its KHR_texture_transform");
+    check(!anisotropy.hasClearcoat && !anisotropy.hasSheen && !anisotropy.hasIridescence,
+        "an anisotropy-only material leaves the other layer flags clear");
+
+    const mr::asset::Material& iridescence = scene.materials[4];
+    check(iridescence.hasIridescence, "KHR_materials_iridescence is imported");
+    check(std::abs(iridescence.iridescenceFactor - 0.6f) < 1.0e-6f,
+        "iridescenceFactor is imported");
+    check(std::abs(iridescence.iridescenceIor - 1.4f) < 1.0e-6f,
+        "iridescenceIor is imported");
+    check(std::abs(iridescence.iridescenceThicknessMinimum - 200.0f) < 1.0e-4f &&
+            std::abs(iridescence.iridescenceThicknessMaximum - 500.0f) < 1.0e-4f,
+        "iridescence thickness bounds are imported");
+    check(iridescence.iridescenceTexture && iridescence.iridescenceTexture.hasTransform &&
+            std::abs(iridescence.iridescenceTexture.transform.offset.x - 0.15f) < 1.0e-6f &&
+            std::abs(iridescence.iridescenceTexture.transform.scale.y - 2.0f) < 1.0e-6f,
+        "the unbound iridescenceTexture is still parsed with its transform");
+    check(iridescence.iridescenceThicknessTexture &&
+            iridescence.iridescenceThicknessTexture.hasTransform &&
+            std::abs(iridescence.iridescenceThicknessTexture.transform.offset.x + 0.1f) < 1.0e-6f &&
+            std::abs(iridescence.iridescenceThicknessTexture.transform.offset.y - 0.25f) < 1.0e-6f &&
+            std::abs(iridescence.iridescenceThicknessTexture.transform.rotation - 0.35f) < 1.0e-6f,
+        "iridescenceThicknessTexture keeps its KHR_texture_transform");
+    check(!iridescence.hasClearcoat && !iridescence.hasSheen && !iridescence.hasAnisotropy,
+        "an iridescence-only material leaves the other layer flags clear");
+
+    const mr::asset::Material& fabric = scene.materials[5];
+    check(fabric.hasClearcoat && fabric.hasSheen && !fabric.hasAnisotropy &&
+            !fabric.hasIridescence,
+        "clearcoat and sheen combine on one material");
+    check(std::abs(fabric.clearcoatFactor - 0.5f) < 1.0e-6f &&
+            std::abs(fabric.clearcoatRoughnessFactor - 0.6f) < 1.0e-6f,
+        "a combined material keeps its clearcoat factors");
+    check(fabric.sheenColorFactor == glm::vec3(0.5f, 0.6f, 0.7f) &&
+            std::abs(fabric.sheenRoughnessFactor - 0.5f) < 1.0e-6f,
+        "a combined material keeps its sheen factors");
+
+    const mr::asset::Material& full = scene.materials[6];
+    check(full.hasClearcoat && full.hasSheen && full.hasAnisotropy &&
+            full.hasIridescence,
+        "all four layers can share one material");
+    check(std::abs(full.clearcoatFactor - 0.9f) < 1.0e-6f &&
+            std::abs(full.clearcoatRoughnessFactor - 0.1f) < 1.0e-6f &&
+            std::abs(full.clearcoatNormalScale - 1.0f) < 1.0e-6f,
+        "the full material keeps its coat parameters");
+    check(full.sheenColorFactor == glm::vec3(0.3f, 0.5f, 0.4f) &&
+            std::abs(full.sheenRoughnessFactor - 0.2f) < 1.0e-6f,
+        "the full material keeps its sheen parameters");
+    check(std::abs(full.anisotropyStrength - 0.4f) < 1.0e-6f &&
+            std::abs(full.anisotropyRotation + 0.5f) < 1.0e-6f,
+        "the full material keeps its anisotropy parameters");
+    check(std::abs(full.iridescenceFactor - 0.3f) < 1.0e-6f &&
+            std::abs(full.iridescenceIor - 2.0f) < 1.0e-6f &&
+            std::abs(full.iridescenceThicknessMaximum - 300.0f) < 1.0e-4f,
+        "the full material keeps its iridescence parameters");
+    check(full.clearcoatTexture && full.clearcoatNormalTexture &&
+            full.sheenColorTexture && full.anisotropyTexture &&
+            full.iridescenceThicknessTexture,
+        "the full material binds all five supported layer maps");
+    check(!full.clearcoatRoughnessTexture && !full.sheenRoughnessTexture &&
+            !full.iridescenceTexture,
+        "the full material omits the three unbound maps");
+
+    const mr::asset::Material& defaults = scene.materials[7];
+    check(defaults.hasClearcoat && defaults.hasSheen && defaults.hasAnisotropy &&
+            defaults.hasIridescence,
+        "empty extension objects still opt the material into the layers");
+    check(defaults.clearcoatFactor == 0.0f &&
+            defaults.clearcoatRoughnessFactor == 0.0f &&
+            defaults.clearcoatNormalScale == 1.0f,
+        "empty clearcoat keeps its zero factors and unit normal scale");
+    check(defaults.sheenColorFactor == glm::vec3(0.0f) &&
+            defaults.sheenRoughnessFactor == 0.0f,
+        "empty sheen keeps a black color and zero roughness");
+    check(defaults.anisotropyStrength == 0.0f && defaults.anisotropyRotation == 0.0f,
+        "empty anisotropy keeps zero strength and rotation");
+    check(defaults.iridescenceFactor == 0.0f && defaults.iridescenceIor == 1.3f &&
+            defaults.iridescenceThicknessMinimum == 100.0f &&
+            defaults.iridescenceThicknessMaximum == 400.0f,
+        "empty iridescence keeps the 1.3 ior and 100/400 nm defaults");
+    check(!defaults.clearcoatTexture && !defaults.clearcoatNormalTexture &&
+            !defaults.sheenColorTexture && !defaults.anisotropyTexture &&
+            !defaults.iridescenceThicknessTexture,
+        "empty extensions bind no layer textures");
+
+    // All four names sit in the fixture's extensionsRequired list.
+    check(clearcoat.hasClearcoat && sheen.hasSheen && anisotropy.hasAnisotropy &&
+            iridescence.hasIridescence,
+        "clearcoat, sheen, anisotropy and iridescence are accepted as required extensions");
+
+    expectFailure("material_bad_clearcoat_factor.glb",
+        "a clearcoatFactor above one is rejected",
+        "KHR_materials_clearcoat.clearcoatFactor must be finite and in [0, 1].");
+    expectFailure("material_bad_clearcoat_roughness.glb",
+        "a negative clearcoatRoughnessFactor is rejected",
+        "KHR_materials_clearcoat.clearcoatRoughnessFactor must be finite and in [0, 1].");
+    expectFailure("material_bad_clearcoat_normal_scale.glb",
+        "a non-numeric coat normal scale is rejected",
+        "KHR_materials_clearcoat.clearcoatNormalTexture.scale must be a number.");
+    expectFailure("material_bad_clearcoat_normal_transform.glb",
+        "a malformed coat normal UV transform is rejected",
+        "KHR_texture_transform.offset must be an array of two numbers.");
+    expectFailure("material_bad_sheen_color.glb",
+        "a short sheenColorFactor is rejected",
+        "KHR_materials_sheen.sheenColorFactor must be an array of three numbers.");
+    expectFailure("material_bad_sheen_roughness.glb",
+        "a sheenRoughnessFactor above one is rejected",
+        "KHR_materials_sheen.sheenRoughnessFactor must be finite and in [0, 1].");
+    expectFailure("material_bad_anisotropy_strength.glb",
+        "an anisotropyStrength above one is rejected",
+        "KHR_materials_anisotropy.anisotropyStrength must be finite and in [0, 1].");
+    expectFailure("material_bad_anisotropy_rotation.glb",
+        "a non-numeric anisotropyRotation is rejected",
+        "KHR_materials_anisotropy.anisotropyRotation must be a number.");
+    expectFailure("material_bad_iridescence_ior.glb",
+        "an iridescenceIor below one is rejected",
+        "KHR_materials_iridescence.iridescenceIor must be finite and at least 1.");
+    expectFailure("material_bad_iridescence_thickness.glb",
+        "a negative thickness minimum is rejected",
+        "KHR_materials_iridescence.iridescenceThicknessMinimum must be finite and non-negative.");
+}
+
 void testDraco()
 {
     const std::string fixture = MR_FIXTURE_DIR;
@@ -2172,6 +2376,7 @@ int main()
     testImageSourceKeys();
     testMaterialExtensions();
     testMaterialShadingExtensions();
+    testMaterialLayers();
     testDraco();
     testLodChains();
     testLodLevelCap();

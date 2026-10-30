@@ -759,6 +759,45 @@ def make_normal() -> bytes:
     return buffer.getvalue()
 
 
+def make_coat_normal() -> bytes:
+    """Low-amplitude tangent-space ripple so a coat keeps its base visible.
+
+    make_normal() is deliberately steep for geometric detail tests; used as a
+    clearcoat normal it turns the layer almost edge-on and the coat Fresnel
+    darkens the whole base. This map stays under ~25 degrees of tilt.
+    """
+    image = Image.new("RGB", (128, 128))
+    pixels = image.load()
+    frequency = 2.0
+
+    def height(u: float, v: float) -> float:
+        return 0.02 * math.sin(2.0 * math.pi * frequency * u) * math.sin(
+            2.0 * math.pi * frequency * v
+        ) + 0.008 * math.cos(2.0 * math.pi * 3.0 * (u + v))
+
+    step = 1.0 / 128.0
+    for y in range(128):
+        for x in range(128):
+            u = x / 128.0
+            v = y / 128.0
+            dx = (height(u + step, v) - height(u - step, v)) / (2.0 * step)
+            dy = (height(u, v + step) - height(u, v - step)) / (2.0 * step)
+            nx = -dx
+            ny = -dy
+            nz = 1.0
+            length = math.sqrt(nx * nx + ny * ny + nz * nz)
+            pixels[x, y] = (
+                int((nx / length * 0.5 + 0.5) * 255),
+                int((ny / length * 0.5 + 0.5) * 255),
+                int((nz / length * 0.5 + 0.5) * 255),
+            )
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
 def make_alpha() -> bytes:
     image = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
@@ -803,6 +842,45 @@ def make_material_checker() -> bytes:
             y0 = ty * 8
             draw.rectangle((x0, y0, x0 + 7, y0 + 7), fill=palette[(tx + ty * 3) % 4])
     draw.rectangle((0, 0, 31, 31), outline=(20, 24, 30, 255), width=2)
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_anisotropy_flow() -> bytes:
+    """RG direction field that circles the sphere UV centre, B = full strength."""
+    image = Image.new("RGB", (256, 256))
+    pixels = image.load()
+    for y in range(256):
+        for x in range(256):
+            u = (x + 0.5) / 128.0 - 1.0
+            v = (y + 0.5) / 128.0 - 1.0
+            dx, dy = -v, u
+            length = math.hypot(dx, dy)
+            if length < 1.0e-6:
+                dx, dy, length = 1.0, 0.0, 1.0
+            pixels[x, y] = (
+                int((dx / length * 0.5 + 0.5) * 255.0),
+                int((dy / length * 0.5 + 0.5) * 255.0),
+                255,
+            )
+    import io
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def make_film_thickness() -> bytes:
+    """Green ramp 0..1 so iridescence thickness sweeps min -> max across UV."""
+    image = Image.new("RGB", (256, 256))
+    pixels = image.load()
+    for y in range(256):
+        for x in range(256):
+            value = int((x + 0.5) / 256.0 * 255.0)
+            pixels[x, y] = (value, value, value)
     import io
 
     buffer = io.BytesIO()
@@ -3585,6 +3663,266 @@ def build_material_shading_showcase() -> None:
     )
 
 
+def build_material_layers_showcase() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    albedo = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    checker = builder.add_texture(
+        builder.add_image(make_material_checker(), "checker"), repeat
+    )
+    normal = builder.add_texture(builder.add_image(make_normal(), "normal"), repeat)
+    coat_normal_map = builder.add_texture(
+        builder.add_image(make_coat_normal(), "coat normal"), repeat
+    )
+    orm = builder.add_texture(builder.add_image(make_orm(), "orm"), repeat)
+    flow = builder.add_texture(
+        builder.add_image(make_anisotropy_flow(), "anisotropy flow"), repeat
+    )
+    film = builder.add_texture(
+        builder.add_image(make_film_thickness(), "film thickness"), repeat
+    )
+    fabric = builder.add_texture(
+        builder.add_image(make_ground_albedo(), "fabric weave"), repeat
+    )
+
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.32, 0.35, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.55, 0.55, 0.55, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+        }
+    )
+    clearcoat_gloss = builder.add_material(
+        {
+            "name": "Clearcoat gloss",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.42, 0.12, 0.10, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.45,
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 1.0,
+                    "clearcoatRoughnessFactor": 0.05,
+                }
+            },
+        }
+    )
+    coat_normal = material_texture_info(coat_normal_map)
+    clearcoat_rough = builder.add_material(
+        {
+            "name": "Clearcoat rough",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.42, 0.12, 0.10, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.45,
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 1.0,
+                    "clearcoatRoughnessFactor": 0.6,
+                    "clearcoatNormalTexture": coat_normal,
+                }
+            },
+        }
+    )
+    sheen = builder.add_material(
+        {
+            "name": "Sheen",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.12, 0.13, 0.18, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "extensions": {
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.9, 0.55, 0.35],
+                    "sheenRoughnessFactor": 0.35,
+                    "sheenColorTexture": material_texture_info(
+                        fabric, {"scale": [2.0, 1.0]}
+                    ),
+                }
+            },
+        }
+    )
+    anisotropy = builder.add_material(
+        {
+            "name": "Anisotropy",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.5, 0.52, 0.58, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.3,
+            },
+            "extensions": {
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.9,
+                    "anisotropyRotation": 0.5,
+                    "anisotropyTexture": material_texture_info(flow),
+                }
+            },
+        }
+    )
+    iridescence = builder.add_material(
+        {
+            "name": "Iridescence",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.08, 0.08, 0.09, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.3,
+            },
+            "extensions": {
+                "KHR_materials_iridescence": {
+                    "iridescenceFactor": 1.0,
+                    "iridescenceIor": 1.35,
+                    "iridescenceThicknessMinimum": 250.0,
+                    "iridescenceThicknessMaximum": 800.0,
+                    "iridescenceThicknessTexture": material_texture_info(film),
+                }
+            },
+        }
+    )
+    coated_fabric = builder.add_material(
+        {
+            "name": "Coated fabric",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.32, 0.10, 0.12, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.8,
+            },
+            "extensions": {
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.8, 0.35, 0.35],
+                    "sheenRoughnessFactor": 0.5,
+                    "sheenColorTexture": material_texture_info(
+                        checker, {"scale": [3.0, 3.0]}
+                    ),
+                },
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.8,
+                    "clearcoatRoughnessFactor": 0.35,
+                    "clearcoatTexture": material_texture_info(orm),
+                },
+            },
+        }
+    )
+    full_layered = builder.add_material(
+        {
+            "name": "Full layered",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.18, 0.20, 0.26, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.4,
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.7,
+                    "clearcoatRoughnessFactor": 0.2,
+                    "clearcoatNormalTexture": material_texture_info(
+                        coat_normal_map, {"rotation": -0.2}
+                    ),
+                },
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.3, 0.5, 0.7],
+                    "sheenRoughnessFactor": 0.3,
+                },
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.6,
+                    "anisotropyRotation": 1.2,
+                    "anisotropyTexture": material_texture_info(
+                        flow, {"rotation": 0.2}
+                    ),
+                },
+                "KHR_materials_iridescence": {
+                    "iridescenceFactor": 0.7,
+                    "iridescenceIor": 1.3,
+                    "iridescenceThicknessMinimum": 150.0,
+                    "iridescenceThicknessMaximum": 520.0,
+                    "iridescenceThicknessTexture": material_texture_info(film),
+                },
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(7.5, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.8, segments=40, rings=20
+    )
+    sphere_tangents = uv_sphere_tangents(segments=40, rings=20)
+
+    roots = [builder.add_node("Ground node", mesh=ground_mesh)]
+    layered_materials = (
+        ("Plain", plain),
+        ("Clearcoat gloss", clearcoat_gloss),
+        ("Clearcoat rough", clearcoat_rough),
+        ("Sheen", sheen),
+        ("Anisotropy", anisotropy),
+        ("Iridescence", iridescence),
+        ("Coated fabric", coated_fabric),
+        ("Full layered", full_layered),
+    )
+    for index, (name, material) in enumerate(layered_materials):
+        mesh = builder.add_mesh(
+            name,
+            sphere_positions,
+            sphere_normals,
+            sphere_uvs,
+            sphere_indices,
+            material,
+            tangents=sphere_tangents,
+        )
+        roots.append(
+            builder.add_node(
+                f"{name} node", mesh=mesh, translation=(-5.25 + index * 1.5, 1.0, 0.0)
+            )
+        )
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    add_punctual_lights(
+        builder,
+        [{"name": "Key sun", "type": "directional", "color": [1.0, 0.97, 0.92], "intensity": 2.2}],
+        [(0, sun_node, None, (0.4, -1.0, 0.3))],
+    )
+
+    document = builder.document(roots, "mr material layers showcase")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_clearcoat",
+        "KHR_materials_sheen",
+        "KHR_materials_anisotropy",
+        "KHR_materials_iridescence",
+        "KHR_lights_punctual",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_clearcoat",
+        "KHR_materials_sheen",
+        "KHR_materials_anisotropy",
+        "KHR_materials_iridescence",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(
+        document,
+        bytes(builder.binary),
+        MODEL_DIR / "material_layers_showcase.glb",
+    )
+
+
 def build_uv_transform_equivalence() -> None:
     """Same appearance twice: KHR_texture_transform + emissiveStrength vs baked UVs."""
     transform = {"offset": [0.25, -0.125], "rotation": 0.35, "scale": [1.75, 1.25]}
@@ -3959,6 +4297,330 @@ def build_material_shading_extension_fixtures() -> None:
             "KHR_materials_specular": {
                 "specularTexture": material_texture_info(0, {"offset": [0.5]})
             }
+        },
+    )
+
+
+def build_material_layers_extension_fixtures() -> None:
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    clamp = builder.add_sampler(repeat=False)
+    checker = builder.add_texture(
+        builder.add_image(make_material_checker(), "checker"), repeat
+    )
+    alpha = builder.add_texture(builder.add_image(make_alpha(), "alpha"), clamp)
+    normal = builder.add_texture(builder.add_image(make_normal(), "normal"), repeat)
+    albedo = builder.add_texture(builder.add_image(make_albedo(), "albedo"), repeat)
+    flow = builder.add_texture(
+        builder.add_image(make_anisotropy_flow(), "anisotropy flow"), repeat
+    )
+    film = builder.add_texture(
+        builder.add_image(make_film_thickness(), "film thickness"), repeat
+    )
+
+    transforms = {
+        "clearcoat": {"offset": [0.1, 0.2], "rotation": 0.3, "scale": [1.5, 2.0]},
+        "clearcoatRoughness": {"offset": [-0.2, 0.4], "scale": [0.5, 1.5]},
+        "clearcoatNormal": {"rotation": -0.15, "scale": [1.0, 1.5]},
+        "sheenColor": {"offset": [0.3, -0.2], "scale": [2.0, 1.5]},
+        "sheenRoughness": {"offset": [0.05, 0.05], "rotation": 0.1, "scale": [1.25, 1.25]},
+        "anisotropy": {"offset": [0.4, 0.1], "rotation": 0.2, "scale": [1.5, 1.0]},
+        "iridescence": {"offset": [0.15, 0.35], "scale": [0.75, 2.0]},
+        "thickness": {"offset": [-0.1, 0.25], "rotation": 0.35, "scale": [2.0, 1.25]},
+    }
+
+    plain = builder.add_material(
+        {
+            "name": "Plain",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.6},
+        }
+    )
+    coat_normal = material_texture_info(normal, transforms["clearcoatNormal"])
+    coat_normal["scale"] = 0.5
+    clearcoat = builder.add_material(
+        {
+            "name": "Clearcoat",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.6, 0.6, 0.6, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.5,
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.8,
+                    "clearcoatRoughnessFactor": 0.25,
+                    "clearcoatTexture": material_texture_info(
+                        checker, transforms["clearcoat"]
+                    ),
+                    "clearcoatRoughnessTexture": material_texture_info(
+                        alpha, transforms["clearcoatRoughness"]
+                    ),
+                    "clearcoatNormalTexture": coat_normal,
+                }
+            },
+        }
+    )
+    sheen = builder.add_material(
+        {
+            "name": "Sheen",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.2, 0.25, 0.3, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.6,
+            },
+            "extensions": {
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.9, 0.4, 0.2],
+                    "sheenRoughnessFactor": 0.35,
+                    "sheenColorTexture": material_texture_info(
+                        albedo, transforms["sheenColor"]
+                    ),
+                    "sheenRoughnessTexture": material_texture_info(
+                        checker, transforms["sheenRoughness"]
+                    ),
+                }
+            },
+        }
+    )
+    anisotropy = builder.add_material(
+        {
+            "name": "Anisotropy",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.5, 0.5, 0.5, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.35,
+            },
+            "extensions": {
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.7,
+                    "anisotropyRotation": 0.9,
+                    "anisotropyTexture": material_texture_info(
+                        flow, transforms["anisotropy"]
+                    ),
+                }
+            },
+        }
+    )
+    iridescence = builder.add_material(
+        {
+            "name": "Iridescence",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.1, 0.1, 0.1, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.2,
+            },
+            "extensions": {
+                "KHR_materials_iridescence": {
+                    "iridescenceFactor": 0.6,
+                    "iridescenceIor": 1.4,
+                    "iridescenceThicknessMinimum": 200.0,
+                    "iridescenceThicknessMaximum": 500.0,
+                    "iridescenceTexture": material_texture_info(
+                        checker, transforms["iridescence"]
+                    ),
+                    "iridescenceThicknessTexture": material_texture_info(
+                        film, transforms["thickness"]
+                    ),
+                }
+            },
+        }
+    )
+    coated_fabric = builder.add_material(
+        {
+            "name": "Coated fabric",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.35, 0.2, 0.2, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.7,
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.5,
+                    "clearcoatRoughnessFactor": 0.6,
+                },
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.5, 0.6, 0.7],
+                    "sheenRoughnessFactor": 0.5,
+                },
+            },
+        }
+    )
+    full = builder.add_material(
+        {
+            "name": "Full",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.4, 0.4, 0.4, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.45,
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.9,
+                    "clearcoatRoughnessFactor": 0.1,
+                    "clearcoatTexture": material_texture_info(
+                        checker, transforms["clearcoat"]
+                    ),
+                    "clearcoatNormalTexture": material_texture_info(
+                        normal, transforms["clearcoatNormal"]
+                    ),
+                },
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.3, 0.5, 0.4],
+                    "sheenRoughnessFactor": 0.2,
+                    "sheenColorTexture": material_texture_info(
+                        albedo, transforms["sheenColor"]
+                    ),
+                },
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.4,
+                    "anisotropyRotation": -0.5,
+                    "anisotropyTexture": material_texture_info(
+                        flow, transforms["anisotropy"]
+                    ),
+                },
+                "KHR_materials_iridescence": {
+                    "iridescenceFactor": 0.3,
+                    "iridescenceIor": 2.0,
+                    "iridescenceThicknessMinimum": 100.0,
+                    "iridescenceThicknessMaximum": 300.0,
+                    "iridescenceThicknessTexture": material_texture_info(
+                        film, transforms["thickness"]
+                    ),
+                },
+            },
+        }
+    )
+    defaults = builder.add_material(
+        {
+            "name": "Defaults",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.5},
+            "extensions": {
+                "KHR_materials_clearcoat": {},
+                "KHR_materials_sheen": {},
+                "KHR_materials_anisotropy": {},
+                "KHR_materials_iridescence": {},
+            },
+        }
+    )
+
+    layer_materials = (
+        plain,
+        clearcoat,
+        sheen,
+        anisotropy,
+        iridescence,
+        coated_fabric,
+        full,
+        defaults,
+    )
+    positions, normals, uvs, indices = box(0.5)
+    roots = []
+    for index, material in enumerate(layer_materials):
+        mesh = builder.add_mesh(f"Box {index}", positions, normals, uvs, indices, material)
+        roots.append(
+            builder.add_node(f"Box {index}", mesh=mesh, translation=(index * 1.5, 0.0, 0.0))
+        )
+
+    document = builder.document(roots, "mr material layers extension fixtures")
+    document["extensionsUsed"] = [
+        "KHR_texture_transform",
+        "KHR_materials_clearcoat",
+        "KHR_materials_sheen",
+        "KHR_materials_anisotropy",
+        "KHR_materials_iridescence",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_clearcoat",
+        "KHR_materials_sheen",
+        "KHR_materials_anisotropy",
+        "KHR_materials_iridescence",
+    ]
+    write_glb(
+        document,
+        bytes(builder.binary),
+        FIXTURE_DIR / "material_layers_extensions.glb",
+    )
+
+    def write_layer_failure(name: str, extensions_used: list[str], make_extension) -> None:
+        builder = GltfBuilder()
+        repeat = builder.add_sampler(repeat=True)
+        texture = builder.add_texture(
+            builder.add_image(make_material_checker(), "checker"), repeat
+        )
+        material = builder.add_material(
+            {
+                "name": "Broken",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]},
+                "extensions": make_extension(texture),
+            }
+        )
+        positions, normals, uvs, indices = box(0.5)
+        mesh = builder.add_mesh("Box", positions, normals, uvs, indices, material)
+        root = builder.add_node("Box", mesh=mesh)
+        document = builder.document([root], "mr material layers extension fixtures")
+        document["extensionsUsed"] = extensions_used
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    write_layer_failure(
+        "material_bad_clearcoat_factor.glb",
+        ["KHR_materials_clearcoat"],
+        lambda texture: {"KHR_materials_clearcoat": {"clearcoatFactor": 1.5}},
+    )
+    write_layer_failure(
+        "material_bad_clearcoat_roughness.glb",
+        ["KHR_materials_clearcoat"],
+        lambda texture: {"KHR_materials_clearcoat": {"clearcoatRoughnessFactor": -0.25}},
+    )
+    write_layer_failure(
+        "material_bad_clearcoat_normal_scale.glb",
+        ["KHR_materials_clearcoat"],
+        lambda texture: {
+            "KHR_materials_clearcoat": {
+                "clearcoatNormalTexture": {"index": texture, "scale": "thick"}
+            }
+        },
+    )
+    write_layer_failure(
+        "material_bad_clearcoat_normal_transform.glb",
+        ["KHR_texture_transform", "KHR_materials_clearcoat"],
+        lambda texture: {
+            "KHR_materials_clearcoat": {
+                "clearcoatNormalTexture": material_texture_info(
+                    texture, {"offset": [0.25]}
+                )
+            }
+        },
+    )
+    write_layer_failure(
+        "material_bad_sheen_color.glb",
+        ["KHR_materials_sheen"],
+        lambda texture: {"KHR_materials_sheen": {"sheenColorFactor": [1.0, 0.5]}},
+    )
+    write_layer_failure(
+        "material_bad_sheen_roughness.glb",
+        ["KHR_materials_sheen"],
+        lambda texture: {"KHR_materials_sheen": {"sheenRoughnessFactor": 1.5}},
+    )
+    write_layer_failure(
+        "material_bad_anisotropy_strength.glb",
+        ["KHR_materials_anisotropy"],
+        lambda texture: {"KHR_materials_anisotropy": {"anisotropyStrength": 1.2}},
+    )
+    write_layer_failure(
+        "material_bad_anisotropy_rotation.glb",
+        ["KHR_materials_anisotropy"],
+        lambda texture: {"KHR_materials_anisotropy": {"anisotropyRotation": "fast"}},
+    )
+    write_layer_failure(
+        "material_bad_iridescence_ior.glb",
+        ["KHR_materials_iridescence"],
+        lambda texture: {"KHR_materials_iridescence": {"iridescenceIor": 0.8}},
+    )
+    write_layer_failure(
+        "material_bad_iridescence_thickness.glb",
+        ["KHR_materials_iridescence"],
+        lambda texture: {
+            "KHR_materials_iridescence": {"iridescenceThicknessMinimum": -25.0}
         },
     )
 
@@ -5238,9 +5900,11 @@ def main() -> None:
     build_load_stress()
     build_material_extensions_showcase()
     build_material_shading_showcase()
+    build_material_layers_showcase()
     build_uv_transform_equivalence()
     build_material_extension_fixtures()
     build_material_shading_extension_fixtures()
+    build_material_layers_extension_fixtures()
     build_minimal_cube()
     build_external_asset()
     build_fixtures()

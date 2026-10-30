@@ -174,6 +174,22 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
         asset::isIdentity(material.normalTexture.transform) ? 0.0f : 1.0f,
         0.0f);
     uniforms.specularColorFactor = glm::vec4(material.specularColorFactor, 0.0f);
+    uniforms.clearcoatParams = glm::vec4(
+        material.clearcoatFactor,
+        material.clearcoatRoughnessFactor,
+        material.clearcoatNormalScale,
+        material.clearcoatNormalTexture.hasTransform ? 1.0f : 0.0f);
+    uniforms.sheenParams = glm::vec4(material.sheenColorFactor, material.sheenRoughnessFactor);
+    uniforms.anisotropyParams = glm::vec4(
+        material.anisotropyStrength,
+        material.anisotropyRotation,
+        material.anisotropyTexture ? 1.0f : 0.0f,
+        material.anisotropyTexture.hasTransform ? 1.0f : 0.0f);
+    uniforms.iridescenceParams = glm::vec4(
+        material.iridescenceFactor,
+        material.iridescenceIor,
+        material.iridescenceThicknessMinimum,
+        material.iridescenceThicknessMaximum);
 
     std::uint32_t extensionFlags = 0;
     if (material.unlit) {
@@ -184,6 +200,18 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
     }
     if (material.hasSpecular) {
         extensionFlags |= shader::kMaterialFlagSpecular;
+    }
+    if (material.hasClearcoat) {
+        extensionFlags |= shader::kMaterialFlagClearcoat;
+    }
+    if (material.hasSheen) {
+        extensionFlags |= shader::kMaterialFlagSheen;
+    }
+    if (material.hasAnisotropy) {
+        extensionFlags |= shader::kMaterialFlagAnisotropy;
+    }
+    if (material.hasIridescence) {
+        extensionFlags |= shader::kMaterialFlagIridescence;
     }
     uniforms.extensionParams = glm::vec4(
         material.ior,
@@ -199,6 +227,11 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
         &material.emissiveTexture,
         &material.specularTexture,
         &material.specularColorTexture,
+        &material.clearcoatTexture,
+        &material.clearcoatNormalTexture,
+        &material.sheenColorTexture,
+        &material.anisotropyTexture,
+        &material.iridescenceThicknessTexture,
     };
     for (std::size_t slot = 0; slot < shader::kMaterialTextureSlots; ++slot) {
         const asset::TextureTransform transform = textures[slot]->transform;
@@ -2375,7 +2408,7 @@ bool Renderer::ensureSceneShaders(std::string& error)
         joinPath(config_.shaderDir, "scene.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         "PSMain",
-        11,
+        shader::kSceneFragmentSamplers,
         3,
         sceneFragmentShader_,
         error)) {
@@ -2385,7 +2418,7 @@ bool Renderer::ensureSceneShaders(std::string& error)
         joinPath(config_.shaderDir, "oit.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         "PSMain",
-        11,
+        shader::kSceneFragmentSamplers,
         3,
         oitFragmentShader_,
         error)) {
@@ -3804,6 +3837,11 @@ void Renderer::collectImageUsage(
         markRef(material.normalTexture, 2 | 4);
         markRef(material.specularTexture, 2);
         markRef(material.specularColorTexture, 1);
+        markRef(material.clearcoatTexture, 2);
+        markRef(material.clearcoatNormalTexture, 2 | 4);
+        markRef(material.sheenColorTexture, 1);
+        markRef(material.anisotropyTexture, 2);
+        markRef(material.iridescenceThicknessTexture, 2);
     }
 }
 
@@ -4046,6 +4084,29 @@ bool Renderer::createMaterialBindings(std::string& error)
         binding.slots[6] = TextureSlot{
             resolveTexture(material.specularColorTexture, true, defaultWhiteSrgb_.get()),
             resolveSampler(material.specularColorTexture),
+        };
+        // The anisotropy fallback is the flat normal map: (0.5, 0.5, 1) decodes
+        // to the +U direction with full strength, which is the no-map semantics.
+        binding.slots[shader::kMaterialSlotClearcoat] = TextureSlot{
+            resolveTexture(material.clearcoatTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.clearcoatTexture),
+        };
+        binding.slots[shader::kMaterialSlotClearcoatNormal] = TextureSlot{
+            resolveTexture(material.clearcoatNormalTexture, false, defaultFlatNormalLinear_.get()),
+            resolveSampler(material.clearcoatNormalTexture),
+        };
+        binding.slots[shader::kMaterialSlotSheenColor] = TextureSlot{
+            resolveTexture(material.sheenColorTexture, true, defaultWhiteSrgb_.get()),
+            resolveSampler(material.sheenColorTexture),
+        };
+        binding.slots[shader::kMaterialSlotAnisotropy] = TextureSlot{
+            resolveTexture(material.anisotropyTexture, false, defaultFlatNormalLinear_.get()),
+            resolveSampler(material.anisotropyTexture),
+        };
+        binding.slots[shader::kMaterialSlotIridescenceThickness] = TextureSlot{
+            resolveTexture(
+                material.iridescenceThicknessTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.iridescenceThicknessTexture),
         };
     }
     return true;
@@ -7818,7 +7879,7 @@ void Renderer::bindSceneResources(
     SDL_GPUTextureSamplerBinding shadowBinding{};
     shadowBinding.texture = shadowMap_.get();
     shadowBinding.sampler = shadowSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 7, &shadowBinding, 1);
+    SDL_BindGPUFragmentSamplers(renderPass, shader::kShadowTextureSlot, &shadowBinding, 1);
 
     SDL_GPUTextureSamplerBinding iblBindings[3]{};
     iblBindings[0].texture = irradianceCube_.get();
@@ -7827,7 +7888,7 @@ void Renderer::bindSceneResources(
     for (SDL_GPUTextureSamplerBinding& binding : iblBindings) {
         binding.sampler = cubeSampler_.get();
     }
-    SDL_BindGPUFragmentSamplers(renderPass, 8, iblBindings, 3);
+    SDL_BindGPUFragmentSamplers(renderPass, shader::kIblFirstTextureSlot, iblBindings, 3);
 
     SDL_GPUBufferBinding vertexBindings[2]{};
     vertexBindings[0].buffer = vertexBuffer_;
