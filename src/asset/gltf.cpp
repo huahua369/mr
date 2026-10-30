@@ -1301,6 +1301,271 @@ bool readSpecular(
     return true;
 }
 
+// The layered-material extensions carry raw JSON values, so their scalar and
+// color fields need the same validation the core typed path gives for free.
+// `predicate` completes the error sentence with the range the specification
+// defines, keeping each field's wording specific without a variant per range.
+bool readOptionalExtensionNumber(
+    const tinygltf::Value& extension,
+    const std::string& materialName,
+    const char* extensionName,
+    const char* field,
+    const char* predicate,
+    float minimum,
+    float maximum,
+    float& result,
+    std::string& error)
+{
+    if (!extension.Has(field)) {
+        return true;
+    }
+    const tinygltf::Value& value = extension.Get(field);
+    if (!value.IsNumber()) {
+        error = "material '" + materialName + "' " + extensionName + "." + field +
+            " must be a number.";
+        return false;
+    }
+    const float parsed = static_cast<float>(value.GetNumberAsDouble());
+    if (!std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
+        error = "material '" + materialName + "' " + extensionName + "." + field +
+            " must be " + predicate + ".";
+        return false;
+    }
+    result = parsed;
+    return true;
+}
+
+bool readOptionalExtensionColor(
+    const tinygltf::Value& extension,
+    const std::string& materialName,
+    const char* extensionName,
+    const char* field,
+    glm::vec3& result,
+    std::string& error)
+{
+    if (!extension.Has(field)) {
+        return true;
+    }
+    const tinygltf::Value& value = extension.Get(field);
+    if (!value.IsArray() || value.ArrayLen() != 3) {
+        error = "material '" + materialName + "' " + extensionName + "." + field +
+            " must be an array of three numbers.";
+        return false;
+    }
+    glm::vec3 color(0.0f);
+    for (std::size_t index = 0; index < 3; ++index) {
+        const tinygltf::Value& component = value.Get(static_cast<int>(index));
+        if (!component.IsNumber()) {
+            error = "material '" + materialName + "' " + extensionName + "." + field +
+                " must be an array of three numbers.";
+            return false;
+        }
+        const float parsed = static_cast<float>(component.GetNumberAsDouble());
+        if (!std::isfinite(parsed) || parsed < 0.0f) {
+            error = "material '" + materialName + "' " + extensionName + "." + field +
+                " must be finite and non-negative.";
+            return false;
+        }
+        color[static_cast<glm::length_t>(index)] = parsed;
+    }
+    result = color;
+    return true;
+}
+
+bool readExtensionTexture(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Value& extension,
+    const char* field,
+    const std::string& materialName,
+    TextureRef& reference,
+    std::string& error)
+{
+    if (!extension.Has(field)) {
+        return true;
+    }
+    return textureRefFromExtensionValue(
+        model, images, imageErrors, extension.Get(field), materialName, field, reference, error);
+}
+
+bool readClearcoat(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_clearcoat");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_clearcoat must be an object.";
+        return false;
+    }
+    material.hasClearcoat = true;
+    const tinygltf::Value& extension = found->second;
+
+    if (!readOptionalExtensionNumber(extension, source.name, "KHR_materials_clearcoat",
+            "clearcoatFactor", "finite and in [0, 1]", 0.0f, 1.0f,
+            material.clearcoatFactor, error) ||
+        !readOptionalExtensionNumber(extension, source.name, "KHR_materials_clearcoat",
+            "clearcoatRoughnessFactor", "finite and in [0, 1]", 0.0f, 1.0f,
+            material.clearcoatRoughnessFactor, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "clearcoatTexture",
+            source.name, material.clearcoatTexture, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "clearcoatRoughnessTexture",
+            source.name, material.clearcoatRoughnessTexture, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "clearcoatNormalTexture",
+            source.name, material.clearcoatNormalTexture, error)) {
+        return false;
+    }
+
+    if (extension.Has("clearcoatNormalTexture")) {
+        const tinygltf::Value& info = extension.Get("clearcoatNormalTexture");
+        if (info.Has("scale")) {
+            const tinygltf::Value& scale = info.Get("scale");
+            if (!scale.IsNumber()) {
+                error = "material '" + source.name +
+                    "' KHR_materials_clearcoat.clearcoatNormalTexture.scale must be a number.";
+                return false;
+            }
+            const float parsed = static_cast<float>(scale.GetNumberAsDouble());
+            if (!std::isfinite(parsed)) {
+                error = "material '" + source.name +
+                    "' KHR_materials_clearcoat.clearcoatNormalTexture.scale must be finite.";
+                return false;
+            }
+            material.clearcoatNormalScale = parsed;
+        }
+    }
+    if (material.clearcoatRoughnessTexture) {
+        logWarn("material '%s' KHR_materials_clearcoat.clearcoatRoughnessTexture is parsed but "
+                "not bound; clearcoatRoughnessFactor alone controls the coat roughness.",
+            source.name.c_str());
+    }
+    return true;
+}
+
+bool readSheen(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_sheen");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_sheen must be an object.";
+        return false;
+    }
+    material.hasSheen = true;
+    const tinygltf::Value& extension = found->second;
+
+    if (!readOptionalExtensionColor(extension, source.name, "KHR_materials_sheen",
+            "sheenColorFactor", material.sheenColorFactor, error) ||
+        !readOptionalExtensionNumber(extension, source.name, "KHR_materials_sheen",
+            "sheenRoughnessFactor", "finite and in [0, 1]", 0.0f, 1.0f,
+            material.sheenRoughnessFactor, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "sheenColorTexture",
+            source.name, material.sheenColorTexture, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "sheenRoughnessTexture",
+            source.name, material.sheenRoughnessTexture, error)) {
+        return false;
+    }
+    if (material.sheenRoughnessTexture) {
+        logWarn("material '%s' KHR_materials_sheen.sheenRoughnessTexture is parsed but "
+                "not bound; sheenRoughnessFactor alone controls the sheen roughness.",
+            source.name.c_str());
+    }
+    return true;
+}
+
+bool readAnisotropy(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_anisotropy");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_anisotropy must be an object.";
+        return false;
+    }
+    material.hasAnisotropy = true;
+    const tinygltf::Value& extension = found->second;
+    constexpr float kUnbounded = std::numeric_limits<float>::max();
+
+    if (!readOptionalExtensionNumber(extension, source.name, "KHR_materials_anisotropy",
+            "anisotropyStrength", "finite and in [0, 1]", 0.0f, 1.0f,
+            material.anisotropyStrength, error) ||
+        !readOptionalExtensionNumber(extension, source.name, "KHR_materials_anisotropy",
+            "anisotropyRotation", "finite", -kUnbounded, kUnbounded,
+            material.anisotropyRotation, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "anisotropyTexture",
+            source.name, material.anisotropyTexture, error)) {
+        return false;
+    }
+    return true;
+}
+
+bool readIridescence(
+    const tinygltf::Model& model,
+    const std::vector<ImageData>& images,
+    const std::vector<std::string>& imageErrors,
+    const tinygltf::Material& source,
+    Material& material,
+    std::string& error)
+{
+    const auto found = source.extensions.find("KHR_materials_iridescence");
+    if (found == source.extensions.end()) {
+        return true;
+    }
+    if (!found->second.IsObject()) {
+        error = "material '" + source.name + "' KHR_materials_iridescence must be an object.";
+        return false;
+    }
+    material.hasIridescence = true;
+    const tinygltf::Value& extension = found->second;
+    constexpr float kUnbounded = std::numeric_limits<float>::max();
+
+    if (!readOptionalExtensionNumber(extension, source.name, "KHR_materials_iridescence",
+            "iridescenceFactor", "finite and in [0, 1]", 0.0f, 1.0f,
+            material.iridescenceFactor, error) ||
+        !readOptionalExtensionNumber(extension, source.name, "KHR_materials_iridescence",
+            "iridescenceIor", "finite and at least 1", 1.0f, kUnbounded,
+            material.iridescenceIor, error) ||
+        !readOptionalExtensionNumber(extension, source.name, "KHR_materials_iridescence",
+            "iridescenceThicknessMinimum", "finite and non-negative", 0.0f, kUnbounded,
+            material.iridescenceThicknessMinimum, error) ||
+        !readOptionalExtensionNumber(extension, source.name, "KHR_materials_iridescence",
+            "iridescenceThicknessMaximum", "finite and non-negative", 0.0f, kUnbounded,
+            material.iridescenceThicknessMaximum, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "iridescenceTexture",
+            source.name, material.iridescenceTexture, error) ||
+        !readExtensionTexture(model, images, imageErrors, extension, "iridescenceThicknessTexture",
+            source.name, material.iridescenceThicknessTexture, error)) {
+        return false;
+    }
+    if (material.iridescenceTexture) {
+        logWarn("material '%s' KHR_materials_iridescence.iridescenceTexture is parsed but "
+                "not bound; iridescenceFactor alone controls the film strength.",
+            source.name.c_str());
+    }
+    return true;
+}
+
 bool convertMaterial(
     const tinygltf::Model& model,
     const std::vector<ImageData>& images,
@@ -1355,7 +1620,11 @@ bool convertMaterial(
 
     if (!readUnlit(source, material, error) ||
         !readIor(source, material, error) ||
-        !readSpecular(model, images, imageErrors, source, material, error)) {
+        !readSpecular(model, images, imageErrors, source, material, error) ||
+        !readClearcoat(model, images, imageErrors, source, material, error) ||
+        !readSheen(model, images, imageErrors, source, material, error) ||
+        !readAnisotropy(model, images, imageErrors, source, material, error) ||
+        !readIridescence(model, images, imageErrors, source, material, error)) {
         return false;
     }
     if (material.unlit && (material.hasIor || material.hasSpecular)) {
@@ -1402,6 +1671,10 @@ bool supportedRequiredExtension(const std::string& extension)
         extension == "KHR_materials_unlit" ||
         extension == "KHR_materials_ior" ||
         extension == "KHR_materials_specular" ||
+        extension == "KHR_materials_clearcoat" ||
+        extension == "KHR_materials_sheen" ||
+        extension == "KHR_materials_anisotropy" ||
+        extension == "KHR_materials_iridescence" ||
         extension == "KHR_texture_basisu" ||
         extension == "KHR_draco_mesh_compression" ||
         extension == "MSFT_lod";
@@ -4253,6 +4526,7 @@ bool loadGltf(
 
     std::size_t transformedSlots = 0;
     std::size_t emissiveStrengths = 0;
+    std::size_t layeredMaterials = 0;
     for (const Material& material : scene.materials) {
         for (const TextureRef* texture : { &material.baseColorTexture,
                  &material.metallicRoughnessTexture,
@@ -4266,11 +4540,19 @@ bool loadGltf(
         if (material.emissiveStrength != 1.0f) {
             ++emissiveStrengths;
         }
+        if (material.hasClearcoat || material.hasSheen || material.hasAnisotropy ||
+            material.hasIridescence) {
+            ++layeredMaterials;
+        }
     }
     if (transformedSlots != 0 || emissiveStrengths != 0) {
         logInfo("KHR_texture_transform: %zu slot(s) | KHR_materials_emissive_strength: %zu material(s)",
             transformedSlots,
             emissiveStrengths);
+    }
+    if (layeredMaterials != 0) {
+        logInfo("KHR_materials_clearcoat/sheen/anisotropy/iridescence: %zu material(s)",
+            layeredMaterials);
     }
 
     int sceneIndex = requestedScene;

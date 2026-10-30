@@ -323,7 +323,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3（`mr_gltf` 新增扩展导入/畸形夹具，`mr_render` 新增 UV/切线参考数学）；Debug `--gpu-debug` 下 `material_extensions_showcase` 与 `uv_transform_extended` 各 120 帧、顶点切线资产 30 帧，均 0 验证错误 |
 | 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（4 个 1 秒 FPS 样本）：`pbr_showcase` 630.6 FPS（580.7–665.2）、`material_extensions_showcase` 631.8 FPS（611.3–658.3），与 M2-07 的 590–670 FPS 同量级；材质 uniform 每批次增加 160 B，未见可测回退 |
 | 截图 | `docs/images/m2-08-material-extensions.png`（贴图球 + 法线变换、MASK 板、strength 4 自发光球）与 `docs/images/m2-08-shadow-mask.png`（变换后 MASK 板的阴影图镂空轮廓） |
-| 遗留 | 仍只支持 UV0，扩展 `texCoord` 非 0 时警告并回退；非均匀缩放下切线帧是近似（按线性部分逆变换后逐轴正交化，不保证与 MikkTSpace 一致）；det <1e-8 时回退未变换切线帧并警告；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内。〔M5-01 起槽位扩到七个并实现 unlit/ior/specular，见「M5-01 材质着色扩展」；其余遗留仍成立。〕 |
+| 遗留 | 仍只支持 UV0，扩展 `texCoord` 非 0 时警告并回退；非均匀缩放下切线帧是近似（按线性部分逆变换后逐轴正交化，不保证与 MikkTSpace 一致）；det <1e-8 时回退未变换切线帧并警告；`KHR_texture_transform` 只覆盖五个核心 PBR 贴图槽，clearcoat/sheen 等材质扩展未实现；per-instance 材质覆盖仍不在范围内。〔M5-01 起槽位扩到七个并实现 unlit/ior/specular，见「M5-01 材质着色扩展」；M5-02（2026-10-30）起槽位扩到十二、UV 变换表覆盖十二类贴图槽并实现 clearcoat/sheen/anisotropy/iridescence，见「M5-02 材质层扩展」；其余遗留仍成立。〕 |
 
 ### M2-09 MSAA 离屏解析设计（2026-10-25，实施前冻结）
 
@@ -1601,6 +1601,98 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 ④ **`material_shading_extensions.glb` 把三扩展同写 `extensionsRequired`**：它既测着色字段也测白名单；去掉白名单，夹具会按「必需扩展缺失」整份失败。
 ⑤ **资产普查 86→94 份、18,860,736→19,205,496 B**：1 个 showcase + 7 个夹具；`docs/third-party-licenses.md` 与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包**不重打包**（作者决定），未来按新资产表出包会变成 135 份。
 ⑥ **`unlit` 与 ior/specular 并存以 unlit 为准并 warning**，不是加载失败——与「required 不支持才失败」的政策一致；`--light-scale 0` 是唯一可靠的无灯臂（`--no-gltf-lights` 仍保留内置太阳）。
+
+## M5-02 材质层扩展：clearcoat / sheen / anisotropy / iridescence（2026-10-30，实施前冻结）
+
+目标：把 Khronos 的四个材质层扩展接进同一条前向管线——`KHR_materials_clearcoat`、`KHR_materials_sheen`、`KHR_materials_anisotropy`、`KHR_materials_iridescence`——并保持**未启用扩展的资产逐字节不变**。transmission/volume 系列、`KHR_materials_dispersion`、UV1 与 per-instance 材质覆盖不在本项。
+
+**硬约束（实测）**：SDL_gpu 的 `MAX_TEXTURE_SAMPLERS_PER_STAGE == 16`（`out/sdl-src/SDL_gpu.c:993/1206/2075` 等；`SDL_COMPILE_TIME_ASSERT` 钉死 16，边界检查是 `>`，恰好 16 合法；D3D12 后端的 `fragmentSampler*DescriptorHandles` 数组按该常量定长，root signature 的 descriptor range 用调用方传入的 `num_samplers`）。当前 scene/OIT 片元已用 11 个（7 材质 + shadow + 3 IBL），四个扩展完整需要 8 张新图，合计 19 > 16。因此本项只加 5 张图、恰好 16 个采样器，另外 3 张图按因子回退并 warning：
+
+| 扩展 | 支持的贴图（新槽） | 省略的贴图（只读因子/常量） |
+| --- | --- | --- |
+| clearcoat | `clearcoatTexture`（线性，R = 强度，槽 7）、`clearcoatNormalTexture`（线性，法线，槽 8） | `clearcoatRoughnessTexture`（粗糙度只用 `clearcoatRoughnessFactor`） |
+| sheen | `sheenColorTexture`（sRGB，RGB，槽 9） | `sheenRoughnessTexture`（粗糙度只用 `sheenRoughnessFactor`） |
+| anisotropy | `anisotropyTexture`（线性，RG = 方向、B = 强度，槽 10） | — |
+| iridescence | `iridescenceThicknessTexture`（线性，G = 厚度，槽 11） | `iridescenceTexture`（强度只用 `iridescenceFactor`） |
+
+槽 0..11 为材质，槽 12 = 阴影图，槽 13..15 = IBL（辐照度/预过滤/BRDF LUT）；`scene.frag` 与 `oit.frag` 的 `num_samplers` 从 11 改为 16，`shadow.frag` 仍只绑 baseColor。选 5 张而不是 4 张的理由：clearcoat 需要独立法线才能看出清漆层的高光形状；iridescence 的厚度图是唯一能做出空间变化的输入；sheenColor 与 anisotropy 两张图分别承载颜色与方向，缺一就只能做常量材质。被省略的三张都是「同通道的第二个乘子」，按因子回退仍符合规范在「贴图缺席」时的语义。
+
+**表 1：导入与数据布局**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 扩展策略 | 四者进入 `extensionsRequired` 白名单；used 不支持仍警告、required 不支持仍失败；`unlit` 与四者并存按规范以 unlit 为准并 warning；省略的三张贴图仍完整校验 textureInfo/索引/texCoord/`KHR_texture_transform`，但只 warning「已解析、无采样槽，按因子回退」，不绑定、不上传 |
+| 导入校验 | `clearcoatFactor`/`clearcoatRoughnessFactor` 缺省 0、有限且 ∈[0,1]；`clearcoatNormalTexture.scale` 缺省 1、有限；`sheenColorFactor` 缺省 (0,0,0)、三个有限非负数；`sheenRoughnessFactor` 缺省 0、有限且 ∈[0,1]；`anisotropyStrength` 缺省 0、有限且 ∈[0,1]；`anisotropyRotation` 缺省 0、有限；`iridescenceFactor` 缺省 0、有限且 ∈[0,1]；`iridescenceIor` 缺省 1.3、有限且 ≥1；`iridescenceThicknessMinimum`/`Maximum` 缺省 100/400 nm、有限非负（不要求 min ≤ max，lerp 两端可逆）；五张支持图沿用 textureInfo 的索引/texCoord/UV 变换校验，越界与畸形变换点名材质失败 |
+| `Material` 字段 | `hasClearcoat/hasSheen/hasAnisotropy/hasIridescence`；`clearcoatFactor/clearcoatRoughnessFactor/clearcoatNormalScale`；`sheenColorFactor/sheenRoughnessFactor`；`anisotropyStrength/anisotropyRotation`；`iridescenceFactor/iridescenceIor/iridescenceThicknessMinimum/iridescenceThicknessMaximum`；8 个 `TextureRef`（5 支持 + 3 省略），省略的只供测试断言「已解析且校验过」 |
+| GPU 布局 | 材质纹理槽 7→12；`SceneMaterialPS` 320→544 B：8 个 float4 头（原 6 个 + `clearcoatParams@96`、`sheenParams@112`、`anisotropyParams@128`、`iridescenceParams@144`）+ `uvTransformA[12]@160` + `uvTransformB[12]@352`；`clearcoatParams=(factor, roughness, normalScale, 法线 UV 变换非恒等?1:0)`，`sheenParams=(color.rgb, roughness)`，`anisotropyParams=(strength, rotation, 有方向图?1:0, 方向图 UV 变换非恒等?1:0)`，`iridescenceParams=(factor, ior, minNm, maxNm)`；C++/Slang 定义处各留大小/偏移断言 |
+| 开关传递 | `extensionParams.z` 位域扩到 bit3 clearcoat、bit4 sheen、bit5 anisotropy、bit6 iridescence；着色端 `uint(x+0.5)` 还原；四个开关关闭时不进入任何新分支 |
+| 默认纹理 | 5 个新槽复用现有默认：clearcoat/厚度图/方向图用白线性，`clearcoatNormalTexture` 用平法线，`sheenColorTexture` 用白 sRGB；不新建 1×1 纹理对象 |
+| 渲染侧 | `createMaterialBindings` 增加槽 7..11；`collectImageUsage` 只标记 5 张支持图（clearcoat 2、coatNormal 2\|4、sheenColor 1、anisotropy 2、thickness 2），省略图不标记；`bindSceneResources` 的 shadow 从 7 移到 12、IBL 从 8 移到 13；`makeMaterialUniform` 填四组参数与 12 个 UV 变换 |
+
+**表 2：着色公式与合成顺序**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 激活判据 | `coatActive = clearcoat && factor·clearcoatTexture.r > 0`；`sheenActive = sheen && maxComponent(sheenColor) > 0`；`anisoActive = anisotropy && strength·tex.b > 0`；`iridActive = iridescence && factor > 0`。四者全 false 时完全走现有 key light/punctual/ambient 表达式，保证「开关置位但因子为 0」与 plain 材质逐字节相同 |
+| 法线 | `clearcoatNormalTexture` 用槽 8 的 UV，法线缩放 `clearcoatParams.z`，默认平法线；coat 有自己的 `N_c`。切线帧：在基础法线 UV 变换之前保留 raw tangent/bitangent，coat 法线若自身 UV 变换非恒等则对 raw 帧做同一逆线性校正，避免与基础法线的变换叠加 |
+| clearcoat | `F_c = 0.04 + 0.96·(1−VdotH_c)^5`（镜面项），`F_c,view = 0.04 + 0.96·(1−NdotV_c)^5`（衰减项）；`D_c=distributionGGX(N_c,H_c,rough_c)`、`G_c=geometrySmith(N_c,V,L,rough_c)`、`spec_c=D_c·G_c·F_c/max(4NdotV_cNdotL_c,1e-4)`；`direct = (baseDirect + sheenDirect)·(1−coatFactor·F_c,view) + Σ coatFactor·spec_c·radiance·NdotL_c·shadow`；`rough_c=clamp(clearcoatRoughnessFactor,0.04,1)`；base direct 是现有表达式原样，coat 关闭时不乘 1 |
+| sheen | `color = sheenColorFactor·sheenColorTexture.rgb`；`rough_s=clamp(sheenRoughnessFactor,0.07,1)`；`D_s=(2+1/rough_s)·(1−NdotH²)^(1/(2·rough_s))/(2π)`；`V_s=1/(4·(NdotL+NdotV−NdotL·NdotV))`；`F_s=color+(1−color)·(1−LdotH)^5`；`sheenDirect += D_s·V_s·F_s·radiance·NdotL·shadow`；环境：IBL 用 `prefiltered(reflect(−V,N), rough_s·maxMip)·(color·A+B)`（BRDF LUT 同 rough_s），无 IBL 用 `color·ambientIrradiance·(1−rough_s)²` |
+| anisotropy | `strength = anisotropyStrength·anisotropyTexture.b`（无图时 = `anisotropyStrength`）；方向：有图取 `normalize(rg·2−1)`，零向量回退 (1,0)，再按 rotation 旋转；无图取 `(cos r, sin r)`；切线帧取**基础法线 UV 变换之前**的 raw T/B（与 coat 同一处理），`anisotropyParams.w > 0.5` 时先用方向图自身的 UV 变换对 raw 帧做逆线性校正，再 `T'=normalize(T·dx+B·dy)`、`B'=cross(N,T')`；`alpha=roughness²`、`aspect=sqrt(1−0.9·strength)`、`alphaT=max(alpha/aspect,1e-4)`、`alphaB=max(alpha·aspect,1e-4)`；`D_aniso=1/(π·alphaT·alphaB·(Ht²/alphaT²+Hb²/alphaB²+Hn²)²)`（各向同性退化时等于 `distributionGGX` 的 `a2/(π(1+NdotH²(a2−1))²)`）；`V_aniso=0.5/(NdotL·|(alphaT·Vt, alphaB·Vb, NdotV)| + NdotV·|(alphaT·Lt, alphaB·Lb, NdotL)|)`；`spec=D_aniso·V_aniso·F`；只作用于直接光（key + punctual），IBL 镜面仍各向同性，明确登记为限制 |
+| iridescence | 薄膜 IOR = `iridescenceIor`，基底 `nBase=(1+sqrt(clamp(f0,0,0.99)))/(1−sqrt(clamp(f0,0,0.99)))` 逐通道；厚度 `d=lerp(min,max,thicknessTexture.g)·1e-9 m`（无图 g=1→max）；对 λ=610/550/460 nm 分别算 Airy 反射：`cosθ0=NdotV`、`sin²θ1=(1−cos²θ0)/nFilm²`、`sin²θ2=(1−cos²θ0)/nBase²`、`cosθi=sqrt(max(1−sin²θi,0))`，`r01_s/r01_p/r12_s/r12_p` 用 Fresnel 振幅公式，`δ=2π·nFilm·d·cosθ1/λ`，`R_s/p=(r01²+r12²+2r01r12cos2δ)/(1+r01²r12²+2r01r12cos2δ)`，`F_irid=(R610,R550,R460)`；直接光 `F=lerp(baseF, F_irid, factor)`；IBL 镜面 `prefiltered·lerp(f0·A+f90·B, F_irid, factor)`，环境漫反射权重用 `lerp(ambientFresnel, F_irid, factor)` 的最大通道；`F_irid` 只影响基底，不影响 clearcoat 与 sheen |
+| 合成顺序 | 基底 direct（含 sheen）+ coat 衰减 + coat direct；基底 ambient（含 sheen env）+ coat 衰减 + coat ambient；最后统一乘 occlusion；emissive 不受任何层影响。clearcoat 的 attenuation 用 `N_c` 的视角 Fresnel，coat 的镜面项用 `VdotH_c`；sheen 属于基底、被 coat 衰减；anisotropy 只改基底直接光镜面；iridescence 只改基底 Fresnel |
+
+**表 3：资产、测试与像素判据**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| showcase | `assets/models/material_layers_showcase.glb`：地面 + 8 球（Plain、Clearcoat gloss、Clearcoat rough、Sheen、Anisotropy、Iridescence、Coated fabric、Full layered），与 M5-01 showcase 同机位/同灯光；球用 `uv_sphere` + `uv_sphere_tangents`（各向异性高光需要稳定切线） |
+| 夹具 | `tests/fixtures/material_layers_extensions.glb`：8 材质（Plain、Clearcoat、Sheen、Anisotropy、Iridescence、Coated fabric、Full、Defaults），四个扩展同写 `extensionsRequired` 与 `extensionsUsed`；支持图全部带 `KHR_texture_transform`，省略图也有合法纹理与变换，证明「解析但不绑定」；10 个负向夹具：`clearcoatFactor` 值域、`clearcoatRoughnessFactor` 值域、`clearcoatNormalTexture.scale` 类型、`clearcoatNormalTexture` 的畸形 UV 变换、`sheenColorFactor` 形态、`sheenRoughnessFactor` 值域、`anisotropyStrength` 值域、`anisotropyRotation` 类型、`iridescenceIor` 值域、`iridescenceThicknessMinimum` 负值 |
+| 单元测试 | `tests/test_gltf.cpp` 的 `testMaterialLayers`：8 材质逐字段核对（默认值、因子、纹理引用、UV 变换、省略图已解析）、四扩展 required 接受、10 个负向夹具逐条 `expectFailure`（错误文本点名材质/字段）；注册进 `mr_gltf`/CTest |
+| 资产与许可 | 资产普查 94→106 份（1 showcase + 1 正向夹具 + 10 负向）；exact bytes 在验收快照记录；`docs/third-party-licenses.md` 逐文件表与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包不重打包 |
+| 像素判据 | 12 条历史臂逐字节不变（Vulkan 六 vs `out/m4-09-pixel-baseline`、D3D12 六 vs `out/m3-06-baseline`）；showcase 两后端截图人工确认；单球 A/B（D3D12、1280×720、40 帧）：四个扩展各做 off/on 与 flat/textured 两对，on 与 plain 的差异必须 >0、flat/textured 与 plain 的差异必须 =0；另加「四扩展全开但因子 0 + 全部贴图」对 plain 0 像素，证明开关位本身不改变默认路径 |
+
+**表 4：着色器重钉、普查与门禁**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 产物重钉 | `scene`/`oit`/`shadow` × dxil/spv 六份变化（shadow 纯因 `SceneMaterialPS` 偏移）；新累积快照 `out/m5-02-shader-md5.txt`（78 行）+ `out/m5-02-shader-delta.txt`（六份旧→新哈希）；m5-01 快照与 delta 保留为历史记录 |
+| 历史门禁 supersession | 14 个读 m5-01 快照的脚本（`m3-07`/`m3-08`/`m3-09`/`m3-10`/`m3-11`/`m4-01`/`m4-02`/`m4-02-linux-arm`/`m4-04`/`m4-05`/`m4-06`/`m4-07`/`m4-09`/`m5-01`）改读 m5-02 快照；`m3-07` 的四份重钉名单、`m3-08` 的 24 unchanged + 4 changed、`m3-09` 的产物计数保持不变（scene/oit/shadow 本来就在变化名单里），任何第七份变化仍致命；`m5-01` 门禁的 delta 段改为「6 行名字不变、这 6 个名字的 m5-01 哈希与 m5-02 哈希不同、其余 72 行相同」，不再要求 m5-01 的旧哈希出现在当前构建树 |
+| SPIR-V 普查 | `out/m4-01-spv-expected.txt` 就地更新 `scene.frag.spv`/`oit.frag.spv` 两行为 2/0..2/15 的 16 个 combined + 3 个 UBO；39 行形状与两条退役 `ibl_env` 行不动；m4-01 与 m5-02 门禁读同一份表（M5-01 已有就地更新先例） |
+| 门禁 | 新 `out/m5-02-verify.sh`：①静态不变量（12 槽、544 B/偏移 96/112/128/144/160/352、flags bit3..6、16 采样器、shadow@12/IBL@13、四扩展白名单、showcase/夹具/10 负向清单、m4-01 表 16 行）；②Release+Debug 干净构建（警告 0）、CTest 5/5 ×2、`mr_asset_tests`；③74 份现役产物对 m5-02 快照 0 变化、六份 delta 复核、m5-01→m5-02 恰六行变化；④SPIR-V 39 行普查 `--check`；⑤12 条历史像素臂；⑥showcase 两后端 + 单球 A/B（9 对）；⑦`check_docs` + `check_licenses`。无 freeze 通道 |
+| 文档 | 实施开始时 checklist 本节 + 架构 §5.37（标注「设计冻结、实施待做」）；收尾时改 §5.37 为已实现、更新 §5.6 绑定表/§6.2 材质表/§12 第 46 条/§13、README 与 docs/README 支持矩阵、release-notes、实施清单验收快照 |
+
+**范围外**：transmission/volume/`KHR_materials_diffuse_transmission`、`KHR_materials_dispersion`、clearcoat/sheen/iridescence 的三张省略贴图、各向异性 IBL 镜面、多次散射/能量补偿、UV1、per-instance 材质覆盖、`KHR_materials_variants`、材质级 `MSFT_lod`、Metal/macOS 上的验证（M4-03 仍冻结）。
+
+**风险与取舍**：① **16 采样器是硬上限**：再加任何材质贴图都要改设计（管线变体、纹理图集或牺牲现有槽），本项不做。② **薄壁公式的数值边界**：`nBase` 由 f0 反推，f0=1 时除零，因此 clamp 到 0.99；`sin²θ` 超出 1 时 `cosθ` 取 0，属 TIR 近似，不宣称物理正确。③ **sheen 不守恒**：Estevez–Kulla 的 Charlie 瓣是加性的，没有多次散射补偿，高粗糙度下可能偏亮；照冻结公式实现，不额外归一化。④ **各向异性只做直接光**：IBL 镜面仍按基底粗糙度各向同性；切线帧在 UV 接缝与极点附近是近似，showcase 用显式切线把变量钉住。⑤ **省略贴图是能力边界不是遗漏**：clearcoat 粗糙度、sheen 粗糙度、iridescence 强度三张图会 warning，材质仍按规范「贴图缺席」的因子语义着色。⑥ **默认路径的字节不变靠双证**：12 条历史像素臂证明未启用扩展的资产没动；单球「因子 0 + 贴图 + 开关位」对 plain 0 像素证明开关位本身不改变指令结果。⑦ **D3D12 root signature 的 16 槽**只有两后端 showcase 真跑才能证明；SPIR-V 普查只能证明 Vulkan 的 combined 编号。⑧ **阴影产物连带重编译**：`shadow.frag` 只读 baseColor，但共享 `SceneMaterialPS`，偏移变化会重写六份产物，任何第七份变化都算回归。
+
+## M5-02 材质层扩展验收快照（2026-10-30）
+
+门禁 `bash out/m5-02-verify.sh` **七段全绿**，末行 `M5-02 verify: PASS`、退出码 0（存档日志 `out/m5-02-gate/gate-console.log` 与 `gate.exit`，逐段原始日志同目录）。交付物是 `src/asset/gltf.{h,cpp}` 的四扩展解析/值域校验/required 白名单、`src/render/shader_types.h` + `shaders/include/mr_shared.slang` 的 544 B 布局与 12 槽/16 采样器、`src/render/renderer.{h,cpp}` 的五个新默认纹理槽与 shadow@12/IBL@13..15 绑定、`shaders/include/scene_shade.slang` 的 `shadeSceneLayered`（四层瓣与自己的 debug-view/unlit 早退）、`assets/models/material_layers_showcase.glb`、`tests/fixtures/material_layers_extensions.glb` 与 10 个 `material_bad_*` 负向夹具、`tests/test_gltf.cpp` 的 `testMaterialLayers`、`out/m4-01-spv-expected.txt` 的两行就地更新、新累积快照 `out/m5-02-shader-md5.txt`（78 行）与 `out/m5-02-shader-delta.txt`（六份旧→新哈希），以及本门禁。
+
+| 判据 | 结果（全部由 `out/m5-02-gate/gate-console.log` 当场打印） |
+| --- | --- |
+| ① 静态不变量 | `static invariants: exit=0`：`layout: 12 slots, 16 samplers, SceneMaterialPS 544 B, offsets 96/112/128/144/160/352`；四扩展名在 required 白名单、flags bit3..6、shadow@12/IBL@13..15、`m4-01` 表的 16 combined + 3 UBO 行；`showcase: 9 materials, 8-material fixture, 10 negative fixtures` |
+| ② 干净构建与测试 | `Release build: exit=0 warning lines=0`；`Debug build: exit=0 warning lines=0`；两配置均 `100% tests passed, 0 tests failed out of 5`；`mr_asset_tests: exit=0 all glTF checks passed`（`testMaterialLayers` 在该二进制内） |
+| ③ 着色器产物 | `live products: 74 = 37 .dxil + 37 .spv`；两半均 `current 37, frozen 39, changed 0, retired 2, new 0, gone 0`（只允许 4 份退役 `ibl_env.*` 缺席）；`delta rows: 6, every new hash equals the product on disk`；`M5-01 -> M5-02: exactly the same six names moved, the other 72 rows are identical` |
+| ④ SPIR-V 普查 | `checked modules: 37, orphans: 0`；`expected table rows: 39`；`retired rows: 2 absent (ibl_env.frag.spv, ibl_env.vert.spv)`；`entry points matched against src/: 6 by file name, 31 by stage class`；`census check: PASS` |
+| ⑤ 12 条历史像素臂 | Vulkan 六臂（不传 `--driver`，1280×720、40 帧、`--gpu-debug`、`--no-bloom --no-fxaa`）对 `out/m4-09-pixel-baseline` **6/6 identical**；D3D12 六臂（显式 `--driver direct3d12 --hidden --no-asset-registry`，M3-06 口径）对 `out/m3-06-baseline` **6/6 identical** |
+| ⑥ showcase 与单球 A/B | `showcase-vulkan exit=0`（`GPU driver: vulkan`、`Shader format: SPIR-V`、1280×720 BMP、账本 `0 live`、0 验证错误）；`showcase-d3d12 exit=0`（`direct3d12`/`DXIL`，账本 `created 131, released 131, peak 103`）；九对 A/B（`--no-asset-registry --camera-yaw 0 --camera-pitch -10 --camera-zoom 0.6`，18 份临时资产在 `out/m5-02-verify/ab-assets`）：off/flat/textured/allzero 对 plain 全部 `0 changed, maxd 0`，on 分别为 clearcoat `307542/94`、sheen `309439/156`、anisotropy `64084/52`、iridescence `298124/54` |
+| ⑦ 文档与许可 | `check_docs: exit=0`、`m4-08 docs check: 0 failure(s)`（78 条相对链接 0 断链、69 个 README flag 全部在 `--help`、发布物七键与 134 文件包一致，细节 `out/m5-02-gate/check-docs.log`）；`check_licenses: exit=0`、`m4-06 license census check: 0 failure(s)`（106 份资产 19,745,336 B、30 份许可 493,986 B） |
+
+**实测数字**（本机 Windows、GTX 1650 / 驱动 32.0.16.2101，取自 `out/m5-02-gate/showcase-*.log` 与 `out/m5-02-gate/ab-compare.log`）：
+
+- **showcase 资产**：10 节点 / 9 图元 / 9 材质 / 8 图 / 9 实例 / 9 阴影实例 / 12,802 三角形；`Scene import: 9.60 ms, GPU upload 2.20 MiB`（Vulkan）与 `9.92 ms`（D3D12），`Scene swap: 14.99 ms` / `11.80 ms`（各 14 个上传作业），`Resident GPU memory: 239.41 MiB`（几何 0.63、索引 0.15、图像+mip 1.42、shadow 16.00、sky 16.00、IBL 1.30、targets×2 203.91）；Vulkan 账本 `0 live`（created 128 / released 128 / peak 98）。
+- **单球 A/B**（D3D12、1280×720、`--hidden`、40 帧；每臂与 `plain` 比）：`clearcoat-on` 307,542 px / maxd 94、`sheen-on` 309,439 / 156、`anisotropy-on` 64,084 / 52、`iridescence-on` 298,124 / 54；其余 12 臂（四个扩展各 off/flat/textured）与 `allzero` 全部 0 像素。on 臂只开因子、不挂贴图；flat/textured 挂图但因子为零，证明「开关位 + 贴图」本身不改变结果。
+
+**实施期发现与偏离**（全部登记在架构 §12 第 46 条）：
+
+① **D3D12 的 1 像素回归与拆分实现**：把四层语句内联进 `shadeScene` 后，`pbr` 的 D3D12 冻结基线在 (645,342) 差 1 个像素（蓝 +1 LSB），根因是驱动对等价 FMA/调度顺序敏感。最终把层着色整体搬进独立函数 `shadeSceneLayered`，`shadeScene` 保留 M5-01 原体、只在 `extensionFlags` 之后加路由分支；`[noinline]` 被 dxc 拒绝（`<2 x float>` 非法指令类型），内联调用仍复现 1 像素差。
+② **m5-01 门禁静态不变量改成累积口径**（12 槽 / 544 B / 16 采样器 / bit3..6），delta 段改为「六行名字不变、旧哈希 ≠ 新哈希、其余 72 行相同」。
+③ **14 个门禁改读 m5-02 快照**（`m3-07`/`m3-08`/`m3-09`/`m3-10`/`m3-11`/`m4-01`/`m4-02`/`m4-02-linux-arm`/`m4-04`/`m4-05`/`m4-06`/`m4-07`/`m4-09`/`m5-01`）；历史快照文件不动。
+④ **A/B 资产是门禁期临时生成**：18 份 GLB 在 `out/m5-02-verify/ab-assets`，不进仓库；资产普查 94→106 份 / 19,205,496→19,745,336 B 只来自 1 个 showcase + 1 个正夹具 + 10 个负向夹具，`docs/third-party-licenses.md` 与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包不重打包，未来按新资产表出包会变成 136 份 / 29 份资产。
+⑤ **只重本机 Vulkan/D3D12**：Linux（WSL2）未重跑、macOS/Metal 仍无硬件；三张省略贴图、各向异性 IBL 与透射/体积系列不在本项。
+
+**文档收口后的复跑**：README 的 M5-02 节与截图、docs/README 的支持矩阵、release-notes 的扩展表与 build-and-toolchain 的门禁清单更新完后，两个检查器再跑一次——`check_docs.py` 打印 `80 relative target(s) in 7 document(s), 0 broken` 与 `m4-08 docs check: 0 failure(s)`（69 个 README flag、发布物七键与 134 文件包、禁串与 5 处机器路径全部照旧），`check_licenses.py` 打印 `asset table: 106 files, 19745336 bytes` 与 `m4-06 license census check: 0 failure(s)`。门禁段 ⑦ 存档日志里的 `78 relative target(s)` 是**补文档之前**当场打印的条数（新增的两条来自收口时补的 M5-02 内容），断链数两次都是 0。
 
 ## 测试与质量门禁
 
