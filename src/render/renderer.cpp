@@ -255,6 +255,22 @@ bool materialTransmissive(const asset::Material& material)
         !material.unlit && material.alphaMode != asset::AlphaMode::Blend;
 }
 
+// Diffuse transmission shares the transmission pass but is exclusive with the
+// specular mode: an effective transmission factor overrides it, matching the
+// shader's diffuseParams.z selection bit.
+bool materialDiffuseTransmissive(const asset::Material& material)
+{
+    return material.hasDiffuseTransmission && material.diffuseTransmissionFactor > 0.0f &&
+        !material.unlit && material.alphaMode != asset::AlphaMode::Blend &&
+        !materialTransmissive(material);
+}
+
+bool materialDispersive(const asset::Material& material)
+{
+    return materialTransmissive(material) && material.hasVolume &&
+        material.hasDispersion && material.dispersion > 0.0f;
+}
+
 shader::TransmissionPS makeTransmissionUniform(
     const asset::Material& material,
     const glm::mat4& viewProjection,
@@ -294,6 +310,21 @@ shader::TransmissionPS makeTransmissionUniform(
         material.thicknessTexture.transform,
         uniforms.thicknessUvA,
         uniforms.thicknessUvB);
+
+    uniforms.diffuseParams = glm::vec4(
+        material.diffuseTransmissionFactor,
+        material.hasDispersion ? material.dispersion : 0.0f,
+        materialDiffuseTransmissive(material) ? 1.0f : 0.0f,
+        materialDispersive(material) ? 1.0f : 0.0f);
+    uniforms.diffuseColor = glm::vec4(material.diffuseTransmissionColorFactor, 0.0f);
+    packUv(
+        material.diffuseTransmissionTexture.transform,
+        uniforms.diffuseUvA,
+        uniforms.diffuseUvB);
+    packUv(
+        material.diffuseTransmissionColorTexture.transform,
+        uniforms.diffuseColorUvA,
+        uniforms.diffuseColorUvB);
     return uniforms;
 }
 
@@ -2021,7 +2052,7 @@ void Renderer::selectTransmissionNeed()
         return;
     }
     for (const asset::Material& material : scene_.materials) {
-        if (materialTransmissive(material)) {
+        if (materialTransmissive(material) || materialDiffuseTransmissive(material)) {
             transmissionNeeded_ = true;
             return;
         }
@@ -3941,6 +3972,8 @@ void Renderer::collectImageUsage(
         markRef(material.iridescenceThicknessTexture, 2);
         markRef(material.transmissionTexture, 2);
         markRef(material.thicknessTexture, 2);
+        markRef(material.diffuseTransmissionTexture, 2);
+        markRef(material.diffuseTransmissionColorTexture, 1);
     }
 }
 
@@ -4216,6 +4249,18 @@ bool Renderer::createMaterialBindings(std::string& error)
         binding.slots[shader::kMaterialBindingThickness] = TextureSlot{
             resolveTexture(material.thicknessTexture, false, defaultWhiteLinear_.get()),
             resolveSampler(material.thicknessTexture),
+        };
+        // Diffuse transmission reads mask.a and the colour map's RGB, so both
+        // white 1x1 fallbacks preserve the factor-only semantics.
+        binding.slots[shader::kMaterialBindingDiffuseTransmission] = TextureSlot{
+            resolveTexture(
+                material.diffuseTransmissionTexture, false, defaultWhiteLinear_.get()),
+            resolveSampler(material.diffuseTransmissionTexture),
+        };
+        binding.slots[shader::kMaterialBindingDiffuseTransmissionColor] = TextureSlot{
+            resolveTexture(
+                material.diffuseTransmissionColorTexture, true, defaultWhiteSrgb_.get()),
+            resolveSampler(material.diffuseTransmissionColorTexture),
         };
     }
     return true;
@@ -7659,8 +7704,10 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
             transparentDraws_.push_back(item);
         } else if (transmissionEnabled_ && primitive.material >= 0 &&
             static_cast<std::size_t>(primitive.material) < scene_.materials.size() &&
-            materialTransmissive(
-                scene_.materials[static_cast<std::size_t>(primitive.material)])) {
+            (materialTransmissive(
+                 scene_.materials[static_cast<std::size_t>(primitive.material)]) ||
+                materialDiffuseTransmissive(
+                    scene_.materials[static_cast<std::size_t>(primitive.material)]))) {
             transmissionDraws_.push_back(item);
         } else {
             opaqueDraws_.push_back(item);
@@ -8260,7 +8307,7 @@ void Renderer::bindTransmissionResources(
     SDL_PushGPUFragmentUniformData(command, 2, &lightsPS_, sizeof(lightsPS_));
 
     // sceneColor sits right below the shadow map so the five bindings upload in
-    // one call: 9 = pre-transmission colour, 10 = shadow, 11..13 = IBL.
+    // one call: 11 = pre-transmission colour, 12 = shadow, 13..15 = IBL.
     static_assert(
         shader::kTransmissionSlotSceneColor + 1 == shader::kTransmissionSlotShadow,
         "sceneColor and shadowMap must be adjacent");
@@ -8320,22 +8367,27 @@ void Renderer::drawTransmissionBatches(
         }
         bindVariantStorage(renderPass, frame, variant, boundVariant);
 
-        // Slots 0..6 match the scene pass; 7/8 carry transmission and thickness.
+        // Slots 0..6 match the scene pass; 7..10 carry transmission, thickness
+        // and the two diffuse-transmission maps.
         const MaterialBinding& binding = materialBindings_[batch.key.material];
-        SDL_GPUTextureSamplerBinding textureBindings[9]{};
+        SDL_GPUTextureSamplerBinding textureBindings[11]{};
         for (std::size_t slot = 0; slot < 7; ++slot) {
             textureBindings[slot].texture = binding.slots[slot].texture;
             textureBindings[slot].sampler = binding.slots[slot].sampler;
         }
-        textureBindings[shader::kTransmissionSlotTransmission].texture =
-            binding.slots[shader::kMaterialBindingTransmission].texture;
-        textureBindings[shader::kTransmissionSlotTransmission].sampler =
-            binding.slots[shader::kMaterialBindingTransmission].sampler;
-        textureBindings[shader::kTransmissionSlotThickness].texture =
-            binding.slots[shader::kMaterialBindingThickness].texture;
-        textureBindings[shader::kTransmissionSlotThickness].sampler =
-            binding.slots[shader::kMaterialBindingThickness].sampler;
-        SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 9);
+        const std::pair<std::size_t, std::size_t> extensionSlots[] = {
+            { shader::kTransmissionSlotTransmission, shader::kMaterialBindingTransmission },
+            { shader::kTransmissionSlotThickness, shader::kMaterialBindingThickness },
+            { shader::kTransmissionSlotDiffuseTransmission,
+                shader::kMaterialBindingDiffuseTransmission },
+            { shader::kTransmissionSlotDiffuseTransmissionColor,
+                shader::kMaterialBindingDiffuseTransmissionColor },
+        };
+        for (const auto& [shaderSlot, materialSlot] : extensionSlots) {
+            textureBindings[shaderSlot].texture = binding.slots[materialSlot].texture;
+            textureBindings[shaderSlot].sampler = binding.slots[materialSlot].sampler;
+        }
+        SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 11);
 
         const shader::SceneMaterialPS materialPS =
             makeMaterialUniform(scene_.materials[batch.key.material]);

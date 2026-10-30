@@ -1750,6 +1750,123 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 
 **风险与取舍**：① **16 采样器上限决定透射通道只能带 7 张材质图**：透射材质同时声明 clearcoat/sheen/anisotropy/iridescence 时四层不参与透射着色（warning 一次），这是能力边界而不是遗漏。② **屏幕空间折射是单层近似**：背景取自本帧透射前的 1× 颜色，折射到屏幕外回退本像素，没有背面厚度/焦散；厚度只影响偏移量与体积衰减。③ **默认不变的最强证明是「现有 74 份产物逐字节不变 + 单球 0 像素」**：`SceneMaterialPS` 与所有既有 shader 源文件都没动，D3D12 的指令序不可能漂移（M5-02 的 1 像素教训）。④ **每槽多一张全尺寸 `sceneColorCopy`**：720p 约 +7 MiB/槽、4K 约 +63 MiB/槽，账本的 created/released 与常驻数字会变，像素不变；`--no-transmission` 不分配。⑤ **深度写让透射面遮挡其后的 OIT 混合面**，同一像素多层玻璃只保留最近一层，两条都是单层模型的直接结果。⑥ `RESOLVE_AND_STORE` 与 `SDL_BlitGPUTexture` 的用法只有两后端 showcase 真跑才能证明，SPIR-V 普查证明不了 SDL 的 pass 组合。⑦ `ior = 0` 时 `eta = 1/max(ior,1) = 1`（规范允许 0 的兼容值），全反射走直通，不产生黑块。⑧ 透射通道不把背景项乘 `occlusion`：背景是「透过表面看到的东西」，不应被表面的 AO 压暗，这是有意的近似。
 
+## M5-03 透射材质验收快照（2026-10-30）
+
+门禁 `bash out/m5-03-verify.sh` **七段全绿**，末行 `M5-03 verify: PASS`、退出码 0（存档日志 `out/m5-03-gate/gate-console.log` 与 `gate.exit`，逐段原始日志同目录）。交付物是 `shaders/transmission.slang`（仅片元，产物 `transmission.frag.{dxil,spv}`）、`src/render/shader_types.h` 的 176 B `TransmissionPS`/14 采样器常量/两槽 `MaterialBinding`（12 transmission、13 thickness）、`src/render/renderer.{h,cpp}` 的 `BatchPipeline::Transmission` 与 32 槽管线表、每帧槽 `sceneColorCopy` 与 pass 外 blit、`renderTransmissionPass`/`bindTransmissionResources`/近→远不合并的透射桶、`src/asset/gltf.{h,cpp}` 的两扩展解析与四条 warning、`assets/models/material_transmission_showcase.glb`、`tests/fixtures/material_transmission_extensions.glb` 与 10 个 `material_bad_*` 负向夹具、`tests/test_gltf.cpp` 的 `testMaterialTransmission`、`out/m4-01-spv-expected.txt` 的 40 行、新累积快照 `out/m5-03-shader-md5.txt`（80 行）与 `out/m5-03-shader-delta.txt`（2 行），以及本门禁。
+
+| 判据 | 结果（全部由 `out/m5-03-gate/gate-console.log` 当场打印） |
+| --- | --- |
+| ① 静态不变量 | `static invariants: ok` / `static invariants: exit=0`：`pipeline: 32 slots = 4 variants x 4 batches x 2 sidedness, Transmission after Oit`；`transmission: 14 samplers (0..6 material, 7 transmission, 8 thickness, 9 sceneColor, 10 shadow, 11..13 IBL) + 4 UBOs`；`layout: SceneMaterialPS 544 B unchanged, TransmissionPS 176 B, 8 fields, offsets 64..160`；`showcase: 9 materials, 8-material fixture, 10 negative fixtures`；`spir-v table: 40 rows, transmission row 2/0..2/13 + 3/0..3/3` |
+| ② 干净构建与测试 | `Release build: exit=0 warning lines=0`；`Debug build: exit=0 warning lines=0`；两配置均 `100% tests passed, 0 tests failed out of 5`；`mr_asset_tests: exit=0 all glTF checks passed`（`testMaterialTransmission` 在该二进制内） |
+| ③ 着色器产物 | `live products: 76 = 38 .dxil + 38 .spv`；两半均 `current 38, frozen 40, changed 0, retired 2, new 0, gone 0`（只允许 4 份退役 `ibl_env.*` 缺席）；`delta rows: 2 new products, every hash equals the product on disk`；`M5-02 -> M5-03: exactly transmission.frag.{dxil,spv} added, the other 78 rows identical` |
+| ④ SPIR-V 普查 | `checked modules: 38, orphans: 0`；`expected table rows: 40`；`retired rows: 2 absent (ibl_env.frag.spv, ibl_env.vert.spv)`；`entry points matched against src/: 7 by file name, 31 by stage class`；`census check: PASS` |
+| ⑤ 12 条历史像素臂 | Vulkan 六臂（不传 `--driver`，1280×720、40 帧、`--gpu-debug`、`--no-bloom --no-fxaa`）对 `out/m4-09-pixel-baseline` **6/6 identical**；D3D12 六臂（显式 `--driver direct3d12 --hidden --no-asset-registry`，M3-06 口径）对 `out/m3-06-baseline` **6/6 identical** |
+| ⑥ showcase 与单球 A/B | `showcase-vulkan exit=0`（`GPU driver: vulkan`、`Shader format: SPIR-V`、1280×720 BMP、账本 `0 live`、0 验证错误）；`showcase-d3d12 exit=0`（`direct3d12`/`DXIL`，账本 `created 120, released 120, peak 101`）；`ab assets: exit=0 generated 12 A/B assets under out/m5-03-verify/ab-assets`；七对 A/B（`--no-asset-registry --camera-yaw 0 --camera-pitch -10 --camera-zoom 0.6`，13 次渲染）：`plain2`（`--no-transmission`）与 `zero`（通道开 + factor 0 + 双图）对 plain 均 `0 changed, maxd 0`，`on 309630/114`、`ior-150 vs ior-133 246646/8`、`thick-05 vs thick-0 244846/26`、`volume-on vs volume-off 308633/37`、`rough-02 vs rough-0 149338/66`；`msaa1 arm: 1280x720, 3686538 bytes`（不与 4× 比字节） |
+| ⑦ 文档、许可与 CI | `check_docs: exit=0`、`m4-08 docs check: 0 failure(s)`（80 条相对链接 0 断链、69 个 README flag 全部在 `--help`、发布物七键与 134 文件包一致，细节 `out/m5-03-gate/check-docs.log`）；`check_licenses: exit=0`、`m4-06 license census check: 0 failure(s)`（118 份资产 20,164,264 B、30 份许可 493,986 B，细节 `out/m5-03-gate/check-licenses.log`）；`check_ci_workflow: exit=0 workflow: PASS`（`out/m5-03-gate/check-ci.log` 打印 `workflow=ci.yml checks=60/60 eol_rules=12/12`） |
+
+**实测数字**（本机 Windows、GTX 1650 / 驱动 32.0.16.2101，取自 `out/m5-03-gate/showcase-*.log` 与 `out/m5-03-gate/ab-compare.log`）：
+
+- **showcase 资产**：10 节点 / 9 图元 / 9 材质（`KHR_materials_transmission: 7 material(s)`）/ 3 图 / 9 实例 / 9 阴影实例 / 11,214 三角形 / 6,055 顶点 / 33,642 索引；`Scene import: 6.87 ms`（Vulkan）与 `7.96 ms`（D3D12），`GPU upload 1.19 MiB`；`Scene swap: 25.03 ms` / `21.66 ms`（各 8 个上传作业、1.18 MiB）；`Upload window: 2 frame(s), 0.77 MiB` / `0.85 MiB`；`Resident GPU memory: 238.39 MiB`（几何 0.55、索引 0.13、图像+mip 0.50、shadow 16.00、sky 16.00、IBL 1.30、targets×2 203.91）；账本 `0 live`（Vulkan `created 118, released 118, peak 100`；D3D12 `created 120, released 120, peak 101`）；两跑都 `bloom off (--no-bloom) | FXAA off (--no-fxaa)`、曝光 1.10。
+- **A/B 配置**：固定机位 `--camera-yaw 0 --camera-pitch -10 --camera-zoom 0.6`，`--driver direct3d12 --hidden --novsync --no-bloom --no-fxaa --no-asset-registry`，1280×720、40 帧；12 份临时 GLB 在 `out/m5-03-verify/ab-assets`（不进仓库）；`plain2` 是 `plain` 资产加 `--no-transmission`，`on` 只开 `transmissionFactor`，`zero` 是通道开 + factor 0 + 两张扩展图都挂。
+- **产物与普查**：76 份现役产物对 `out/m5-03-shader-md5.txt` 0 变化、2 行新增（`transmission.frag.dxil`/`.spv`）、`M5-02 -> M5-03` 其余 78 行逐字节相同；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席。
+
+**实施期发现与偏离**（全部登记在架构 §12 第 47 条）：
+
+① **独立片元着色器与有意复制的数学助手**：16 采样器上限已被 scene.frag/oit.frag 用满，透射通道自带 14 采样器 + 4 UBO；`transmission.slang` 复制 `scene_shade.slang` 的助手而不 include，避免改写 scene.frag 的预处理文本与 DXIL。
+② **`SceneMaterialPS` 544 B 与既有 74 份产物一字节不动**：透射/厚度图的 UV 变换放进 `TransmissionPS`，产物只新增 2 份，这是默认画面不变在 shader 层面的最强形式。
+③ **pass 组合的实测形态**：主通道 `RESOLVE_AND_STORE` + 深度 `STORE`；blit 在 `EndRenderPass` 之后、任何 pass 之外；透射 pass 回写 `msaaColor`（LOAD + RESOLVE）或 1× `hdrColor`（LOAD/STORE），深度 `store_op` 按 OIT 开关取 STORE/DONT_CARE；`sceneColorCopy` 由 `transmissionEnabled_` 决定是否分配，`--no-transmission` 才不分配。
+④ **冻结行「单球 A/B（6 对）」是笔误**：该句自列 7 对（`--no-transmission` 与 factor 0 各 0 像素 + on/ior/thickness/volume/roughness 各 >0），实际按 7 对跑、得到 2 对 0 像素 + 5 对非 0 像素；`--msaa 1` 臂单独跑、不与 4× 比字节。
+⑤ **门禁段 ⑦ 从两项扩到三项**：同批跑 `check_ci_workflow`（60 条 workflow 不变量 + 12 条行尾断言）。
+⑥ **历史门禁的指针与自相矛盾**：15 个脚本改读 m5-03 快照，历史快照文件不动；`m3-09` 的新增产物允许集从 2 个名字扩到 4 个（`cull.compute.*` 与 `transmission.frag.*`）；`m5-01`/`m5-02` 两门禁本轮本会自相矛盾（已读 m5-03 快照却仍把 transmission 当「新增」），修法是「现役产物」精确相等 + 「历史记录」反向核对恰好差 2 行。
+⑦ **资产与包**：普查 106→118 份 / 20,164,264 B 只来自 1 个 showcase + 1 个正夹具 + 10 个负向；A/B 的 12 份 GLB 是门禁期临时生成、不进仓库、不进普查；M4-04 的 134 文件冻结包不重打包，未来按新资产表出包是 139 文件 / 30 份资产。
+⑧ **只重本机 Vulkan/D3D12**：Linux（WSL2）未重跑、macOS/Metal 仍无硬件（M4-03 冻结）。
+⑨ **能力边界按冻结的风险表落地**：BLEND 不进透射通道（OIT 处理 + import warning）、unlit 优先、volume 无 transmission 警告并忽略、四层扩展不参与透射着色（warning）；`--debug-view normals|material`、`--shadow-map-debug`、`--no-transmission` 任一成立时整条通道关闭、图元回落到不透明桶。
+
+**文档收口后的复跑**（2026-10-30，根 README/docs/README/release-notes/build-and-toolchain/architecture 全部改完后；日志 `out/m5-03-gate/post-close-check-docs.log`、`post-close-check-licenses.log`、`post-close-check-ci.log`）：`tools/check_docs.py` → `m4-08 docs check: 0 failure(s)`，`links: 83 relative target(s) in 7 document(s), 0 broken`、`cli: 70 flag(s) in the README table, all present in mr.exe --help`、`release: 0.1.0 / 8,989,220 bytes / sha256 matches / 134 files`、`package: 134 files = 1 exe + 1 map + 74 shaders + 27 assets + 30 licenses + 1 declaration (M4-04 frozen)`、`forbidden strings: 7 document(s), no unfinished marker, 5 machine path(s) pinned`；`tools/check_licenses.py` → `asset table: 118 files, 20164264 bytes`、`LICENSES census: 30 files pinned, 493986 bytes`、`m4-06 license census check: 0 failure(s)`；`tools/check_ci_workflow.py` → `checks=60/60 eol_rules=12/12`、`workflow: PASS`。上表 ⑦ 行里「80 条相对链接 / 69 个 README flag」是收口**前**的现场数字（`out/m5-03-gate/check-docs.log` 原样保留），收口补上 M5-03 的说明与一处根 README 链接后是 83 条链接、70 个 flag（对 71 个 `--help` 选项）；发布物七键与包内 134 份的类别分解没有变化。
+
+## M5-04 材质扩散透射与色散：diffuse transmission / dispersion（2026-10-30，已实现）
+
+目标：把 `KHR_materials_diffuse_transmission` 与 `KHR_materials_dispersion` 接进 M5-03 的透射通道——前者把漫反射能量按「透射色」送到背景，后者让折射按 RGB 三个 IOR 分裂——并保持不用这两个扩展的资产逐字节不变。多次散射/能量补偿、焦散、背面厚度预通道仍不在本项。
+
+**硬约束（实测）**：① 16 采样器上限（`MAX_TEXTURE_SAMPLERS_PER_STAGE == 16`，编译期断言钉死）在 scene/OIT 已用满，透射通道 M5-03 用了 14；本项把剩余 2 个给 `diffuseTransmissionTexture`（线性，读 A）与 `diffuseTransmissionColorTexture`（sRGB，读 RGB），透射片元**恰好 16**——此后任何新材质图都必须改架构（变体、图集或让出槽位）。② 扩散透射不能用 scene.frag/oit.frag 着色：两者既没有空闲采样器，也没有「透射前的背景色」可读；因此**扩散透射材质与镜面透射共用同一条 `transmission.frag` 与同一个 `BatchPipeline::Transmission` 通道**，用 `TransmissionPS.diffuseParams.z` 区分模式，管线槽仍 32、着色器文件仍 38、产物仍 76（38 DXIL + 38 SPIR-V），没有新增 pass 或管线。③ **`transmission.frag.{dxil,spv}` 两份必然重钉**：本项不再有 M5-03「既有产物一字节不动」的强形式，证明改为「其余 74 份现役产物逐字节相同 + 12 条历史像素臂逐字节相同 + 单球 3 对 0 像素」；m5-03 门禁的 delta 校验因此从现场产物改读时代快照（见门禁行），这是「live 对最新快照、历史对时代记录」规则的第一次真实应用。
+
+**表 1：导入与数据布局**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 扩展策略 | 两者进入 `extensionsRequired` 白名单；used 不支持仍警告、required 不支持仍失败；`transmission` 的有效因子 >0 时覆盖扩散透射 → warning；扩散透射与 unlit/BLEND 并存 → warning 并忽略扩散项（unlit 按不透明、BLEND 交 OIT）；`dispersion` 需要 `transmission` 的有效因子（>0）与 `volume`：缺任一 → warning 并忽略；dispersion 与 unlit/BLEND 并存 → warning 并忽略；`--no-transmission`、`--debug-view normals/material`、`--shadow-map-debug` 任一成立时整条通道关闭，扩散透射图元也回落到不透明桶（A/B 的干净基线） |
+| 导入校验 | `diffuseTransmissionFactor` 缺省 0、有限且 ∈[0,1]；`diffuseTransmissionTexture` 沿用 textureInfo 的索引/texCoord/UV 变换校验；`diffuseTransmissionColorFactor` 缺省 (1,1,1)、三个有限值 ∈[0,1]；`diffuseTransmissionColorTexture` 同上；`dispersion` 缺省 0、有限且 ≥0（schema 无上限，[0,1] 只是规范建议的现实区间，不截断）；四个字段即使组合随后被忽略也先完成校验 |
+| `Material` 字段 | `hasDiffuseTransmission/diffuseTransmissionFactor/diffuseTransmissionColorFactor`；`hasDispersion/dispersion`；`TextureRef diffuseTransmissionTexture/diffuseTransmissionColorTexture` |
+| CPU/GPU 布局 | `SceneMaterialPS` 不动（544 B）；`TransmissionPS` 176→272 B：新增 `diffuseParams@176`=(factor, dispersion, diffuseMode, dispersionActive)、`diffuseColor@192`=(rgb colorFactor, 0)、`diffuseUvA/B@208/224`、`diffuseColorUvA/B@240/256`；C++ 与 Slang 两侧各留大小/偏移断言（`sizeof == 272` 与六条 `offsetof`） |
+| 开关传递 | 无新 CLI：`Config.transmission` 一项同时控制镜面透射与扩散透射（`--help` 文本改为「把透射与扩散透射图元当不透明绘制」）；逐图元分类在 CPU：`hasDiffuseTransmission && diffuseTransmissionFactor > 0 && !unlit && alphaMode != Blend && !materialTransmissive(material)` 且通道开启 → 透射桶（与镜面透射同一桶）；纹理值不参与分类；`diffuseParams.z` 与 CPU 分类用同一谓词，保证「进桶」与「着色模式」不脱节；`diffuseParams.w` = `materialTransmissive(material) && hasVolume && hasDispersion && dispersion > 0` |
+| 默认纹理 | 扩散透射图用现有白线性 1×1（A=1，因子语义），扩散色图用现有白 sRGB 1×1（RGB=1，色因子语义），不新建纹理对象 |
+| 渲染侧 | `MaterialBinding` 从 14 槽扩到 16 槽（14 = diffuseTransmission、15 = diffuseTransmissionColor，scene/OIT/shadow 不绑）；`collectImageUsage` 标记一张线性（A 通道）与一张 sRGB（RGB）图；`createMaterialBindings` 挂默认；`selectTransmissionNeed` 与 `buildDrawList` 的判定并入扩散透射谓词；阴影列表照旧包含扩散透射图元 |
+
+**表 2：透射通道内的两种模式与色散**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 着色器槽位 | `kTransmissionFragmentSamplers` 14→16，布局 0..6 材质、7 transmission、8 thickness、9 diffuseTransmission（线性 A）、10 diffuseTransmissionColor（sRGB RGB）、11 sceneColor、12 shadow、13..15 IBL；D3D12 声明 t0..t15/s0..s15，Vulkan 声明 set2 的 16 个 combined；`bindTransmissionResources` 的尾段仍是 sceneColor/shadow/IBL 五槽、整体从槽 9 移到槽 11（一次绑 11..15），每批次绑定从 9 槽扩到 11 槽（0..10） |
+| 模式选择 | `diffuseMode = diffuseParams.z > 0.5`（与 CPU 分类同一谓词）；扩散模式不折射、不读 thickness/volume：`T = 0`、`diffuseScale = 1 − diffuseTransmission`；镜面模式保持 M5-03：`T = transmissionFactor × transmissionTexture.r`、`diffuseScale = 1 − T`、该材质自己的 `thickness/attenuation` 生效 |
+| 扩散透射 | `diffuseTransmission = saturate(diffuseParams.x × diffuseTransmissionTexture.a)`；`diffuseColor = diffuseColorFactor × diffuseTransmissionColorTexture.rgb`（色图 sRGB 采样）；背景用**本像素 uv 的无折射 5 tap 十字**（与折射背景同一核，半径 `roughness×8 px`）；透射项 `= backgroundDiffuse × diffuseTransmission × diffuseColor × (1 − maxComponent(F)) × (1 − metallic)`，**不乘 occlusion、不乘 attenuation**；直接/环境漫反射乘 `diffuseScale`，镜面项与该材质的 emissive 不变 |
+| 色散 | 仅镜面模式且 `diffuseParams.w > 0.5` 时进入：`halfSpread = (max(ior,1) − 1) × 0.025 × dispersion`，`iors = ior + (−halfSpread, 0, +halfSpread)`；逐通道 `refract(−V, N, 1/max(iors[c], 1e−3))`（全反射直通）、同一 `hit = P + R·thickness` 投影与出界回退，各自做 5 tap 十字后取 R 通道的 R、G 通道的 G、B 通道的 B 合成背景，再乘与 M5-03 相同的 `T·(1−maxComponent(F))·baseColor·attenuation`（体积衰减仍用中心厚度，不逐通道算光程）。`dispersion = 0` 或标志未置位时逐句走 M5-03 的单次折射路径 |
+| 合成顺序 | 输出仍为 `direct + ambient + transmitted + emissive` 整像素替换；扩散模式把 transmitted 换成扩散背景项；`--shadow-debug` 早退、MASK 先 discard、BLEND/unlit 不进本通道都与 M5-03 一致 |
+
+**表 3：资产、测试与像素判据**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| showcase | `assets/models/material_diffuse_transmission_showcase.glb`：地面 + 8 球（Opaque control、Frosted panel、Tinted panel、Textured diffuse、Rough diffuse、Dispersion glass、Dispersion off、Transmission override），与 M5-01/M5-02/M5-03 showcase 同机位/同灯光；`extensionsUsed/Required` 含两新扩展 |
+| 夹具 | `tests/fixtures/material_diffuse_transmission_extensions.glb`：8 材质（Plain、Diffuse、Textured diffuse、Transmission override、Diffuse + transmission 0、Dispersion、Dispersion without volume、Empty extensions defaults），两张图都带 `KHR_texture_transform`；10 个负向夹具覆盖 factor 值域/类型、diffuse 图索引越界、diffuse 图畸形 UV 变换、colorFactor 形态/值域、color 图索引越界、color 图畸形 UV 变换、dispersion 负值/类型 |
+| 单元测试 | `tests/test_gltf.cpp` 的 `testMaterialDiffuseTransmission`：8 材质逐字段核对（colorFactor 缺省 (1,1,1)、因子、纹理引用、UV 变换、dispersion 缺省 0）、required 接受、「dispersion 无 volume 加载成功但忽略」、10 个负向夹具逐条 `expectFailure` 点名材质/字段；注册进 `mr_gltf`/CTest |
+| 资产与许可 | 普查 118→130 份（1 showcase + 1 正夹具 + 10 负向）；exact bytes 在验收快照记录；`docs/third-party-licenses.md` 与 `tools/check_licenses.py` 同批更新；M4-04 的 134 文件冻结包不重打包，未来按新资产表出包 140 文件 / 31 资产（只有 showcase 进包，夹具不进包；实施期实测为准） |
+| 像素判据 | 12 条历史臂逐字节不变（Vulkan 六 vs `out/m4-09-pixel-baseline`、D3D12 六 vs `out/m3-06-baseline`）；showcase 两后端截图人工确认；单球 A/B（D3D12、1280×720、40 帧、固定机位）：`diffuse-0`（factor 0 + 双图挂上）对 plain **0 像素**、`diffuse-on --no-transmission` 对 plain **0 像素**、`override-diffuse` 对同参数 `override-plain` **0 像素**；`diffuse-on` 对 plain、`diffuse-color` 对 `diffuse-white`、`diffuse-rough` 对 `diffuse-smooth`、`dispersion-09` 对 `dispersion-0` 各 **>0**；`--msaa 1` 臂与 4× 各跑一次（0 验证错误、截图非空，不与 4× 比字节） |
+
+**表 4：着色器重钉、普查与门禁**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 产物 | 无新增/退役入口，仍 76 份（38 DXIL + 38 SPIR-V）；`transmission.frag.{dxil,spv}` 两份**重钉**，其余 74 份现役逐字节不变；新累积快照 `out/m5-04-shader-md5.txt`（80 行 = 76 现役 + 4 退役）与 `out/m5-04-shader-delta.txt`（2 行 old→new）；m5-01/m5-02/m5-03 快照与 delta 保留为历史记录 |
+| 历史门禁 | 16 个脚本（原 15 + m5-03）的产物查找改读 m5-04 快照；**m5-03 门禁的 delta 校验改读 `out/m5-03-shader-md5.txt`（时代记录）而不是现场产物**，并新增「m5-03→m5-04 恰好 transmission.frag.{dxil,spv} 两行变化、其余 78 行相同」的反向断言；m5-03 静态段与 SPIR-V 断言改累积口径（16 采样器 / 16 绑定槽 / 272 B / 16+4 普查行）；m5-01/m5-02 门禁不受影响（它们钉的六份产物没动）；历史快照文件一个字节不动 |
+| SPIR-V 普查 | `out/m4-01-spv-expected.txt` 的 `transmission.frag.spv` 行就地改为 `2/0..2/15` 16 个 combined + `3/0..3/3` 4 个 uniform-buffer，仍是 40 行；`tools/ci_shader_census.py` 默认 76/38/38 不变；`tools/ci_linux.sh --expect-products 38` 不变 |
+| 门禁 | 新 `out/m5-04-verify.sh` 七段：①静态不变量（16 采样器槽位、16 绑定槽、`TransmissionPS` 272 B 与 12 个字段偏移、两扩展白名单、showcase/夹具/10 负向、SPIR-V 表 40 行）；②Release+Debug 干净构建（警告 0）、CTest 5/5 ×2、`mr_asset_tests`；③76 份现役产物对 m5-04 快照 0 变化、delta 恰 2 行重钉、m5-03→m5-04 的 78 行逐字节相同；④SPIR-V 40 行普查 `--check`；⑤12 条历史像素臂；⑥showcase 两后端 + 单球 A/B（7 对）+ `--msaa 1` 臂；⑦`check_docs` + `check_licenses` + `check_ci_workflow`。无 freeze 通道 |
+| 文档 | 实施开始时 checklist 本节 + 架构 §5.39（标注「设计冻结、实施待做」）；收尾时改 §5.39 为已实现、更新 §5.6 绑定表/§6.1 数据流/§6.2 材质表/§12 第 48 条/§13、README 与 docs/README 支持矩阵、release-notes、build-and-toolchain 门禁清单、实施清单验收快照 |
+
+**范围外**：多次散射/能量补偿、色散对体积光程的逐通道衰减、焦散与彩色阴影、背面厚度预通道（真实薄壁封闭体）、透射面之间的多层折射、OIT 表面参与扩散透射或折射、M5-02 四层在透射/扩散面上的叠加、UV1、per-instance 材质覆盖、Metal/macOS（M4-03 仍冻结）。
+
+**风险与取舍**：① **透射通道被彻底用满**：16 个采样器一个不剩，之后任何新材质图都必须改架构；这是能力边界而不是遗漏。② **扩散透射复用透射通道意味着继承单层屏幕空间近似**：背景取本帧透射前的 1× 颜色，没有背面厚度、焦散或多次散射；扩散模式不折射，只按本像素 uv 取背景（薄壁正后方近似）。③ **「默认画面不变」的证明降级**：`transmission.frag` 必然重钉，证明改为「74 份现役产物逐字节不变 + 12 条历史像素臂不变 + 单球 3 对 0 像素」；M5-03 的 showcase 像素从未冻结，本项不承诺它逐字节不变。④ **色散最坏情况约 3 倍背景采样**：3 个 IOR × 5 tap = 15 次，只在 dispersion > 0 的分支执行；体积衰减仍用中心厚度，逐通道光程差忽略。⑤ **覆盖规则按「有效因子」解释**：规范原文是「使用 transmission 时覆盖」，本项目按 `transmissionFactor > 0`（真正产生透射效果）判定，因子为 0 的 transmission 扩展不压制扩散项，与 M5-03 的路由谓词一致，登记为解释性偏离。⑥ **`--no-transmission` 同时关闭扩散透射**：两者共享通道与背景拷贝，不新增 CLI，帮助文本与文档写清覆盖范围。⑦ **m5-03 门禁的 delta 断言必须从现场产物改为时代快照**：产物合法重钉后旧 delta 的 new 哈希不再等于磁盘；规则固定为「live 对最新快照、历史对时代记录」，并在 m5-03 门禁里加 era→newest 的反向断言。⑧ **色散依赖链是 transmission → volume**：单独声明 dispersion 的资产可加载但被忽略并 warning；`ior` 取 `KHR_materials_ior`（缺省 1.5），`ior = 0` 的兼容值被 `max(ior,1)` 吃掉。
+
+**实施期发现与偏离**（全部登记在架构 §12 第 48 条）：
+
+① **采样器预算到此用尽**：`kTransmissionFragmentSamplers` 14→16、`kMaterialBindingSlots` 14→16，扩散两图占槽 9/10、sceneColor/shadow/IBL 顺移到 11/12/13..15；scene/OIT/shadow 的 16 槽布局不动，透射片元此后没有任何空余槽。
+② **覆盖规则是解释性偏离**：规范未规定 `KHR_materials_transmission` 与 `KHR_materials_diffuse_transmission` 并存时的优先级，实现取「有效 transmission > 0 时走折射、扩散字段忽略并 warning」，`unlit`/BLEND 与缺少前置条件的 `dispersion` 同样 warning 并忽略。
+③ **产物只有两份移动**：产物流仍 76 份，相对 m5-03 只有 `transmission.frag.{dxil,spv}` 重钉；delta 2 行，其余 78 行（含 4 份退役）逐字节相同。
+④ **门禁演进**：16 个历史脚本改读 m5-04 快照；`m5-03` 的 delta 段改读时代记录 `out/m5-03-shader-md5.txt` 并新增「移动集合 == 新增集合、其余 78 行相同」的反向断言，静态/SPIR-V 断言改累积口径；`m5-01`/`m5-02` 把「现役产物」与「历史比较」拆开；`out/m4-01-spv-expected.txt` 的 transmission 行就地改为 16 combined + 4 UBO，仍 40 行。
+⑤ **A/B 与像素**：11 份临时 GLB 在 `out/m5-04-verify/ab-assets`（不进仓库）；3 对 0 像素 + 4 对非 0 像素；色散的最大逐通道差只有 1 LSB（15 次采样 + 5 tap 十字把三通道 IOR 差压到量化边缘），像素数 64,633 证明分支生效。
+⑥ **只重本机两后端**：12 条历史像素臂逐字节不变；showcase 两后端 1280×720；Linux（WSL2）未重跑、macOS/Metal 仍无硬件（M4-03 冻结）。
+⑦ **资产与包**：普查 118→130 份、20,164,264→20,628,036 B（+1 showcase、+1 正夹具、+10 负向夹具）；M4-04 的 134 文件冻结包不重打包，未来按新资产表出包 140 文件 / 31 份资产。
+⑧ **能力边界**：16 槽用满、M5-02 四层仍不参与透射、UV1 与 per-instance 材质覆盖不在范围。
+
+## M5-04 材质扩散透射与色散验收快照（2026-10-30）
+
+门禁 `bash out/m5-04-verify.sh` **七段全绿**，末行 `M5-04 verify: PASS`、退出码 0（存档日志 `out/m5-04-gate/gate-console.log` 与 `gate.exit`，逐段原始日志与 `vulkan/`、`d3d12/` 各臂日志同目录）。交付物是 `shaders/transmission.slang` 的扩散/色散分支、`src/render/shader_types.h` 的 272 B `TransmissionPS`/16 采样器常量/两槽 `MaterialBinding`（14 diffuseTransmission、15 diffuseTransmissionColor）、`src/render/renderer.cpp` 的扩散透射谓词与色散谓词、`src/asset/gltf.{h,cpp}` 的两扩展解析与四条 warning、`assets/models/material_diffuse_transmission_showcase.glb`、`tests/fixtures/material_diffuse_transmission_extensions.glb` 与 10 个 `material_bad_*` 负向夹具（8 个 diffuse + 2 个 dispersion）、`tests/test_gltf.cpp` 的 `testMaterialDiffuseTransmission`、`out/m4-01-spv-expected.txt` 的 40 行、新累积快照 `out/m5-04-shader-md5.txt`（80 行）与 `out/m5-04-shader-delta.txt`（2 行），以及本门禁。
+
+| 判据 | 结果（全部由 `out/m5-04-gate/gate-console.log` 当场打印） |
+| --- | --- |
+| ① 静态不变量 | `static invariants: ok`：`pipeline: 32 slots unchanged, Transmission after Oit, one fragment for both modes`；`transmission: 16 samplers = hard cap (0..6 material, 7 transmission, 8 thickness, 9..10 diffuse maps, 11 sceneColor, 12 shadow, 13..15 IBL) + 4 UBOs`；`layout: SceneMaterialPS 544 B unchanged, TransmissionPS 272 B, 14 fields, offsets 64..256`；`showcase: 9 materials, 8-material fixture, 10 negative fixtures`；`spir-v table: 40 rows, transmission row 2/0..2/15 + 3/0..3/3` |
+| ② 干净构建与测试 | `Release build: exit=0 warning lines=0`；`Debug build: exit=0 warning lines=0`；两配置均 `100% tests passed, 0 tests failed out of 5`；`mr_asset_tests: exit=0 all glTF checks passed`（`testMaterialDiffuseTransmission` 在该二进制内） |
+| ③ 着色器产物 | `live products: 76 = 38 .dxil + 38 .spv`；两半均 `current 38, frozen 40, changed 0, retired 2, new 0, gone 0`；`delta rows: 2 re-pinned products, new hash equals the product on disk, old hash equals the m5-03 era record`；`M5-03 -> M5-04: exactly transmission.frag.{dxil,spv} moved, the other 78 rows identical`；历史比较 `M5-02 -> M5-03: exactly transmission.frag.{dxil,spv} added, the other 78 rows identical` 仍成立 |
+| ④ SPIR-V 普查 | `checked modules: 38, orphans: 0`；`expected table rows: 40`；`retired rows: 2 absent (ibl_env.frag.spv, ibl_env.vert.spv)`；`entry points matched against src/: 7 by file name, 31 by stage class`；`census check: PASS` |
+| ⑤ 12 条历史像素臂 | Vulkan 六臂（不传 `--driver`，1280×720、40 帧、`--gpu-debug`、`--no-bloom --no-fxaa`）对 `out/m4-09-pixel-baseline` **6/6 identical**；D3D12 六臂（显式 `--driver direct3d12 --hidden --no-asset-registry`，M3-06 口径）对 `out/m3-06-baseline` **6/6 identical** |
+| ⑥ showcase 与单球 A/B | `showcase-vulkan exit=0`（`GPU driver: vulkan`、`Shader format: SPIR-V`、1280×720、账本 `0 live`：`created 113, released 113, peak 99`）；`showcase-d3d12 exit=0`（`direct3d12`/`DXIL`、1280×720、`created 115, released 115, peak 99`）；`ab assets: exit=0 generated 11 A/B assets`；七对 A/B：`diffuse-0`、`diffuse-on-noT`、`override-diffuse` 对各自基线均 `0 changed, maxd 0`；`diffuse-on 309632/114`、`diffuse-color 305712/53`、`diffuse-rough 256916/94`、`dispersion-09 64633/1`；`msaa1 arm: 1280x720, 3686538 bytes`（不与 4× 比字节） |
+| ⑦ 文档、许可与 CI | `check_docs: exit=0`、`m4-08 docs check: 0 failure(s)`（83 条相对链接 0 断链、70 个 README flag 全部在 `--help`、发布物七键与 134 文件包一致）；`check_licenses: exit=0`、`m4-06 license census check: 0 failure(s)`（130 份资产 20,628,036 B、30 份许可 493,986 B）；`check_ci_workflow: exit=0 workflow: PASS`（`checks=60/60 eol_rules=12/12`） |
+
+**实测数字**（本机 Windows、GTX 1650 / 驱动 32.0.16.2101；取自 `out/m5-04-gate/showcase-*.log`、`ab-compare.log` 与收口后的三个检查器）：
+
+- **showcase 资产**：10 节点 / 9 图元 / 9 材质 / 2 图 / 9 实例 / 9 阴影实例 / 12,802 三角形 / 6,892 顶点 / 38,406 索引；材质标签 `KHR_materials_transmission: 3`、`KHR_materials_diffuse_transmission: 5`、`KHR_materials_dispersion: 2`，并有 1 条『Transmission override』覆盖 warning；`Scene import: 6.70 ms`（Vulkan）/ `6.35 ms`（D3D12），`GPU upload 0.95 MiB`；`Scene swap: 320.56 ms`（Vulkan，`pipelines and bindings 300.42 ms` 为首次创建透射管线）/ `28.23 ms`（D3D12，`pipelines and bindings 16.59 ms`）；`Upload window: 3 frame(s), 0.86 MiB` / `2 frame(s), 0.86 MiB`；`Resident GPU memory: 238.15 MiB`（几何 0.63、索引 0.15、图像+mip 0.17、shadow 16.00、sky 16.00、IBL 1.30、targets×2 203.91）；两跑都 `bloom off (--no-bloom) | FXAA off (--no-fxaa)`、曝光 1.10。
+- **A/B 配置**：固定机位 `--camera-yaw 0 --camera-pitch -10 --camera-zoom 0.6`，`--driver direct3d12 --hidden --novsync --no-bloom --no-fxaa --no-asset-registry`，1280×720、40 帧；11 份临时 GLB 在 `out/m5-04-verify/ab-assets`（不进仓库）；`plain-noT` 是 `plain` 加 `--no-transmission`，`diffuse-0` 是通道开 + factor 0 + 两张扩散图都挂，`override-diffuse` 是 transmission 1 + 扩散 1 + 染色（与同参数 `override-plain` 对照）。
+- **产物与普查**：76 份现役产物对 `out/m5-04-shader-md5.txt` 0 变化；`transmission.frag.dxil` 与 `.spv` 由 m5-03 哈希重钉为 `f356272529a1a8b636806f7bcc6c208e` / `d692e2bd852013b91ba73188ede263c9`；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席。
+
 ## 测试与质量门禁
 
 ### 单元测试

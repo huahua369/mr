@@ -71,21 +71,27 @@ inline constexpr std::uint32_t kMaterialSlotIridescenceThickness = 11;
 inline constexpr std::uint32_t kShadowTextureSlot = 12;
 inline constexpr std::uint32_t kIblFirstTextureSlot = 13;
 
-// The transmission pass has its own fragment shader with a smaller material
-// set: the scene/OIT sixteen slots are full, so it keeps the five core maps
-// plus specular/specularColor and spends the rest on transmission, thickness,
-// the pre-transmission color copy, the shadow map and the three IBL views.
-inline constexpr std::uint32_t kTransmissionFragmentSamplers = 14;
+// The transmission pass has its own fragment shader: the scene/OIT sixteen
+// slots are full, so it keeps the five core maps plus specular/specularColor
+// and spends the remaining nine on transmission, thickness, the two diffuse
+// transmission maps, the pre-transmission color copy, the shadow map and the
+// three IBL views. M5-04 fills the stage to the 16-sampler limit, so no further
+// material map can be added without changing the architecture.
+inline constexpr std::uint32_t kTransmissionFragmentSamplers = 16;
 inline constexpr std::uint32_t kTransmissionSlotTransmission = 7;
 inline constexpr std::uint32_t kTransmissionSlotThickness = 8;
-inline constexpr std::uint32_t kTransmissionSlotSceneColor = 9;
-inline constexpr std::uint32_t kTransmissionSlotShadow = 10;
-inline constexpr std::uint32_t kTransmissionSlotIblFirst = 11;
+inline constexpr std::uint32_t kTransmissionSlotDiffuseTransmission = 9;
+inline constexpr std::uint32_t kTransmissionSlotDiffuseTransmissionColor = 10;
+inline constexpr std::uint32_t kTransmissionSlotSceneColor = 11;
+inline constexpr std::uint32_t kTransmissionSlotShadow = 12;
+inline constexpr std::uint32_t kTransmissionSlotIblFirst = 13;
 // The CPU-side binding array carries every material texture any pass can bind:
-// 0..11 for scene/OIT, 12/13 for the transmission pass.
-inline constexpr std::size_t kMaterialBindingSlots = kMaterialTextureSlots + 2;
+// 0..11 for scene/OIT, 12..15 for the transmission pass.
+inline constexpr std::size_t kMaterialBindingSlots = kMaterialTextureSlots + 4;
 inline constexpr std::uint32_t kMaterialBindingTransmission = 12;
 inline constexpr std::uint32_t kMaterialBindingThickness = 13;
+inline constexpr std::uint32_t kMaterialBindingDiffuseTransmission = 14;
+inline constexpr std::uint32_t kMaterialBindingDiffuseTransmissionColor = 15;
 
 // extensionParams.z bit set. The shader reads it once and keeps the original
 // lighting path for materials that do not opt into an extension.
@@ -124,7 +130,9 @@ struct SceneMaterialPS
 // The transmission pass owns its UV transforms so SceneMaterialPS can stay at
 // 544 B and every pre-M5-03 shader product keep its bytes. transmissionParams
 // holds (factor, thickness, attenuationDistance, ior); attenuationColor.w is 1
-// when KHR_materials_volume is active.
+// when KHR_materials_volume is active. diffuseParams holds (factor, dispersion,
+// 1 when the draw uses the diffuse-transmission mode, 1 when dispersion is on);
+// diffuseColor.rgb is the diffuse transmission color factor.
 struct TransmissionPS
 {
     glm::mat4 viewProjection;
@@ -135,6 +143,12 @@ struct TransmissionPS
     glm::vec4 transmissionUvB;
     glm::vec4 thicknessUvA;
     glm::vec4 thicknessUvB;
+    glm::vec4 diffuseParams;
+    glm::vec4 diffuseColor;
+    glm::vec4 diffuseUvA;
+    glm::vec4 diffuseUvB;
+    glm::vec4 diffuseColorUvA;
+    glm::vec4 diffuseColorUvB;
 };
 
 // Mirrors SceneLightPS/SceneLightsPS in mr_shared.slang. type: 0 directional,
@@ -238,7 +252,7 @@ static_assert(offsetof(SceneFramePS, debugParams) == 208);
 static_assert(sizeof(SceneMaterialPS) == 544);
 static_assert(kSceneFragmentSamplers == kMaterialTextureSlots + 4);
 static_assert(kTransmissionFragmentSamplers == kTransmissionSlotIblFirst + 3);
-static_assert(kMaterialBindingSlots == 14);
+static_assert(kMaterialBindingSlots == 16);
 static_assert(offsetof(SceneMaterialPS, specularColorFactor) == 64);
 static_assert(offsetof(SceneMaterialPS, extensionParams) == 80);
 static_assert(offsetof(SceneMaterialPS, clearcoatParams) == 96);
@@ -247,7 +261,7 @@ static_assert(offsetof(SceneMaterialPS, anisotropyParams) == 128);
 static_assert(offsetof(SceneMaterialPS, iridescenceParams) == 144);
 static_assert(offsetof(SceneMaterialPS, uvTransformA) == 160);
 static_assert(offsetof(SceneMaterialPS, uvTransformB) == 352);
-static_assert(sizeof(TransmissionPS) == 176);
+static_assert(sizeof(TransmissionPS) == 272);
 static_assert(offsetof(TransmissionPS, screenParams) == 64);
 static_assert(offsetof(TransmissionPS, transmissionParams) == 80);
 static_assert(offsetof(TransmissionPS, attenuationColor) == 96);
@@ -255,6 +269,12 @@ static_assert(offsetof(TransmissionPS, transmissionUvA) == 112);
 static_assert(offsetof(TransmissionPS, transmissionUvB) == 128);
 static_assert(offsetof(TransmissionPS, thicknessUvA) == 144);
 static_assert(offsetof(TransmissionPS, thicknessUvB) == 160);
+static_assert(offsetof(TransmissionPS, diffuseParams) == 176);
+static_assert(offsetof(TransmissionPS, diffuseColor) == 192);
+static_assert(offsetof(TransmissionPS, diffuseUvA) == 208);
+static_assert(offsetof(TransmissionPS, diffuseUvB) == 224);
+static_assert(offsetof(TransmissionPS, diffuseColorUvA) == 240);
+static_assert(offsetof(TransmissionPS, diffuseColorUvB) == 256);
 static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);

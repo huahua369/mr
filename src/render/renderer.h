@@ -82,7 +82,8 @@ struct RendererConfig
     bool instancing = true;
     bool oit = true;
     // Screen-space transmission runs by default; false sends every transmissive
-    // primitive back to the opaque bucket, which is the A/B baseline.
+    // and diffuse-transmissive primitive back to the opaque bucket, which is the
+    // A/B baseline.
     bool transmission = true;
     bool skinning = true;
     bool morph = true;
@@ -358,7 +359,8 @@ private:
     struct MaterialBinding
     {
         // The scene and OIT pipelines bind only the first twelve slots; the
-        // transmission fragment adds transmission and thickness at 12 and 13.
+        // transmission fragment adds transmission, thickness and the two
+        // diffuse-transmission maps at 12..15.
         TextureSlot slots[shader::kMaterialBindingSlots];
     };
 

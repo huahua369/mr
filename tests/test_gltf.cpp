@@ -2080,6 +2080,158 @@ void testMaterialTransmission()
         "KHR_materials_volume.attenuationColor must be finite and in [0, 1].");
 }
 
+void testMaterialDiffuseTransmission()
+{
+    mr::asset::Scene scene;
+    std::string error;
+    check(load(std::string(MR_FIXTURE_DIR) +
+                  "/material_diffuse_transmission_extensions.glb",
+              scene, error),
+        "material diffuse transmission fixture loads");
+    check(scene.materials.size() == 8,
+        "material diffuse transmission fixture has eight materials");
+    if (scene.materials.size() != 8) {
+        return;
+    }
+
+    const mr::asset::Material& plain = scene.materials[0];
+    check(!plain.hasDiffuseTransmission && !plain.hasDispersion,
+        "a plain material opts into neither diffuse transmission nor dispersion");
+    check(plain.diffuseTransmissionFactor == 0.0f &&
+            plain.diffuseTransmissionColorFactor == glm::vec3(1.0f) &&
+            plain.dispersion == 0.0f,
+        "a plain material keeps the extension defaults");
+    check(!plain.diffuseTransmissionTexture && !plain.diffuseTransmissionColorTexture,
+        "a plain material binds no diffuse transmission textures");
+
+    const mr::asset::Material& diffuse = scene.materials[1];
+    check(diffuse.hasDiffuseTransmission && !diffuse.hasDispersion,
+        "KHR_materials_diffuse_transmission is imported without dispersion");
+    check(std::abs(diffuse.diffuseTransmissionFactor - 0.6f) < 1.0e-6f,
+        "diffuseTransmissionFactor is imported");
+    check(diffuse.diffuseTransmissionColorFactor == glm::vec3(1.0f),
+        "an absent diffuse transmission colour factor stays white");
+    check(!diffuse.diffuseTransmissionTexture && !diffuse.diffuseTransmissionColorTexture,
+        "a factor-only material binds no diffuse transmission textures");
+
+    const mr::asset::Material& textured = scene.materials[2];
+    check(textured.hasDiffuseTransmission &&
+            std::abs(textured.diffuseTransmissionFactor - 0.75f) < 1.0e-6f,
+        "a textured diffuse transmission material imports its factor");
+    check(textured.diffuseTransmissionColorFactor ==
+            glm::vec3(0.8f, 0.9f, 1.0f),
+        "diffuseTransmissionColorFactor is imported");
+    check(textured.diffuseTransmissionTexture &&
+            textured.diffuseTransmissionTexture.image >= 0 &&
+            textured.diffuseTransmissionTexture.hasTransform &&
+            std::abs(textured.diffuseTransmissionTexture.transform.offset.x - 0.15f) <
+                1.0e-6f &&
+            std::abs(textured.diffuseTransmissionTexture.transform.offset.y - 0.25f) <
+                1.0e-6f &&
+            std::abs(textured.diffuseTransmissionTexture.transform.rotation - 0.35f) <
+                1.0e-6f &&
+            std::abs(textured.diffuseTransmissionTexture.transform.scale.x - 1.5f) <
+                1.0e-6f &&
+            std::abs(textured.diffuseTransmissionTexture.transform.scale.y - 2.0f) <
+                1.0e-6f,
+        "diffuseTransmissionTexture keeps its KHR_texture_transform");
+    check(textured.diffuseTransmissionColorTexture &&
+            textured.diffuseTransmissionColorTexture.image >= 0 &&
+            textured.diffuseTransmissionColorTexture.hasTransform &&
+            std::abs(
+                textured.diffuseTransmissionColorTexture.transform.offset.x + 0.2f) <
+                1.0e-6f &&
+            std::abs(
+                textured.diffuseTransmissionColorTexture.transform.offset.y - 0.1f) <
+                1.0e-6f &&
+            std::abs(
+                textured.diffuseTransmissionColorTexture.transform.rotation + 0.4f) <
+                1.0e-6f &&
+            std::abs(
+                textured.diffuseTransmissionColorTexture.transform.scale.x - 0.75f) <
+                1.0e-6f &&
+            std::abs(
+                textured.diffuseTransmissionColorTexture.transform.scale.y - 1.25f) <
+                1.0e-6f,
+        "diffuseTransmissionColorTexture keeps its KHR_texture_transform");
+    check(textured.diffuseTransmissionTexture.image !=
+            textured.diffuseTransmissionColorTexture.image,
+        "the mask and colour slots keep distinct images");
+
+    const mr::asset::Material& overridden = scene.materials[3];
+    check(overridden.hasTransmission &&
+            std::abs(overridden.transmissionFactor - 0.7f) < 1.0e-6f &&
+            overridden.hasDiffuseTransmission &&
+            std::abs(overridden.diffuseTransmissionFactor - 0.9f) < 1.0e-6f,
+        "a transmission override imports both layers; the renderer prefers transmission");
+
+    const mr::asset::Material& zeroTransmission = scene.materials[4];
+    check(zeroTransmission.hasTransmission &&
+            zeroTransmission.transmissionFactor == 0.0f &&
+            zeroTransmission.hasDiffuseTransmission &&
+            std::abs(zeroTransmission.diffuseTransmissionFactor - 0.5f) < 1.0e-6f,
+        "a zero transmission factor does not suppress the diffuse layer");
+
+    const mr::asset::Material& dispersion = scene.materials[5];
+    check(dispersion.hasDispersion &&
+            std::abs(dispersion.dispersion - 0.8f) < 1.0e-6f,
+        "dispersion is imported");
+    check(dispersion.hasTransmission && dispersion.hasVolume,
+        "dispersion combines with transmission and volume");
+
+    const mr::asset::Material& ignoredDispersion = scene.materials[6];
+    check(ignoredDispersion.hasDispersion &&
+            std::abs(ignoredDispersion.dispersion - 0.5f) < 1.0e-6f &&
+            ignoredDispersion.hasTransmission && !ignoredDispersion.hasVolume,
+        "dispersion without volume loads but has no effect");
+
+    const mr::asset::Material& defaults = scene.materials[7];
+    check(defaults.hasDiffuseTransmission &&
+            defaults.diffuseTransmissionFactor == 0.0f &&
+            defaults.diffuseTransmissionColorFactor == glm::vec3(1.0f),
+        "an empty KHR_materials_diffuse_transmission opts in with the defaults");
+    check(defaults.hasDispersion && defaults.dispersion == 0.0f,
+        "an empty KHR_materials_dispersion opts in with a zero dispersion");
+    check(!defaults.diffuseTransmissionTexture &&
+            !defaults.diffuseTransmissionColorTexture,
+        "an empty diffuse transmission extension binds no textures");
+
+    // Both names sit in the fixture's extensionsRequired list.
+    check(diffuse.hasDiffuseTransmission && dispersion.hasDispersion,
+        "diffuse transmission and dispersion are accepted as required extensions");
+
+    expectFailure("material_bad_diffuse_transmission_factor.glb",
+        "a diffuseTransmissionFactor above one is rejected",
+        "KHR_materials_diffuse_transmission.diffuseTransmissionFactor must be finite and in [0, 1].");
+    expectFailure("material_bad_diffuse_transmission_factor_type.glb",
+        "a non-numeric diffuseTransmissionFactor is rejected",
+        "KHR_materials_diffuse_transmission.diffuseTransmissionFactor must be a number.");
+    expectFailure("material_bad_diffuse_transmission_texture.glb",
+        "an out-of-range diffuse transmission texture is rejected",
+        "diffuseTransmissionTexture references texture 99");
+    expectFailure("material_bad_diffuse_transmission_transform.glb",
+        "a malformed diffuse transmission UV transform is rejected",
+        "KHR_texture_transform.offset must be an array of two numbers.");
+    expectFailure("material_bad_diffuse_color_factor_shape.glb",
+        "a short diffuse transmission colour factor is rejected",
+        "KHR_materials_diffuse_transmission.diffuseTransmissionColorFactor must be an array of three numbers.");
+    expectFailure("material_bad_diffuse_color_factor_range.glb",
+        "a diffuse transmission colour factor above one is rejected",
+        "KHR_materials_diffuse_transmission.diffuseTransmissionColorFactor must be finite and in [0, 1].");
+    expectFailure("material_bad_diffuse_color_texture.glb",
+        "an out-of-range diffuse transmission colour texture is rejected",
+        "diffuseTransmissionColorTexture references texture 99");
+    expectFailure("material_bad_diffuse_color_transform.glb",
+        "a malformed diffuse transmission colour UV transform is rejected",
+        "KHR_texture_transform.scale must be an array of two numbers.");
+    expectFailure("material_bad_dispersion_negative.glb",
+        "a negative dispersion is rejected",
+        "KHR_materials_dispersion.dispersion must be finite and non-negative.");
+    expectFailure("material_bad_dispersion_type.glb",
+        "a non-numeric dispersion is rejected",
+        "KHR_materials_dispersion.dispersion must be a number.");
+}
+
 void testDraco()
 {
     const std::string fixture = MR_FIXTURE_DIR;
@@ -2515,6 +2667,7 @@ int main()
     testMaterialShadingExtensions();
     testMaterialLayers();
     testMaterialTransmission();
+    testMaterialDiffuseTransmission();
     testDraco();
     testLodChains();
     testLodLevelCap();
