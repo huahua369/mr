@@ -70,6 +70,40 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "macos-base",
+      "hidden": true,
+      "displayName": "macOS arm64 base",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/out/vcpkg_installed"
+      }
+    },
+    {
+      "name": "arm64-macos-debug",
+      "displayName": "macOS arm64 Debug",
+      "inherits": "macos-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "arm64-macos-release",
+      "displayName": "macOS arm64 Release",
+      "inherits": "macos-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
@@ -88,6 +122,14 @@
     {
       "name": "x64-linux-release",
       "configurePreset": "x64-linux-release"
+    },
+    {
+      "name": "arm64-macos-debug",
+      "configurePreset": "arm64-macos-debug"
+    },
+    {
+      "name": "arm64-macos-release",
+      "configurePreset": "arm64-macos-release"
     }
   ],
   "testPresets": [
@@ -115,6 +157,20 @@
     {
       "name": "x64-linux-release",
       "configurePreset": "x64-linux-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "arm64-macos-debug",
+      "configurePreset": "arm64-macos-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "arm64-macos-release",
+      "configurePreset": "arm64-macos-release",
       "output": {
         "outputOnFailure": true
       }

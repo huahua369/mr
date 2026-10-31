@@ -37,6 +37,17 @@ bool load(const std::string& path, mr::asset::Scene& scene, std::string& error)
     return true;
 }
 
+bool loadVariant(
+    const std::string& path,
+    const char* variant,
+    mr::asset::Scene& scene,
+    std::string& error)
+{
+    mr::asset::LoadOptions options;
+    options.variant = variant;
+    return mr::asset::loadGltf(path, -1, scene, error, options);
+}
+
 bool unitLength(const glm::vec3& value)
 {
     return std::abs(glm::length(value) - 1.0f) < 1.0e-3f;
@@ -2232,6 +2243,161 @@ void testMaterialDiffuseTransmission()
         "KHR_materials_dispersion.dispersion must be a number.");
 }
 
+void testMaterialVariants()
+{
+    const std::string fixture = MR_FIXTURE_DIR;
+    std::string error;
+
+    mr::asset::Scene core;
+    check(load(fixture + "/material_variants.glb", core, error),
+        "the KHR_materials_variants fixture loads without a selection");
+    check(core.variants.size() == 3 && core.selectedVariant == -1,
+        "no selection keeps the variant table and the -1 sentinel");
+    if (core.variants.size() == 3) {
+        check(core.variants[0] == "Red" && core.variants[1] == "Green" &&
+                core.variants[2] == "Blue",
+            "variants keep their file order and names");
+    }
+    check(core.materials.size() == 7, "the variant fixture imports seven materials");
+
+    const mr::asset::Primitive* coreFull = primitiveFor(core, "Full coverage node");
+    const mr::asset::Primitive* corePartial = primitiveFor(core, "Partial coverage node");
+    const mr::asset::Primitive* coreUnmapped = primitiveFor(core, "No mapping node");
+    const mr::asset::Primitive* coreSplit = primitiveFor(core, "Two mappings node");
+    check(coreFull != nullptr && corePartial != nullptr && coreUnmapped != nullptr &&
+            coreSplit != nullptr,
+        "all four variant fixture primitives are drawn");
+    if (coreFull != nullptr && corePartial != nullptr && coreUnmapped != nullptr &&
+        coreSplit != nullptr) {
+        check(coreFull->material == 0 && corePartial->material == 0 &&
+                coreUnmapped->material == 0 && coreSplit->material == 0,
+            "without a selection every primitive keeps its core material");
+        check(coreFull->alphaMode == mr::asset::AlphaMode::Opaque && !coreFull->doubleSided,
+            "the core material drives the drawable alpha state");
+    }
+
+    // Name selection and index selection resolve to the same variant and remap
+    // identically; neither rewrites the material table.
+    mr::asset::Scene byName;
+    check(loadVariant(fixture + "/material_variants.glb", "Green", byName, error),
+        "a variant name selects a variant");
+    mr::asset::Scene byIndex;
+    check(loadVariant(fixture + "/material_variants.glb", "1", byIndex, error),
+        "a numeric variant selection resolves by index");
+    check(byName.selectedVariant == 1 && byIndex.selectedVariant == 1,
+        "the name and the index resolve to the same variant");
+    for (const char* node : { "Full coverage node", "Partial coverage node",
+             "No mapping node", "Two mappings node" }) {
+        const mr::asset::Primitive* named = primitiveFor(byName, node);
+        const mr::asset::Primitive* indexed = primitiveFor(byIndex, node);
+        check(named != nullptr && indexed != nullptr && named->material == indexed->material,
+            "name and index selection remap identically");
+    }
+
+    bool materialsUnchanged = byName.materials.size() == core.materials.size();
+    if (materialsUnchanged) {
+        for (std::size_t i = 0; i < core.materials.size(); ++i) {
+            materialsUnchanged = materialsUnchanged &&
+                byName.materials[i].baseColorFactor == core.materials[i].baseColorFactor &&
+                byName.materials[i].alphaMode == core.materials[i].alphaMode &&
+                byName.materials[i].alphaCutoff == core.materials[i].alphaCutoff &&
+                byName.materials[i].doubleSided == core.materials[i].doubleSided &&
+                byName.materials[i].metallicFactor == core.materials[i].metallicFactor &&
+                byName.materials[i].roughnessFactor == core.materials[i].roughnessFactor;
+        }
+    }
+    check(materialsUnchanged, "selection never rewrites the material table");
+
+    const mr::asset::Primitive* greenFull = primitiveFor(byName, "Full coverage node");
+    const mr::asset::Primitive* greenPartial = primitiveFor(byName, "Partial coverage node");
+    const mr::asset::Primitive* greenUnmapped = primitiveFor(byName, "No mapping node");
+    const mr::asset::Primitive* greenSplit = primitiveFor(byName, "Two mappings node");
+    if (greenFull != nullptr && greenPartial != nullptr && greenUnmapped != nullptr &&
+        greenSplit != nullptr) {
+        check(greenFull->material == 2,
+            "a full-coverage primitive takes the selected variant's material");
+        check(greenPartial->material == 4,
+            "a partial mapping applies exactly to the variant it lists");
+        check(greenUnmapped->material == 0,
+            "an unmapped primitive keeps its core material");
+        check(greenSplit->material == 0,
+            "a two-mapping primitive keeps its core material for the uncovered variant");
+        check(greenFull->alphaMode == mr::asset::AlphaMode::Mask && greenFull->doubleSided,
+            "alphaMode and doubleSided follow the remapped material");
+    }
+
+    mr::asset::Scene red;
+    check(loadVariant(fixture + "/material_variants.glb", "0", red, error),
+        "the first variant is reachable by index");
+    const mr::asset::Primitive* redFull = primitiveFor(red, "Full coverage node");
+    const mr::asset::Primitive* redPartial = primitiveFor(red, "Partial coverage node");
+    const mr::asset::Primitive* redSplit = primitiveFor(red, "Two mappings node");
+    check(red.selectedVariant == 0 && redFull != nullptr && redFull->material == 1 &&
+            redPartial != nullptr && redPartial->material == 0 &&
+            redSplit != nullptr && redSplit->material == 5,
+        "the first variant remaps full and split coverage only");
+
+    mr::asset::Scene blue;
+    check(loadVariant(fixture + "/material_variants.glb", "Blue", blue, error),
+        "the last variant is reachable by name");
+    const mr::asset::Primitive* blueFull = primitiveFor(blue, "Full coverage node");
+    const mr::asset::Primitive* bluePartial = primitiveFor(blue, "Partial coverage node");
+    const mr::asset::Primitive* blueSplit = primitiveFor(blue, "Two mappings node");
+    check(blue.selectedVariant == 2 && blueFull != nullptr && blueFull->material == 3 &&
+            bluePartial != nullptr && bluePartial->material == 0 &&
+            blueSplit != nullptr && blueSplit->material == 6,
+        "the last variant remaps full and split coverage only");
+
+    mr::asset::Scene duplicate;
+    check(loadVariant(fixture + "/material_variants_duplicate.glb", "Twin", duplicate, error),
+        "a duplicate variant name still loads");
+    check(duplicate.variants.size() == 2 && duplicate.selectedVariant == 0,
+        "a duplicate name selects its first occurrence");
+    const mr::asset::Primitive* firstTwin = primitiveFor(duplicate, "Twin box node");
+    check(firstTwin != nullptr && firstTwin->material == 1,
+        "the first twin maps its primitive to the first material");
+
+    mr::asset::Scene secondTwin;
+    check(loadVariant(fixture + "/material_variants_duplicate.glb", "1", secondTwin, error),
+        "the second twin is still reachable by index");
+    const mr::asset::Primitive* secondTwinPrimitive = primitiveFor(secondTwin, "Twin box node");
+    check(secondTwin.selectedVariant == 1 && secondTwinPrimitive != nullptr &&
+            secondTwinPrimitive->material == 2,
+        "index selection reaches the duplicate-name variant");
+
+    mr::asset::Scene rejected;
+    std::string selectionError;
+    check(!loadVariant(fixture + "/material_variants.glb", "Greenish", rejected, selectionError),
+        "an unknown variant name fails");
+    check(selectionError.find(
+              "Variant 'Greenish' was not found. Available variants: 'Red' (0), 'Green' (1), 'Blue' (2).") !=
+            std::string::npos,
+        "the unknown name error lists every available variant");
+    check(!loadVariant(fixture + "/material_variants.glb", "9", rejected, selectionError) &&
+            selectionError.find("Variant '9' was not found.") != std::string::npos,
+        "an out-of-range variant index fails");
+    check(!loadVariant(fixture + "/quantized_required.glb", "Default", rejected, selectionError) &&
+            selectionError.find("declares no KHR_materials_variants variants") !=
+                std::string::npos,
+        "selecting a variant on an asset without the extension fails");
+
+    expectFailure("material_bad_variants_root.glb",
+        "a non-array variants table is rejected",
+        "KHR_materials_variants must be an object with a 'variants' array.");
+    expectFailure("material_bad_variants_name.glb",
+        "a variant entry without a name is rejected",
+        "variants[1] must be an object with a string 'name'.");
+    expectFailure("material_bad_variants_mapping_material.glb",
+        "a mapping material index out of range is rejected",
+        "mapping[0] material 99 is out of range (1 material(s)).");
+    expectFailure("material_bad_variants_mapping_index.glb",
+        "a mapping variant index out of range is rejected",
+        "mapping[0] variant 5 is out of range (1 variant(s)).");
+    expectFailure("material_bad_variants_empty_mappings.glb",
+        "an empty mappings array is rejected even without a selection",
+        "mappings must be a non-empty array.");
+}
+
 void testMeshQuantization()
 {
     const std::string fixture = MR_FIXTURE_DIR;
@@ -3022,6 +3188,7 @@ int main()
     testMaterialLayers();
     testMaterialTransmission();
     testMaterialDiffuseTransmission();
+    testMaterialVariants();
     testMeshQuantization();
     testDraco();
     testLodChains();

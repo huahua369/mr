@@ -1983,6 +1983,7 @@ bool supportedRequiredExtension(const std::string& extension)
         extension == "KHR_texture_basisu" ||
         extension == "KHR_draco_mesh_compression" ||
         extension == "KHR_mesh_quantization" ||
+        extension == "KHR_materials_variants" ||
         extension == "MSFT_lod";
 }
 
@@ -1999,6 +2000,194 @@ std::string extensionHint(const std::string& extension)
         return " meshopt-compressed buffers are not supported; export uncompressed buffers.";
     }
     return {};
+}
+
+// KHR_materials_variants is import-time only: the root name table and every
+// primitive mapping are validated once, then the selected variant rewrites the
+// effective material index before traversal. Nothing renders differently unless
+// a variant was requested.
+struct VariantContext
+{
+    std::vector<std::string> names;
+    std::size_t mappings = 0;
+    std::size_t remappedPrimitives = 0;
+    int selected = -1;
+};
+
+bool parseVariantNames(const tinygltf::Model& model, VariantContext& variants, std::string& error)
+{
+    const auto extension = model.extensions.find("KHR_materials_variants");
+    if (extension == model.extensions.end()) {
+        return true;
+    }
+
+    const tinygltf::Value& root = extension->second;
+    if (!root.IsObject() || !root.Has("variants") || !root.Get("variants").IsArray()) {
+        error = "KHR_materials_variants must be an object with a 'variants' array.";
+        return false;
+    }
+    const tinygltf::Value& list = root.Get("variants");
+    if (list.ArrayLen() == 0) {
+        error = "KHR_materials_variants declares an empty 'variants' array.";
+        return false;
+    }
+
+    for (std::size_t i = 0; i < list.ArrayLen(); ++i) {
+        const tinygltf::Value& entry = list.Get(i);
+        const std::string at = "KHR_materials_variants variants[" + std::to_string(i) + "] ";
+        if (!entry.IsObject() || !entry.Has("name") || !entry.Get("name").IsString()) {
+            error = at + "must be an object with a string 'name'.";
+            return false;
+        }
+        std::string name = entry.Get("name").Get<std::string>();
+        if (name.empty()) {
+            error = at + "has an empty name.";
+            return false;
+        }
+        if (std::find(variants.names.begin(), variants.names.end(), name) != variants.names.end()) {
+            logWarn("KHR_materials_variants declares duplicate variant name '%s'; "
+                    "selections by name use the first occurrence.",
+                name.c_str());
+        }
+        variants.names.push_back(std::move(name));
+    }
+    return true;
+}
+
+bool resolveVariantSelection(
+    const VariantContext& variants,
+    const std::string& selection,
+    int& selected,
+    std::string& error)
+{
+    if (selection.empty()) {
+        return true;
+    }
+    if (variants.names.empty()) {
+        error = "The model declares no KHR_materials_variants variants; cannot select '" +
+            selection + "'.";
+        return false;
+    }
+
+    for (std::size_t i = 0; i < variants.names.size(); ++i) {
+        if (variants.names[i] == selection) {
+            selected = static_cast<int>(i);
+            return true;
+        }
+    }
+
+    bool numeric = true;
+    std::size_t value = 0;
+    for (const char character : selection) {
+        if (character < '0' || character > '9') {
+            numeric = false;
+            break;
+        }
+        value = std::min<std::size_t>(value * 10 + static_cast<std::size_t>(character - '0'), 1'000'000);
+    }
+    if (numeric && value < variants.names.size()) {
+        selected = static_cast<int>(value);
+        return true;
+    }
+
+    std::string available;
+    for (std::size_t i = 0; i < variants.names.size(); ++i) {
+        if (!available.empty()) {
+            available += ", ";
+        }
+        available += "'" + variants.names[i] + "' (" + std::to_string(i) + ")";
+    }
+    error = "Variant '" + selection + "' was not found. Available variants: " + available + ".";
+    return false;
+}
+
+bool applyVariantMappings(tinygltf::Model& model, VariantContext& variants, std::string& error)
+{
+    // Every mapping is validated even when no variant is selected: a malformed
+    // mapping is a defect of the asset, not of the selection.
+    for (std::size_t mesh = 0; mesh < model.meshes.size(); ++mesh) {
+        for (std::size_t index = 0; index < model.meshes[mesh].primitives.size(); ++index) {
+            tinygltf::Primitive& primitive = model.meshes[mesh].primitives[index];
+            const auto extension = primitive.extensions.find("KHR_materials_variants");
+            if (extension == primitive.extensions.end()) {
+                continue;
+            }
+
+            const std::string where = "mesh[" + std::to_string(mesh) + "] primitive[" +
+                std::to_string(index) + "]: ";
+            const tinygltf::Value& root = extension->second;
+            if (!root.IsObject() || !root.Has("mappings") || !root.Get("mappings").IsArray() ||
+                root.Get("mappings").ArrayLen() == 0) {
+                error = where + "KHR_materials_variants mappings must be a non-empty array.";
+                return false;
+            }
+
+            const tinygltf::Value& mappings = root.Get("mappings");
+            std::vector<int> materialForVariant(variants.names.size(), -1);
+            std::vector<int> mappedBy(variants.names.size(), -1);
+            for (std::size_t m = 0; m < mappings.ArrayLen(); ++m) {
+                const tinygltf::Value& mapping = mappings.Get(m);
+                const std::string at = where + "mapping[" + std::to_string(m) + "] ";
+                if (!mapping.IsObject() || !mapping.Has("material") ||
+                    !mapping.Get("material").IsInt()) {
+                    error = at + "must be an object with an integer 'material'.";
+                    return false;
+                }
+                const int material = mapping.Get("material").GetNumberAsInt();
+                if (material < 0 || static_cast<std::size_t>(material) >= model.materials.size()) {
+                    error = at + "material " + std::to_string(material) + " is out of range (" +
+                        std::to_string(model.materials.size()) + " material(s)).";
+                    return false;
+                }
+                if (!mapping.Has("variants") || !mapping.Get("variants").IsArray() ||
+                    mapping.Get("variants").ArrayLen() == 0) {
+                    error = at + "variants must be a non-empty array.";
+                    return false;
+                }
+
+                ++variants.mappings;
+                const tinygltf::Value& list = mapping.Get("variants");
+                std::vector<int> seen;
+                for (std::size_t v = 0; v < list.ArrayLen(); ++v) {
+                    const tinygltf::Value& entry = list.Get(v);
+                    if (!entry.IsInt()) {
+                        error = at + "variant entries must be integers.";
+                        return false;
+                    }
+                    const int variant = entry.GetNumberAsInt();
+                    if (variant < 0 ||
+                        static_cast<std::size_t>(variant) >= variants.names.size()) {
+                        error = at + "variant " + std::to_string(variant) +
+                            " is out of range (" + std::to_string(variants.names.size()) +
+                            " variant(s)).";
+                        return false;
+                    }
+                    if (std::find(seen.begin(), seen.end(), variant) != seen.end()) {
+                        logWarn("%smapping[%zu] lists variant %d twice; the duplicate is ignored.",
+                            where.c_str(),
+                            m,
+                            variant);
+                        continue;
+                    }
+                    seen.push_back(variant);
+                    if (mappedBy[variant] >= 0) {
+                        error = at + "variant " + std::to_string(variant) + " ('" +
+                            variants.names[variant] + "') is already mapped by mapping[" +
+                            std::to_string(mappedBy[variant]) + "].";
+                        return false;
+                    }
+                    mappedBy[variant] = static_cast<int>(m);
+                    materialForVariant[variant] = material;
+                }
+            }
+
+            if (variants.selected >= 0 && materialForVariant[variants.selected] >= 0) {
+                primitive.material = materialForVariant[variants.selected];
+                ++variants.remappedPrimitives;
+            }
+        }
+    }
+    return true;
 }
 
 void generateNormals(
@@ -4928,6 +5117,17 @@ bool loadGltf(
         }
     }
 
+    VariantContext materialVariants;
+    if (!parseVariantNames(model, materialVariants, error)) {
+        return false;
+    }
+    if (!resolveVariantSelection(
+            materialVariants, options.variant, materialVariants.selected, error)) {
+        return false;
+    }
+    scene.variants = materialVariants.names;
+    scene.selectedVariant = materialVariants.selected;
+
     QuantizationContext quantization;
     quantization.required =
         std::find(model.extensionsRequired.begin(), model.extensionsRequired.end(),
@@ -4964,6 +5164,24 @@ bool loadGltf(
             return false;
         }
         scene.materials.push_back(material);
+    }
+
+    if (!applyVariantMappings(model, materialVariants, error)) {
+        return false;
+    }
+    if (!materialVariants.names.empty()) {
+        if (materialVariants.selected >= 0) {
+            logInfo("KHR_materials_variants: %zu variant(s) | selected %d \"%s\" | %zu mapping(s), "
+                    "%zu primitive(s) remapped",
+                materialVariants.names.size(),
+                materialVariants.selected,
+                materialVariants.names[static_cast<std::size_t>(materialVariants.selected)].c_str(),
+                materialVariants.mappings,
+                materialVariants.remappedPrimitives);
+        } else {
+            logInfo("KHR_materials_variants: %zu variant(s) | no selection (core materials)",
+                materialVariants.names.size());
+        }
     }
 
     std::size_t transformedSlots = 0;

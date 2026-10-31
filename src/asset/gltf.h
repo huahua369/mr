@@ -372,6 +372,11 @@ struct Scene
     // Primitives whose geometry was decoded from KHR_draco_mesh_compression.
     // Nodes sharing a compressed mesh add to the draw count, not this one.
     std::size_t dracoPrimitives = 0;
+    // KHR_materials_variants names in file order and the selected index (-1
+    // when no variant was requested). Primitive material indices already
+    // reflect the selection; the material table itself is never rewritten.
+    std::vector<std::string> variants;
+    int selectedVariant = -1;
 
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };
@@ -385,6 +390,9 @@ struct LoadOptions
     // False rejects assets that use KHR_draco_mesh_compression instead of
     // decoding them (--no-draco), which keeps the failure path observable.
     bool draco = true;
+    // KHR_materials_variants selection by name or 0-based index (--variant).
+    // Empty keeps every primitive on its core material.
+    std::string variant;
 };
 
 bool loadGltf(

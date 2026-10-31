@@ -96,7 +96,7 @@ const char* formatName(SDL_GPUShaderFormat format)
     case SDL_GPU_SHADERFORMAT_DXBC: return "DXBC";
     case SDL_GPU_SHADERFORMAT_DXIL: return "DXIL";
     case SDL_GPU_SHADERFORMAT_MSL: return "MSL";
-    case SDL_GPU_SHADERFORMAT_METALLIB: return "metallib";
+    case SDL_GPU_SHADERFORMAT_METALLIB: return "METALLIB";
     case SDL_GPU_SHADERFORMAT_SPIRV: return "SPIR-V";
     default: return "unknown";
     }
@@ -134,8 +134,14 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
     destroy();
     window_ = window;
 
+#if defined(__APPLE__)
+    // Apple builds books only metallib products; asking for MSL as well would
+    // let the selection chain pick .msl files this build never emits (M4-03).
+    const SDL_GPUShaderFormat requestedFormats = SDL_GPU_SHADERFORMAT_METALLIB;
+#else
     const SDL_GPUShaderFormat requestedFormats =
         SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
+#endif
 
     bool debug = config.debug;
     for (int attempt = 0; attempt < 2 && !device_; ++attempt) {
