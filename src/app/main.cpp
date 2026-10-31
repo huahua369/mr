@@ -78,6 +78,7 @@ struct Options
     mr::DebugView debugView = mr::DebugView::None;
     bool cullProbe = false;
     bool clusterProbe = false;
+    mr::cluster::ForwardPlusMode forwardPlus = mr::cluster::ForwardPlusMode::Auto;
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
     bool mipProbe = false;
@@ -165,6 +166,8 @@ void printUsage()
         "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --cluster-probe      build the Forward+ tile lists on the GPU and check them, then exit\n"
+        "  --forward-plus       force Forward+ 2D light clustering on\n"
+        "  --no-forward-plus    force the pre-M6-01 global 8-light loop\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
         "  --leak-probe         drop one 4 KiB buffer on purpose to exercise the resource ledger, then exit\n"
         "  --upload-probe       submit a batch of buffer/texture uploads, verify them byte-for-byte, then exit\n"
@@ -453,6 +456,10 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.cullProbe = true;
         } else if (argument == "--cluster-probe") {
             options.clusterProbe = true;
+        } else if (argument == "--forward-plus") {
+            options.forwardPlus = mr::cluster::ForwardPlusMode::On;
+        } else if (argument == "--no-forward-plus") {
+            options.forwardPlus = mr::cluster::ForwardPlusMode::Off;
         } else if (argument == "--bloom-threshold") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for --bloom-threshold");
@@ -1007,6 +1014,7 @@ int main(int argc, char** argv)
         rendererConfig.msaa = options.msaa;
         rendererConfig.gltfLights = options.gltfLights;
         rendererConfig.lightScale = options.lightScale;
+        rendererConfig.forwardPlus = options.forwardPlus;
         rendererConfig.animation = options.animation;
         rendererConfig.animationSelection = options.animationSelection;
         rendererConfig.animationTime = options.animationTime;

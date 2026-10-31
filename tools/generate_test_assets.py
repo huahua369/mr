@@ -8210,6 +8210,437 @@ def build_animation_sampling() -> None:
     write_glb(document, bytes(builder.binary), FIXTURE_DIR / "animation_sampling.glb")
 
 
+def build_lights_cluster_showcase() -> None:
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Matte ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.31, 0.33, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.92,
+            },
+        }
+    )
+    sphere = builder.add_material(
+        {
+            "name": "Neutral sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.8, 0.82, 1.0],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.35,
+            },
+        }
+    )
+    block = builder.add_material(
+        {
+            "name": "Shadow block",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.62, 0.65, 0.7, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.55,
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(5.0, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.62, segments=32, rings=16
+    )
+    sphere_mesh = builder.add_mesh(
+        "Sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, sphere
+    )
+    block_positions, block_normals, block_uvs, block_indices = box(0.45)
+    block_mesh = builder.add_mesh(
+        "Block", block_positions, block_normals, block_uvs, block_indices, block
+    )
+
+    roots: list[int] = [builder.add_node("Ground node", mesh=ground_mesh)]
+    for index, x in enumerate((-3.2, -1.6, 0.0, 1.6, 3.2)):
+        roots.append(
+            builder.add_node(f"Sphere {index}", mesh=sphere_mesh, translation=(x, 0.62, 0.0))
+        )
+    roots.append(builder.add_node("Shadow block", mesh=block_mesh, translation=(0.0, 0.45, -2.0)))
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.96, 0.9], "intensity": 1.4}
+    ]
+    instances: list[tuple[int, int, tuple[float, float, float] | None, tuple[float, float, float] | None]] = [
+        (0, sun_node, None, (0.4, -1.0, 0.35))
+    ]
+
+    global_specs = (
+        ("Global warm point", "point", (-3.4, 2.0, 3.4), (1.0, 0.62, 0.3), 14.0, None),
+        ("Global cool point", "point", (3.4, 2.0, 3.4), (0.32, 0.55, 1.0), 14.0, None),
+        ("Global green point", "point", (-3.4, 2.0, -3.4), (0.35, 1.0, 0.55), 14.0, None),
+        ("Global pink point", "point", (3.4, 2.0, -3.4), (1.0, 0.35, 0.7), 14.0, None),
+        ("Global spot 0", "spot", (-2.4, 4.2, 2.4), (1.0, 0.9, 0.75), 60.0, (0.0, 0.0, 0.0)),
+        ("Global spot 1", "spot", (2.4, 4.2, 2.4), (0.9, 0.95, 1.0), 60.0, (0.0, 0.0, 0.0)),
+        ("Global spot 2", "spot", (-2.4, 4.2, -2.4), (1.0, 0.85, 0.7), 60.0, (0.0, 0.0, 0.0)),
+        ("Global spot 3", "spot", (2.4, 4.2, -2.4), (0.8, 0.9, 1.0), 60.0, (0.0, 0.0, 0.0)),
+    )
+    for name, light_type, position, color, intensity, target in global_specs:
+        node = builder.add_node(f"{name} node")
+        roots.append(node)
+        definition = {
+            "name": name,
+            "type": light_type,
+            "color": list(color),
+            "intensity": intensity,
+        }
+        direction = None
+        if light_type == "spot":
+            definition["spot"] = {"innerConeAngle": 0.32, "outerConeAngle": 0.55}
+            direction = tuple(target[i] - position[i] for i in range(3))
+        definitions.append(definition)
+        instances.append((len(definitions) - 1, node, position, direction))
+
+    palette = (
+        (1.0, 0.55, 0.22),
+        (0.32, 0.55, 1.0),
+        (0.35, 1.0, 0.55),
+        (1.0, 0.35, 0.7),
+    )
+    grid = 16
+    for row in range(grid):
+        for column in range(grid):
+            x = -3.6 + column * 0.48
+            z = -3.6 + row * 0.48
+            color = palette[(row * grid + column) % len(palette)]
+            name = f"Cluster point {row:02d}-{column:02d}"
+            node = builder.add_node(f"{name} node")
+            roots.append(node)
+            definitions.append(
+                {
+                    "name": name,
+                    "type": "point",
+                    "color": list(color),
+                    "intensity": 2.5,
+                    "range": 2.2,
+                }
+            )
+            instances.append((len(definitions) - 1, node, (x, 1.5, z), None))
+
+    add_punctual_lights(builder, definitions, instances)
+    document = builder.document(roots, "mr lights cluster showcase")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), MODEL_DIR / "lights_cluster_showcase.glb")
+
+
+def build_lights_cluster_300() -> None:
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Matte ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.31, 0.33, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.92,
+            },
+        }
+    )
+    sphere = builder.add_material(
+        {
+            "name": "Neutral sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.78, 0.78, 0.8, 1.0],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.4,
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(5.0, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.5, segments=24, rings=12
+    )
+    sphere_mesh = builder.add_mesh(
+        "Sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, sphere
+    )
+
+    roots: list[int] = [builder.add_node("Ground node", mesh=ground_mesh)]
+    for index, x in enumerate((-1.5, 0.0, 1.5)):
+        roots.append(
+            builder.add_node(f"Sphere {index}", mesh=sphere_mesh, translation=(x, 0.5, 0.0))
+        )
+
+    definitions = []
+    instances = []
+    palette = (
+        (1.0, 0.6, 0.3),
+        (0.4, 0.6, 1.0),
+        (0.45, 1.0, 0.6),
+    )
+    for row in range(15):
+        for column in range(20):
+            x = -3.8 + column * 0.4
+            z = -2.8 + row * 0.4
+            color = palette[(row * 20 + column) % len(palette)]
+            name = f"Cluster point {row:02d}-{column:02d}"
+            node = builder.add_node(f"{name} node")
+            roots.append(node)
+            definitions.append(
+                {
+                    "name": name,
+                    "type": "point",
+                    "color": list(color),
+                    "intensity": 2.0,
+                    "range": 2.0,
+                }
+            )
+            instances.append((len(definitions) - 1, node, (x, 1.4, z), None))
+
+    add_punctual_lights(builder, definitions, instances)
+    document = builder.document(roots, "mr lights cluster 300 fixture")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "lights_cluster_300.glb")
+
+
+def build_lights_cluster_8() -> None:
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Matte ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.3, 0.31, 0.33, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.92,
+            },
+        }
+    )
+    sphere = builder.add_material(
+        {
+            "name": "Neutral sphere",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.8, 0.82, 1.0],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.35,
+            },
+        }
+    )
+    block = builder.add_material(
+        {
+            "name": "Shadow block",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.62, 0.65, 0.7, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.55,
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(6.0, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.6, segments=32, rings=16
+    )
+    sphere_mesh = builder.add_mesh(
+        "Sphere", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, sphere
+    )
+    block_positions, block_normals, block_uvs, block_indices = box(0.45)
+    block_mesh = builder.add_mesh(
+        "Block", block_positions, block_normals, block_uvs, block_indices, block
+    )
+
+    roots: list[int] = [builder.add_node("Ground node", mesh=ground_mesh)]
+    for index, x in enumerate((-1.8, 0.0, 1.8)):
+        roots.append(
+            builder.add_node(f"Sphere {index}", mesh=sphere_mesh, translation=(x, 0.6, 0.0))
+        )
+    roots.append(builder.add_node("Shadow block", mesh=block_mesh, translation=(0.0, 0.45, -2.0)))
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.96, 0.9], "intensity": 1.4}
+    ]
+    instances = [(0, sun_node, None, (0.4, -1.0, 0.35))]
+
+    global_lights = (
+        ("Global warm point", "point", (-2.4, 0.9, 0.8), (1.0, 0.62, 0.3), 70.0, None),
+        ("Global cool point", "point", (2.4, 0.9, 0.6), (0.32, 0.55, 1.0), 70.0, None),
+        ("Global spot 0", "spot", (0.0, 3.6, 1.2), (1.0, 0.94, 0.82), 180.0, (0.0, 0.0, 0.0)),
+        ("Global spot 1", "spot", (0.0, 3.6, -1.8), (0.9, 0.95, 1.0), 180.0, (0.0, 0.0, 0.0)),
+    )
+    for name, light_type, position, color, intensity, target in global_lights:
+        node = builder.add_node(f"{name} node")
+        roots.append(node)
+        definition = {
+            "name": name,
+            "type": light_type,
+            "color": list(color),
+            "intensity": intensity,
+        }
+        direction = None
+        if light_type == "spot":
+            definition["spot"] = {"innerConeAngle": 0.3, "outerConeAngle": 0.55}
+            direction = tuple(target[i] - position[i] for i in range(3))
+        definitions.append(definition)
+        instances.append((len(definitions) - 1, node, position, direction))
+
+    finite_lights = (
+        ("Finite point 0", (-3.0, 0.5, 0.0), (1.0, 0.6, 0.25), 3.0, 3.0),
+        ("Finite point 1", (3.0, 0.5, 0.0), (0.35, 0.6, 1.0), 3.0, 3.0),
+        ("Finite point 2", (0.0, 0.5, 2.0), (0.4, 1.0, 0.6), 3.0, 3.0),
+    )
+    for name, position, color, intensity, light_range in finite_lights:
+        node = builder.add_node(f"{name} node")
+        roots.append(node)
+        definitions.append(
+            {
+                "name": name,
+                "type": "point",
+                "color": list(color),
+                "intensity": intensity,
+                "range": light_range,
+            }
+        )
+        instances.append((len(definitions) - 1, node, position, None))
+
+    add_punctual_lights(builder, definitions, instances)
+    document = builder.document(roots, "mr lights cluster 8 fixture")
+    document["extensionsUsed"] = ["KHR_lights_punctual"]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "lights_cluster_8.glb")
+
+
+def build_lights_transmission() -> None:
+    builder = GltfBuilder()
+
+    ground = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.28, 0.3, 0.33, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    backdrop = builder.add_material(
+        {
+            "name": "Backdrop",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.16, 0.24, 0.38, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.8,
+            },
+        }
+    )
+    red_block = builder.add_material(
+        {
+            "name": "Red block",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.75, 0.18, 0.14, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.5,
+            },
+        }
+    )
+    clear_glass = builder.add_material(
+        {
+            "name": "Clear glass",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.92, 0.96, 0.97, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.06,
+            },
+            "extensions": {
+                "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                "KHR_materials_ior": {"ior": 1.5},
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.8,
+                    "attenuationColor": [0.9, 0.95, 1.0],
+                    "attenuationDistance": 3.0,
+                },
+            },
+        }
+    )
+
+    ground_positions, ground_normals, _, ground_indices = ground_plane(5.0, 2.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, None, ground_indices, ground
+    )
+    wall_positions, wall_normals, wall_uvs, wall_indices = vertical_quad(3.0, 3.0)
+    wall_mesh = builder.add_mesh(
+        "Backdrop", wall_positions, wall_normals, wall_uvs, wall_indices, backdrop
+    )
+    block_positions, block_normals, block_uvs, block_indices = box(0.35)
+    red_mesh = builder.add_mesh(
+        "Red block", block_positions, block_normals, block_uvs, block_indices, red_block
+    )
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        0.7, segments=40, rings=20
+    )
+    glass_mesh = builder.add_mesh(
+        "Clear glass", sphere_positions, sphere_normals, sphere_uvs, sphere_indices, clear_glass
+    )
+
+    roots: list[int] = [builder.add_node("Ground node", mesh=ground_mesh)]
+    roots.append(builder.add_node("Backdrop node", mesh=wall_mesh, translation=(0.0, 0.0, -2.3)))
+    roots.append(
+        builder.add_node("Red block node", mesh=red_mesh, translation=(-0.45, 0.35, -1.15))
+    )
+    roots.append(builder.add_node("Clear glass node", mesh=glass_mesh, translation=(0.0, 0.8, 0.0)))
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    definitions = [
+        {"name": "Key sun", "type": "directional", "color": [1.0, 0.97, 0.92], "intensity": 1.6}
+    ]
+    instances = [(0, sun_node, None, (0.4, -1.0, 0.3))]
+
+    point_lights = (
+        ("Warm point", (-2.4, 1.8, 1.2), (1.0, 0.6, 0.28), 30.0, 6.0),
+        ("Cool point", (2.4, 1.8, 1.0), (0.35, 0.6, 1.0), 30.0, 6.0),
+        ("Green point", (-1.8, 0.8, -1.4), (0.4, 1.0, 0.6), 20.0, 6.0),
+        ("Pink point", (1.8, 0.8, -1.2), (1.0, 0.4, 0.7), 20.0, 6.0),
+    )
+    for name, position, color, intensity, light_range in point_lights:
+        node = builder.add_node(f"{name} node")
+        roots.append(node)
+        definitions.append(
+            {
+                "name": name,
+                "type": "point",
+                "color": list(color),
+                "intensity": intensity,
+                "range": light_range,
+            }
+        )
+        instances.append((len(definitions) - 1, node, position, None))
+
+    add_punctual_lights(builder, definitions, instances)
+    document = builder.document(roots, "mr lights transmission fixture")
+    document["extensionsUsed"] = [
+        "KHR_lights_punctual",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+        "KHR_materials_ior",
+    ]
+    document["extensionsRequired"] = [
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+    ]
+    document["extensions"] = builder.document_extensions
+    write_glb(document, bytes(builder.binary), FIXTURE_DIR / "lights_transmission.glb")
+
+
 def main() -> None:
     MODELS = MODEL_DIR
     MODELS.mkdir(parents=True, exist_ok=True)
@@ -8217,6 +8648,7 @@ def main() -> None:
     build_instance_showcase()
     build_transparency_showcase()
     build_lights_showcase()
+    build_lights_cluster_showcase()
     build_animation_showcase()
     build_skinning_showcase()
     build_morph_showcase()
@@ -8244,6 +8676,9 @@ def main() -> None:
     build_fixtures()
     build_quantized_fixtures()
     build_material_variant_fixtures()
+    build_lights_cluster_300()
+    build_lights_cluster_8()
+    build_lights_transmission()
     build_animation_sampling()
     build_skinning_sampling()
     build_morph_sampling()

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "mr_shared.slang"
+#if MR_FORWARD_PLUS
+#include "cluster_shade.slang"
+#endif
 
 // Shared between scene.slang (opaque/alpha-blended batch) and oit.slang
 // (per-triangle accumulation pass). Both declare the same resource bindings so
@@ -916,6 +919,75 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         }
     }
 
+#if MR_FORWARD_PLUS
+    // Finite-range point/spot lights live in the 2D cluster lists instead of the
+    // eight global slots. The tile covers this pixel; an over-full tile walks
+    // the whole clustered pool rather than its truncated index list.
+    if (clusterParams[0].tilesX > 0u && clusterParams[0].tilesY > 0u)
+    {
+        const uint clusterTile =
+            clusterTileIndex(input.position.xy, clusterParams[0]);
+        const uint packed = clusterCounts[clusterTile];
+        const bool overflow = (packed & kClusterOverflowBit) != 0u;
+        const uint clusteredCount = overflow
+            ? clusterParams[0].lightCount
+            : (packed & kClusterCountMask);
+        for (uint entry = 0; entry < clusteredCount; ++entry)
+        {
+            const uint lightIndex = overflow
+                ? entry
+                : clusterIndices[clusterTile * kClusterMaxIndicesPerTile + entry];
+            ClusterLightGPU light = clusterLights[lightIndex];
+            float3 offset = light.positionRange.xyz - input.worldPosition;
+            float distanceToLight = length(offset);
+            float3 punctualToLight = offset / max(distanceToLight, 1.0e-4);
+            float3 punctualRadiance = light.colorIntensity.rgb *
+                (light.colorIntensity.w *
+                    punctualDistanceAttenuation(distanceToLight, light.positionRange.w));
+            if (light.directionType.w > 1.5)
+            {
+                punctualRadiance *= punctualSpotAttenuation(
+                    dot(light.directionType.xyz, -punctualToLight),
+                    light.cone.x,
+                    light.cone.y);
+            }
+            if (anisotropyActive || iridescenceActive)
+            {
+                direct += shadeDirectLightLayered(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb, metallic, roughness, f0, f90, extendedShading,
+                    iridescenceActive, iridescenceFresnel, materialPS.iridescenceParams.x,
+                    anisotropyActive, anisotropyTangent, anisotropyBitangent,
+                    anisotropyAlphaT, anisotropyAlphaB);
+            }
+            else if (extendedShading)
+            {
+                direct += shadeDirectLightExtended(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb, metallic, roughness, f0, f90);
+            }
+            else
+            {
+                direct += shadeDirectLight(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb, metallic, roughness, f0);
+            }
+            if (sheenActive)
+            {
+                sheenDirect += shadeSheen(shadingNormal, toView, punctualToLight,
+                    sheenColor, sheenRoughness) * punctualRadiance *
+                    saturate(dot(shadingNormal, punctualToLight));
+            }
+            if (clearcoatActive)
+            {
+                coatDirect += clearcoatSpecular(coatNormal, toView, punctualToLight,
+                    clearcoatRoughness) * punctualRadiance *
+                    saturate(dot(coatNormal, punctualToLight));
+            }
+        }
+    }
+#endif
+
     float3 ambientDiffuse;
     float3 ambientSpecular;
     if (framePS.iblParams.x > 0.5)
@@ -1250,6 +1322,52 @@ float4 shadeScene(PSInput input)
                 baseColor.rgb, metallic, roughness, f0);
         }
     }
+
+#if MR_FORWARD_PLUS
+    // Same per-tile clustered loop as the layered path above.
+    if (clusterParams[0].tilesX > 0u && clusterParams[0].tilesY > 0u)
+    {
+        const uint clusterTile =
+            clusterTileIndex(input.position.xy, clusterParams[0]);
+        const uint packed = clusterCounts[clusterTile];
+        const bool overflow = (packed & kClusterOverflowBit) != 0u;
+        const uint clusteredCount = overflow
+            ? clusterParams[0].lightCount
+            : (packed & kClusterCountMask);
+        for (uint entry = 0; entry < clusteredCount; ++entry)
+        {
+            const uint lightIndex = overflow
+                ? entry
+                : clusterIndices[clusterTile * kClusterMaxIndicesPerTile + entry];
+            ClusterLightGPU light = clusterLights[lightIndex];
+            float3 offset = light.positionRange.xyz - input.worldPosition;
+            float distanceToLight = length(offset);
+            float3 punctualToLight = offset / max(distanceToLight, 1.0e-4);
+            float3 punctualRadiance = light.colorIntensity.rgb *
+                (light.colorIntensity.w *
+                    punctualDistanceAttenuation(distanceToLight, light.positionRange.w));
+            if (light.directionType.w > 1.5)
+            {
+                punctualRadiance *= punctualSpotAttenuation(
+                    dot(light.directionType.xyz, -punctualToLight),
+                    light.cone.x,
+                    light.cone.y);
+            }
+            if (extendedShading)
+            {
+                direct += shadeDirectLightExtended(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb, metallic, roughness, f0, f90);
+            }
+            else
+            {
+                direct += shadeDirectLight(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb, metallic, roughness, f0);
+            }
+        }
+    }
+#endif
 
     float3 ambientDiffuse;
     float3 ambientSpecular;
