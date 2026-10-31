@@ -53,7 +53,7 @@ mr.exe --model assets\models\scale_block.glb --benchmark --hidden --novsync
 - **M1 静态 glTF PBR 查看器**：`.glb/.gltf` 导入、金属度-粗糙度 PBR、完整材质贴图、alphaMask/BLEND、双面与负缩放、阴影、HDR + ACES、截图、性能基线；补做项 M1-08 按路径键控的资产注册表（命中跳过解码与上传、跨模型共享图片视图、capacity/LRU 预算）。
 - **M2 十项**：方向光阴影与调试、IBL、天空盒、实例化合批、逐像素半透明 OIT、点光/聚光、材质扩展（`KHR_texture_transform`/`KHR_materials_emissive_strength`）、MSAA 离屏解析、性能与回归。
 - **M3 十一项**：节点动画、GPU 蒙皮、变形目标、异步加载与运行期替换、GPU mip 生成、KTX2/BasisU、Draco、Bloom + FXAA、多级 LOD/剔除、大场景基准/10 分钟长稳、调试可视化。
-- **M4 已落地**：Windows 上的 Vulkan 运行验证（M4-01）、Windows 默认优先 Vulkan（M4-09）、Linux x64 编译/运行/CI（M4-02，只冻结 Linux 自己的基线）、发布打包（M4-04）、CI 化（M4-05）、第三方声明（M4-06）、稳定性（M4-07）、文档与发布说明（M4-08，即本文件与 `tools/check_docs.py`）。macOS/Metal（M4-03）未做。
+- **M4 已落地**：Windows 上的 Vulkan 运行验证（M4-01）、Windows 默认优先 Vulkan（M4-09）、Linux x64 编译/运行/CI（M4-02，只冻结 Linux 自己的基线）、发布打包（M4-04）、CI 化（M4-05）、第三方声明（M4-06）、稳定性（M4-07）、文档与发布说明（M4-08，即本文件与 `tools/check_docs.py`）。**macOS/Metal（M4-03）设计已冻结、Windows 半边已实现（2026-10-31），真机验证待 Apple 硬件**：Apple 只产 metallib 的构建分支、`xcrun`/Metal 配置期探测、`__APPLE__` 的 METALLIB-only 请求、BC7 探测 + KTX2 回退 RGBA8、Metal 前端代理 34/38 直编 + 4 条 Slang 发射器已知限制（行主序反证）均已落地，门禁 `M4-03 windows half: PASS`，机制见[架构](architecture.md) §5.35、偏离见 §12 第 44 条。
 - **M5-01 材质着色扩展**（2026-10-30，源码后于本包）：`KHR_materials_unlit`、`KHR_materials_ior` 与 `KHR_materials_specular` 的导入校验与着色——材质贴图槽 5→7（新增 specular 与 specularColor，共 11 个片元采样器）、`SceneMaterialPS` 224→320 B，三个扩展以位域开关驱动，未使用扩展的资产走原路径并保持历史基线逐字节一致。机制见[架构](architecture.md) §5.36、偏离见 §12 第 45 条。
 - **M5-02 材质层扩展**（2026-10-30，源码后于本包）：`KHR_materials_clearcoat`、`KHR_materials_sheen`、`KHR_materials_anisotropy` 与 `KHR_materials_iridescence` 的导入校验与分层着色——材质贴图槽 7→12（新增 clearcoat、clearcoatNormal、sheenColor、anisotropy 与 iridescenceThickness）、`SceneMaterialPS` 320→544 B、scene/OIT 片元用满 SDL_gpu 的 16 个采样器上限；clearcoatRoughness/sheenRoughness/iridescence 三张贴图只解析校验、按因子回退并 warning。四层着色在独立 `shadeSceneLayered` 里，未启用扩展的资产保持历史基线逐字节一致；transmission/volume 系列由 M5-03 补齐。机制见[架构](architecture.md) §5.37、偏离见 §12 第 46 条。
 - **M5-03 透射材质扩展**（2026-10-30，源码后于本包）：`KHR_materials_transmission` 与 `KHR_materials_volume` 的导入校验与屏幕空间折射——`scene`/`oit` 的 16 个片元采样器已满，透射面因此走独立的仅 fragment `transmission.frag`（14 个采样器 + 4 个 UBO，`SceneMaterialPS` 保持 544 B，新增 176 B 的 `TransmissionPS`）；主通道改 `RESOLVE_AND_STORE` 后把 HDR 颜色拷进每帧槽的 `sceneColorCopy` 供折射采样，透射 pass 位于主通道与 OIT 之间、写深度、近→远不合并，`--no-transmission` 关闭整条通道且不分配拷贝。既有 74 份着色器产物逐字节不变、只新增 2 份，`material_transmission_showcase.glb`（9 材质、7 个透射）在两后端 1280×720 各出一份截图。机制见[架构](architecture.md) §5.38、偏离见 §12 第 47 条。
@@ -160,17 +160,17 @@ vcpkg baseline、三元组、着色器 CLI 与构建目录约定见[构建与工
 - DXIL 运行期签名不可得（0/37 带 `SIGN` part）：D3D12 可能需要开发者模式；默认 Vulkan 不受影响。
 - 没有安装器、Authenticode 签名与 SmartScreen 声誉；首次运行可能被拦截。`mr.exe` 是 console 子系统，双击会先出现控制台窗口。
 - **干净机器未验证**：只有「静态 CRT + 零 DLL + 系统 DLL 导入白名单 + 仓库外解压 + 清环境变量」的近似证据。
-- macOS 未支持、Metal 后端未实现（M4-03）。Linux x64 自 M4-02 起可编译、无头运行并经 CI 构建，但没有发布包，也不与 Windows 比像素：Linux 只冻结自己的 1280×720 基线（`out/m4-02-linux-baseline.txt`，lavapipe）。
+- macOS 未支持、没有可用的 Metal 后端（M4-03 设计已冻结、Windows 半边已实现，真机验证待 Apple 硬件）。Linux x64 自 M4-02 起可编译、无头运行并经 CI 构建，但没有发布包，也不与 Windows 比像素：Linux 只冻结自己的 1280×720 基线（`out/m4-02-linux-baseline.txt`，lavapipe）。
 - `--hidden` 下 Vulkan 取不到交换链图像，只数已呈现帧的机器会停摆（截图仍走离屏目标）；`--mip-probe` 有 3/6 合成用例在 Vulkan 侧自跳过。
 - 没有 `--version`：版本只在启动行与 PE 资源里。
 - `mr` 自有代码的许可证尚未选择，仓库没有根 `LICENSE`；第三方文本见包内 `LICENSES/` 与 `third-party-licenses.md`。
-- CI 的两个 job（Windows 与 M4-02 起的 Linux `ubuntu-24.04`）都还没有在托管 runner 上首次运行过；Linux 一侧只有本机 WSL2 证据。
+- CI 的三个 job（Windows、M4-02 起的 Linux `ubuntu-24.04` 与 M4-03 起的 macOS `macos-14`）都还没有在托管 runner 上首次运行过；Linux 一侧只有本机 WSL2 证据，macOS 连本机证据都还没有。
 - 渲染能力边界（无 TAA/CSM/间接绘制/材质级 LOD 等）与各子系统限制的全文见 README「已知限制」。
 - 材质变体（`KHR_materials_variants`）只在加载期由 `--variant NAME|N` 选一份：无运行期切换、无 UI 与逐图元覆盖；名称精确匹配且大小写敏感，重复名字取第一个，同一图元被两条映射覆盖同一变体属硬失败；映射只换材质索引、不换几何或 LOD 链。
 
 ## 未做 / 下一步
 
-- M4-03 macOS/Metal（MSL/metallib、真机验证）。M4-02 Linux 已于 2026-10-29 完成，剩余动作只是托管 runner 首跑。
+- M4-03 macOS/Metal 的真机半边（metallib 产物、Mac 基线、`GPU driver: metal` 验证）：设计已冻结、Windows 半边已于 2026-10-31 实现（`M4-03 windows half: PASS`），剩余动作全部在 Apple 硬件上执行。M4-02 Linux 已于 2026-10-29 完成，剩余动作只是托管 runner 首跑。
 - clearcoat/sheen/anisotropy/iridescence 已于 M5-02 实现，但 scene/OIT 的 16 个片元采样器已是 SDL_gpu 上限（clearcoatRoughness/sheenRoughness/iridescence 三张贴图按因子回退并 warning，各向异性只作用于直接光）；transmission/volume 已于 M5-03 实现为独立的单层屏幕空间折射通道（透射面之间不互相折射、被先画透射面遮挡的 OIT 混合面不再参与合成、没有背面厚度/焦散/多次散射，四层扩展不在透射面叠加）；`KHR_materials_diffuse_transmission` 与 `KHR_materials_dispersion` 已于 M5-04 实现，扩散透射只是自身 UV 上的屏幕空间背景混合（不折射、不乘 occlusion/体积衰减、被有效 transmission 覆盖时后者优先），色散是三通道 IOR 各折射一次而非光谱采样，且透射片元的 16 个采样器已用满——再加任何材质贴图都必须先改通道设计。`KHR_mesh_quantization` 已于 M5-05 支持（纯导入项：量化 POSITION/NORMAL/TANGENT/TEXCOORD_0 与量化 morph 增量，解量化由资产用节点变换/`inverseBindMatrices`/`KHR_texture_transform` 表达，AABB 由解码后的 POSITION 计算），但 Draco 与量化 accessor 不组合、UV1 与 `EXT_meshopt_compression` 仍不支持、量化误差不补偿。`KHR_materials_variants` 已于 M5-06 支持（加载期按 `--variant NAME|N` 把图元材质换成所选变体，根 variants 表与逐图元 mappings 全量校验，未映射图元保持核心材质），但只在加载时选一份、无运行期切换/UI，映射不换几何或 LOD 链，同图元被两条映射覆盖同一变体属硬失败。M5-01～M5-06 都在 0.1.0 冻结包之外，包内仍是 M4-04 的旧字节（未来按新资产表出包是 143 份 / 34 份资产）。
 - DXIL 签名若工具链提供可用路径再评估；干净 Windows 机器实跑需要作者提供机器。
 - 安装器、代码签名、自动更新、SBOM 仍属范围外。
