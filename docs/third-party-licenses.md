@@ -107,7 +107,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 
 ## 5. 样例资产逐项记录
 
-`assets/`（35 份）、`tests/fixtures/`（116 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 152 份、20,892,084 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（36 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 156 份、21,145,612 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -120,6 +120,7 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `assets/models/ktx2_showcase.glb` | 294328 | `tools/generate_ktx2_assets.py` | 本项目 |
 | `assets/models/ktx2_showcase_png.glb` | 294280 | `tools/generate_ktx2_assets.py` | 本项目 |
 | `assets/models/light_probe.glb` | 2060 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/lights_cluster_showcase.glb` | 91620 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/lights_showcase.glb` | 49800 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/load_stress.glb` | 9129388 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/lod_showcase.glb` | 891056 | `tools/generate_test_assets.py` | 本项目 |
@@ -175,7 +176,10 @@ bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.t
 | `tests/fixtures/light_bad_cone.gltf` | 566 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/light_bad_index.gltf` | 490 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/light_bad_type.gltf` | 460 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/lights_cluster_300.glb` | 88392 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/lights_cluster_8.glb` | 29988 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/lights_punctual.gltf` | 2860 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/lights_transmission.glb` | 43528 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/lod_chain.gltf` | 2016 | 手写 JSON 夹具 | 本项目 |
 | `tests/fixtures/lod_invalid.glb` | 24264 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/lod_invalid.gltf` | 3184 | 手写 JSON 夹具 | 本项目 |

@@ -632,6 +632,136 @@ void testClusterMath()
     check(firstSixtyFour, "overflow keeps the first 64 indices in ascending order");
 }
 
+void testForwardPlusActivation()
+{
+    using mr::asset::LightType;
+    using mr::asset::PunctualLight;
+    namespace fp = mr::cluster;
+
+    const fp::Activation off =
+        fp::decideForwardPlus(fp::ForwardPlusMode::Off, 300, 300, 256);
+    check(!off.active && std::string(off.reason) == "forced off",
+        "the off switch always keeps the legacy loop");
+
+    const fp::Activation forced =
+        fp::decideForwardPlus(fp::ForwardPlusMode::On, 4, 4, 4);
+    check(forced.active && std::string(forced.reason) == "forced on",
+        "the on switch activates a non-empty clustered pool");
+
+    const fp::Activation forcedEmpty =
+        fp::decideForwardPlus(fp::ForwardPlusMode::On, 3, 0, 0);
+    check(!forcedEmpty.active &&
+            std::string(forcedEmpty.reason) == "forced on but the clustered pool is empty",
+        "a forced-on scene without a finite-range pool falls back");
+
+    const fp::Activation eight =
+        fp::decideForwardPlus(fp::ForwardPlusMode::Auto, 8, 8, 8);
+    check(!eight.active && std::string(eight.reason) == "at most 8 non-key lights",
+        "auto stays off while every non-key light fits the global pool");
+
+    const fp::Activation none =
+        fp::decideForwardPlus(fp::ForwardPlusMode::Auto, 9, 0, 0);
+    check(!none.active && std::string(none.reason) == "no finite-range point/spot lights",
+        "auto stays off without a finite-range candidate");
+
+    const fp::Activation autoOn =
+        fp::decideForwardPlus(fp::ForwardPlusMode::Auto, 9, 1, 1);
+    check(autoOn.active && std::string(autoOn.reason) == "more than 8 non-key lights",
+        "auto turns on past the eight global slots");
+
+    // The pools are disjoint: finite-range point/spot lights leave the global
+    // slots entirely and both sides rank with the same importance function.
+    const glm::vec3 boundsMin(-1.0f);
+    const glm::vec3 boundsMax(1.0f);
+    std::vector<PunctualLight> candidates(4);
+    candidates[0].type = LightType::Directional;
+    candidates[0].intensity = 100.0f;
+    candidates[1].type = LightType::Point;
+    candidates[1].range = 0.0f;
+    candidates[1].position = glm::vec3(0.5f);
+    candidates[1].intensity = 100.0f;
+    candidates[2].type = LightType::Spot;
+    candidates[2].range = 20.0f;
+    candidates[2].position = glm::vec3(-0.5f);
+    candidates[2].intensity = 5.0f;
+    candidates[3].type = LightType::Point;
+    candidates[3].range = 20.0f;
+    candidates[3].position = glm::vec3(0.0f);
+    candidates[3].intensity = 5.0f;
+
+    const fp::PoolSelection pools =
+        fp::selectLightPools(candidates, boundsMin, boundsMax);
+    check(pools.global.lights.size() == 2 && pools.globalIndices.size() == 2,
+        "the global pool keeps the directional and the range-0 point");
+    check(pools.globalIndices[0] == 0 && pools.globalIndices[1] == 1,
+        "global ties keep the import order");
+    check(pools.clustered.lights.size() == 2 && pools.clustered.indices.size() == 2,
+        "the clustered pool keeps exactly the finite-range point/spot lights");
+    check(pools.clustered.indices[0] == 2 && pools.clustered.indices[1] == 3,
+        "clustered ties keep the import order");
+
+    std::array<bool, 4> seen{};
+    for (const std::size_t index : pools.globalIndices) {
+        seen[index] = true;
+    }
+    bool disjoint = true;
+    for (const std::size_t index : pools.clustered.indices) {
+        if (seen[index]) {
+            disjoint = false;
+        }
+        seen[index] = true;
+    }
+    check(disjoint, "the two pools never name the same candidate");
+    check(seen[0] && seen[1] && seen[2] && seen[3],
+        "every candidate lands in exactly one pool");
+
+    // The global pool keeps its eight slots when every candidate is unbounded;
+    // the two least important lights are dropped, never silently kept.
+    std::vector<PunctualLight> crowded(10);
+    for (std::size_t index = 0; index < crowded.size(); ++index) {
+        crowded[index].type = LightType::Point;
+        crowded[index].range = 0.0f;
+        crowded[index].position = glm::vec3(0.0f);
+        crowded[index].intensity = static_cast<float>(index + 1);
+    }
+    const fp::PoolSelection capped =
+        fp::selectLightPools(crowded, boundsMin, boundsMax);
+    check(capped.global.lights.size() == 8 && capped.global.droppedByLimit == 2,
+        "the global pool keeps eight of ten unbounded lights");
+    check(capped.global.indices.size() == 8 && capped.global.indices.front() == 9 &&
+            capped.global.indices.back() == 2,
+        "global truncation keeps the eight brightest in stable order");
+    check(capped.clustered.lights.empty(),
+        "unbounded lights never reach the clustered pool");
+
+    // Truncation on one side of the split must not disturb the other pool.
+    std::vector<PunctualLight> split(19);
+    for (std::size_t index = 0; index < split.size(); ++index) {
+        split[index].type = LightType::Point;
+        split[index].position = glm::vec3(0.0f);
+        split[index].intensity = static_cast<float>(index + 1);
+        split[index].range = index < 10 ? 0.0f : 20.0f;
+    }
+    const fp::PoolSelection splitPools =
+        fp::selectLightPools(split, boundsMin, boundsMax);
+    check(splitPools.global.lights.size() == 8 &&
+            splitPools.global.droppedByLimit == 2 &&
+            splitPools.clustered.lights.size() == 9,
+        "ten global plus nine finite lights keep 8 + 9");
+    std::array<bool, 19> kept{};
+    for (const std::size_t index : splitPools.global.indices) {
+        kept[index] = true;
+    }
+    bool splitDisjoint = true;
+    for (const std::size_t index : splitPools.clustered.indices) {
+        if (kept[index]) {
+            splitDisjoint = false;
+        }
+        kept[index] = true;
+    }
+    check(splitDisjoint, "the mixed pools stay disjoint under global truncation");
+}
+
 void testAnimationTime()
 {
     using mr::asset::advanceAnimationTime;
@@ -1068,24 +1198,37 @@ void testMaterialVariants()
             std::string_view(Renderer::variantSuffix(Variant::SkinMorph)) == "-skin-morph",
         "every other variant gets its own debug-name suffix");
 
-    // 4 variants x 4 batch pipelines x 2 sidedness is the whole scene pipeline
-    // array; a collision here would bind the wrong blend or cull mode.
-    check(Renderer::kScenePipelineSlots ==
+    // 4 variants x 4 batch pipelines x 2 sidedness is one complete family; the
+    // array holds the legacy family followed by the Forward+ one. A collision
+    // inside a family would bind the wrong blend or cull mode, and an overlap
+    // across the two would let a swap draw through the wrong fragment stage.
+    check(Renderer::kScenePipelineFamilySlots ==
             Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u,
-        "the slot count is the variant, batch and sidedness product");
+        "one family is the variant, batch and sidedness product");
+    check(Renderer::kScenePipelineSlots == Renderer::kScenePipelineFamilySlots * 2u,
+        "the slot array holds the legacy and Forward+ families");
+    check(Renderer::kForwardPlusPipelineBase == Renderer::kScenePipelineFamilySlots,
+        "the Forward+ family starts right after the legacy slots");
     std::array<bool, Renderer::kScenePipelineSlots> used{};
-    for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
-        ++variantIndex) {
-        for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
-            ++kindIndex) {
-            const std::size_t slot = Renderer::scenePipelineSlot(
-                static_cast<Variant>(variantIndex), static_cast<Batch>(kindIndex));
-            check(slot % 2u == 0u && slot + 1u < Renderer::kScenePipelineSlots,
-                "sidedness is the low bit of a slot and stays inside the array");
-            check(!used[slot] && !used[slot + 1u],
-                "no two material variants claim the same pipeline slot");
-            used[slot] = true;
-            used[slot + 1u] = true;
+    for (std::size_t family = 0; family < 2; ++family) {
+        const bool forwardPlus = family != 0u;
+        for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
+            ++variantIndex) {
+            for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+                ++kindIndex) {
+                const std::size_t slot = Renderer::scenePipelineSlot(
+                    static_cast<Variant>(variantIndex),
+                    static_cast<Batch>(kindIndex),
+                    forwardPlus);
+                check(slot % 2u == 0u && slot + 1u < Renderer::kScenePipelineSlots,
+                    "sidedness is the low bit of a slot and stays inside the array");
+                check((family == 0u) == (slot < Renderer::kForwardPlusPipelineBase),
+                    "each family stays inside its own half of the slot array");
+                check(!used[slot] && !used[slot + 1u],
+                    "no two material variants claim the same pipeline slot");
+                used[slot] = true;
+                used[slot + 1u] = true;
+            }
         }
     }
     for (const bool slot : used) {
@@ -1117,7 +1260,7 @@ void testMaterialVariants()
 
     // One key per pipeline the creation loop can actually request, built the way
     // createScenePipeline builds it, so the cache is exercised on real states.
-    const auto keyFor = [](Variant variant, Batch batch, bool doubleSided) {
+    const auto keyFor = [](Variant variant, Batch batch, bool doubleSided, bool forwardPlus) {
         const bool oit = Renderer::batchUsesOitTargets(batch);
         GraphicsPipelineKey key;
         key.vertexShader =
@@ -1125,7 +1268,8 @@ void testMaterialVariants()
         const std::uintptr_t fragmentBase = batch == Batch::Oit
             ? 0x2001
             : (batch == Batch::Transmission ? 0x2002 : 0x2000);
-        key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(fragmentBase);
+        key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(
+            fragmentBase + (forwardPlus ? 0x100u : 0u));
         key.vertexLayout = static_cast<std::uint8_t>(variant);
         key.kind = Renderer::pipelineKindFor(batch);
         key.doubleSided = doubleSided;
@@ -1145,20 +1289,25 @@ void testMaterialVariants()
     std::array<std::size_t, Renderer::kScenePipelineSlots> hashes{};
     const GraphicsPipelineKeyHash hash;
     std::size_t written = 0;
-    for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
-        ++variantIndex) {
-        for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
-            ++kindIndex) {
-            for (std::size_t side = 0; side < 2; ++side) {
-                const std::size_t slot = Renderer::scenePipelineSlot(
-                    static_cast<Variant>(variantIndex), static_cast<Batch>(kindIndex)) +
-                    side;
-                keys[slot] = keyFor(
-                    static_cast<Variant>(variantIndex),
-                    static_cast<Batch>(kindIndex),
-                    side != 0);
-                hashes[slot] = hash(keys[slot]);
-                ++written;
+    for (std::size_t family = 0; family < 2; ++family) {
+        const bool forwardPlus = family != 0u;
+        for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
+            ++variantIndex) {
+            for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+                ++kindIndex) {
+                for (std::size_t side = 0; side < 2; ++side) {
+                    const std::size_t slot = Renderer::scenePipelineSlot(
+                        static_cast<Variant>(variantIndex),
+                        static_cast<Batch>(kindIndex),
+                        forwardPlus) + side;
+                    keys[slot] = keyFor(
+                        static_cast<Variant>(variantIndex),
+                        static_cast<Batch>(kindIndex),
+                        side != 0,
+                        forwardPlus);
+                    hashes[slot] = hash(keys[slot]);
+                    ++written;
+                }
             }
         }
     }
@@ -1634,6 +1783,7 @@ int main()
     testTextureTransformMath();
     testPunctualLightMath();
     testClusterMath();
+    testForwardPlusActivation();
     testAnimationTime();
     testPostPipeline();
     testLodSelection();

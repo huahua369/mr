@@ -2,6 +2,7 @@
 
 #include "asset/gltf.h"
 #include "gpu/resources.h"
+#include "render/punctual_light.h"
 
 #include <glm/glm.hpp>
 
@@ -84,6 +85,31 @@ static_assert(std::is_trivially_copyable_v<View>);
 // and are not candidates here.
 bool isClusterable(const asset::PunctualLight& light);
 
+// Frozen activation rules of M6-01: Auto turns Forward+ on once the scene has
+// more non-key lights than the global slots and at least one finite-range
+// point/spot candidate; --forward-plus forces it on, --no-forward-plus off.
+// A forced-on scene whose clustered pool ends up empty falls back to the
+// pre-M6-01 loop, which is what keeps the switch safe on every asset.
+enum class ForwardPlusMode
+{
+    Auto,
+    On,
+    Off
+};
+
+struct Activation
+{
+    bool active = false;
+    // Stable text for the `Forward+:` diagnostic line.
+    const char* reason = "";
+};
+
+Activation decideForwardPlus(
+    ForwardPlusMode mode,
+    std::size_t nonKeyCandidates,
+    std::size_t clusterableCandidates,
+    std::size_t clusteredSelected);
+
 struct ClusterSelection
 {
     std::vector<asset::PunctualLight> lights;
@@ -103,6 +129,26 @@ ClusterSelection selectClusteredLights(
     const glm::vec3& boundsMin,
     const glm::vec3& boundsMax,
     std::size_t maxLights = kMaxLights);
+
+// The two pools do not overlap: global keeps the directional and range = 0
+// candidates under the eight-slot cap, clustered keeps the finite-range
+// point/spot candidates under the 256 cap, and both use the same importance
+// function and stable tie order.
+struct PoolSelection
+{
+    light::Selection global;
+    // candidates[] index of each global.lights entry.
+    std::vector<std::size_t> globalIndices;
+    ClusterSelection clustered;
+};
+
+PoolSelection selectLightPools(
+    const std::vector<asset::PunctualLight>& candidates,
+    const glm::vec3& boundsMin,
+    const glm::vec3& boundsMax,
+    std::size_t maxGlobal = light::kMaxPunctualLights,
+    std::size_t maxClustered = kMaxLights);
+
 
 std::uint32_t tileCount(std::uint32_t extent, std::uint32_t tileSize = kTileSize);
 

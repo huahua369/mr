@@ -125,6 +125,59 @@ ClusterSelection selectClusteredLights(
     return selection;
 }
 
+Activation decideForwardPlus(
+    ForwardPlusMode mode,
+    std::size_t nonKeyCandidates,
+    std::size_t clusterableCandidates,
+    std::size_t clusteredSelected)
+{
+    switch (mode) {
+    case ForwardPlusMode::Off:
+        return Activation{ false, "forced off" };
+    case ForwardPlusMode::On:
+        if (clusteredSelected == 0) {
+            return Activation{ false, "forced on but the clustered pool is empty" };
+        }
+        return Activation{ true, "forced on" };
+    case ForwardPlusMode::Auto:
+        break;
+    }
+
+    if (nonKeyCandidates <= light::kMaxPunctualLights) {
+        return Activation{ false, "at most 8 non-key lights" };
+    }
+    if (clusterableCandidates == 0) {
+        return Activation{ false, "no finite-range point/spot lights" };
+    }
+    return Activation{ true, "more than 8 non-key lights" };
+}
+
+PoolSelection selectLightPools(
+    const std::vector<asset::PunctualLight>& candidates,
+    const glm::vec3& boundsMin,
+    const glm::vec3& boundsMax,
+    std::size_t maxGlobal,
+    std::size_t maxClustered)
+{
+    PoolSelection selection;
+    std::vector<asset::PunctualLight> globalCandidates;
+    globalCandidates.reserve(candidates.size());
+    selection.globalIndices.reserve(candidates.size());
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        if (isClusterable(candidates[index])) {
+            continue;
+        }
+        globalCandidates.push_back(candidates[index]);
+        selection.globalIndices.push_back(index);
+    }
+
+    selection.global = light::selectPunctualLights(
+        globalCandidates, boundsMin, boundsMax, maxGlobal);
+    selection.clustered = selectClusteredLights(
+        candidates, boundsMin, boundsMax, maxClustered);
+    return selection;
+}
+
 std::uint32_t tileCount(std::uint32_t extent, std::uint32_t tileSize)
 {
     if (extent == 0u || tileSize == 0u) {
@@ -334,11 +387,18 @@ bool runClusterProbe(
     }
 
     // Pin the pose and animation so the probe is reproducible from run to run.
+    // An explicit --camera-* pose (or an interactive adjustment, which marks the
+    // same flag) wins instead: the overflow arm needs a deliberately zoomed-out
+    // view the default framing cannot reach.
     renderer.seekAnimation(0.0f);
     const float aspect = static_cast<float>(renderer.targetWidth()) /
         static_cast<float>(renderer.targetHeight());
-    renderer.camera().frame(scene.boundsMin, scene.boundsMax, CameraMode::Orbit, aspect);
-    renderer.camera().setOrbitView(35.0f, -22.0f, 1.0f);
+    if (renderer.cameraUserAdjusted()) {
+        logInfo("Cluster probe: keeping the user camera pose");
+    } else {
+        renderer.camera().frame(scene.boundsMin, scene.boundsMax, CameraMode::Orbit, aspect);
+        renderer.camera().setOrbitView(35.0f, -22.0f, 1.0f);
+    }
 
     // The key directional owns the shadow map and never enters either punctual
     // pool; every other light is a candidate, and only finite-range point/spot

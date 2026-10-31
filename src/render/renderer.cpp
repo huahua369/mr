@@ -1009,6 +1009,7 @@ void Renderer::logSceneSummary(double importMs)
         oitEnabled_
             ? "OIT | weighted-blended per-fragment accumulation, depth scale follows the framed camera"
             : "object-level far-to-near sort (--no-oit)");
+    logForwardPlus();
     logInfo("MSAA: %s | %d samples | HDR RGBA16F + D32 depth%s",
         msaaEnabled() ? "offscreen resolve" : "off (--msaa 1)",
         msaaSamples_,
@@ -1035,6 +1036,28 @@ void Renderer::logSceneSummary(double importMs)
             overlayLineVertexCount_);
     }
     logResidentMemory();
+}
+
+// The fixed-prefix activation line P3's gates grep. Tiles are the offscreen
+// target's 16x16 grid, so the number changes with resize exactly like the
+// cluster buffers do.
+void Renderer::logForwardPlus() const
+{
+    const std::uint32_t width =
+        targetWidth_ > 0 ? static_cast<std::uint32_t>(targetWidth_) : 0u;
+    const std::uint32_t height =
+        targetHeight_ > 0 ? static_cast<std::uint32_t>(targetHeight_) : 0u;
+    logInfo("Forward+: %s (%s) | clustered %zu/%u (%zu dropped) | global %zu/%zu | tiles %ux%u, K=%u",
+        forwardPlusActive_ ? "on" : "off",
+        forwardPlusReason_,
+        clusteredLightCount_,
+        cluster::kMaxLights,
+        clusterDroppedByRange_ + clusterDroppedByLimit_,
+        selectedLightCount_,
+        light::kMaxPunctualLights,
+        cluster::tileCount(width),
+        cluster::tileCount(height),
+        cluster::kMaxIndicesPerTile);
 }
 
 namespace {
@@ -1144,15 +1167,29 @@ void Renderer::logResidentMemory() const
         targets += static_cast<std::size_t>(screenshotWidth_) * screenshotHeight_ * kLdrBytes;
     }
 
+    // The per-slot cluster set follows the target size, so it is reported next
+    // to the targets instead of being folded into them; an inactive family owns
+    // no buffers and contributes zero.
+    std::size_t clusters = 0;
+    if (frames_[0].clusterLightsBuffer) {
+        const std::size_t tileTotal =
+            static_cast<std::size_t>(clusterTilesX_) * clusterTilesY_;
+        clusters =
+            (static_cast<std::size_t>(cluster::kMaxLights) * sizeof(cluster::Light) +
+                sizeof(cluster::Params) + tileTotal * sizeof(std::uint32_t) +
+                tileTotal * cluster::kMaxIndicesPerTile * sizeof(std::uint32_t)) *
+            kFramesInFlight;
+    }
+
     const std::size_t total = geometry + index + images + instances + palette + morph +
-        overlays + shadowMap + sky + ibl + post + targets;
+        overlays + shadowMap + sky + ibl + post + targets + clusters;
     const auto mib = [](std::size_t bytes) {
         return static_cast<double>(bytes) / (1024.0 * 1024.0);
     };
     logInfo(
         "Resident GPU memory: %.2f MiB (geometry %.2f, index %.2f, images+mips %.2f, "
         "instances %.2f, palette %.2f, morph %.2f, overlays %.2f, shadow map %.2f, "
-        "sky %.2f, IBL %.2f, post %.2f, targets x%zu %.2f)",
+        "sky %.2f, IBL %.2f, post %.2f, targets x%zu %.2f, clusters %.2f)",
         mib(total),
         mib(geometry),
         mib(index),
@@ -1166,7 +1203,8 @@ void Renderer::logResidentMemory() const
         mib(ibl),
         mib(post),
         kFramesInFlight,
-        mib(targets));
+        mib(targets),
+        mib(clusters));
 }
 
 void Renderer::shutdown()
@@ -1213,6 +1251,12 @@ void Renderer::shutdown()
         frame.lodOverlayTransfer.reset();
         frame.debugOverlayBuffer.reset();
         frame.debugOverlayTransfer.reset();
+        frame.clusterLightsBuffer.reset();
+        frame.clusterLightsTransfer.reset();
+        frame.clusterParamsBuffer.reset();
+        frame.clusterParamsTransfer.reset();
+        frame.clusterCountsBuffer.reset();
+        frame.clusterIndicesBuffer.reset();
     }
     frameSlot_ = 0;
 
@@ -1263,6 +1307,7 @@ void Renderer::shutdown()
     pipelineCache_.clear();
     scenePipelines_.fill(nullptr);
     shadowPipelines_.fill(nullptr);
+    clusterBuildPipeline_.reset();
 
     brdfLutFragmentShader_.reset();
     brdfLutVertexShader_.reset();
@@ -1290,6 +1335,9 @@ void Renderer::shutdown()
     sceneFragmentShader_.reset();
     oitFragmentShader_.reset();
     transmissionFragmentShader_.reset();
+    sceneFpFragmentShader_.reset();
+    oitFpFragmentShader_.reset();
+    transmissionFpFragmentShader_.reset();
     for (gpu::Shader& shader : sceneVertexShaders_) {
         shader.reset();
     }
@@ -1348,6 +1396,17 @@ void Renderer::shutdown()
     targetHeight_ = 0;
     screenshotWidth_ = 0;
     screenshotHeight_ = 0;
+    clusterLightSourceIndices_.clear();
+    nonKeyCandidateCount_ = 0;
+    clusterableCandidateCount_ = 0;
+    clusteredLightCount_ = 0;
+    clusterDroppedByRange_ = 0;
+    clusterDroppedByLimit_ = 0;
+    forwardPlusActive_ = false;
+    forwardPlusReason_ = "no imported lights";
+    clusterTilesX_ = 0;
+    clusterTilesY_ = 0;
+    clusterScratch_.clear();
     shadowViewProjection_ = glm::mat4(1.0f);
     shadowWorldTexelSize_ = 1.0f;
     shadowMapSize_ = 2048;
@@ -2547,6 +2606,43 @@ bool Renderer::ensureSceneShaders(std::string& error)
         error)) {
         return false;
     }
+    // The Forward+ family keeps the same sampler and uniform counts and adds
+    // the four cluster storage buffers, so the material bindings above stay
+    // untouched. Only the active family's stages are created.
+    if (forwardPlusActive_ && !sceneFpFragmentShader_ && !device_->createShader(
+        joinPath(config_.shaderDir, "scene_fp.frag." + extension),
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        "PSMain",
+        shader::kSceneFragmentSamplers,
+        3,
+        sceneFpFragmentShader_,
+        error,
+        4)) {
+        return false;
+    }
+    if (forwardPlusActive_ && !oitFpFragmentShader_ && !device_->createShader(
+        joinPath(config_.shaderDir, "oit_fp.frag." + extension),
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        "PSMain",
+        shader::kSceneFragmentSamplers,
+        3,
+        oitFpFragmentShader_,
+        error,
+        4)) {
+        return false;
+    }
+    if (forwardPlusActive_ && transmissionNeeded_ && !transmissionFpFragmentShader_ &&
+        !device_->createShader(
+            joinPath(config_.shaderDir, "transmission_fp.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            shader::kTransmissionFragmentSamplers,
+            4,
+            transmissionFpFragmentShader_,
+            error,
+            4)) {
+        return false;
+    }
     if (!shadowFragmentShader_ && !device_->createShader(
         joinPath(config_.shaderDir, "shadow.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
@@ -2823,27 +2919,44 @@ bool Renderer::ensureVariantPipelines(
             if (batch == BatchPipeline::Transmission && !transmissionNeeded_) {
                 continue;
             }
-            for (Uint32 side = 0; side < 2; ++side) {
-                SDL_GPUGraphicsPipeline*& slot =
-                    scenePipelines_[scenePipelineSlot(variant, batch) + side];
-                if (slot) {
+            for (std::size_t family = 0; family < 2; ++family) {
+                // Only the active shading family exists at runtime; the other
+                // family's 32 slots stay null so a swap cannot draw through a
+                // pipeline whose fragment stage was never created.
+                const bool forwardPlus = family != 0u;
+                if (forwardPlus != forwardPlusActive_) {
                     continue;
                 }
-                const std::string debugName =
-                    std::string("scene-") + kBatchNames[kind] +
-                    (side ? "-cull-none" : "-cull-back") + suffix;
-                if (!createScenePipeline(
-                        debugName.c_str(),
-                        batch,
-                        side != 0,
-                        variant,
-                        slot,
-                        error)) {
-                    return false;
+                for (Uint32 side = 0; side < 2; ++side) {
+                    SDL_GPUGraphicsPipeline*& slot = scenePipelines_[
+                        scenePipelineSlot(variant, batch, forwardPlus) + side];
+                    if (slot) {
+                        continue;
+                    }
+                    const std::string debugName =
+                        std::string("scene-") + kBatchNames[kind] +
+                        (side ? "-cull-none" : "-cull-back") + suffix +
+                        (forwardPlus ? "-fp" : "");
+                    if (!createScenePipeline(
+                            debugName.c_str(),
+                            batch,
+                            side != 0,
+                            variant,
+                            forwardPlus,
+                            slot,
+                            error)) {
+                        return false;
+                    }
+                    ++scenePipelineCount;
                 }
-                ++scenePipelineCount;
             }
         }
+    }
+
+    // The cluster compute pipeline belongs to the active family like the
+    // fragment stages above; an inactive scene never creates it.
+    if (forwardPlusActive_ && !ensureClusterPipeline(error)) {
+        return false;
     }
 
     if (createdScene) {
@@ -2948,6 +3061,7 @@ bool Renderer::createScenePipeline(
     BatchPipeline kind,
     bool doubleSided,
     VertexVariant variant,
+    bool forwardPlus,
     SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
@@ -3092,11 +3206,14 @@ bool Renderer::createScenePipeline(
 
     SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.vertex_shader = sceneVertexShaders_[static_cast<std::size_t>(variant)].get();
-    pipelineInfo.fragment_shader = oitTargets
-        ? oitFragmentShader_.get()
+    const gpu::Shader& fragmentShader = oitTargets
+        ? (forwardPlus ? oitFpFragmentShader_ : oitFragmentShader_)
         : (kind == BatchPipeline::Transmission
-                ? transmissionFragmentShader_.get()
-                : sceneFragmentShader_.get());
+                ? (forwardPlus
+                        ? transmissionFpFragmentShader_
+                        : transmissionFragmentShader_)
+                : (forwardPlus ? sceneFpFragmentShader_ : sceneFragmentShader_));
+    pipelineInfo.fragment_shader = fragmentShader.get();
     pipelineInfo.vertex_input_state = vertexInputState;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
@@ -6412,10 +6529,22 @@ void Renderer::prepareLights()
     selectedLightIndices_.clear();
     lightScale_ = std::max(config_.lightScale, 0.0f);
 
+    // Forward+ state belongs to the swap like the pools themselves; the early
+    // returns below still leave the diagnostic line with a stable reason.
+    clusterLightSourceIndices_.clear();
+    nonKeyCandidateCount_ = 0;
+    clusterableCandidateCount_ = 0;
+    clusteredLightCount_ = 0;
+    clusterDroppedByRange_ = 0;
+    clusterDroppedByLimit_ = 0;
+    forwardPlusActive_ = false;
+    forwardPlusReason_ = "no imported lights";
+
     if (scene_.lights.empty()) {
         return;
     }
     if (!config_.gltfLights) {
+        forwardPlusReason_ = "glTF punctual lights disabled";
         logInfo("glTF punctual lights: %zu imported, disabled by --no-gltf-lights | using the built-in sun",
             scene_.lights.size());
         return;
@@ -6463,18 +6592,65 @@ void Renderer::prepareLights()
         candidateSourceIndices.push_back(index);
     }
 
-    const light::Selection selection = light::selectPunctualLights(
+    nonKeyCandidateCount_ = candidates.size();
+    for (const asset::PunctualLight& candidate : candidates) {
+        if (cluster::isClusterable(candidate)) {
+            ++clusterableCandidateCount_;
+        }
+    }
+    const cluster::ClusterSelection clustered = cluster::selectClusteredLights(
         candidates,
         scene_.boundsMin,
         scene_.boundsMax,
-        light::kMaxPunctualLights);
+        cluster::kMaxLights);
+    clusteredLightCount_ = clustered.lights.size();
+    clusterDroppedByRange_ = clustered.droppedByRange;
+    clusterDroppedByLimit_ = clustered.droppedByLimit;
+
+    const cluster::Activation activation = cluster::decideForwardPlus(
+        config_.forwardPlus,
+        nonKeyCandidateCount_,
+        clusterableCandidateCount_,
+        clusteredLightCount_);
+    forwardPlusActive_ = activation.active;
+    forwardPlusReason_ = activation.reason;
+
+    light::Selection selection;
+    if (forwardPlusActive_) {
+        // The two pools are disjoint: finite-range point/spot lights leave the
+        // eight global slots entirely, which is the reason the switch exists.
+        const cluster::PoolSelection pools = cluster::selectLightPools(
+            candidates,
+            scene_.boundsMin,
+            scene_.boundsMax,
+            light::kMaxPunctualLights,
+            cluster::kMaxLights);
+        selection = pools.global;
+        selectedLightIndices_.reserve(selection.indices.size());
+        for (const std::size_t filtered : selection.indices) {
+            selectedLightIndices_.push_back(
+                candidateSourceIndices[pools.globalIndices[filtered]]);
+        }
+        clusterLightSourceIndices_.reserve(pools.clustered.indices.size());
+        for (const std::size_t candidate : pools.clustered.indices) {
+            clusterLightSourceIndices_.push_back(candidateSourceIndices[candidate]);
+        }
+    } else {
+        // Every earlier pixel baseline was captured with this single-pool
+        // selection, so the inactive path keeps it byte for byte.
+        selection = light::selectPunctualLights(
+            candidates,
+            scene_.boundsMin,
+            scene_.boundsMax,
+            light::kMaxPunctualLights);
+        selectedLightIndices_.reserve(selection.indices.size());
+        for (const std::size_t candidate : selection.indices) {
+            selectedLightIndices_.push_back(candidateSourceIndices[candidate]);
+        }
+    }
     selectedLightCount_ = selection.lights.size();
     droppedLightsByRange_ = selection.droppedByRange;
     droppedLightsByLimit_ = selection.droppedByLimit;
-    selectedLightIndices_.reserve(selection.indices.size());
-    for (const std::size_t candidate : selection.indices) {
-        selectedLightIndices_.push_back(candidateSourceIndices[candidate]);
-    }
 
     lightsPS_.counts.x = static_cast<float>(selection.lights.size());
     for (std::size_t index = 0; index < selection.lights.size(); ++index) {
@@ -7071,7 +7247,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         }
     }
     if (width == targetWidth_ && height == targetHeight_ && targetsReady) {
-        return true;
+        return ensureClusterBuffers(width, height, error);
     }
 
     std::vector<gpu::Texture> oldTargets;
@@ -7301,6 +7477,304 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 msaaSamples_);
         }
     }
+    return ensureClusterBuffers(width, height, error);
+}
+
+// The four per-frame cluster buffers follow the offscreen target just like the
+// render targets do: a resize rebuilds them, and a scene that leaves the
+// Forward+ family retires them so a stale list can never be bound. The lights
+// buffer always covers the frozen 256-entry pool so its size does not depend on
+// the scene; only the uploaded slice follows the selected count.
+bool Renderer::ensureClusterBuffers(int width, int height, std::string& error)
+{
+    if (!forwardPlusActive_ || width <= 0 || height <= 0) {
+        const bool any = frames_[0].clusterLightsBuffer || frames_[0].clusterParamsBuffer ||
+            frames_[0].clusterCountsBuffer || frames_[0].clusterIndicesBuffer;
+        if (!any) {
+            return true;
+        }
+        std::vector<gpu::Buffer> oldBuffers;
+        std::vector<gpu::TransferBuffer> oldTransfers;
+        for (FrameResources& frame : frames_) {
+            oldBuffers.push_back(std::move(frame.clusterLightsBuffer));
+            oldBuffers.push_back(std::move(frame.clusterParamsBuffer));
+            oldBuffers.push_back(std::move(frame.clusterCountsBuffer));
+            oldBuffers.push_back(std::move(frame.clusterIndicesBuffer));
+            oldTransfers.push_back(std::move(frame.clusterLightsTransfer));
+            oldTransfers.push_back(std::move(frame.clusterParamsTransfer));
+        }
+        retireTargets({}, std::move(oldBuffers), std::move(oldTransfers));
+        clusterTilesX_ = 0;
+        clusterTilesY_ = 0;
+        return true;
+    }
+
+    const std::uint32_t tilesX =
+        cluster::tileCount(static_cast<std::uint32_t>(width));
+    const std::uint32_t tilesY =
+        cluster::tileCount(static_cast<std::uint32_t>(height));
+    const std::size_t tileTotal = static_cast<std::size_t>(tilesX) * tilesY;
+
+    bool ready = tilesX == clusterTilesX_ && tilesY == clusterTilesY_;
+    for (const FrameResources& frame : frames_) {
+        ready = ready &&
+            frame.clusterLightsBuffer && frame.clusterLightsTransfer &&
+            frame.clusterParamsBuffer && frame.clusterParamsTransfer &&
+            frame.clusterCountsBuffer && frame.clusterIndicesBuffer;
+    }
+    if (ready) {
+        return true;
+    }
+
+    std::vector<gpu::Buffer> oldBuffers;
+    std::vector<gpu::TransferBuffer> oldTransfers;
+    for (FrameResources& frame : frames_) {
+        oldBuffers.push_back(std::move(frame.clusterLightsBuffer));
+        oldBuffers.push_back(std::move(frame.clusterParamsBuffer));
+        oldBuffers.push_back(std::move(frame.clusterCountsBuffer));
+        oldBuffers.push_back(std::move(frame.clusterIndicesBuffer));
+        oldTransfers.push_back(std::move(frame.clusterLightsTransfer));
+        oldTransfers.push_back(std::move(frame.clusterParamsTransfer));
+    }
+    retireTargets({}, std::move(oldBuffers), std::move(oldTransfers));
+
+    const Uint32 lightBytes = static_cast<Uint32>(
+        static_cast<std::size_t>(cluster::kMaxLights) * sizeof(cluster::Light));
+    const Uint32 paramsBytes = static_cast<Uint32>(sizeof(cluster::Params));
+    const Uint32 countBytes = static_cast<Uint32>(
+        tileTotal * sizeof(std::uint32_t));
+    const Uint32 indexBytes = static_cast<Uint32>(
+        tileTotal * cluster::kMaxIndicesPerTile * sizeof(std::uint32_t));
+
+    for (FrameResources& frame : frames_) {
+        if (!device_->createBuffer(
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                    SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                lightBytes,
+                frame.clusterLightsBuffer,
+                error) ||
+            !device_->createBuffer(
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                    SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                paramsBytes,
+                frame.clusterParamsBuffer,
+                error) ||
+            !device_->createBuffer(
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                    SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+                countBytes,
+                frame.clusterCountsBuffer,
+                error) ||
+            !device_->createBuffer(
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ |
+                    SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+                indexBytes,
+                frame.clusterIndicesBuffer,
+                error)) {
+            return false;
+        }
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = lightBytes;
+        SDL_GPUTransferBuffer* lightsTransfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!lightsTransfer) {
+            error = std::string("SDL_CreateGPUTransferBuffer failed for the cluster lights: ") +
+                SDL_GetError();
+            return false;
+        }
+        frame.clusterLightsTransfer =
+            gpu::TransferBuffer(device_->handle(), lightsTransfer);
+
+        transferInfo.size = paramsBytes;
+        SDL_GPUTransferBuffer* paramsTransfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!paramsTransfer) {
+            error = std::string("SDL_CreateGPUTransferBuffer failed for the cluster params: ") +
+                SDL_GetError();
+            return false;
+        }
+        frame.clusterParamsTransfer =
+            gpu::TransferBuffer(device_->handle(), paramsTransfer);
+    }
+
+    clusterTilesX_ = tilesX;
+    clusterTilesY_ = tilesY;
+    const double frameMiB =
+        static_cast<double>(lightBytes + paramsBytes + countBytes + indexBytes) /
+        (1024.0 * 1024.0);
+    logInfo("Forward+ cluster buffers: %ux%u tiles (%zu total), %.2f MiB/frame, %.2f MiB for %zu frame(s)",
+        tilesX,
+        tilesY,
+        tileTotal,
+        frameMiB,
+        frameMiB * static_cast<double>(frames_.size()),
+        frames_.size());
+    return true;
+}
+
+bool Renderer::ensureClusterPipeline(std::string& error)
+{
+    if (!forwardPlusActive_ || clusterBuildPipeline_) {
+        return true;
+    }
+
+    return device_->createComputePipeline(
+        joinPath(
+            config_.shaderDir,
+            std::string("cluster_build.compute.") + device_->shaderExtension()),
+        "CSMain",
+        0u,
+        1u,
+        0u,
+        2u,
+        2u,
+        8u,
+        8u,
+        1u,
+        clusterBuildPipeline_,
+        error);
+}
+
+bool Renderer::recordClusterBuild(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const glm::mat4& view,
+    const glm::mat4& projection,
+    std::string& error)
+{
+    if (!forwardPlusActive_) {
+        return true;
+    }
+    if (!clusterBuildPipeline_ || !frame.clusterLightsBuffer ||
+        !frame.clusterLightsTransfer || !frame.clusterParamsBuffer ||
+        !frame.clusterParamsTransfer || !frame.clusterCountsBuffer ||
+        !frame.clusterIndicesBuffer) {
+        error = "The Forward+ cluster resources are not ready.";
+        return false;
+    }
+    if (clusterTilesX_ == 0u || clusterTilesY_ == 0u) {
+        error = "The Forward+ cluster grid is empty.";
+        return false;
+    }
+
+    const std::size_t lightCount = clusterLightSourceIndices_.size();
+    if (lightCount > cluster::kMaxLights) {
+        error = "The Forward+ clustered pool exceeds its 256-light cap.";
+        return false;
+    }
+
+    clusterScratch_.resize(lightCount);
+    for (std::size_t entry = 0; entry < lightCount; ++entry) {
+        const asset::PunctualLight& source =
+            scene_.lights[clusterLightSourceIndices_[entry]];
+        cluster::Light& target = clusterScratch_[entry];
+        target.positionRange = glm::vec4(source.position, source.range);
+        const float type = source.type == asset::LightType::Point ? 1.0f : 2.0f;
+        target.directionType = glm::vec4(source.direction, type);
+        // The clustered indices point at scene_.lights, not at the pre-scaled
+        // copies the global pool receives, so --light-scale is applied here.
+        target.colorIntensity = glm::vec4(source.color, source.intensity * lightScale_);
+        target.cone = glm::vec4(source.innerConeCos, source.outerConeCos, 0.0f, 0.0f);
+        target.viewCenterRange = glm::vec4(
+            glm::vec3(view * glm::vec4(source.position, 1.0f)),
+            source.range);
+    }
+
+    cluster::Params params;
+    params.lightCount = static_cast<std::uint32_t>(lightCount);
+    params.tilesX = clusterTilesX_;
+    params.tilesY = clusterTilesY_;
+    params.tileSize = cluster::kTileSize;
+
+    const Uint32 lightBytes = static_cast<Uint32>(
+        lightCount * sizeof(cluster::Light));
+    if (lightBytes > 0u) {
+        void* mapped = SDL_MapGPUTransferBuffer(
+            device_->handle(), frame.clusterLightsTransfer.get(), false);
+        if (!mapped) {
+            error = std::string("SDL_MapGPUTransferBuffer failed for the cluster lights: ") +
+                SDL_GetError();
+            return false;
+        }
+        std::memcpy(mapped, clusterScratch_.data(), lightBytes);
+        SDL_UnmapGPUTransferBuffer(device_->handle(), frame.clusterLightsTransfer.get());
+    }
+
+    void* paramsMapped = SDL_MapGPUTransferBuffer(
+        device_->handle(), frame.clusterParamsTransfer.get(), false);
+    if (!paramsMapped) {
+        error = std::string("SDL_MapGPUTransferBuffer failed for the cluster params: ") +
+            SDL_GetError();
+        return false;
+    }
+    std::memcpy(paramsMapped, &params, sizeof(params));
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.clusterParamsTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        error = std::string("SDL_BeginGPUCopyPass failed for the cluster build: ") +
+            SDL_GetError();
+        return false;
+    }
+    if (lightBytes > 0u) {
+        SDL_GPUTransferBufferLocation source{};
+        source.transfer_buffer = frame.clusterLightsTransfer.get();
+        source.offset = 0;
+        SDL_GPUBufferRegion destination{};
+        destination.buffer = frame.clusterLightsBuffer.get();
+        destination.offset = 0;
+        destination.size = lightBytes;
+        SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    }
+    {
+        SDL_GPUTransferBufferLocation source{};
+        source.transfer_buffer = frame.clusterParamsTransfer.get();
+        source.offset = 0;
+        SDL_GPUBufferRegion destination{};
+        destination.buffer = frame.clusterParamsBuffer.get();
+        destination.offset = 0;
+        destination.size = static_cast<Uint32>(sizeof(params));
+        SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    }
+    SDL_EndGPUCopyPass(copyPass);
+
+    SDL_GPUStorageBufferReadWriteBinding writeBindings[2]{};
+    writeBindings[0].buffer = frame.clusterCountsBuffer.get();
+    writeBindings[0].cycle = false;
+    writeBindings[1].buffer = frame.clusterIndicesBuffer.get();
+    writeBindings[1].cycle = false;
+
+    SDL_GPUComputePass* pass =
+        SDL_BeginGPUComputePass(command, nullptr, 0u, writeBindings, 2u);
+    if (!pass) {
+        error = std::string("SDL_BeginGPUComputePass failed for the cluster build: ") +
+            SDL_GetError();
+        return false;
+    }
+
+    SDL_GPUBuffer* readBindings[2] = {
+        frame.clusterLightsBuffer.get(),
+        frame.clusterParamsBuffer.get(),
+    };
+    SDL_BindGPUComputePipeline(pass, clusterBuildPipeline_.get());
+    SDL_BindGPUComputeStorageBuffers(pass, 0u, readBindings, 2u);
+
+    cluster::View clusterView{};
+    clusterView.projection = projection;
+    clusterView.viewport = glm::vec4(
+        static_cast<float>(targetWidth_),
+        static_cast<float>(targetHeight_),
+        camera_.nearPlane(),
+        0.0f);
+    SDL_PushGPUComputeUniformData(command, 0u, &clusterView, sizeof(clusterView));
+    SDL_DispatchGPUCompute(
+        pass,
+        (clusterTilesX_ + 7u) / 8u,
+        (clusterTilesY_ + 7u) / 8u,
+        1u);
+    SDL_EndGPUComputePass(pass);
     return true;
 }
 
@@ -7828,7 +8302,8 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineFor(
     VertexVariant variant) const
 {
     const BatchPipeline kind = blend ? BatchPipeline::Blend : BatchPipeline::Opaque;
-    return scenePipelines_[scenePipelineSlot(variant, kind) + (doubleSided ? 1u : 0u)];
+    return scenePipelines_[
+        scenePipelineSlot(variant, kind, forwardPlusActive_) + (doubleSided ? 1u : 0u)];
 }
 
 SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
@@ -7836,14 +8311,16 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
     VertexVariant variant) const
 {
     return scenePipelines_[
-        scenePipelineSlot(variant, BatchPipeline::Oit) + (doubleSided ? 1u : 0u)];
+        scenePipelineSlot(variant, BatchPipeline::Oit, forwardPlusActive_) +
+        (doubleSided ? 1u : 0u)];
 }
 
 SDL_GPUGraphicsPipeline* Renderer::pipelineForTransmission(
     bool doubleSided,
     VertexVariant variant) const
 {
-    return scenePipelines_[scenePipelineSlot(variant, BatchPipeline::Transmission) +
+    return scenePipelines_[
+        scenePipelineSlot(variant, BatchPipeline::Transmission, forwardPlusActive_) +
         (doubleSided ? 1u : 0u)];
 }
 
@@ -7923,6 +8400,19 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         const auto shadowStart = std::chrono::steady_clock::now();
         renderShadowPass(command, frame);
         recordPassTiming(PassTimingShadow, elapsedMilliseconds(shadowStart));
+
+        // The tile lists are rebuilt every frame before the HDR pass: the
+        // fragment stages sample this frame's counts/indices, never the previous
+        // frame's. An inactive family skips the pass entirely.
+        if (forwardPlusActive_) {
+            const auto clusterStart = std::chrono::steady_clock::now();
+            std::string clusterError;
+            if (!recordClusterBuild(command, frame, view, projection, clusterError)) {
+                logError("Forward+ cluster build failed: %s", clusterError.c_str());
+                return;
+            }
+            recordPassTiming(PassTimingCluster, elapsedMilliseconds(clusterStart));
+        }
 
         frameVS.viewProjection = viewProjection;
         framePS.cameraPosition = glm::vec4(camera_.position(), 0.0f);
@@ -8127,6 +8617,23 @@ void Renderer::bindSceneResources(
     SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
     SDL_PushGPUFragmentUniformData(command, 2, &lightsPS_, sizeof(lightsPS_));
 
+    // The Forward+ fragment stages read the four cluster buffers at storage
+    // slots 0..3 (t16..t19); the legacy stages declare none, so the family
+    // decides whether the binding is legal at all.
+    if (forwardPlusActive_) {
+        SDL_GPUBuffer* clusterBindings[shader::kClusterStorageBufferCount] = {
+            frame.clusterLightsBuffer.get(),
+            frame.clusterCountsBuffer.get(),
+            frame.clusterIndicesBuffer.get(),
+            frame.clusterParamsBuffer.get(),
+        };
+        SDL_BindGPUFragmentStorageBuffers(
+            renderPass,
+            shader::kClusterStorageFirstSlot,
+            clusterBindings,
+            shader::kClusterStorageBufferCount);
+    }
+
     SDL_GPUTextureSamplerBinding shadowBinding{};
     shadowBinding.texture = shadowMap_.get();
     shadowBinding.sampler = shadowSampler_.get();
@@ -8306,6 +8813,22 @@ void Renderer::bindTransmissionResources(
     SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
     SDL_PushGPUFragmentUniformData(command, 0, &framePS, sizeof(framePS));
     SDL_PushGPUFragmentUniformData(command, 2, &lightsPS_, sizeof(lightsPS_));
+
+    // Same four cluster slots as the scene pass; the transmission UBOs stay at
+    // b0..b3, which is exactly why cluster params is a storage buffer.
+    if (forwardPlusActive_) {
+        SDL_GPUBuffer* clusterBindings[shader::kClusterStorageBufferCount] = {
+            frame.clusterLightsBuffer.get(),
+            frame.clusterCountsBuffer.get(),
+            frame.clusterIndicesBuffer.get(),
+            frame.clusterParamsBuffer.get(),
+        };
+        SDL_BindGPUFragmentStorageBuffers(
+            renderPass,
+            shader::kClusterStorageFirstSlot,
+            clusterBindings,
+            shader::kClusterStorageBufferCount);
+    }
 
     // sceneColor sits right below the shadow map so the five bindings upload in
     // one call: 11 = pre-transmission colour, 12 = shadow, 13..15 = IBL.

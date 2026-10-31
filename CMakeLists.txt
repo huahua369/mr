@@ -214,6 +214,9 @@ mr_add_shader_variant(scene_skin_morph vertex VSMain)
 mr_add_shader_variant(scene fragment PSMain)
 mr_add_shader_variant(oit fragment PSMain)
 mr_add_shader_variant(transmission fragment PSMain)
+mr_add_shader_variant(scene_fp fragment PSMain)
+mr_add_shader_variant(oit_fp fragment PSMain)
+mr_add_shader_variant(transmission_fp fragment PSMain)
 mr_add_shader_variant(shadow vertex VSMain)
 mr_add_shader_variant(shadow_morph vertex VSMain)
 mr_add_shader_variant(shadow_skin vertex VSMain)
@@ -363,8 +366,8 @@ add_dependencies(mr mr_runtime_assets)
 # ---------------------------------------------------------------------------
 # Install rules are a whitelist, not a directory copy. The build shader dir
 # also holds four retired ibl_env.* products with no .slang source; packaging
-# MR_SHADER_OUTPUTS ships only the registered products (Windows 78 = 39 variants
-# x 2 formats, Apple 39 metallib) and leaves the orphans where they are.
+# MR_SHADER_OUTPUTS ships only the registered products (Windows 84 = 42 variants
+# x 2 formats, Apple 42 metallib) and leaves the orphans where they are.
 install(TARGETS mr RUNTIME DESTINATION .)
 install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mr.map" DESTINATION . OPTIONAL)
 install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders)

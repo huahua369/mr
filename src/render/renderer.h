@@ -7,6 +7,7 @@
 #include "gpu/pipeline_cache.h"
 #include "gpu/resources.h"
 #include "render/camera.h"
+#include "render/cluster.h"
 #include "render/debug_view.h"
 #include "render/gpu_timing.h"
 #include "render/instance_batch.h"
@@ -90,6 +91,9 @@ struct RendererConfig
     int msaa = 4;
     bool gltfLights = true;
     float lightScale = 1.0f;
+    // Forward+ 2D clustering (M6-01). Auto follows the frozen activation rule;
+    // On/Off force one shading family for the A/B arms.
+    cluster::ForwardPlusMode forwardPlus = cluster::ForwardPlusMode::Auto;
     int shadowMapSize = 2048;
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
@@ -187,6 +191,9 @@ public:
     // A swap re-frames the camera only while the view is still the automatic
     // one, so reloading the same model cannot steal the user's viewpoint.
     void markCameraUserAdjusted() { cameraUserAdjusted_ = true; }
+    // The cluster probe uses this to keep an explicit --camera-* pose instead
+    // of pinning its own default.
+    bool cameraUserAdjusted() const { return cameraUserAdjusted_; }
 
     Camera& camera() { return camera_; }
     const Camera& camera() const { return camera_; }
@@ -407,8 +414,13 @@ public:
     // milestones pinned; Transmission is appended after it.
     static constexpr std::size_t kCoreBatchPipelines = 3;
     static constexpr std::size_t kBatchPipelines = 4;
-    static constexpr std::size_t kScenePipelineSlots =
+    // The pre-M6-01 shading family owns slots 0..31 forever. Forward+ repeats
+    // the same 32 slots from kForwardPlusPipelineBase; only the active family's
+    // pipelines are created at runtime.
+    static constexpr std::size_t kScenePipelineFamilySlots =
         kVertexVariants * kBatchPipelines * 2;
+    static constexpr std::size_t kForwardPlusPipelineBase = kScenePipelineFamilySlots;
+    static constexpr std::size_t kScenePipelineSlots = kScenePipelineFamilySlots * 2;
     static constexpr std::uint8_t kNoVariantBound = 0xff;
 
     // Debug-name suffix; empty for the static variant so the pre-M3 pipelines
@@ -428,15 +440,19 @@ public:
         return "";
     }
 
-    static constexpr std::size_t scenePipelineSlot(VertexVariant variant, BatchPipeline kind)
+    static constexpr std::size_t scenePipelineSlot(
+        VertexVariant variant,
+        BatchPipeline kind,
+        bool forwardPlus = false)
     {
         // The transmission block sits above the twenty-four original slots so
         // every earlier index keeps its meaning.
+        const std::size_t base = forwardPlus ? kForwardPlusPipelineBase : 0u;
         if (kind == BatchPipeline::Transmission) {
-            return kVertexVariants * kCoreBatchPipelines * 2 +
+            return base + kVertexVariants * kCoreBatchPipelines * 2 +
                 static_cast<std::size_t>(variant) * 2;
         }
-        return (static_cast<std::size_t>(variant) * kCoreBatchPipelines +
+        return base + (static_cast<std::size_t>(variant) * kCoreBatchPipelines +
             static_cast<std::size_t>(kind)) * 2;
     }
 
@@ -554,6 +570,16 @@ private:
         // two-box frozen frustum.
         gpu::Buffer debugOverlayBuffer;
         gpu::TransferBuffer debugOverlayTransfer;
+        // Forward+ cluster data (M6-01 P2): the up-to-256 entry light list and
+        // its 16 B params are rewritten every frame because the view-space
+        // centers follow the camera; counts/indices are written by the compute
+        // pass. Allocated only while the active scene uses the clustered family.
+        gpu::Buffer clusterLightsBuffer;
+        gpu::TransferBuffer clusterLightsTransfer;
+        gpu::Buffer clusterParamsBuffer;
+        gpu::TransferBuffer clusterParamsTransfer;
+        gpu::Buffer clusterCountsBuffer;
+        gpu::Buffer clusterIndicesBuffer;
         // Weighted-blended OIT accumulation, allocated only while OIT is on.
         // The msaa* variants are resolve sources when MSAA is enabled.
         gpu::Texture oitAccum;
@@ -606,8 +632,22 @@ private:
         BatchPipeline kind,
         bool doubleSided,
         VertexVariant variant,
+        bool forwardPlus,
         SDL_GPUGraphicsPipeline*& pipeline,
         std::string& error);
+    // Cluster buffers are sized from the offscreen target and rebuilt with it.
+    bool ensureClusterBuffers(int width, int height, std::string& error);
+    bool ensureClusterPipeline(std::string& error);
+    // Uploads the per-frame light list and params, then records the 2D tile
+    // build. Runs before the main HDR pass so every FP draw sees this frame's
+    // lists.
+    bool recordClusterBuild(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const glm::mat4& view,
+        const glm::mat4& projection,
+        std::string& error);
+    void logForwardPlus() const;
     bool createSkyPipeline(std::string& error);
     bool createSkyCubeResources(std::string& error);
     bool generateSkyCube(std::string& error);
@@ -977,6 +1017,11 @@ private:
     gpu::Shader sceneFragmentShader_;
     gpu::Shader oitFragmentShader_;
     gpu::Shader transmissionFragmentShader_;
+    // The Forward+ family's fragment stages bind the four cluster storage
+    // buffers at t16..t19; they exist only while a scene activates clustering.
+    gpu::Shader sceneFpFragmentShader_;
+    gpu::Shader oitFpFragmentShader_;
+    gpu::Shader transmissionFpFragmentShader_;
     gpu::Shader shadowFragmentShader_;
     gpu::Shader skyVertexShader_;
     gpu::Shader skyFragmentShader_;
@@ -1063,6 +1108,22 @@ private:
     std::vector<std::size_t> selectedLightIndices_;
     float lightScale_ = 1.0f;
 
+    // Forward+ state resolved by prepareLights(): the clustered pool keeps
+    // finite-range point/spot candidates (source indices into scene_.lights),
+    // the global pool keeps the remaining lights in lightsPS_. The activation
+    // line is recomputed on every swap, not per frame.
+    std::vector<std::size_t> clusterLightSourceIndices_;
+    std::size_t nonKeyCandidateCount_ = 0;
+    std::size_t clusterableCandidateCount_ = 0;
+    std::size_t clusteredLightCount_ = 0;
+    std::size_t clusterDroppedByRange_ = 0;
+    std::size_t clusterDroppedByLimit_ = 0;
+    bool forwardPlusActive_ = false;
+    const char* forwardPlusReason_ = "no imported lights";
+    std::uint32_t clusterTilesX_ = 0;
+    std::uint32_t clusterTilesY_ = 0;
+    gpu::ComputePipeline clusterBuildPipeline_;
+
     gpu::Texture skyCube_;
     gpu::Texture irradianceCube_;
     gpu::Texture prefilteredCube_;
@@ -1109,6 +1170,8 @@ private:
     // Packed per frame as [opaque instances | transparent | transmission |
     // shadow casters]; every batch range above indexes into it.
     std::vector<shader::SceneDrawVS> instanceScratch_;
+    // Reused by recordClusterBuild so a clustered frame allocates nothing.
+    std::vector<cluster::Light> clusterScratch_;
     std::uint32_t instanceCapacity_ = 0;
     bool instancingEnabled_ = true;
     bool oitEnabled_ = true;
@@ -1267,6 +1330,7 @@ private:
     enum PassTimingId
     {
         PassTimingDrawList,
+        PassTimingCluster,
         PassTimingShadow,
         PassTimingScene,
         PassTimingTransmission,
@@ -1290,6 +1354,7 @@ private:
 
     std::array<PassTimingSeries, kPassTimingCount> passTimings_{ {
         { "draw list" },
+        { "cluster" },
         { "shadow" },
         { "scene" },
         { "transmission" },

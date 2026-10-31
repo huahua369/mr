@@ -71,6 +71,12 @@ inline constexpr std::uint32_t kMaterialSlotIridescenceThickness = 11;
 inline constexpr std::uint32_t kShadowTextureSlot = 12;
 inline constexpr std::uint32_t kIblFirstTextureSlot = 13;
 
+// SDL numbers fragment storage buffers from slot 0 in its own namespace, so
+// the Forward+ cluster buffers declared at t16..t19, space2 bind at slots
+// 0..3: lights, counts, indices, params (M6-01 P2).
+inline constexpr std::uint32_t kClusterStorageFirstSlot = 0;
+inline constexpr std::uint32_t kClusterStorageBufferCount = 4;
+
 // The transmission pass has its own fragment shader: the scene/OIT sixteen
 // slots are full, so it keeps the five core maps plus specular/specularColor
 // and spends the remaining nine on transmission, thickness, the two diffuse

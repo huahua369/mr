@@ -1,4 +1,7 @@
 #include "mr_shared.slang"
+#if MR_FORWARD_PLUS
+#include "cluster_shade.slang"
+#endif
 
 // Screen-space transmission (KHR_materials_transmission, KHR_materials_volume,
 // KHR_materials_diffuse_transmission and KHR_materials_dispersion). This
@@ -746,6 +749,53 @@ float4 PSMain(PSInput input) : SV_Target
                 baseColor.rgb * diffuseScale, metallic, roughness, f0);
         }
     }
+
+#if MR_FORWARD_PLUS
+    // Finite-range point/spot lights come from this pixel's tile instead of the
+    // eight global slots; overflow tiles walk the whole clustered pool.
+    if (clusterParams[0].tilesX > 0u && clusterParams[0].tilesY > 0u)
+    {
+        const uint clusterTile =
+            clusterTileIndex(input.position.xy, clusterParams[0]);
+        const uint packed = clusterCounts[clusterTile];
+        const bool overflow = (packed & kClusterOverflowBit) != 0u;
+        const uint clusteredCount = overflow
+            ? clusterParams[0].lightCount
+            : (packed & kClusterCountMask);
+        for (uint entry = 0; entry < clusteredCount; ++entry)
+        {
+            const uint lightIndex = overflow
+                ? entry
+                : clusterIndices[clusterTile * kClusterMaxIndicesPerTile + entry];
+            ClusterLightGPU light = clusterLights[lightIndex];
+            float3 offset = light.positionRange.xyz - input.worldPosition;
+            float distanceToLight = length(offset);
+            float3 punctualToLight = offset / max(distanceToLight, 1.0e-4);
+            float3 punctualRadiance = light.colorIntensity.rgb *
+                (light.colorIntensity.w *
+                    punctualDistanceAttenuation(distanceToLight, light.positionRange.w));
+            if (light.directionType.w > 1.5)
+            {
+                punctualRadiance *= punctualSpotAttenuation(
+                    dot(light.directionType.xyz, -punctualToLight),
+                    light.cone.x,
+                    light.cone.y);
+            }
+            if (extendedShading)
+            {
+                direct += shadeDirectLightExtended(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb * diffuseScale, metallic, roughness, f0, f90);
+            }
+            else
+            {
+                direct += shadeDirectLight(
+                    shadingNormal, toView, punctualToLight, punctualRadiance, 1.0,
+                    baseColor.rgb * diffuseScale, metallic, roughness, f0);
+            }
+        }
+    }
+#endif
 
     float3 ambientDiffuse;
     float3 ambientSpecular;
