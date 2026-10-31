@@ -178,6 +178,8 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
     if (!device_) {
 #if defined(_WIN32)
         error = "Could not create a GPU device. Update the graphics driver, install the D3D12 Graphics Tools optional feature, or try again outside a remote desktop session.";
+#elif defined(__APPLE__)
+        error = "Could not create a GPU device. Update macOS, use a machine with Metal support, or run again outside a virtual machine.";
 #else
         error = "Could not create a GPU device. Update the Vulkan runtime and graphics driver, or point VK_ICD_FILENAMES at a working Vulkan ICD.";
 #endif
@@ -185,6 +187,19 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
     }
 
     const SDL_GPUShaderFormat availableFormats = SDL_GetGPUShaderFormats(device_);
+#if defined(__APPLE__)
+    // METALLIB wins over MSL so a device advertising both cannot select the
+    // .msl extension this build has no files for (M4-03).
+    if (availableFormats & SDL_GPU_SHADERFORMAT_METALLIB) {
+        shaderFormat_ = SDL_GPU_SHADERFORMAT_METALLIB;
+    } else if (availableFormats & SDL_GPU_SHADERFORMAT_MSL) {
+        shaderFormat_ = SDL_GPU_SHADERFORMAT_MSL;
+    } else {
+        error = "The GPU device does not support the metallib shader format this build provides.";
+        destroy();
+        return false;
+    }
+#else
     if (availableFormats & SDL_GPU_SHADERFORMAT_DXIL) {
         shaderFormat_ = SDL_GPU_SHADERFORMAT_DXIL;
     } else if (availableFormats & SDL_GPU_SHADERFORMAT_SPIRV) {
@@ -197,6 +212,18 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
         error = "The GPU device does not support any shader format this build can provide (DXIL or SPIR-V).";
         destroy();
         return false;
+    }
+#endif
+
+    // Apple Silicon has no BC formats; the KTX2 decoder is forced to RGBA8 and
+    // the reason has to be visible so it is not mistaken for --no-ktx2 (M4-03).
+    supportsBc7_ = SDL_GPUTextureSupportsFormat(
+        device_,
+        SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM,
+        SDL_GPU_TEXTURETYPE_2D,
+        SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    if (!supportsBc7_) {
+        logWarn("KTX2: BC7 is not supported on this device; decoding to RGBA8.");
     }
 
     if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
@@ -266,6 +293,7 @@ void Device::destroy()
     windowClaimed_ = false;
     shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
     swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
+    supportsBc7_ = false;
 }
 
 int Device::liveResourceCount() const

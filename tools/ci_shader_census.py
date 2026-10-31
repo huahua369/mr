@@ -18,6 +18,10 @@ DXIL container off Windows, so mr_dxil_validate and its stamp are WIN32-only).
 both-formats pairing check and skips the stamp, and still requires every
 registered product to exist and be non-empty.
 
+macOS builds register one .metallib per shader variant (M4-03):
+--expect-metallib counts that extension, and the same --no-stamp shape applies
+because Apple has neither DXIL nor the validator stamp.
+
 --selftest builds its own fixtures in a temp dir and requires every failure
 mode below to be caught, the same way dxil_validate --selftest proves its
 rejection path.
@@ -48,6 +52,7 @@ def inspect(
     expect_products=76,
     expect_dxil=38,
     expect_spv=38,
+    expect_metallib=0,
     stamp_name=STAMP_NAME,
     require_stamp=True,
 ):
@@ -56,6 +61,7 @@ def inspect(
         "manifest": 0,
         "dxil": 0,
         "spv": 0,
+        "metallib": 0,
         "variants": 0,
         "missing": 0,
         "empty": 0,
@@ -79,16 +85,20 @@ def inspect(
 
     dxil = [n for n in names if n.endswith(".dxil")]
     spv = [n for n in names if n.endswith(".spv")]
-    other = [n for n in names if not n.endswith((".dxil", ".spv"))]
+    metallib = [n for n in names if n.endswith(".metallib")]
+    other = [n for n in names if not n.endswith((".dxil", ".spv", ".metallib"))]
     if len(dxil) != expect_dxil:
         problems.append(f"manifest lists {len(dxil)} .dxil product(s), expected {expect_dxil}")
     if len(spv) != expect_spv:
         problems.append(f"manifest lists {len(spv)} .spv product(s), expected {expect_spv}")
+    if len(metallib) != expect_metallib:
+        problems.append(f"manifest lists {len(metallib)} .metallib product(s), expected {expect_metallib}")
     if other:
-        problems.append(f"manifest lists {len(other)} entr(ies) that are neither .dxil nor .spv, e.g. {', '.join(other[:5])}")
+        problems.append(f"manifest lists {len(other)} entr(ies) that are not a known product format, e.g. {', '.join(other[:5])}")
 
     variants_dxil = {n[: -len(".dxil")] for n in dxil}
     variants_spv = {n[: -len(".spv")] for n in spv}
+    variants_metallib = {n[: -len(".metallib")] for n in metallib}
     if expect_dxil > 0:
         only_dxil = sorted(variants_dxil - variants_spv)
         only_spv = sorted(variants_spv - variants_dxil)
@@ -128,7 +138,7 @@ def inspect(
     present = {
         path.name
         for path in shader_dir.iterdir()
-        if path.is_file() and path.suffix in (".dxil", ".spv")
+        if path.is_file() and path.suffix in (".dxil", ".spv", ".metallib")
     }
     extras = sorted(present - set(names))
 
@@ -136,7 +146,8 @@ def inspect(
         "manifest": len(names),
         "dxil": len(dxil),
         "spv": len(spv),
-        "variants": len(variants_dxil | variants_spv),
+        "metallib": len(metallib),
+        "variants": len(variants_dxil | variants_spv | variants_metallib),
         "missing": len(missing),
         "empty": len(empty),
         "stale": int(stale),
@@ -147,8 +158,8 @@ def inspect(
 
 def print_report(stats, problems, extras):
     print(
-        "shader census: manifest={manifest} dxil={dxil} spv={spv} variants={variants} "
-        "missing={missing} empty={empty} stale={stale} extra={extra}".format(**stats)
+        "shader census: manifest={manifest} dxil={dxil} spv={spv} metallib={metallib} "
+        "variants={variants} missing={missing} empty={empty} stale={stale} extra={extra}".format(**stats)
     )
     if extras:
         print(f"shader census: extra (unregistered) product(s): {' '.join(extras)}")
@@ -243,6 +254,27 @@ def selftest():
         )
         expect(problems, "spv-only fixture still fails on a missing product")
 
+        # macOS shape: 38 metallib products, no DXIL and no SPIR-V.
+        metal_only = [f"v{index:02d}.vert.metallib" for index in range(38)]
+        mac_shaders = root / "mac" / "shaders"
+        mac_shaders.mkdir(parents=True)
+        for name in metal_only:
+            (mac_shaders / name).write_bytes(b"x")
+        mac_manifest = root / "mac" / "shader-manifest.txt"
+        mac_manifest.write_text("\n".join(metal_only) + "\n", encoding="utf-8")
+        stats, problems, _ = inspect(
+            mac_manifest, mac_shaders,
+            expect_products=38, expect_dxil=0, expect_spv=0, expect_metallib=38, require_stamp=False,
+        )
+        expect(not problems, "metallib-only fixture passes with --no-stamp")
+        expect(stats["metallib"] == 38 and stats["variants"] == 38, "metallib-only fixture counts")
+        (mac_shaders / metal_only[0]).unlink()
+        _, problems, _ = inspect(
+            mac_manifest, mac_shaders,
+            expect_products=38, expect_dxil=0, expect_spv=0, expect_metallib=38, require_stamp=False,
+        )
+        expect(problems, "metallib-only fixture still fails on a missing product")
+
     print("selftest: PASS")
     return 0
 
@@ -255,10 +287,11 @@ def main():
     parser.add_argument("--expect-products", type=int, default=76)
     parser.add_argument("--expect-dxil", type=int, default=38)
     parser.add_argument("--expect-spv", type=int, default=38)
+    parser.add_argument("--expect-metallib", type=int, default=0)
     parser.add_argument(
         "--no-stamp",
         action="store_true",
-        help="Linux shape: no DXIL products, no dxil-validated.stamp (requires --expect-dxil 0)",
+        help="Linux/macOS shape: no DXIL products, no dxil-validated.stamp (requires --expect-dxil 0)",
     )
     parser.add_argument("--selftest", action="store_true", help="prove the census catches its failure modes")
     args = parser.parse_args()
@@ -276,6 +309,7 @@ def main():
         args.expect_products,
         args.expect_dxil,
         args.expect_spv,
+        args.expect_metallib,
         args.stamp,
         require_stamp=not args.no_stamp,
     )

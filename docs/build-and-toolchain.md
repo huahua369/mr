@@ -631,6 +631,32 @@ xvfb-run -a -s "-screen 0 1280x720x24" out/build/x64-linux-release/bin/mr \
 
 判据：`GPU driver: vulkan`、`Validation Error` 0 条、BMP 3,686,538 B 且 md5 `101ce95b37d1dc7d5b824375f79f121d`——只与 `out/m4-02-linux-baseline.txt` 自己比（同会话两跑也要逐字节相同），**不与 Windows 基线比**：DXIL 与 SPIR-V 是两条浮点管线。Mesa/LLVM 升级属重冻事件。
 
-**CI**：`.github/workflows/ci.yml` 两个 job（`windows-latest` + `ubuntu-24.04`），Linux job 只做无 GPU 判据（两配置构建警告 0、`ctest` 5/5、普查 `--no-stamp`、`--help` 冒烟）加一条无头渲染冒烟；`tools/ci_linux.sh` 与 workflow 调同一条命令行、不联网不装依赖，stdout 只有 `ci: key=value`，末行 `ci: M4-02 Linux CI: PASS`。本机门禁 `bash out/m4-02-verify.sh` 五段（静态 → Windows 干净重建 + 76 份产物 → Windows 大小写臂 → WSL Linux 臂 → 内嵌完整 M1-08 链），末行 `M4-02 verify: PASS`。
+**CI**：`.github/workflows/ci.yml` 三个 job（`windows-latest` + `ubuntu-24.04` + M4-03 起的 `macos-14`；macOS 只做无 GPU 构建/普查/`--help`，判据见 §12），Linux job 只做无 GPU 判据（两配置构建警告 0、`ctest` 5/5、普查 `--no-stamp`、`--help` 冒烟）加一条无头渲染冒烟；`tools/ci_linux.sh` 与 workflow 调同一条命令行、不联网不装依赖，stdout 只有 `ci: key=value`，末行 `ci: M4-02 Linux CI: PASS`。本机门禁 `bash out/m4-02-verify.sh` 五段（静态 → Windows 干净重建 + 76 份产物 → Windows 大小写臂 → WSL Linux 臂 → 内嵌完整 M1-08 链），末行 `M4-02 verify: PASS`。
 
 **两个跨平台的坑**：① DrvFs（`/mnt/e`）折大小写，大小写夹具必须用 WSL 原生文件系统上的副本；② 日志文件行被 `kRecentLogLineSize=256`（`src/core/log.h:53`）截断、且 sink 跨会话追加——读数判据要读 stdout 的完整 `ERROR:` 行，并在每次跑前删日志，否则长 WSL 路径会切掉错误文本、计数会继承上一次会话。
+
+## 12. macOS 构建、运行与 CI（M4-03，设计已冻结、Windows 半边已实现）
+
+本节是**未执行判据**的说明书：本机没有 Apple 硬件，`out/m4-03-macos-arm.sh` 与托管 `macos-14` job 都从未运行，下面每条命令都按冻结设计写好、一条都没有在真机验证过。真机日志 `M4-03 macos arm: PASS` 出现前，M4-03 条目保持未勾选、文档不得写「已支持」；机制见[架构分析](architecture.md) §5.35，实施期发现见其 §12 第 44 条。
+
+**前置**：Apple Silicon Mac（arm64）、macOS 14+；Xcode 或 Command Line Tools（`xcode-select --install`）——`slangc -target metallib` 要调 Xcode 的 Metal 下游编译器，配置期 `xcrun --find metal` 找不到就 `FATAL_ERROR`，没有 MSL-only 回退；vcpkg 按 `vcpkg.json` 的 `builtin-baseline` 拉取，预期闭包是 Windows 14 包减 `directx-dxc` 的 13 包同版本子集（`vcpkg.json` 的 osx `sdl3` 条目与 platform 限定，三元组 `arm64-osx`）。真机首跑时把安装树与 dry-run 结果登记进验收快照，`tools/check_licenses.py` 必须继续绿。
+
+**构建**：`cmake --preset arm64-macos-release`（或 `arm64-macos-debug`；`macos-base` 是两者的隐藏基座，构建目录 `out/build/<preset>`）→ `cmake --build --preset arm64-macos-release`。APPLE 的产物口径只有 `metallib`——`MR_SHADER_OUTPUTS` 登记 38 份 `.metallib`，不产 `.dxil` 也不产 `.spv`；`-fvk-use-entrypoint-name` 与 `-DMR_VULKAN` 只属 SPIR-V 目标。预期两配置警告 0、`ctest` 5/5；普查命令：
+
+```bash
+python tools/ci_shader_census.py --build-dir out/build/arm64-macos-release \
+    --expect-products 38 --expect-dxil 0 --expect-spv 0 --expect-metallib 38 --no-stamp
+```
+
+**运行**：构建树的可执行文件是 `bin/mr`（非 Windows 不生成 `.exe`），图形后端只支持 Metal：启动行应打印 `GPU driver: metal` 与 `Shader format: METALLIB`；不传 `--driver` 时在 macOS 上直接走 Metal（`--driver vulkan` 不成立，MoltenVK 不在范围），`--driver direct3d12` 是负臂、必须退出 1。Apple Silicon 没有 BC 格式，`SDL_GPUTextureSupportsFormat` 探测为 false 时会打印 `KTX2: BC7 is not supported on this device; decoding to RGBA8.`，KTX2 资产回退 RGBA8（显存约 8 倍、加载更慢，只保证正确性）。截图是离屏渲染：
+
+```bash
+./out/build/arm64-macos-release/bin/mr --driver metal --model assets/models/pbr_showcase.glb \
+    --frames 120 --screenshot out/m4-03-macos.bmp --gpu-debug
+```
+
+1280×720 BMP 只与 Mac 自己的 `out/m4-03-macos-baseline.txt` 比较（首跑人工确认后 `--freeze`），同会话两跑必须逐字节相同；**从不与 Windows/Linux 比像素**。
+
+**CI**：`.github/workflows/ci.yml` 的第三 job `macos` 钉 `macos-14`，入口 `bash tools/ci_macos.sh`，只做两配置构建（警告 0）、`ctest` 5/5 ×2、38 份 metallib 普查与 `--help` 冒烟，**不做渲染与像素**（托管 runner 无 GPU，也避免镜像里的 Xcode/CMake/Ninja 漂移把像素变成红叉）；末行 `ci: M4-03 macOS CI: PASS` 从未打印——首跑是作者动作，`tools/check_ci_workflow.py` 只证明 workflow 形状（81 条 + 12 条行尾断言）。
+
+**未验证声明**：本节所有命令行、镜像版本、Xcode 工具链行为与 BC7 回退文本都只是设计；真机可能暴露 SDL Metal 的 argument buffer 绑定差异（MSL 的 `[[buffer]]`/`[[texture]]`/`[[sampler]]` 槽位与 SDL Metal 资源声明是否一一对应），那将是真机实施期决定，不是本节能预先承诺的东西。

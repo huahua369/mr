@@ -1010,7 +1010,9 @@ int main(int argc, char** argv)
         rendererConfig.animationLoop = options.animationLoop;
         rendererConfig.asyncLoad = options.asyncLoad;
         rendererConfig.gpuMip = options.gpuMip;
-        rendererConfig.ktx2 = options.ktx2;
+        // A device without BC formats (Apple Silicon) must decode KTX2 to RGBA8
+        // even when the user did not pass --no-ktx2 (M4-03).
+        rendererConfig.ktx2 = options.ktx2 && device.supportsBc7();
         rendererConfig.draco = options.draco;
         rendererConfig.variant = options.variant;
         rendererConfig.bloom = options.bloom;

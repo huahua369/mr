@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""M4-05/M4-02 workflow structural check: text invariants, no PyYAML.
+"""M4-05/M4-02/M4-03 workflow structural check: text invariants, no PyYAML.
 
 Proves the frozen shape of .github/workflows/ci.yml and the line-ending rules
-in .gitattributes: two jobs (windows on windows-latest, linux on the pinned
-ubuntu-24.04), every required piece of each job present exactly where the
-designs put it, and the GPU-only arms that a hosted runner cannot run absent.
-This is not a YAML parser -- a green run means "the file still says exactly what
-the design tables froze", not "GitHub will accept the YAML" (architecture
-section 12).
+in .gitattributes: three jobs (windows on windows-latest, linux on the pinned
+ubuntu-24.04, macos on the pinned macos-14), every required piece of each job
+present exactly where the designs put it, and the GPU-only arms that a hosted
+runner cannot run absent. This is not a YAML parser -- a green run means "the
+file still says exactly what the design tables froze", not "GitHub will accept
+the YAML" (architecture section 12).
 """
 
 import argparse
@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parent.parent
 FORBIDDEN = [
     "--screenshot",   # pixel gates need a GPU
     "m1-08-verify",   # the local six-segment chain, not a CI arm
-    "macos-",         # M4-03 is not wired yet
     "--driver",       # backend pinning is a local gate concern
 ]
 
@@ -102,7 +101,7 @@ def check_workflow(path):
     jobs = block(lines, "jobs") or []
     job_keys = [m.group(1) for line in jobs if (m := re.match(r"^  ([A-Za-z0-9_.-]+):\s*$", line))]
     require(jobs != [], "missing top-level jobs: block")
-    require(job_keys == ["windows", "linux"], f"expected jobs 'windows' then 'linux', found {job_keys}")
+    require(job_keys == ["windows", "linux", "macos"], f"expected jobs 'windows', 'linux' then 'macos', found {job_keys}")
 
     def job_body(name):
         start = None
@@ -119,10 +118,18 @@ def check_workflow(path):
             body.append(line)
         return body
 
-    bodies = {name: job_body(name) for name in ("windows", "linux")}
-    runners = {"windows": "windows-latest", "linux": "ubuntu-24.04"}
-    scripts = {"windows": "bash tools/ci_windows.sh", "linux": "bash tools/ci_linux.sh"}
-    bootstraps = {"windows": "bootstrap-vcpkg.bat", "linux": "bootstrap-vcpkg.sh"}
+    bodies = {name: job_body(name) for name in ("windows", "linux", "macos")}
+    runners = {"windows": "windows-latest", "linux": "ubuntu-24.04", "macos": "macos-14"}
+    scripts = {
+        "windows": "bash tools/ci_windows.sh",
+        "linux": "bash tools/ci_linux.sh",
+        "macos": "bash tools/ci_macos.sh",
+    }
+    bootstraps = {
+        "windows": "bootstrap-vcpkg.bat",
+        "linux": "bootstrap-vcpkg.sh",
+        "macos": "bootstrap-vcpkg.sh",
+    }
 
     for name, runner in runners.items():
         body = bodies[name] or []
@@ -158,10 +165,14 @@ def check_workflow(path):
         "missing actions/checkout@v4",
     )
 
-    for name in ("windows", "linux"):
+    for name in ("windows", "linux", "macos"):
         body = bodies[name] or []
         cache_step = step_text(body, "actions/cache@v4")
         require(cache_step is not None, f"the {name} job must restore the vcpkg binary cache")
+        require(
+            len(re.findall(r"actions/cache@v4", "\n".join(body))) == 1,
+            f"the {name} job must have exactly one actions/cache@v4 step",
+        )
         key_line = ""
         if cache_step is not None:
             key_line = next(
@@ -183,17 +194,23 @@ def check_workflow(path):
 
     windows_body = "\n".join(bodies["windows"] or [])
     linux_body = "\n".join(bodies["linux"] or [])
-    for name, other in (("windows", "linux"), ("linux", "windows")):
+    macos_body = "\n".join(bodies["macos"] or [])
+    for name in ("windows", "linux", "macos"):
         body = "\n".join(bodies[name] or [])
-        other_body = "\n".join(bodies[other] or [])
         require(bootstraps[name] in body, f"the {name} job must bootstrap vcpkg with {bootstraps[name]}")
-        require(bootstraps[name] not in other_body, f"{bootstraps[name]} belongs to the {name} job only")
         require(scripts[name] in body, f"the {name} job must call {scripts[name]}")
+    require(
+        bootstraps["windows"] not in linux_body and bootstraps["windows"] not in macos_body,
+        "bootstrap-vcpkg.bat belongs to the windows job only",
+    )
+    require(bootstraps["linux"] not in windows_body, "bootstrap-vcpkg.sh has no place in the windows job")
+    require(bootstraps["macos"] not in windows_body, "bootstrap-vcpkg.sh has no place in the windows job")
 
     require("apt-get install" in linux_body, "the linux job must install its system libraries with apt-get install")
     require("apt-get" not in windows_body, "apt-get has no place in the windows job")
+    require("apt-get" not in macos_body, "apt-get has no place in the macos job")
 
-    for name in ("windows", "linux"):
+    for name in ("windows", "linux", "macos"):
         body = "\n".join(bodies[name] or [])
         self_checks = re.findall(r"^\s*run:\s*python3? tools/check_ci_workflow\.py\s*$", body, re.M)
         require(
@@ -205,7 +222,7 @@ def check_workflow(path):
         found = re.findall(rf"^\s*run:\s*{re.escape(script)}\s*$", text, re.M)
         require(len(found) == 1, f"{script} must appear exactly once, found {len(found)}")
 
-    for name in ("windows", "linux"):
+    for name in ("windows", "linux", "macos"):
         body = bodies[name] or []
         upload_step = step_text(body, "actions/upload-artifact@v4")
         require(upload_step is not None, f"the {name} job must upload ci logs on failure")
@@ -219,7 +236,7 @@ def check_workflow(path):
         )
 
     uses = re.findall(r"^\s*(?:- )?uses:\s*(\S+)\s*$", text, re.M)
-    require(len(uses) >= 6, f"expected at least six uses: steps, found {len(uses)}")
+    require(len(uses) >= 8, f"expected at least eight uses: steps, found {len(uses)}")
     for ref in uses:
         tag = ref.rsplit("@", 1)[1] if "@" in ref else ""
         require(bool(tag) and tag not in ("main", "master"), f"uses: {ref} must pin a version tag")

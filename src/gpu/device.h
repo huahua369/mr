@@ -50,6 +50,9 @@ public:
     SDL_GPUShaderFormat shaderFormat() const { return shaderFormat_; }
     const char* shaderExtension() const;
     const char* shaderFormatName() const;
+    // False on devices without BC formats (Apple Silicon); the KTX2 decode is
+    // forced to RGBA8 so load options match what the device can sample (M4-03).
+    bool supportsBc7() const { return supportsBc7_; }
     SDL_GPUTextureFormat swapchainFormat() const { return swapchainFormat_; }
 
     bool acquireSwapchain(
@@ -188,6 +191,7 @@ private:
     SDL_Window* window_ = nullptr;
     SDL_GPUShaderFormat shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
     SDL_GPUTextureFormat swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
+    bool supportsBc7_ = false;
     bool windowClaimed_ = false;
 };
 
