@@ -237,6 +237,7 @@ mr_add_shader_variant(mip_filter compute CSMain)
 mr_add_shader_variant(mip_copy vertex VSMain)
 mr_add_shader_variant(mip_copy fragment FSMain)
 mr_add_shader_variant(cull compute CSMain)
+mr_add_shader_variant(cluster_build compute CSMain)
 mr_add_shader_variant(bloom_prefilter vertex VSMain)
 mr_add_shader_variant(bloom_prefilter fragment PSMain)
 mr_add_shader_variant(bloom_downsample vertex VSMain)
@@ -303,6 +304,7 @@ add_library(mr_core STATIC
   src/gpu/upload_probe.cpp
   src/platform/window.cpp
   src/render/camera.cpp
+  src/render/cluster.cpp
   src/render/cull.cpp
   src/render/mip.cpp
   src/render/renderer.cpp
@@ -361,8 +363,8 @@ add_dependencies(mr mr_runtime_assets)
 # ---------------------------------------------------------------------------
 # Install rules are a whitelist, not a directory copy. The build shader dir
 # also holds four retired ibl_env.* products with no .slang source; packaging
-# MR_SHADER_OUTPUTS ships only the registered products (Windows 74 = 37 variants
-# x 2 formats, Apple 37 metallib) and leaves the orphans where they are.
+# MR_SHADER_OUTPUTS ships only the registered products (Windows 78 = 39 variants
+# x 2 formats, Apple 39 metallib) and leaves the orphans where they are.
 install(TARGETS mr RUNTIME DESTINATION .)
 install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mr.map" DESTINATION . OPTIONAL)
 install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders)

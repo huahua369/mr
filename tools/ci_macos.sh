@@ -161,7 +161,7 @@ run_config() {
 
     python3 "$ROOT/tools/ci_shader_census.py" \
         --manifest "$build/shader-manifest.txt" --shaders "$build/shaders" \
-        --expect-products 38 --expect-dxil 0 --expect-spv 0 --expect-metallib 38 --no-stamp \
+        --expect-products 39 --expect-dxil 0 --expect-spv 0 --expect-metallib 39 --no-stamp \
         > "$base-census.log" 2>&1
     code=$?
     echo "ci: shader census $cfg exit=$code $(grep -a '^shader census: manifest=' "$base-census.log" | tail -1)"

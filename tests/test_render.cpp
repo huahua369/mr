@@ -5,6 +5,7 @@
 #include "core/log.h"
 #include "gpu/pipeline_cache.h"
 #include "render/camera.h"
+#include "render/cluster.h"
 #include "render/debug_view.h"
 #include "render/frustum.h"
 #include "render/instance_batch.h"
@@ -450,6 +451,185 @@ void testPunctualLightMath()
         mr::light::selectPunctualLights(mixed, boundsMin, boundsMax, mr::light::kMaxPunctualLights);
     check(!ranked.lights.empty() && ranked.lights.front().type == LightType::Directional,
         "a bright directional light outranks a dim point light");
+}
+
+void testClusterMath()
+{
+    using mr::asset::LightType;
+    using mr::asset::PunctualLight;
+
+    check(mr::cluster::tileCount(1920) == 120, "1080p is 120 tiles wide");
+    check(mr::cluster::tileCount(1080) == 68, "1080p is 68 tiles tall");
+    check(mr::cluster::tileCount(3840) == 240, "4K is 240 tiles wide");
+    check(mr::cluster::tileCount(2160) == 135, "4K is 135 tiles tall");
+    check(mr::cluster::packTileCount(64) == 64, "64 hits fit without overflow");
+    check(mr::cluster::packTileCount(65) == (mr::cluster::kOverflowBit | 64u),
+        "65 hits set the overflow bit and store 64");
+    check(mr::cluster::packTileCount(300) == (mr::cluster::kOverflowBit | 64u),
+        "more than 64 hits keep the overflow encoding");
+
+    const glm::vec3 boundsMin(-1.0f);
+    const glm::vec3 boundsMax(1.0f);
+    auto makePoints = [&](std::size_t count) {
+        std::vector<PunctualLight> lights;
+        lights.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            PunctualLight point;
+            point.type = LightType::Point;
+            point.position = glm::vec3(
+                static_cast<float>(index % 16) * 0.1f - 0.75f,
+                static_cast<float>(index / 16) * 0.1f - 0.75f,
+                0.0f);
+            point.range = 50.0f;
+            point.intensity = static_cast<float>(index + 1);
+            lights.push_back(point);
+        }
+        return lights;
+    };
+
+    const auto keep255 = mr::cluster::selectClusteredLights(
+        makePoints(255), boundsMin, boundsMax);
+    const auto keep256 = mr::cluster::selectClusteredLights(
+        makePoints(256), boundsMin, boundsMax);
+    const auto keep257 = mr::cluster::selectClusteredLights(
+        makePoints(257), boundsMin, boundsMax);
+    check(keep255.lights.size() == 255 && keep255.droppedByLimit == 0,
+        "255 finite-range lights all fit the clustered pool");
+    check(keep256.lights.size() == 256 && keep256.droppedByLimit == 0,
+        "256 finite-range lights exactly fill the clustered pool");
+    check(keep257.lights.size() == 256 && keep257.droppedByLimit == 1,
+        "the 257th finite-range light is dropped by the 256 cap");
+    check(keep257.indices.front() == 256, "the brightest clustered light ranks first");
+
+    std::vector<PunctualLight> mixed(4);
+    mixed[0].type = LightType::Directional;
+    mixed[0].range = 10.0f;
+    mixed[0].intensity = 100.0f;
+    mixed[1].type = LightType::Point;
+    mixed[1].range = 0.0f;
+    mixed[1].intensity = 100.0f;
+    mixed[2].type = LightType::Spot;
+    mixed[2].range = 20.0f;
+    mixed[2].intensity = 5.0f;
+    mixed[3].type = LightType::Point;
+    mixed[3].range = 20.0f;
+    mixed[3].intensity = 5.0f;
+    const auto separated = mr::cluster::selectClusteredLights(mixed, boundsMin, boundsMax);
+    check(separated.total == 4 && separated.clusterable == 2 &&
+            separated.lights.size() == 2,
+        "only finite-range point/spot lights enter the clustered pool");
+
+    std::vector<PunctualLight> tied(300);
+    for (PunctualLight& light : tied) {
+        light.type = LightType::Point;
+        light.range = 20.0f;
+        light.intensity = 1.0f;
+    }
+    const auto stable = mr::cluster::selectClusteredLights(tied, boundsMin, boundsMax);
+    bool importOrder = stable.indices.size() == mr::cluster::kMaxLights;
+    for (std::size_t index = 0; index < stable.indices.size(); ++index) {
+        if (stable.indices[index] != index) {
+            importOrder = false;
+        }
+    }
+    check(importOrder, "equal clustered importance keeps the import order");
+
+    std::vector<PunctualLight> unreachable(1);
+    unreachable[0].type = LightType::Point;
+    unreachable[0].position = glm::vec3(100.0f, 0.0f, 0.0f);
+    unreachable[0].range = 1.0f;
+    unreachable[0].intensity = 50.0f;
+    const auto dropped = mr::cluster::selectClusteredLights(
+        unreachable, boundsMin, boundsMax);
+    check(dropped.clusterable == 1 && dropped.droppedByRange == 1 &&
+            dropped.lights.empty(),
+        "a finite range that cannot reach the scene leaves the clustered pool empty");
+
+    mr::Camera camera;
+    camera.frame(glm::vec3(-1.0f), glm::vec3(1.0f), mr::CameraMode::Orbit, 16.0f / 9.0f);
+    const float aspect = 16.0f / 9.0f;
+    mr::cluster::View view;
+    view.projection = camera.projectionMatrix(aspect);
+    view.viewport = glm::vec4(1920.0f, 1080.0f, camera.nearPlane(), 0.0f);
+
+    auto lightAt = [](const glm::vec3& center, float radius) {
+        mr::cluster::Light light{};
+        light.viewCenterRange = glm::vec4(center, radius);
+        return light;
+    };
+
+    mr::cluster::TileSets tight;
+    mr::cluster::TileSets formula;
+    mr::cluster::TileSets upper;
+    const std::vector<mr::cluster::Light> front{ lightAt(glm::vec3(0.0f, 0.0f, -5.0f), 1.0f) };
+    mr::cluster::buildTileSets(view, front, 0.0, tight);
+    mr::cluster::buildTileSets(view, front, 1.0, formula);
+    mr::cluster::buildTileSets(
+        view, front, static_cast<double>(mr::cluster::kTileSize), upper);
+    check(tight.tilesX == 120 && tight.tilesY == 68, "the tile grid matches 1080p");
+    std::size_t tightCount = 0;
+    std::size_t formulaCount = 0;
+    std::size_t upperCount = 0;
+    bool nested = true;
+    for (std::size_t tile = 0; tile < tight.tiles.size(); ++tile) {
+        tightCount += tight.tiles[tile].size();
+        formulaCount += formula.tiles[tile].size();
+        upperCount += upper.tiles[tile].size();
+        if (!tight.tiles[tile].empty() && formula.tiles[tile].empty()) {
+            nested = false;
+        }
+        if (!formula.tiles[tile].empty() && upper.tiles[tile].empty()) {
+            nested = false;
+        }
+    }
+    check(tightCount > 0, "a sphere in front covers some tiles");
+    check(tightCount <= formulaCount && formulaCount <= upperCount,
+        "tight <= float formula <= conservative");
+    check(nested, "the tight, float and conservative tile sets nest");
+
+    auto coversEveryTile = [](const mr::cluster::TileSets& sets) {
+        for (const std::vector<std::uint32_t>& tile : sets.tiles) {
+            if (tile.size() != 1u) {
+                return false;
+            }
+        }
+        return !sets.tiles.empty();
+    };
+
+    mr::cluster::TileSets inside;
+    mr::cluster::buildTileSets(
+        view, { lightAt(glm::vec3(0.0f), 0.5f) }, 0.0, inside);
+    check(coversEveryTile(inside), "a sphere around the camera covers every tile");
+
+    mr::cluster::TileSets crossing;
+    mr::cluster::buildTileSets(
+        view, { lightAt(glm::vec3(0.0f, 0.0f, -0.01f), 0.5f) }, 0.0, crossing);
+    check(coversEveryTile(crossing),
+        "a sphere crossing the near plane covers every tile");
+
+    mr::cluster::TileSets behind;
+    mr::cluster::buildTileSets(
+        view, { lightAt(glm::vec3(0.0f, 0.0f, 5.0f), 1.0f) }, 0.0, behind);
+    std::size_t behindCount = 0;
+    for (const std::vector<std::uint32_t>& tile : behind.tiles) {
+        behindCount += tile.size();
+    }
+    check(behindCount == 0, "a sphere behind the camera covers no tile");
+
+    std::vector<mr::cluster::Light> many(65, lightAt(glm::vec3(0.0f), 1.0f));
+    std::vector<std::uint32_t> counts;
+    std::vector<std::uint32_t> indices;
+    mr::cluster::buildTileLists(view, many, counts, indices);
+    check(counts.size() == 120u * 68u, "the CPU list covers the whole 1080p grid");
+    check(counts[0] == (mr::cluster::kOverflowBit | 64u),
+        "65 full-screen lights overflow their tile");
+    bool firstSixtyFour = true;
+    for (std::uint32_t slot = 0; slot < mr::cluster::kMaxIndicesPerTile; ++slot) {
+        if (indices[slot] != slot) {
+            firstSixtyFour = false;
+        }
+    }
+    check(firstSixtyFour, "overflow keeps the first 64 indices in ascending order");
 }
 
 void testAnimationTime()
@@ -1453,6 +1633,7 @@ int main()
     testOitResolve();
     testTextureTransformMath();
     testPunctualLightMath();
+    testClusterMath();
     testAnimationTime();
     testPostPipeline();
     testLodSelection();

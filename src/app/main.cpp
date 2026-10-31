@@ -5,6 +5,7 @@
 #include "gpu/ledger.h"
 #include "gpu/upload_probe.h"
 #include "platform/window.h"
+#include "render/cluster.h"
 #include "render/cull.h"
 #include "render/mip.h"
 #include "render/renderer.h"
@@ -76,6 +77,7 @@ struct Options
     bool lodDebug = false;
     mr::DebugView debugView = mr::DebugView::None;
     bool cullProbe = false;
+    bool clusterProbe = false;
     int loadBudgetKib = 8192;
     int loadTimeSliceMs = 4;
     bool mipProbe = false;
@@ -162,6 +164,7 @@ void printUsage()
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
         "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
+        "  --cluster-probe      build the Forward+ tile lists on the GPU and check them, then exit\n"
         "  --mip-probe          compare GPU mip generation with the CPU reference, then exit\n"
         "  --leak-probe         drop one 4 KiB buffer on purpose to exercise the resource ledger, then exit\n"
         "  --upload-probe       submit a batch of buffer/texture uploads, verify them byte-for-byte, then exit\n"
@@ -448,6 +451,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
         } else if (argument == "--cull-probe") {
             options.cullProbe = true;
+        } else if (argument == "--cluster-probe") {
+            options.clusterProbe = true;
         } else if (argument == "--bloom-threshold") {
             if (index + 1 >= argc) {
                 mr::logError("Missing value for --bloom-threshold");
@@ -1202,6 +1207,7 @@ int main(int argc, char** argv)
         bool running = true;
         bool screenshotRequested = options.screenshotPath.has_value();
         bool cullProbeRequested = options.cullProbe;
+        bool clusterProbeRequested = options.clusterProbe;
         std::string pendingScreenshot = options.screenshotPath.value_or(std::string{});
         int renderedFrames = 0;
         int presentedFrames = 0;
@@ -1363,6 +1369,7 @@ int main(int argc, char** argv)
             const std::uint64_t cpuStartTicks = frameStartTicks;
             const bool captureFrame = screenshotRequested && renderer.sceneReady();
             const bool probeFrame = cullProbeRequested && renderer.sceneReady();
+            const bool clusterProbeFrame = clusterProbeRequested && renderer.sceneReady();
             if (captureFrame) {
                 if (!renderer.captureScreenshot(pendingScreenshot, error)) {
                     mr::logError("Screenshot failed: %s", error.c_str());
@@ -1400,6 +1407,16 @@ int main(int argc, char** argv)
                     "cull.compute." + std::string(device.shaderExtension()));
                 if (!mr::cull::runCullProbe(device, renderer, cullShader, error)) {
                     mr::logError("Cull probe failed: %s", error.c_str());
+                    exitCode = 1;
+                }
+                running = false;
+            } else if (clusterProbeFrame) {
+                clusterProbeRequested = false;
+                const std::string clusterShader = mr::joinPath(
+                    shaderDir,
+                    "cluster_build.compute." + std::string(device.shaderExtension()));
+                if (!mr::cluster::runClusterProbe(device, renderer, clusterShader, error)) {
+                    mr::logError("Cluster probe failed: %s", error.c_str());
                     exitCode = 1;
                 }
                 running = false;

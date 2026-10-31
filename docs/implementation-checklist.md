@@ -289,7 +289,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 天空顺序修复 | 通过（顺带修复）；验证中发现纯透明场景在 `--no-oit` 下只剩天空：旧顺序为「不透明 → 天空 → 透明」，天空之后的状态恢复不完整会让透明批次整片消失，带不透明地面的场景掩盖了该问题。诊断时跳过 `renderSky` 可恢复透明几何。现将天空改为通道第一笔（整屏背景），场景资源只绑定一次；所有既有基线仍逐字节一致。另修正一次误判：probe 的 scale-0 参考图在曝光 0.5 下采集，按同参数重渲后逐字节一致 |
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3；Debug `--gpu-debug` 下 `lights_showcase` 120 帧与纯透明 `--no-oit` 120 帧均为 0 验证错误。`--no-gltf-lights`、`--light-scale 0`、`--shadow-debug`、`--no-shadows` 组合均正常退出 |
 | 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（每秒 FPS 采样均值，4–5 个样本）：`pbr_showcase` 590.3 FPS（540.6–632.5）、`lights_showcase` 653.3 FPS（577.7–680.3）、纯透明 `--no-oit` 669.9 FPS（658.7–684.0），与 M2-06 的 607–637 / 625–679 同量级；跨会话绝对值漂移明显，仅同会话内可比 |
-| 遗留 | 只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8、按加载时重要性截断，无 Forward+/分簇或光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`、无纹理调制；`light_probe` 的 spot 与 point 中心差在曝光 0.5 下为 5.4/255，源于视角相关高光，非能量不守恒 |
+| 遗留 | 只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8、按加载时重要性截断（Forward+ 2D 分簇已冻结设计、实现未开始，架构 §5.42），无光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`、无纹理调制；`light_probe` 的 spot 与 point 中心差在曝光 0.5 下为 5.4/255，源于视角相关高光，非能量不守恒 |
 
 ### M2-08 材质扩展设计（2026-10-25，实施前冻结）
 
@@ -2074,6 +2074,82 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 - **像素判据**：不选择 vs `Default` 两后端逐字节相同（3,686,538 B）；`Polished`/`Showcase` 各 5,815 px（0.631%）差异、最大逐通道 201–204；名字与下标、重跑均逐字节相同；12 条历史臂逐字节不变。
 - **产物与普查**：76 份现役产物对 `out/m5-04-shader-md5.txt` 0 变化（无新快照、无 delta，历史门禁无需改读）；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席；资产普查 152 份 / 20,892,084 B（较 M5-05 的 144 份 / 20,796,676 B 增加 1 个 showcase、2 个正向与 5 个负向夹具）。
 - **CLI**：`--help` 新增 `--variant NAME|N` 一行（README「主要 CLI」表 70→71，帮助选项 71→72）；负向两臂退出码 1、错误行可读；未新增任何其他开关。
+
+## M6-01 Forward+ 2D 分簇照明（2026-10-31，设计冻结，P1 数据与 compute 已完成，片元接线未开始）
+
+目标：把每片元的点光/聚光上限从全局 8 个扩到「8 个全局 + 逐 tile 最多 64 个索引、总池 256 个」，让密集小范围灯场景不再被 8 个名额截断；关键方向光与唯一阴影不变，未启用时输出与今天逐字节相同，旧 76 份着色器产物一个字节不移动。P0 完成设计冻结与可行性探针，P1 完成数据布局、`cluster_build.compute` 与 `--cluster-probe`（**先只跑探针，不接片元**）；**片元着色与激活开关仍未开始**，默认渲染路径与像素不变。
+
+**硬约束（P0 实测）**：① 片元 storage buffer 与 16 个采样纹理 + 16 个采样器可以共存——独立探针（`out/m6-p0-probe/`，不属于产品代码）用 16 纹理 + 16 采样器 + 4 个 `StructuredBuffer` + 1 个片元 UBO 在 1×1 RGBA32F 上回读 `9.0 28.0 303000.0 58.0`，Vulkan 与 D3D12 均 PASS（`probe-vulkan.log`、`probe-d3d12.log`），DXIL/SPIR-V 的 VS/FS 编译退出码 0、四份日志 0 警告（SPIR-V 按项目口径带 `-DMR_VULKAN` 与 `-fvk-use-entrypoint-name`）。② `out/sdl-src/SDL_gpu_d3d12.c` 的片元根签名把 storage-buffer SRV 放在 `BaseShaderRegister = num_samplers + numStorageTextures`（本例 16）、`RegisterSpace = 2`，片元 UBO 是 `RegisterSpace = 3` 的 CBV；Vulkan 侧探针的 set2 binding 16..19 原样工作。③ 16 个采样器已被 scene/OIT 用满（12 材质 + shadow@12 + IBL@13..15），storage buffer 不占采样器，这是唯一不破坏既有材质绑定的扩容方向。④ 透射片元的 UBO 已占 b0..b3，cluster params 不能再要第五个 UBO，改做第四张只读 storage buffer。⑤ `shaders/cull.slang` 已证明 Vulkan 的 `RWStructuredBuffer` 与 DXIL 的 `RWBuffer<uint>` 分形态可用，cluster build 沿用同一写法。⑥ 旧产物可以靠 `#if MR_FORWARD_PLUS` 保持预处理文本不变。⑦ Metal 只做到 `-target metal` 源码编译（退出码 0），Windows 无 Xcode/Metal 下游编译器，`-target metallib` 不可用，不构成运行期证据（M4-03 冻结）。
+
+**表 1：容量、选择与激活**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 关键光 | 第一个 directional 仍走 `SceneFramePS` 与 shadow map，不进入任何池；没有 glTF 灯时仍是内置太阳。 |
+| 全局池 | FP 开启时，非关键 directional + `range = 0` 的无界 point/spot，按 `intensity / max(distanceToAABB, 0.5)²` 稳定排序保留最多 8 个，写入既有 `SceneLightsPS`（528 B）。 |
+| 分簇池 | `range > 0` 的 point/spot，同一重要性函数稳定排序保留最多 256 个；300 候选 → 保留 256、丢弃 44 并计数。 |
+| 总上限 | 1 关键 + 8 全局 + 256 分簇 = 265 个点亮条目；全局池与分簇池不重叠。 |
+| 选择时机 | 与今天一致：加载时选定集合，每帧只更新位置/方向；tile 列表每帧重建。`--light-scale` 不改变选择口径。 |
+| 激活 | 非关键候选 > 8 且有限范围 point/spot 候选非空 → 自动启用；`--forward-plus` 强制开、`--no-forward-plus` 强制关；强制开但分簇池为空时走旧循环并打印原因。 |
+| 语义变化 | FP 开启后有限范围灯不再与无界灯争夺 8 个全局槽，这是本项的扩容目标；未开启时选择与着色路径完全不变。 |
+| 诊断行 | 启动/换入后一行固定前缀：`Forward+: on\|off (<reason>) \| clustered N/256 (M dropped) \| global G/8 \| tiles WxH, K=64`，门禁据此 grep。 |
+
+**表 2：数据布局、绑定与内存**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| ClusterLightGPU | 80 B = `SceneLightPS` 64 B + `viewCenterRange`（视空间 xyz，w = range）；C++/Slang 双侧 `static_assert` 大小与偏移。 |
+| lights | 256 × 80 = 20,480 B/帧。 |
+| counts | 每 tile 一个 uint32，低 31 位为索引数、bit31 为溢出位。 |
+| indices | 每 tile 64 个 uint32，按灯序号升序。 |
+| params | 16 B：lightCount、tilesX、tilesY、tileSize。 |
+| 片元绑定 | t16 lights、t17 counts、t18 indices、t19 params，`space2`（Vulkan set2 binding 16..19）；不占采样器。 |
+| compute 绑定 | lights/params 只读 `t0/t1, space0`；counts/indices 读写 `u0/u1, space1`；Vulkan `RWStructuredBuffer`、DXIL `RWBuffer<uint>`（同 `cull.slang`）。 |
+| buffer usage | lights/params：`GRAPHICS_STORAGE_READ \| COMPUTE_STORAGE_READ`；counts/indices：`GRAPHICS_STORAGE_READ \| COMPUTE_STORAGE_WRITE`；组合标志已由探针验证。 |
+| 内存 | 1080p（120×68）2,142,096 B/帧、双缓冲 4.09 MiB；4K（240×135）8,444,496 B/帧、双缓冲 16.11 MiB；按离屏渲染分辨率在 resize 时重建。 |
+| 3D 对比 | 24 切片 × K=32：1080p 约 23.9 MiB/帧、4K 约 94.9 MiB/帧（双缓冲 47.8/189.8 MiB），本项不做。 |
+
+**表 3：计算、着色器、产物与管线**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| tile 划分 | 16×16 像素，tilesX = ceil(W/16)、tilesY = ceil(H/16)，按离屏渲染分辨率计。 |
+| compute | `cluster_build.compute`：8×8 线程组、一线程一 tile，按灯序号升序扫描、无原子、确定性；视空间球心/半径做 tangent-cone 屏幕 AABB，球含相机或跨近平面 → 整屏；>64 置 bit31。 |
+| 片元入口 | `scene_fp.frag`、`oit_fp.frag`、`transmission_fp.frag` 三个变体；先循环 `SceneLightsPS` 的 8 个全局灯，再按 tile 索引循环分簇灯；溢出 tile 遍历全部 256。 |
+| 字节不变 | FP 代码全部包在 `#if MR_FORWARD_PLUS` 内；旧 38 变体 / 76 产物的预处理文本与哈希不变。 |
+| 计数 | 变体 38→42、现役产物 76→84（42 DXIL + 42 SPIR-V）；`mr_add_shader_variant` 38→42。P1 中间态为 39 变体 / 78 产物（`cluster_build.compute` 先落地，CMake 与 CI 普查已按 78/39/39 同步），P2 再加 3 个片元变体到 42/84。 |
+| 快照 | 新增 `out/m6-01-shader-md5.txt`（88 行 = 84 现役 + 4 退役 `ibl_env`）与 `out/m6-01-shader-delta.txt`（8 行新增）；历史快照不改。P1 只在 `out/m6-01-p1-probe/new-products.txt` 记录新增的 2 份产物哈希，最终快照留到 P3 收口。 |
+| SPIR-V 表 | `out/m4-01-spv-expected.txt` 40→44 行（42 现役 + 2 条退役断言）；`ci_shader_census.py --check` 跟着改。 |
+| 管线槽 | 32→64：旧 32 个索引语义不变，FP 家族从 32 起；运行期只创建当前家族的 32 条。 |
+| UBO 布局 | `SceneFramePS` 224 B、`SceneMaterialPS` 544 B、`SceneLightsPS` 528 B 均不变；cluster params 不是 UBO。 |
+| CLI | `--forward-plus`、`--no-forward-plus`、`--cluster-probe` 三个开关；README「主要 CLI」表 71→74、`--help` 选项 72→75。P1 只落地 `--cluster-probe`（README 71→72、`--help` 72→73），另两个开关随 P2 到来。 |
+| 顶点阶段 | 四个顶点变体与阴影管线完全不变；蒙皮/morph 的 storage buffer 绑定位置不受影响。 |
+
+**表 4：资产、夹具、测试与门禁**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| showcase | `assets/models/lights_cluster_showcase.glb`：1 关键 directional + 8 个无界/全局灯 + 256 个有限范围 point/spot，覆盖小范围密集排布；两后端 1280×720 截图。 |
+| 截断夹具 | `tests/fixtures/lights_cluster_300.glb`：300 个有限范围灯，日志/diagnostic 断言 `256 kept, 44 dropped`；`--cluster-probe` 验证保留集合是稳定排序的前 256。 |
+| 8 灯孪生 | `tests/fixtures/lights_cluster_8.glb`：1 关键 directional + 7 个非关键灯（含有限范围），`--forward-plus` vs `--no-forward-plus` 两臂逐字节相同；若 FP 片元指令序产生差异，判据收紧为 max ≤1 LSB、差异像素 ≤0.1%，数字入快照。 |
+| 溢出臂 | 256 灯 showcase 的缩远位姿让单 tile 覆盖全部灯，触发 bit31；`--cluster-probe` 对溢出 tile 断言回读集合 ⊇ 精确 CPU 集合，画面 0 验证错误。 |
+| CPU 单测 | `punctual_light` 选择：255/256/257 边界、稳定排序同分、全局/分簇池不重叠、自动激活真值表、强制开关；tile 数学：1080p/4K 的 tile 数、投影 AABB 保守性、近平面整屏回退、溢出标记。进 `mr_render`（CTest 仍 5 目标）。 |
+| `--cluster-probe` | 固定位姿回读 counts/indices，CPU 同时算「精确相交集合」与「保守上界集合」：逐 tile 断言回读 ⊇ 精确（不漏灯）且 ⊆ 保守上界（包含量有界），溢出 tile 只要求 ⊇ 精确；打印 `Cluster probe: tiles N, overflow M, mismatches 0`。该判据不要求 GPU/CPU 浮点边界逐位一致，但让正确性可证。 |
+| 像素判据 | 12 条历史像素臂（Vulkan 6 对 `out/m4-09-pixel-baseline`、D3D12 6 对 `out/m3-06-baseline`）逐字节不变；OIT、透射、蒙皮、morph、`--msaa 1` 各至少一臂在 FP 开启下 0 验证错误、账本 0 live、截图存在（不与旧臂比字节）。 |
+| 稳定性 | `--gpu-debug` 120 帧 + resize/最小化/全屏冒烟；两后端各一遍。 |
+| 性能 | 1080p 4× 的 GPU 提交跨度沿用 ≤4.0 ms 预算；cluster pass 的 CPU 提交跨度目标 ≤0.3 ms（SDL_gpu 无 timestamp query，沿用 M2-10 口径并注明）。 |
+| 门禁 | 新 `out/m6-01-verify.sh` 六段：①静态不变量（上限/池分离/绑定/CLI/旧产物快照）；②Release+Debug 干净构建 0 警告、CTest 5/5 ×2；③84 份产物中 76 旧行对旧快照逐字节、8 新行对新快照、SPIR-V 44 行、普查；④12 条历史像素臂；⑤showcase/300/8 灯/溢出/`--cluster-probe`/`--msaa 1` 两后端；⑥三个检查器。无 freeze 通道。 |
+| 文档 | 实施开始时本节 + 架构 §5.42（标注设计冻结）；收尾时改 §5.42 为已实现、补 §6/§7/§12/§13、README 与 docs/README 支持矩阵与限制、release-notes、build-and-toolchain、本清单验收快照。 |
+
+**实施拆分**：**P1 数据与 compute（已完成）**——`ClusterLightGPU`/params 布局、四张缓冲、`cluster_build.slang`、`--cluster-probe`、CPU 参考与单测，先只跑探针不接片元；**P2 着色与管线（未开始）**——`MR_FORWARD_PLUS` 片元入口、64 槽管线家族、激活开关与日志、`SceneLightsPS` 选择拆分；**P3 资产、像素与门禁（未开始）**——showcase/300/8 灯夹具、两后端像素臂、性能与稳定性、`out/m6-01-verify.sh`、文档收口。
+
+**范围外**：3D 分簇/深度切片、每 tile 二分或位掩码压缩、punctual 阴影/cookie/IES、CSM、GPU 驱动绘制/间接绘制、deferred/clustered deferred、按实例灯掩码、灯颜色/强度动画之外的新导入能力、改变 16 采样器架构、Metal 运行期。
+
+**风险与取舍**：① 2D 保守包含让近平面大灯占据整屏 tile，最坏每片元多循环 256 次；溢出回退保证正确，性能靠 cluster pass ≤0.3 ms 与总提交 ≤4.0 ms 两道预算观测，若实测不达标再评估 3D 切片。② 选择语义在 FP 开启时改变（有限范围灯不再与无界灯争 8 槽），这是扩容目标；关闭 FP 时逐字节不变，历史臂守卫默认路径。③ 片元指令序可能让 8 灯孪生出现 1 LSB 差异；判据先要求逐字节，退路是 max ≤1 LSB 且 ≤0.1% 像素，不接受更宽。④ 84 份产物让所有按 76/38 计数的历史门禁需要一次口径迁移：旧 76 行仍对旧快照逐字节，新增 8 行只在新快照；本项不重写任何历史快照。⑤ `--cluster-probe` 的正确性判据是「不漏 + 包含量有界」，只承诺同机同驱动；跨后端不要求逐 tile 相同，但两后端各自必须通过与自己的 CPU 参考的同一对断言。⑥ tile 缓冲随分辨率重建，4K 双缓冲 16.11 MiB；8K 不在门禁范围，超出时按同一公式增长。⑦ FP 只解决 punctual 数量，不提供阴影，灯多时仍可能出现无阴影的穿透感；这是既有能力边界。
+
+**P0 收口（2026-10-31）**：探针文件在 `out/m6-p0-probe/`（`probe.slang`、`probe.cpp`、`build.bat`、`probe.exe`）；Vulkan 与 D3D12 均打印 `readback: 9.0 28.0 303000.0 58.0 (expected 9.0 28.0 303000.0 58.0)` 与对应的 `PASS`，退出码 0（`probe-vulkan.log`、`probe-d3d12.log`）；`slang-dxil-{vs,ps}.log` 与 `slang-spv-{vs,ps}.log` 均为 0 字节（四份编译退出码 0）；Metal 的 `slang-metal-{vs,ps}.log` 为 0 字节但 `-target metallib` 在本机不可用，只作源码级参考。三个文档检查器均通过（`check_docs.py` 0 failure、`check_licenses.py` 0 failure、`check_ci_workflow.py` PASS）。P0 期间 `src/`、`shaders/` 与 `CMakeLists.txt` 没有修改。
+
+**P1 收口（2026-10-31）**：新增 `src/render/cluster.{h,cpp}`（`kTileSize`/`kMaxLights`/`kMaxIndicesPerTile`/`kOverflowBit`/`kCountMask`、`Params` 16 B、`Light` 80 B、compute-only `View` 80 B，全部 `static_assert` 大小与偏移；`isClusterable`/`selectClusteredLights` 稳定排序与 256 截断；`tileCount`/`packTileCount`；`projectedPixelBounds`/`buildTileSets`（精确 0 膨胀与保守整 tile 膨胀两套）/`buildTileLists`；`runClusterProbe`）、`shaders/cluster_build.slang`（8×8 线程组、一线程一 tile、升序扫描无原子、tangent-cone AABB、球含相机/跨近平面/跨 90° 轴面→整屏、>64 置 bit31）与 `--cluster-probe`（不接片元、跑完即退）。CMake 注册 `cluster_build.compute` 并把安装注释改为 78/39；`tools/ci_shader_census.py` 默认值与自检、`tools/ci_linux.sh`/`ci_macos.sh` 的期望数同步到 39/39。compute 侧多了一个冻结表里没有的只读 UBO `ClusterView`（`b0, space2`）——compute 根签名不会与片元的 b0..b3 冲突，是 P1 唯一的实现期增补。探针判据：回读的 stored 必须 ⊆ 保守上界、非溢出 tile 必须 ⊇ 精确集合、溢出 tile 必须恰好 64 项且只统计 `saturated`（tight > 64 不算失败），索引严格升序。证据：`out/build-m6-01-p1-{release,debug}.log` 0 警告、DXIL 39/39 校验通过；`out/ctest-m6-01-p1-{release,debug}.log` 均 `5/5`；`out/m6-01-p1-probe/{vulkan-release,d3d12-release,d3d12-debug}.log` 三份均为 `4 imported, 3 candidate(s), 3 clustered (0 unreachable, 0 dropped over the 256 cap)`、`3 light(s), 120x68 tiles, tile 16, K=64, 0 overflow, 0 saturated`、`tiles 8160, overflow 0, mismatches 0`；`md5-check.log` 76 份旧产物对 `out/m5-04-shader-md5.txt` 逐字节一致（另 4 行为已退役 `ibl_env` 的预期缺失）；`new-products.txt` 记录 `cluster_build.compute.{dxil,spv}` 的 `9378960196353f3c02dc61cbf8e40e67` / `e28333465096791305fee194f07c2c3f`；`census.log` 为 `manifest=78 dxil=39 spv=39 ... PASS`，`census-selftest.log` 通过。三个文档检查器均通过（`check_docs.py` 0 failure、`check_licenses.py` 0 failure、`check_ci_workflow.py` PASS），日志 `out/m6-01-p1-probe/check-{docs,licenses,ci-workflow}.log`。默认渲染、片元着色器、`SceneLightsPS` 与所有历史快照均未改动。
 
 ## 测试与质量门禁
 
