@@ -61,6 +61,7 @@ public:
     const char* modeName() const;
     bool mouseCaptured() const { return mouseCaptured_; }
     float radius() const { return radius_; }
+    float nearPlane() const { return nearPlane_; }
     float flySpeedScale() const { return flySpeedScale_; }
 
 private:

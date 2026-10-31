@@ -195,6 +195,8 @@ public:
 
     void setExposure(float exposure) { exposure_ = exposure; }
     float exposure() const { return exposure_; }
+    // The clamped --light-scale the loaded scene is ranked and shaded with.
+    float lightScale() const { return lightScale_; }
 
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
     std::uint32_t lastShadowDrawCalls() const { return lastShadowDrawCalls_; }
