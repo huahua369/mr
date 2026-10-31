@@ -6247,6 +6247,317 @@ def build_quantized_showcase() -> None:
     write_glb(float_document, float_binary, MODEL_DIR / "quantized_showcase_float.glb")
 
 
+def build_material_variants_showcase() -> None:
+    """M5-06: four core materials plus two variant-only ones. Variant 'Default'
+    maps every mapped primitive back to its core material, so selecting it has
+    to render byte-identically to no selection; 'Polished' and 'Showcase' swap
+    the spheres and the cube, while the ground and the backboard stay put."""
+    albedo_png = make_albedo()
+    normal_png = make_normal()
+    ground_png = make_ground_albedo()
+    checker_png = make_material_checker()
+
+    builder = GltfBuilder()
+    repeat = builder.add_sampler(repeat=True)
+    albedo = builder.add_texture(builder.add_image(albedo_png, "albedo"), repeat)
+    normal = builder.add_texture(builder.add_image(normal_png, "normal"), repeat)
+    ground_texture = builder.add_texture(builder.add_image(ground_png, "ground"), repeat)
+    checker = builder.add_texture(builder.add_image(checker_png, "checker"), repeat)
+
+    ground_material = builder.add_material(
+        {
+            "name": "Ground",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(ground_texture),
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.9,
+            },
+        }
+    )
+    ceramic_material = builder.add_material(
+        {
+            "name": "Ceramic",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(albedo),
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.45,
+            },
+            "normalTexture": material_texture_info(normal),
+        }
+    )
+    cube_material = builder.add_material(
+        {
+            "name": "Matte cube",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.72, 0.52, 0.32, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.6,
+            },
+        }
+    )
+    backboard_material = builder.add_material(
+        {
+            "name": "Backboard",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.22, 0.24, 0.3, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.85,
+            },
+        }
+    )
+    polished_material = builder.add_material(
+        {
+            "name": "Polished metal",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.95, 0.93, 0.88, 1.0],
+                "metallicFactor": 1.0,
+                "roughnessFactor": 0.08,
+            },
+        }
+    )
+    showcase_material = builder.add_material(
+        {
+            "name": "Showcase checker",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": material_texture_info(checker),
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.55,
+            },
+            "emissiveTexture": material_texture_info(checker),
+            "emissiveFactor": [0.6, 0.35, 0.15],
+        }
+    )
+
+    def variant_mappings(core: int) -> dict:
+        mappings = {"mappings": [
+            {"material": core, "variants": [0]},
+            {"material": polished_material, "variants": [1]},
+            {"material": showcase_material, "variants": [2]},
+        ]}
+        return {"KHR_materials_variants": mappings}
+
+    ground_positions, ground_normals, ground_uvs, ground_indices = ground_plane(5.0, 5.0)
+    ground_mesh = builder.add_mesh(
+        "Ground", ground_positions, ground_normals, ground_uvs, ground_indices,
+        ground_material,
+    )
+
+    sphere_positions, sphere_normals, sphere_uvs, sphere_indices = uv_sphere(
+        1.0, segments=32, rings=16
+    )
+    sphere_mesh = builder.add_mesh(
+        "Ceramic sphere",
+        sphere_positions,
+        sphere_normals,
+        sphere_uvs,
+        sphere_indices,
+        ceramic_material,
+        tangents=uv_sphere_tangents(segments=32, rings=16),
+    )
+    builder.meshes[sphere_mesh]["primitives"][0]["extensions"] = variant_mappings(
+        ceramic_material
+    )
+
+    small_positions, small_normals, small_uvs, small_indices = uv_sphere(
+        1.0, segments=24, rings=12
+    )
+    small_mesh = builder.add_mesh(
+        "Second sphere",
+        small_positions,
+        small_normals,
+        small_uvs,
+        small_indices,
+        ceramic_material,
+        tangents=uv_sphere_tangents(segments=24, rings=12),
+    )
+    builder.meshes[small_mesh]["primitives"][0]["extensions"] = variant_mappings(
+        ceramic_material
+    )
+
+    cube_positions, cube_normals, cube_uvs, cube_indices = box(0.5)
+    cube_mesh = builder.add_mesh(
+        "Cube", cube_positions, cube_normals, cube_uvs, cube_indices, cube_material
+    )
+    builder.meshes[cube_mesh]["primitives"][0]["extensions"] = variant_mappings(
+        cube_material
+    )
+
+    backboard_mesh = builder.add_mesh(
+        "Backboard", cube_positions, cube_normals, cube_uvs, cube_indices,
+        backboard_material,
+    )
+
+    roots: list[int] = [
+        builder.add_node("Ground node", mesh=ground_mesh),
+        builder.add_node(
+            "Ceramic sphere node",
+            mesh=sphere_mesh,
+            translation=(-1.6, 0.5, 0.0),
+            scale=(0.5, 0.5, 0.5),
+        ),
+        builder.add_node(
+            "Second sphere node",
+            mesh=small_mesh,
+            translation=(1.6, 0.5, 0.0),
+            scale=(0.5, 0.5, 0.5),
+        ),
+        builder.add_node(
+            "Cube node", mesh=cube_mesh, translation=(0.0, 0.5, -1.8)
+        ),
+        builder.add_node(
+            "Backboard node",
+            mesh=backboard_mesh,
+            translation=(0.0, 1.5, -3.4),
+            scale=(5.0, 3.0, 0.1),
+        ),
+    ]
+
+    sun_node = builder.add_node("Sun node")
+    roots.append(sun_node)
+    add_punctual_lights(
+        builder,
+        [
+            {
+                "name": "Key sun",
+                "type": "directional",
+                "color": [1.0, 0.97, 0.92],
+                "intensity": 2.4,
+            }
+        ],
+        [(0, sun_node, None, (0.4, -1.0, 0.35))],
+    )
+
+    document = builder.document(roots, "mr material variants showcase")
+    document["extensionsUsed"] = ["KHR_materials_variants", "KHR_lights_punctual"]
+    document["extensions"] = {
+        "KHR_materials_variants": {
+            "variants": [{"name": "Default"}, {"name": "Polished"}, {"name": "Showcase"}]
+        },
+        **builder.document_extensions,
+    }
+    write_glb(
+        document, bytes(builder.binary), MODEL_DIR / "material_variants_showcase.glb"
+    )
+
+
+def build_material_variant_fixtures() -> None:
+    FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
+    variant_names = [{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}]
+
+    def add_box(builder, material, name):
+        positions, normals, uvs, indices = box(0.5)
+        mesh = builder.add_mesh(name, positions, normals, uvs, indices, material)
+        return mesh, builder.add_node(name + " node", mesh=mesh)
+
+    def add_mapping(builder, mesh, mappings):
+        builder.meshes[mesh]["primitives"][0]["extensions"] = {
+            "KHR_materials_variants": {"mappings": mappings}
+        }
+
+    def write(name, builder, roots, *, required=False, root=None):
+        document = builder.document(roots, "mr material variant fixtures")
+        document["extensionsUsed"] = ["KHR_materials_variants"]
+        if required:
+            document["extensionsRequired"] = ["KHR_materials_variants"]
+        if root is not None:
+            document["extensions"] = {"KHR_materials_variants": root}
+        write_glb(document, bytes(builder.binary), FIXTURE_DIR / name)
+
+    def plain_material(name, **extra):
+        material = {
+            "name": name,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.7, 0.7, 0.7, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.6,
+            },
+        }
+        material.update(extra)
+        return material
+
+    # material_variants.glb: one primitive per coverage shape.
+    builder = GltfBuilder()
+    core = builder.add_material(plain_material("Core"))
+    full_red = builder.add_material(plain_material("Full red"))
+    full_green = builder.add_material(
+        plain_material("Full green", alphaMode="MASK", alphaCutoff=0.25, doubleSided=True)
+    )
+    full_blue = builder.add_material(plain_material("Full blue"))
+    partial_green = builder.add_material(plain_material("Partial green"))
+    split_red = builder.add_material(plain_material("Split red"))
+    split_blue = builder.add_material(plain_material("Split blue"))
+
+    roots = []
+    full_mesh, full_node = add_box(builder, core, "Full coverage")
+    add_mapping(builder, full_mesh, [
+        {"material": full_red, "variants": [0]},
+        {"material": full_green, "variants": [1]},
+        {"material": full_blue, "variants": [2]},
+    ])
+    roots.append(full_node)
+
+    partial_mesh, partial_node = add_box(builder, core, "Partial coverage")
+    add_mapping(builder, partial_mesh, [
+        {"material": partial_green, "variants": [1]},
+    ])
+    roots.append(partial_node)
+
+    unmapped_mesh, unmapped_node = add_box(builder, core, "No mapping")
+    roots.append(unmapped_node)
+
+    split_mesh, split_node = add_box(builder, core, "Two mappings")
+    add_mapping(builder, split_mesh, [
+        {"material": split_red, "variants": [0]},
+        {"material": split_blue, "variants": [2]},
+    ])
+    roots.append(split_node)
+
+    write("material_variants.glb", builder, roots, required=True, root={"variants": variant_names})
+
+    # material_variants_duplicate.glb: name selection takes the first Twin.
+    builder = GltfBuilder()
+    core = builder.add_material(plain_material("Core"))
+    first = builder.add_material(plain_material("First twin"))
+    second = builder.add_material(plain_material("Second twin"))
+    mesh, node = add_box(builder, core, "Twin box")
+    add_mapping(builder, mesh, [
+        {"material": first, "variants": [0]},
+        {"material": second, "variants": [1]},
+    ])
+    write(
+        "material_variants_duplicate.glb",
+        builder,
+        [node],
+        root={"variants": [{"name": "Twin"}, {"name": "Twin"}]},
+    )
+
+    def negative(name, root, mappings=None):
+        builder = GltfBuilder()
+        material = builder.add_material(plain_material("Core"))
+        mesh, node = add_box(builder, material, "Variant box")
+        if mappings is not None:
+            add_mapping(builder, mesh, mappings)
+        write(name, builder, [node], root=root)
+
+    negative("material_bad_variants_root.glb", {"variants": 5})
+    negative("material_bad_variants_name.glb", {"variants": [{"name": "A"}, {"index": 1}]})
+    negative(
+        "material_bad_variants_mapping_material.glb",
+        {"variants": [{"name": "A"}]},
+        [{"material": 99, "variants": [0]}],
+    )
+    negative(
+        "material_bad_variants_mapping_index.glb",
+        {"variants": [{"name": "A"}]},
+        [{"material": 0, "variants": [5]}],
+    )
+    negative(
+        "material_bad_variants_empty_mappings.glb",
+        {"variants": [{"name": "A"}]},
+        [],
+    )
+
+
 def build_quantized_fixtures() -> None:
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     extension = ["KHR_mesh_quantization"]
@@ -7922,6 +8233,7 @@ def main() -> None:
     build_material_diffuse_transmission_showcase()
     build_uv_transform_equivalence()
     build_quantized_showcase()
+    build_material_variants_showcase()
     build_material_extension_fixtures()
     build_material_shading_extension_fixtures()
     build_material_layers_extension_fixtures()
@@ -7931,6 +8243,7 @@ def main() -> None:
     build_external_asset()
     build_fixtures()
     build_quantized_fixtures()
+    build_material_variant_fixtures()
     build_animation_sampling()
     build_skinning_sampling()
     build_morph_sampling()

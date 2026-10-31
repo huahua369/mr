@@ -73,8 +73,8 @@ AssetKey makeAssetKey(std::string_view path, int sceneIndex, const LoadOptions& 
     AssetKey key;
     key.displayPath = std::string(path);
     key.id = identityPath + '|' + std::to_string(sceneIndex) + '|' +
-        (options.ktx2 ? 'k' : '-') + (options.draco ? 'd' : '-') + '|' +
-        std::to_string(size) + '|' + std::to_string(modified);
+        (options.ktx2 ? 'k' : '-') + (options.draco ? 'd' : '-') + '|' + options.variant +
+        '|' + std::to_string(size) + '|' + std::to_string(modified);
     return key;
 }
 
@@ -92,8 +92,12 @@ std::size_t estimateMetadataBytes(const Scene& scene)
         vectorBytes(scene.morphs) +
         vectorBytes(scene.nodeMorphWeights) +
         vectorBytes(scene.morphWeightDefaults) +
-        vectorBytes(scene.lodChains);
+        vectorBytes(scene.lodChains) +
+        vectorBytes(scene.variants);
     bytes += stringBytes(scene.path) + stringBytes(scene.name);
+    for (const std::string& variant : scene.variants) {
+        bytes += stringBytes(variant);
+    }
 
     // The heap behind the flat arrays: per-primitive joint bounds, names, skin
     // and animation payloads, morph geometry ranges and LOD level tables.

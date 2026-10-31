@@ -110,6 +110,15 @@ void testAssetKey()
     check(!(defaultKey == noKtx2), "the KTX2 option bit changes the key");
     const AssetKey noDraco = mr::asset::makeAssetKey(fixture, -1, LoadOptions{ true, false });
     check(!(defaultKey == noDraco), "the Draco option bit changes the key");
+    const AssetKey defaultVariant = mr::asset::makeAssetKey(
+        fixture, -1, LoadOptions{ true, true, "Default" });
+    check(!(defaultKey == defaultVariant), "a variant selection changes the key");
+    check(defaultVariant == mr::asset::makeAssetKey(
+                               fixture, -1, LoadOptions{ true, true, "Default" }),
+        "the same variant selection folds to the same key");
+    check(!(defaultVariant == mr::asset::makeAssetKey(
+                                 fixture, -1, LoadOptions{ true, true, "Polished" })),
+        "a different variant selection is a different key");
     check(defaultKey == mr::asset::makeAssetKey(fixture, -1, LoadOptions{}),
         "the same request folds to the same key");
 

@@ -21,6 +21,10 @@
       ],
       "platform": "linux"
     },
+    {
+      "name": "sdl3",
+      "platform": "osx"
+    },
     "glm",
     "tinygltf",
     "ktx",

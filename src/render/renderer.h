@@ -112,6 +112,9 @@ struct RendererConfig
     // KHR_draco_mesh_compression is decoded by default; false rejects any
     // Draco primitive with an actionable error.
     bool draco = true;
+    // Material variant selection by name or 0-based index; empty keeps every
+    // primitive on its core material.
+    std::string variant;
     // MSFT_lod chains pick a level from their screen coverage by default.
     // False pins every chain to level 0, which is the byte-identity twin of an
     // asset with the extension stripped.

@@ -746,11 +746,12 @@ bool Renderer::initialize(
     if (config_.asyncLoad) {
         const bool ktx2 = config_.ktx2;
         const bool draco = config_.draco;
+        const std::string variant = config_.variant;
         loader_ = std::make_unique<asset::AssetLoader>(
-            [ktx2, draco](const std::string& path, int sceneIndex, asset::Scene& scene,
+            [ktx2, draco, variant](const std::string& path, int sceneIndex, asset::Scene& scene,
                 std::string& error) {
-                return asset::loadGltf(
-                    path, sceneIndex, scene, error, asset::LoadOptions{ ktx2, draco });
+                return asset::loadGltf(path, sceneIndex, scene, error,
+                    asset::LoadOptions{ ktx2, draco, variant });
             });
         const std::uint64_t requestId =
             loader_->request(config_.modelPath, config_.sceneIndex);
@@ -1484,7 +1485,7 @@ bool Renderer::loadScene(std::string& error)
     }
 
     if (!asset::loadGltf(config_.modelPath, config_.sceneIndex, scene_, error,
-            asset::LoadOptions{ config_.ktx2, config_.draco })) {
+            asset::LoadOptions{ config_.ktx2, config_.draco, config_.variant })) {
         error = "Could not load '" + config_.modelPath + "': " + error;
         return false;
     }
@@ -4296,7 +4297,7 @@ asset::AssetKey Renderer::makeSceneKey(const std::string& path, int sceneIndex) 
         return asset::AssetKey{};
     }
     return asset::makeAssetKey(
-        path, sceneIndex, asset::LoadOptions{ config_.ktx2, config_.draco });
+        path, sceneIndex, asset::LoadOptions{ config_.ktx2, config_.draco, config_.variant });
 }
 
 void Renderer::trackRequest(std::uint64_t id, asset::AssetKey key)

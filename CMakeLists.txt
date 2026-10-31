@@ -87,6 +87,25 @@ if(NOT SLANGC_EXECUTABLE)
 endif()
 message(STATUS "mr: slangc = ${SLANGC_EXECUTABLE}")
 
+# slangc lowers metallib through Xcode's downstream Metal compiler, so a
+# missing toolchain has to fail at configure time instead of at build time.
+if(APPLE)
+  find_program(MR_XCRUN_EXECUTABLE xcrun)
+  if(NOT MR_XCRUN_EXECUTABLE)
+    message(FATAL_ERROR "xcrun not found. Install Xcode or the Command Line Tools (xcode-select --install) to build Metal shader products.")
+  endif()
+  execute_process(
+    COMMAND "${MR_XCRUN_EXECUTABLE}" --find metal
+    RESULT_VARIABLE MR_METAL_RESULT
+    OUTPUT_VARIABLE MR_METAL_PATH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT MR_METAL_RESULT EQUAL 0 OR NOT MR_METAL_PATH)
+    message(FATAL_ERROR "xcrun cannot find the Metal compiler. Install Xcode or the Command Line Tools (xcode-select --install); slangc needs the 'metal' downstream compiler to emit metallib products.")
+  endif()
+  message(STATUS "mr: metal compiler = ${MR_METAL_PATH}")
+endif()
+
 add_library(mr_build_options INTERFACE)
 target_compile_features(mr_build_options INTERFACE cxx_std_23)
 target_compile_definitions(mr_build_options INTERFACE GLM_FORCE_RADIANS GLM_FORCE_DEPTH_ZERO_TO_ONE)
@@ -127,16 +146,23 @@ function(mr_add_shader_variant shader_name stage entry)
     set(stage_suffix "${stage}")
   endif()
   # slangc -target dxil exits 0 without writing a file off Windows, so the DXIL
-  # products and their build-time validator stay Windows-only.
-  set(format_targets spv)
-  if(WIN32)
+  # products and their build-time validator stay Windows-only. Apple ships only
+  # metallib: the Metal toolchain lives in Xcode, and there is no MSL-only
+  # fallback (M4-03). Everything else builds SPIR-V.
+  if(APPLE)
+    set(format_targets metallib)
+  elseif(WIN32)
     set(format_targets dxil spv)
+  else()
+    set(format_targets spv)
   endif()
   foreach(target_format IN ITEMS ${format_targets})
     if(target_format STREQUAL "dxil")
       set(slang_target dxil)
-    else()
+    elseif(target_format STREQUAL "spv")
       set(slang_target spirv)
+    else()
+      set(slang_target metallib)
     endif()
 
     set(output "${MR_SHADER_OUTPUT_DIR}/${shader_name}.${stage_suffix}.${target_format}")
@@ -145,9 +171,11 @@ function(mr_add_shader_variant shader_name stage entry)
     # Slang renames every SPIR-V entry point to "main"; SDL forwards
     # createInfo.entrypoint into VkPipelineShaderStageCreateInfo::pName, so the
     # SPIR-V products have to keep the source name. __HLSL__ is defined for both
-    # targets, so the combined-sampler branch needs its own define.
+    # targets, so the combined-sampler branch needs its own define. Metal keeps
+    # the source entry name and uses separate [[texture]]/[[sampler]] bindings
+    # by default, so neither flag applies there (M4-03).
     set(format_flags "")
-    if(NOT target_format STREQUAL "dxil")
+    if(target_format STREQUAL "spv")
       set(format_flags -fvk-use-entrypoint-name -DMR_VULKAN)
     endif()
 
@@ -333,8 +361,8 @@ add_dependencies(mr mr_runtime_assets)
 # ---------------------------------------------------------------------------
 # Install rules are a whitelist, not a directory copy. The build shader dir
 # also holds four retired ibl_env.* products with no .slang source; packaging
-# MR_SHADER_OUTPUTS ships only the 74 registered products (37 variants x 2
-# formats) and leaves the orphans where they are.
+# MR_SHADER_OUTPUTS ships only the registered products (Windows 74 = 37 variants
+# x 2 formats, Apple 37 metallib) and leaves the orphans where they are.
 install(TARGETS mr RUNTIME DESTINATION .)
 install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mr.map" DESTINATION . OPTIONAL)
 install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders)

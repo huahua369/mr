@@ -1947,6 +1947,89 @@ python out/m3-09-gallery.py    # docs/images/m3-09-lod.png
 - **像素判据**：两后端孪生对逐字节相同（量化 3,686,538 B == 浮点 3,686,538 B）；12 条历史臂逐字节不变；`--msaa 1` 臂单独一张、不与 4× 比字节。
 - **产物与普查**：76 份现役产物对 `out/m5-04-shader-md5.txt` 0 变化（无新快照、无 delta，历史门禁无需改读）；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席；资产普查 144 份 / 20,796,676 B（较 M5-04 的 130 份 / 20,628,036 B 增加 2 个 showcase、3 个正向与 9 个负向夹具）。
 
+## M5-06 KHR_materials_variants 材质变体（2026-10-30，已实现）
+
+目标：按规范导入 `KHR_materials_variants`——根级 `variants` 名称表与逐图元 `mappings`——并在加载时用 `--variant NAME|N` 选择一套材质；未选择的图元保持核心 `material`，未指定的变体路径与今天**逐字节等价**。它是 `KHR_materials_*` 家族里除已废弃 `KHR_materials_pbrSpecularGlossiness` 之外最后一项未支持者；实现是纯导入 + 一个选择项，不动着色器、管线和渲染路径。
+
+**硬约束（实测）**：① tinygltf 3.x 把任意扩展键保存为 `Value`（`model.extensions` 与 `primitive.extensions` 都是 `ExtensionMap`），根级与图元级变体数据无需改依赖即可读取；可行性尖刺（`out/m5-06-spike/variants.glb`，1,052 B，两变体 + 一条映射）在当前二进制上加载成功并只打印 `WARNING: Ignoring unsupported glTF extension 'KHR_materials_variants'.`，证明格式、解析与「今天忽略」的基线三方成立。② `appendDrawable` 的 `drawable.material`、`doubleSided`、`alphaMode` 全部在导入期从 `primitive.material` 派生（`gltf.cpp:2598–2634`），所以变体只需在遍历前改写有效材质索引，渲染侧的材质→管线映射自动跟随，零渲染改动。③ `GeometryKey` 只有 `(mesh, primitive, skin, mirrored)`（`gltf.cpp:2525–2533`），不含材质，改写材质索引不影响几何缓存。④ `AssetKey` 已把 `ktx2`/`draco` 折进 id（`registry.cpp:73–78`），变体选择必须同样折进，缓存才不会把一个变体选择下的元数据发给另一个。⑤ 规范要求 `variants` 非空、每个 mapping 的 `material` 与 `variants` 索引都必须指向存在的对象；`extensionsRequired` 语义与其他已支持扩展一致。
+
+**表 1：解析与选择**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 白名单 | `KHR_materials_variants` 进入 `supportedRequiredExtension`；required 与 used 两条声明路径都加载。 |
+| 根级解析 | `model.extensions["KHR_materials_variants"]` 必须是对象且 `variants` 是非空数组；每项必须是对象且 `name` 为非空字符串。名称重复 → warning 一次，按名字选择取**第一个**匹配，按下标选择不受影响。 |
+| 图元级解析 | `primitive.extensions["KHR_materials_variants"].mappings` 必须是非空数组；每项 `material` 是非负整数、`variants` 是非空整数数组。`variants` 内重复索引 → warning 一次并去重；同一图元里同一变体被两条 mapping 覆盖 → 整份失败并点名变体。 |
+| 选择语义 | `--variant NAME\|N`：先按名字精确匹配（不 trim、大小写敏感），失败再按全数字下标匹配（0-based，越界即失败）；两种写法命中同一变体时行为逐字节相同。未提供时 `selectedVariant = -1`，所有图元用核心 `material`。 |
+| 重映射语义 | 选中变体 V 后，对每个图元：存在覆盖 V 的 mapping → 用其 `material`，否则保留核心 `material`；不复制、不新建材质，`scene.materials` 表的内容与顺序不变。重映射写在遍历**之前**的解析模型上（`model.meshes[*].primitives[*].material`），因此 Draco、LOD 链、morph、蒙皮四条路径共用同一结果，无需新增参数管道。 |
+| Scene 字段 | 新增 `std::vector<std::string> variants` 与 `int selectedVariant = -1`；`LoadOptions` 新增第三成员 `std::string variant`（放在 `ktx2`/`draco` 之后，既有聚合初始化保持合法），`AssetKey` 把该字符串折进 id。 |
+| 摘要 | 扩展存在时一行：有选择 `KHR_materials_variants: N variant(s) | selected i "Name" | M mapping(s), P primitive(s) remapped`；无选择 `KHR_materials_variants: N variant(s) | no selection (core materials)`；扩展不存在时无输出。 |
+
+**表 2：校验、错误与回退**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 硬失败 | 根级 `variants` 缺失/非数组/空、条目非对象、`name` 缺失或为空；`mappings` 缺失/非数组/空；`material` 越界或非整数；`variants` 内索引越界或非整数；同一图元同一变体被覆盖两次；`--variant` 未找到、越界、或资产根本没有变体。错误信息一律带 `mesh[i] primitive[j]` 或变体名，`--variant` 未找到时列出全部 `'Name' (i)`。 |
+| 软回退 | 名称重复只 warning 并取第一个；mapping 内重复索引去重并 warning。变体数据**永远不改变未选中的渲染结果**：坏映射在未选择时也让整份失败——校验与选择解耦，避免「只有选了才炸」的不确定资产。 |
+| 无扩展资产 | 不带 `--variant` 时行为与 M5-05 完全相同；带 `--variant` 时加载失败并说明资产没有 `KHR_materials_variants`。 |
+| 与既有扩展的叠加 | 重映射只换材质索引：目标材质的 transmission/volume/四层/量化属性贴图等既有路径全部按被选中材质生效，不新增组合规则；`unlit`、BLEND/MASK、双面性同样跟随被选中材质（单测钉 `alphaMode`/`doubleSided` 随重映射变化）。 |
+| 与缓存的交互 | `AssetKey` 含变体字符串，同一文件的不同选择是不同缓存项；同一选择下的注册表命中路径与今天一致（元数据里的 `drawable.material` 就是重映射后的值）。 |
+
+**表 3：资产、夹具、测试与像素判据**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| showcase | `assets/models/material_variants_showcase.glb`：地面 + 两球 + 一立方体 + 一面无映射的背板；核心材质 4 个，变体 3 个（`Default` 把全部被映射图元映回核心材质→与不选择逐字节相同；`Polished` 换成金属/低粗糙度；`Showcase` 换成自发光 + 贴图棋盘）；地面与背板无 mapping，任何变体下不变。 |
+| 正夹具 | `tests/fixtures/material_variants.glb`：3 变体、4 图元（全变体覆盖 / 只覆盖部分变体 / 无 mapping / 两条 mapping 各覆盖不同变体），`extensionsRequired` 声明；`material_variants_duplicate.glb`：两个同名变体，加载成功 + warning + 名字选择取第一个。 |
+| 负夹具 | `material_bad_variants_root.glb`（`variants` 非数组）、`material_bad_variants_name.glb`（条目缺 `name`）、`material_bad_variants_mapping_material.glb`（material 越界）、`material_bad_variants_mapping_index.glb`（变体索引越界）、`material_bad_variants_empty_mappings.glb`（空 mappings 数组）。 |
+| 单元测试 | `tests/test_gltf.cpp` 新增 `testMaterialVariants`：名字/下标选择等价、全/部分/无映射三种图元、`scene.materials` 不变、`selectedVariant` 与 `variants` 名称表、`alphaMode`/`doubleSided` 跟随重映射、重复名第一次命中、5 个负向夹具 `expectFailure` 点名原因、无扩展资产 + `--variant` 失败；注册进 `mr_gltf`（CTest 仍 5 目标）。`tests/test_registry.cpp` 断言变体字符串改变 `AssetKey`。 |
+| 像素判据 | 12 条历史臂逐字节不变（历史资产无该扩展）；showcase 两后端 1280×720、40 帧、`--no-bloom --no-fxaa --no-asset-registry`：不选择 vs `--variant 0` **逐字节相同**，不选择 vs `--variant 1`/`--variant 2` 差异像素 > 0 并记录 maxd，`--variant 1` 名字与下标两臂逐字节相同、重跑逐字节相同；`--msaa 1` 臂一张（不与 4× 比字节）；`--variant Nope` 与 `--variant 9` CLI 臂退出码 1 且错误可读；`mr.exe --help` 冒烟。 |
+
+**表 4：产物、普查与门禁**
+
+| 决策点 | 冻结内容 |
+| --- | --- |
+| 产物 | 不改 `shaders/`、不改 `src/render/` 的着色与管线代码（只加一个 `RendererConfig` 字段与三处 `LoadOptions` 直传）：76 份现役产物（38 DXIL + 38 SPIR-V）对 `out/m5-04-shader-md5.txt` 0 变化，管线槽 32、顶点变体 38 不变；不新增快照/delta，历史门禁无需改读。 |
+| SPIR-V | `out/m4-01-spv-expected.txt` 40 行不变；`tools/ci_shader_census.py --check` PASS。 |
+| CLI 与文档计数 | `--help` 新增一行（README「主要 CLI」表 70 → 71 个 flag，`tools/check_docs.py` 的表→帮助蕴含继续成立）；不改发布包（M4-04 的 134 文件冻结包不动）。 |
+| 门禁 | 新 `out/m5-06-verify.sh` 六段：①静态不变量（白名单/根级与图元级解析调用点/`--variant` 在帮助里/`src/render` 与 `shaders` 不出现变体字样/资产存在/SPIR-V 表 40 行）；②Release+Debug 干净构建 0 警告、CTest 5/5 ×2、`mr_asset_tests`；③76 产物对 m5-04 快照 0 变化 + SPIR-V 普查；④12 条历史像素臂；⑤showcase 两后端（不选择/变体 0 逐字节、变体 1/2 差异、名字=下标、重跑相同）+ `--msaa 1` + 负向 CLI + `--help`；⑥三个检查器。无 freeze 通道。 |
+| 文档 | 实施开始时本节 + 架构 §5.41（标注设计冻结）、§6.2 支持列表；收尾时改 §5.41 为已实现、更新 §6.2/§13/§12 条目、README 与 docs/README 支持矩阵与限制、release-notes、build-and-toolchain、本清单验收快照。 |
+
+**范围外**：`KHR_materials_pbrSpecularGlossiness`（已废弃）、运行期切换变体（`--variant` 是加载期、进程级选项；无 UI/热键，切换需要重新加载并在注册表里另立键）、变体级的纹理/采样器覆盖（规范只换材质索引）、`KHR_materials_variants` 的编码端（渲染器只读）、变体与 `--no-lod`/`--no-draco` 之外的加载选项正交性证明（只测与默认路径的组合）、把变体列表导出给脚本（无 JSON/清单输出）。
+
+**风险与取舍**：① **改写解析模型的材质索引**是一种可控的「就地规范化」：所有下游路径（Draco/LOD/morph/蒙皮、几何缓存、注册表元数据）自动一致，代价是 `tinygltf::Model` 在遍历前不再与文件逐字段相同——导入器本就把模型当只读输入，这里只改一个整数字段并登记。② **坏映射在未选择时也失败**比「选了才失败」严格：与 M5-05 的基属性硬失败同一取向，避免资产在某个变体下才炸。③ 变体只换材质索引，因此**无法**表达「同一图元在不同变体下用不同顶点数/几何」——那是规范本身的范围，不是实现缺失。④ 名字重复按第一个匹配是解释性选择（规范未规定唯一性），登记为 warning 而非失败以兼容真实导出器。⑤ 像素判据依赖「`Default` 变体映射回核心材质」这一生成约定，与 M5-05 的孪生约定同类；差异臂只断言 > 0 与 maxd 记录，不断言具体像素数。
+
+**实施期发现与偏离**（全部登记在架构 §12 第 50 条）：
+
+① **重映射落在解析模型**：选中变体在 `traverseNode` 之前改写 `model.meshes[*].primitives[*].material`，Draco/LOD/morph/蒙皮与几何缓存零改动共用结果；`scene.materials` 不复制不重排，`drawable.material`/`doubleSided`/`alphaMode` 按既有派生逻辑跟随（单测钉住 MASK+双面材质随 `Green` 生效）。
+② **校验与选择解耦**：5 个负向夹具在未选择任何变体时也整份失败并点名 `mesh[i] primitive[j]`；名称重复只 warning、按名字取第一个，mapping 内重复索引去重并 warning——两条规范未规定的软规则登记为解释性选择。
+③ **选择语法**：名字精确匹配（不 trim、大小写敏感）优先，失败再按全数字下标；`--variant 9` 与未知名字共用同一条错误并列出全部 `'Name' (i)`；无该扩展的资产带 `--variant` 整份失败（单测用 `quantized_required.glb` 钉住）。
+④ **缓存与元数据**：变体字符串折进 `AssetKey` id，`vectorBytes(scene.variants)` 计入元数据估算；同一文件的不同选择是不同条目。
+⑤ **静态不变量收紧到注释**：门禁断言 `src/render`/`shaders` 不出现 `khr_materials_variants`，实施期抓到 `RendererConfig::variant` 的注释并改写（无语义变化）；另有三处门禁 needle 与源码字符串形状不符（前导引号、尾随逗号），只改门禁不改产品。
+⑥ **像素差异的形态**：两变体差异像素数相同（各 5,815 px、0.631%）是预期——同一批三个图元换材质，地面与背板无映射故不变；`Default` 映回核心材质因此与不选择逐字节相同（生成约定，与 M5-05 孪生约定同类）。
+⑦ **资产与包**：普查 144→152 份、20,796,676→20,892,084 B（+1 showcase、+2 正向、+5 负向）；M4-04 的 134 文件冻结包不重打包（作者决定），未来按新资产表出包 143 文件 / 34 份资产。
+⑧ **只重本机两后端**：12 条历史像素臂逐字节不变；Linux（WSL2）未重跑、macOS/Metal 仍无硬件（M4-03 冻结）。
+
+## M5-06 KHR_materials_variants 材质变体验收快照（2026-10-30）
+
+门禁 `bash out/m5-06-verify.sh` **六段全绿**，末行 `M5-06 verify: PASS`、退出码 0（存档日志 `out/m5-06-verify/console.log` 与 `console.exit`，逐段原始日志 `static.log`、`build-{release,debug}.log`、`ctest-{release,debug}.log`、`shader-snapshot.log`、`census.log`、三个 `check-*.log` 与 `variant/` 各臂日志、BMP 及 `.diff` 同目录）。交付物是 `src/asset/gltf.{h,cpp}` 的 `VariantContext`/`parseVariantNames`/`resolveVariantSelection`/`applyVariantMappings`（在节点遍历之前改写解析模型的材质索引）、`Scene::variants`/`selectedVariant` 与 `LoadOptions.variant`、`AssetKey` 与元数据估算对变体名的折叠、`RendererConfig::variant` 三处直传、`--variant NAME|N` CLI 与帮助行、`assets/models/material_variants_showcase.glb`、`tests/fixtures/material_variants.glb` 与 `material_variants_duplicate.glb`、5 个 `material_bad_variants_*` 负向夹具、`tests/test_gltf.cpp` 的 `testMaterialVariants` 与 `tests/test_registry.cpp` 的键断言，以及本门禁。
+
+| 判据 | 结果（全部由 `out/m5-06-verify/console.log` 当场打印） |
+| --- | --- |
+| ① 静态不变量 | `static invariants: ok`：`whitelist: KHR_materials_variants accepted in extensionsRequired`；`parse: root variants table + per-primitive mappings from tinygltf Value, all validated`；`selection: name first, then 0-based index; unknown names list every 'Name' (i)`；`remap: parsed model material index rewritten before traversal; core table untouched`；`cache: LoadOptions.variant folds into AssetKey; metadata estimate counts variants`；`render: config passthrough only, no KHR_materials_variants in src/render or shaders`；`showcase: 6 materials / 5 meshes / 6 nodes, 3 variants, 9 mappings, ground+backboard unmapped`；`fixtures: 2 positive + 5 negative; testMaterialVariants registered`；`pipeline: 32 slots unchanged, 38 shader variants`；`spir-v table: 40 rows unchanged` |
+| ② 干净构建与测试 | `Release build: exit=0 warning lines=0`；`Debug build: exit=0 warning lines=0`；两配置均 `100% tests passed, 0 tests failed out of 5`；`mr_asset_tests: exit=0 all glTF checks passed`（`testMaterialVariants` 在该二进制内） |
+| ③ 着色器产物与 SPIR-V 普查 | `live products: 76 = 38 .dxil + 38 .spv`；两半均 `current 38, frozen 40, changed 0, retired 2, new 0, gone 0`；`M5-04 -> M5-06: 0 products moved, 76 live rows byte-identical`；`expected table rows: 40`；`retired rows: 2 absent (ibl_env.frag.spv, ibl_env.vert.spv)`；`census check: PASS` |
+| ④ 12 条历史像素臂 | Vulkan 六臂（不传 `--driver`，1280×720、40 帧、`--gpu-debug`、`--no-bloom --no-fxaa`）对 `out/m4-09-pixel-baseline` **6/6 identical**；D3D12 六臂（显式 `--driver direct3d12 --hidden --no-asset-registry`，M3-06 口径）对 `out/m3-06-baseline` **6/6 identical** |
+| ⑤ showcase、`--msaa 1`、负向与冒烟 | 两后端各六臂 `exit=0`、`1280x720`：`none vs default: byte-identical`（`--variant 0` 即不选择）、`polished vs polished-name: byte-identical`（名字 == 下标）、`polished vs polished-rerun: byte-identical`；`none vs polished` Vulkan max 203 / mean 0.3395 / 5,815 px（17,034 通道 >2、15,518 >8）、D3D12 max 204 / mean 0.3412 / 5,815 px（17,039 / 15,527）；`none vs showcase` Vulkan max 201 / mean 0.3711 / 5,815 px（17,050 / 16,067）、D3D12 max 202 / mean 0.3733 / 5,815 px（17,048 / 16,071）；`msaa1 arm: 1280x720, 3686538 bytes (no byte comparison)`；负向臂 `exit=1` 且日志 `ERROR: Async load failed: assets/models/material_variants_showcase.glb | Variant 'Nope' was not found. Available variants: 'Default' (0), 'Polished' (1), 'Showcase' (2).`（`--variant 9` 同形）；`help: exit=0` 且含 `--variant NAME|N` |
+| ⑥ 文档、许可与 CI | `check_docs: exit=0`、`m4-08 docs check: 0 failure(s)`（7 份 Markdown 0 断链、71 个 README flag 全部在 `--help` 的 72 个选项里、发布物七键与 134 文件包一致）；`check_licenses: exit=0`、`m4-06 license census check: 0 failure(s)`（152 份资产 20,892,084 B、30 份许可 493,986 B）；`check_ci_workflow: exit=0 workflow: PASS` |
+
+**实测数字**（本机 Windows、GTX 1650 / 驱动 32.0.16.2101；取自 `out/m5-06-verify/variant/*.log` 与收口后的三个检查器）：
+
+- **showcase 资产**：73,820 B，6 节点 / 5 图元 / 6 材质 / 4 图 / 5 实例 / 5 阴影实例 / 1,626 三角形 / 0 链；3 变体（`Default`/`Polished`/`Showcase`）× 9 条 mapping，覆盖两球与立方体，地面和背板无映射；选中臂日志 `KHR_materials_variants: 3 variant(s) | selected 1 "Polished" | 9 mapping(s), 3 primitive(s) remapped` / `selected 2 "Showcase"`，不选择臂 `KHR_materials_variants: 3 variant(s) | no selection (core materials)`；换入后 `Resident GPU memory: 238.32 MiB`（几何 0.09、索引 0.02、图像+mip 1.01、shadow 16.00、sky 16.00、IBL 1.30、targets×2 203.91）；账本 `0 live`（Vulkan `created 120/released 120`、D3D12 `created 123/released 123`）、0 验证错误；`--msaa 1` 臂 1280×720、3,686,538 B。
+- **像素判据**：不选择 vs `Default` 两后端逐字节相同（3,686,538 B）；`Polished`/`Showcase` 各 5,815 px（0.631%）差异、最大逐通道 201–204；名字与下标、重跑均逐字节相同；12 条历史臂逐字节不变。
+- **产物与普查**：76 份现役产物对 `out/m5-04-shader-md5.txt` 0 变化（无新快照、无 delta，历史门禁无需改读）；SPIR-V 38 个模块、40 行期望表、2 条退役 `ibl_env` 行只断言缺席；资产普查 152 份 / 20,892,084 B（较 M5-05 的 144 份 / 20,796,676 B 增加 1 个 showcase、2 个正向与 5 个负向夹具）。
+- **CLI**：`--help` 新增 `--variant NAME|N` 一行（README「主要 CLI」表 70→71，帮助选项 71→72）；负向两臂退出码 1、错误行可读；未新增任何其他开关。
+
 ## 测试与质量门禁
 
 ### 单元测试

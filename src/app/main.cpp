@@ -63,6 +63,7 @@ struct Options
     bool gpuMip = true;
     bool ktx2 = true;
     bool draco = true;
+    std::string variant;
     bool registry = true;
     int registryCapacity = 3;
     int registryGpuMib = 256;
@@ -148,6 +149,7 @@ void printUsage()
         "  --no-gpu-mip         filter asset mip levels on the CPU instead of the GPU\n"
         "  --no-ktx2            decode KTX2 textures to RGBA8 instead of BC7\n"
         "  --no-draco           reject KHR_draco_mesh_compression instead of decoding it\n"
+        "  --variant NAME|N     select a KHR_materials_variants variant by name or index\n"
         "  --no-asset-registry  drop every loaded scene and re-upload on each request\n"
         "  --registry-capacity N  scenes the registry retains, displayed one included, 1-64 (default 3)\n"
         "  --registry-gpu-mib N   device megabytes all retained scenes may occupy together (default 256)\n"
@@ -387,6 +389,12 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.ktx2 = false;
         } else if (argument == "--no-draco") {
             options.draco = false;
+        } else if (argument == "--variant") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing name or index for --variant");
+                return false;
+            }
+            options.variant = argv[++index];
         } else if (argument == "--no-asset-registry") {
             options.registry = false;
         } else if (argument == "--registry-capacity") {
@@ -1004,6 +1012,7 @@ int main(int argc, char** argv)
         rendererConfig.gpuMip = options.gpuMip;
         rendererConfig.ktx2 = options.ktx2;
         rendererConfig.draco = options.draco;
+        rendererConfig.variant = options.variant;
         rendererConfig.bloom = options.bloom;
         rendererConfig.bloomThreshold = options.bloomThreshold;
         rendererConfig.bloomIntensity = options.bloomIntensity;
