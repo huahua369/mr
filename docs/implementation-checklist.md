@@ -289,7 +289,7 @@ M1 快照遗留（2026-10-24）：无 IBL/MSAA/Bloom；无动画/蒙皮/点光�
 | 天空顺序修复 | 通过（顺带修复）；验证中发现纯透明场景在 `--no-oit` 下只剩天空：旧顺序为「不透明 → 天空 → 透明」，天空之后的状态恢复不完整会让透明批次整片消失，带不透明地面的场景掩盖了该问题。诊断时跳过 `renderSky` 可恢复透明几何。现将天空改为通道第一笔（整屏背景），场景资源只绑定一次；所有既有基线仍逐字节一致。另修正一次误判：probe 的 scale-0 参考图在曝光 0.5 下采集，按同参数重渲后逐字节一致 |
 | 回归与稳定性 | 通过；Debug/Release 构建无新增警告、CTest 3/3；Debug `--gpu-debug` 下 `lights_showcase` 120 帧与纯透明 `--no-oit` 120 帧均为 0 验证错误。`--no-gltf-lights`、`--light-scale 0`、`--shadow-debug`、`--no-shadows` 组合均正常退出 |
 | 性能 | Release 1280×720 隐藏/`--novsync`/3000 帧（每秒 FPS 采样均值，4–5 个样本）：`pbr_showcase` 590.3 FPS（540.6–632.5）、`lights_showcase` 653.3 FPS（577.7–680.3）、纯透明 `--no-oit` 669.9 FPS（658.7–684.0），与 M2-06 的 607–637 / 625–679 同量级；跨会话绝对值漂移明显，仅同会话内可比 |
-| 遗留 | 只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8、按加载时重要性截断（Forward+ 2D 分簇已冻结设计、实现未开始，架构 §5.42），无光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`、无纹理调制；`light_probe` 的 spot 与 point 中心差在曝光 0.5 下为 5.4/255，源于视角相关高光，非能量不守恒 |
+| 遗留 | 只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；上限固定 8、按加载时重要性截断（Forward+ 2D 分簇已冻结设计、实现未开始，架构 §5.42），无光源视锥剔除；directional 按 lux 沿用内置太阳标度而 point/spot 按 candela，单位不一致，需要 `--light-scale` 校准；range 窗是 UE4 平滑近似（glTF 只定义 cutoff），spot 半影为固定 `smoothstep`、无纹理调制；`light_probe` 的 spot 与 point 中心差在曝光 0.5 下为 5.4/255，源于视角相关高光，非能量不守恒〔M6-01（2026-10-31）已实现 Forward+ 2D 分簇：有限范围 point/spot 进 ≤256 分簇池、其余非 key 灯仍 ≤8 全局池，门禁 `M6-01 verify: PASS`，见架构 §5.42；punctual 阴影/cookie/IES 与逐光源视锥剔除仍不在范围内。〕 |
 
 ### M2-08 材质扩展设计（2026-10-25，实施前冻结）
 
