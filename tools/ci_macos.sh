@@ -5,7 +5,8 @@
 # mean the same commands.
 #
 # The contract is the GPU-free half of the project on Apple Silicon: configure +
-# build both presets with zero warnings, ctest 5/5 in both, the metallib product
+# build both presets with zero warnings, ctest 6/6 in both (M7-00 S2 added
+# mr_capi), the metallib product
 # census against the configure-time manifest (42 products, no DXIL and no
 # validator stamp, so --no-stamp), and the `mr --help` smoke. No render smoke:
 # a hosted runner does not guarantee a WindowServer session, and the pixel

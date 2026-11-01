@@ -1,0 +1,16 @@
+/* Configure-time ABI version constants for the libmr C ABI (M7-00).
+ * Generated from this template by CMake; the only hand-written version number in
+ * the tree is project(mr VERSION ...) in CMakeLists.txt. Do not edit the output.
+ */
+#ifndef MR_MR_VERSION_H
+#define MR_MR_VERSION_H
+
+#define MR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define MR_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define MR_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define MR_VERSION_STRING "@PROJECT_VERSION@"
+
+/* Additive through all of 0.x, so the ABI number stays 0 until 1.0 freezes it. */
+#define MR_ABI_VERSION @MR_ABI_VERSION@
+
+#endif
