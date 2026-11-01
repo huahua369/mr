@@ -111,7 +111,7 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
     if (!desc) {
         return failCreate(nullptr, "mr_create: desc is null.");
     }
-    if (desc->size < static_cast<uint32_t>(sizeof(MrDesc))) {
+    if (desc->size < MR_DESC_V0_SIZE) {
         return failCreate(nullptr, "mr_create: MrDesc.size is below the v0 layout size.");
     }
 
@@ -155,7 +155,14 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
         const std::string assetRoot = rootGiven ? desc->asset_root : basePath;
 
         mr::RendererConfig config;
-        config.shaderDir = mr::joinPath(basePath, "shaders");
+        // The tail field is read only when the host declared the layout that
+        // carries it: a v0-shaped descriptor (MR_DESC_V0_SIZE bytes) has no
+        // shader_dir slot at all, so dereferencing it would read memory the host
+        // never handed over.
+        const bool shaderDirGiven = desc->size >= MR_DESC_LATEST_SIZE && desc->shader_dir
+            && *desc->shader_dir;
+        config.shaderDir =
+            shaderDirGiven ? desc->shader_dir : mr::joinPath(basePath, "shaders");
         config.assetRoot = assetRoot;
         const bool modelGiven = desc->model_path && *desc->model_path;
         config.modelPath = modelGiven
@@ -256,6 +263,44 @@ MR_API MrResult mr_get_last_error(char* out, uint32_t capacity)
     }
     std::memcpy(out, g_lastError.c_str(), messageBytes + 1);
     return MR_OK;
+}
+
+MR_API MrResult mr_capture(MrRenderer* handle, const char* path)
+{
+    g_lastError.clear();
+    if (!handle) {
+        remember("mr_capture: renderer is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!path || *path == '\0') {
+        remember("mr_capture: path is null or empty.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    Session* session = reinterpret_cast<Session*>(handle);
+    try {
+        // One forwarding call and nothing else: the readback, the layout of the
+        // targets and the row order are the renderer's existing behaviour, and
+        // the failure keeps the wording --help and the CLI arms already print.
+        std::string error;
+        if (!session->renderer.captureScreenshot(path, error)) {
+            remember("Screenshot failed: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            logFailureVerdict(error);
+            return resultForFailure(error);
+        }
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_capture: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_capture: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
 }
 
 }

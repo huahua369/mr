@@ -385,7 +385,8 @@ set(MR_CAPI_SYMBOLS
   mr_create
   mr_begin_frame
   mr_destroy
-  mr_get_last_error)
+  mr_get_last_error
+  mr_capture)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")
@@ -410,8 +411,10 @@ target_compile_definitions(libmr PRIVATE MR_BUILD_SHARED)
 target_link_libraries(libmr PRIVATE mr_core)
 
 # The spike host: C11, the public header and the import library are the only
-# things it can see. It loads bytecode from its own directory, so the shader
-# products are copied next to it instead of giving the ABI a shader path.
+# things it can see. It still loads bytecode from its own directory by default,
+# so the shader products are copied next to it; since S4 the ABI also carries an
+# explicit MrDesc.shader_dir for hosts whose executable directory is not their
+# own (an FFI binding runs inside the scripting host's process).
 add_executable(mr_api_host sample/api/host.c)
 set_target_properties(mr_api_host PROPERTIES
   C_STANDARD 11
