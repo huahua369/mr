@@ -4,10 +4,11 @@
 # so "CI is green" and "the gate ran the same thing" mean the same commands.
 #
 # The contract here is the GPU-free half of the project: configure + build both
-# presets with zero warnings, ctest 5/5 in both, the shader product census
-# against the configure-time manifest (84 = 42 .dxil + 42 .spv, stamp fresh),
-# a fresh dxil.dll validation of all 42 containers, and the `mr.exe --help`
-# smoke (returns before SDL_Init, so no device is needed). Pixel, performance,
+# presets with zero warnings, ctest 6/6 in both (M7-00 S2 added mr_capi, the C
+# half of the ABI), the shader product census against the configure-time
+# manifest (84 = 42 .dxil + 42 .spv, stamp fresh), a fresh dxil.dll validation
+# of all 42 containers, and the `mr.exe --help` smoke (returns before SDL_Init,
+# so no device is needed). Pixel, performance,
 # soak and packaging arms stay on the local gates: hosted runners have no GPU.
 #
 # The script never clones or installs anything. The workflow provides vcpkg via

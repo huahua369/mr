@@ -1,7 +1,8 @@
 # M4-05: the GPU-free half of the project on a hosted Windows runner.
-# Build (both presets, zero warnings), unit tests (ctest 5/5), shader product
-# census + a fresh dxil.dll validation of all 42 containers, and the `--help`
-# smoke. Pixel, performance, soak and packaging arms stay on the local gates:
+# Build (both presets, zero warnings), unit tests (ctest 6/6 after M7-00 S2
+# added mr_capi), shader product census + a fresh dxil.dll validation of all 42
+# containers, and the `--help` smoke. Pixel, performance, soak and packaging
+# arms stay on the local gates:
 # hosted runners have no GPU (docs/implementation-checklist.md, M4-05 table).
 # M4-02: the same contract on a pinned ubuntu-24.04 runner -- configure/build
 # both presets with GCC, ctest, the 42 .spv census and the lavapipe Xvfb render

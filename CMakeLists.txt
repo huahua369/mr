@@ -316,7 +316,9 @@ target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(mr_core SYSTEM PRIVATE "${MR_TINYGLTF_INCLUDE_DIR}")
 target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm KTX::ktx draco::draco)
 
-add_executable(mr src/app/main.cpp)
+# The CLI lives under sample/ because the host owns the window and the event
+# loop (M7-00 decision 2): this executable is an example host, not library code.
+add_executable(mr sample/app/main.cpp)
 target_link_libraries(mr PRIVATE mr_core)
 # PROJECT_VERSION is the only hand-written version number in the tree; the log
 # line and the PE resource below both derive from it.
@@ -330,7 +332,7 @@ if(WIN32)
   if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(MR_RC_FILEFLAGS "VS_FF_DEBUG")
   endif()
-  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/app/mr.rc.in"
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/sample/app/mr.rc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/mr.rc" @ONLY)
   target_sources(mr PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/mr.rc")
 endif()
@@ -360,6 +362,70 @@ add_custom_target(mr_runtime_assets ALL
 )
 add_dependencies(mr_runtime_assets mr_shaders)
 add_dependencies(mr mr_runtime_assets)
+
+# ---------------------------------------------------------------------------
+# Public C ABI (M7-00 spike)
+# ---------------------------------------------------------------------------
+# The ABI number the public header publishes is derived here, never written by
+# hand: 0.x only ever adds functions and trailing struct fields, so the number
+# stays 0 until 1.0 freezes it.
+if(PROJECT_VERSION_MAJOR LESS 1)
+  set(MR_ABI_VERSION 0)
+else()
+  set(MR_ABI_VERSION "${PROJECT_VERSION_MAJOR}")
+endif()
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/include/mr/mr_version.h.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/include/mr/mr_version.h" @ONLY)
+
+# The export table is a frozen record, derived here and never hand-written:
+# tools/check_capi.py compares api-manifest.txt against the declarations in
+# include/mr/mr.h and against the exports of the built mr.dll, the same
+# single-source shape shader-manifest.txt above uses for shader products.
+set(MR_CAPI_SYMBOLS
+  mr_create
+  mr_begin_frame
+  mr_destroy
+  mr_get_last_error)
+set(MR_CAPI_MANIFEST_TEXT "")
+foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
+  string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/api-manifest.txt" "${MR_CAPI_MANIFEST_TEXT}")
+
+# The shared form of the library. bin/ is the directory the zero-DLL census
+# measures (M4-04 package, M4-06 license check), so the DLL, its import library
+# and the spike host live in abi/ and nothing new ever lands next to mr.exe.
+add_library(libmr SHARED src/api/capi.cpp)
+set_target_properties(libmr PROPERTIES
+  OUTPUT_NAME mr
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi")
+target_include_directories(libmr PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_BINARY_DIR}/include")
+target_compile_definitions(libmr PRIVATE MR_BUILD_SHARED)
+# mr_core stays a private implementation detail of the DLL: its PUBLIC SDL face
+# must not reach a host that only includes mr.h.
+target_link_libraries(libmr PRIVATE mr_core)
+
+# The spike host: C11, the public header and the import library are the only
+# things it can see. It loads bytecode from its own directory, so the shader
+# products are copied next to it instead of giving the ABI a shader path.
+add_executable(mr_api_host sample/api/host.c)
+set_target_properties(mr_api_host PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi")
+target_link_libraries(mr_api_host PRIVATE libmr)
+target_compile_definitions(mr_api_host PRIVATE
+  "MR_HOST_ASSET_ROOT=\"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}\"")
+add_dependencies(mr_api_host mr_shaders mr_runtime_assets)
+add_custom_command(TARGET mr_api_host POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    "${MR_SHADER_OUTPUT_DIR}" "${CMAKE_BINARY_DIR}/abi/shaders"
+  COMMENT "Copying shader products next to mr_api_host"
+  VERBATIM)
 
 # ---------------------------------------------------------------------------
 # Release package layout (M4-04)
@@ -413,3 +479,15 @@ target_compile_definitions(mr_registry_tests PRIVATE
   MR_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
 )
 add_test(NAME mr_registry COMMAND mr_registry_tests)
+
+# The sixth test is the ABI's: C11, the public header and the import library are
+# the whole world it can see, and nothing it asserts opens a device, so it runs
+# on a GPU-free runner. It sits in abi/ because the module it loads is the
+# mr.dll CMake just linked it against, next door rather than copied again.
+add_executable(mr_capi_tests tests/test_capi.c)
+set_target_properties(mr_capi_tests PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi")
+target_link_libraries(mr_capi_tests PRIVATE libmr)
+add_test(NAME mr_capi COMMAND mr_capi_tests)
