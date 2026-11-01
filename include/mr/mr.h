@@ -4,8 +4,10 @@
  * Frozen contract rules (docs/implementation-checklist.md, M7-00 table 2):
  *   - Types are Mr*, functions mr_*, macros and enumerators MR_*.
  *   - Every struct the host passes begins with uint32_t size; the library
- *     rejects a size smaller than the version it was built against and never
- *     reads fields that an older struct could not have had.
+ *     rejects a size smaller than the layout it was built to accept and reads no
+ *     field past that declared size. MR_DESC_V0_SIZE is where the rule was
+ *     first exercised: a descriptor of the v0 span still reaches mr_create, and
+ *     the fields added after it stay untouched.
  *   - Handles are opaque. Never take the address of an internal object and
  *     never free a handle yourself: mr_destroy is the only release.
  *   - Whoever allocates frees. Desc structs live on the host stack, handles
@@ -18,6 +20,7 @@
 #ifndef MR_MR_H
 #define MR_MR_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <mr/mr_version.h>
@@ -75,12 +78,31 @@ extern "C"
         int32_t scene_index;
         /* Non-zero creates the convenience window hidden. */
         uint32_t hidden;
+        /* Directory holding the shader bytecode, or NULL for "shaders" under the
+         * executable directory. A host that is not an .exe of its own -- an FFI
+         * binding inside a scripting host, for instance -- must pass it, because
+         * the executable directory then belongs to that host. Added in S4 as a
+         * tail field; size is what tells the library whether it is there. */
+        const char* shader_dir;
     } MrDesc;
+
+    /* The byte span a v0 descriptor covers: every field up to and including
+     * hidden. mr_create accepts a descriptor that declares at least this much
+     * and reads shader_dir only when the declared size reaches it, so a v0 host
+     * never has its memory read past what it handed over. */
+#define MR_DESC_V0_SIZE ((uint32_t)(offsetof(MrDesc, hidden) + sizeof(((MrDesc*)0)->hidden)))
+
+    /* The byte span this header's layout covers, tail field included. A host
+     * that declares less than this gets the pre-shader_dir behaviour, which is
+     * why the two macros are both published: they are the readable boundary,
+     * not an implementation detail of the library. */
+#define MR_DESC_LATEST_SIZE \
+    ((uint32_t)(offsetof(MrDesc, shader_dir) + sizeof(((MrDesc*)0)->shader_dir)))
 
 #define MR_DESC_INIT                     \
     {                                    \
         (uint32_t)sizeof(MrDesc), 0, 0,  \
-        0, 0, 0, 0, -1, 0                \
+        0, 0, 0, 0, -1, 0, 0             \
     }
 
     /* Creates a renderer with a library-owned convenience window and loads the
@@ -101,6 +123,13 @@ extern "C"
      * NUL-terminating. MR_OK means the whole message fit; a message shorter
      * than the buffer is padded, an empty error string is a valid MR_OK copy. */
     MR_API MrResult mr_get_last_error(char* out, uint32_t capacity);
+
+    /* Writes a BMP of the current renderer state to a host-owned path: the
+     * library re-renders into its own readback target, so the file shows the
+     * scene as the camera and materials stand right now, not some frame already
+     * presented. Waiting for the scene to be ready is the host's job -- count
+     * frames in its own loop, the way --capture-at counts them in the CLI. */
+    MR_API MrResult mr_capture(MrRenderer* renderer, const char* path);
 
 #if defined(__cplusplus)
 }

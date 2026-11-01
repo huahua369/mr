@@ -34,6 +34,17 @@ _Static_assert(offsetof(MrDesc, size) == 0, "MrDesc.size must be the first field
 _Static_assert(sizeof(MrDesc) >= 4, "MrDesc must carry its own size");
 _Static_assert(offsetof(MrDesc, model_path) >= 4, "the descriptor keeps size first");
 
+/* S4 exercised the size-first rule for real: shader_dir was appended, so the v0
+ * span stayed 52 bytes and the library reads the tail only above it. Pinned as
+ * numbers because a host written in another language re-declares this layout and
+ * cannot see the C library's reasoning. */
+_Static_assert(MR_DESC_V0_SIZE == 52u, "the v0 layout span is frozen at 52 bytes");
+_Static_assert(MR_DESC_LATEST_SIZE == 64u, "the tail field ends the layout at 64 bytes");
+_Static_assert(offsetof(MrDesc, shader_dir) == 56u, "shader_dir is the last field");
+_Static_assert(MR_DESC_V0_SIZE < MR_DESC_LATEST_SIZE, "S4 grew the layout");
+_Static_assert(
+    MR_DESC_LATEST_SIZE == (uint32_t)sizeof(MrDesc), "the published span is the whole struct");
+
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
 static void testVersionIsDerived(void)
@@ -69,6 +80,8 @@ static void testDescriptorInitialiser(void)
     CHECK(desc.msaa == 0u);
     CHECK(desc.scene_index == -1);
     CHECK(desc.hidden == 0u);
+    CHECK(desc.shader_dir == 0);
+    CHECK(desc.size == MR_DESC_LATEST_SIZE);
 }
 
 /* Runs before any failing call, so the error slot is still empty. */
@@ -93,6 +106,25 @@ static void testCreateGuards(void)
     CHECK(mr_create(&desc) == 0);
     CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
     CHECK(strcmp(text, "mr_create: MrDesc.size is below the v0 layout size.") == 0);
+
+    /* The last byte that is still refused. The matching acceptance arm -- a v0
+     * span descriptor that gets past this gate -- cannot run here, because past
+     * the gate means as far as SDL_Init; tools/abi_ctypes.py runs that half from
+     * a host that is allowed to open a window. */
+    desc.size = MR_DESC_V0_SIZE - 1u;
+    CHECK(mr_create(&desc) == 0);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_create: MrDesc.size is below the v0 layout size.") == 0);
+}
+
+/* mr_capture answers before it touches the renderer, so both argument errors are
+ * reachable without a device -- and a null path must not reach the readback. */
+static void testCaptureGuards(void)
+{
+    char text[128];
+    CHECK(mr_capture(0, "out/capi-never-written.bmp") == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_capture: renderer is null.") == 0);
 }
 
 static void testNullHandleIsRejected(void)
@@ -105,10 +137,10 @@ static void testNullHandleIsRejected(void)
     mr_destroy(0);
 }
 
-/* The buffer contract, measured against the 33 byte message that the null
- * handle arm above left behind. Every arm refills the storage and plants a
- * canary one byte past the capacity the library is told about, so an
- * over-write is visible instead of looking like untouched padding. */
+/* The buffer contract, measured against a 33 byte message this arm plants
+ * itself. Every arm refills the storage and plants a canary one byte past the
+ * capacity the library is told about, so an over-write is visible instead of
+ * looking like untouched padding. */
 static MrResult copyError(char* storage, size_t capacity, size_t storageSize)
 {
     size_t index;
@@ -128,6 +160,10 @@ static void testErrorBufferContract(void)
     const size_t length = strlen(message);
 
     CHECK(length == 33u);
+    /* Plant the message here rather than borrowing whatever the previous test
+     * left in the slot, so a new guard arm cannot silently re-target this
+     * contract -- the exact fit and one-byte-short arms read these bytes. */
+    CHECK(mr_begin_frame(0, 0.016f) == MR_ERR_INVALID_ARGUMENT);
     CHECK(mr_get_last_error(storage, 0u) == MR_ERR_INVALID_ARGUMENT);
     CHECK(mr_get_last_error(0, 16u) == MR_ERR_INVALID_ARGUMENT);
 
@@ -155,6 +191,7 @@ int main(void)
     testEmptyErrorIsAValidCopy();
     testCreateGuards();
     testNullHandleIsRejected();
+    testCaptureGuards();
     testErrorBufferContract();
 
     if (failures != 0) {
@@ -162,8 +199,9 @@ int main(void)
         return 1;
     }
 
-    (void)printf("mr_capi: ABI %d, libmr %s, MrDesc %u bytes\n",
-                 MR_ABI_VERSION, MR_VERSION_STRING, (unsigned)sizeof(MrDesc));
+    (void)printf("mr_capi: ABI %d, libmr %s, MrDesc %u bytes (v0 span %u)\n",
+                 MR_ABI_VERSION, MR_VERSION_STRING,
+                 (unsigned)sizeof(MrDesc), (unsigned)MR_DESC_V0_SIZE);
     (void)printf("all capi checks passed\n");
     return 0;
 }

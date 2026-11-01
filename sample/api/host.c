@@ -16,6 +16,7 @@ static void usage(void)
     fputs(
         "usage: mr_api_host [--model PATH] [--driver NAME] [--frames N]\n"
         "                   [--width N] [--height N] [--msaa N] [--scene N]\n"
+        "                   [--shader-dir PATH] [--capture FILE]\n"
         "                   [--hidden] [--selftest]\n",
         stderr);
 }
@@ -65,6 +66,16 @@ static int selftest(void)
         fputs("mr_api_host: selftest: the last error text is wrong\n", stderr);
         return 1;
     }
+    /* Same rule for the capture entry: it is an argument error, not a crash,
+     * and it needs no renderer and no device to say so. */
+    if (mr_capture(NULL, "selftest.bmp") != MR_ERR_INVALID_ARGUMENT) {
+        fputs("mr_api_host: selftest: null renderer is not an argument error\n", stderr);
+        return 1;
+    }
+    if (mr_capture((MrRenderer*)1, NULL) != MR_ERR_INVALID_ARGUMENT) {
+        fputs("mr_api_host: selftest: a null capture path is not an argument error\n", stderr);
+        return 1;
+    }
     printf("mr_api_host: selftest: ABI %d, argument errors and truncation as specified\n",
         MR_ABI_VERSION);
     return 0;
@@ -76,6 +87,7 @@ int main(int argc, char** argv)
     MrRenderer* renderer = NULL;
     const char* model = NULL;
     const char* driver = NULL;
+    const char* capture = NULL;
     int frames = 120;
     int selftest_only = 0;
     int number = 0;
@@ -112,6 +124,10 @@ int main(int argc, char** argv)
             desc.msaa = (uint32_t)number;
         } else if (strcmp(argument, "--scene") == 0 && parse_int(value, &number)) {
             desc.scene_index = number;
+        } else if (strcmp(argument, "--shader-dir") == 0) {
+            desc.shader_dir = value;
+        } else if (strcmp(argument, "--capture") == 0) {
+            capture = value;
         } else {
             fprintf(stderr, "mr_api_host: unknown or malformed argument \"%s\"\n", argument);
             usage();
@@ -158,6 +174,17 @@ int main(int argc, char** argv)
             mr_destroy(renderer);
             return 1;
         }
+    }
+
+    if (capture) {
+        /* The host decides when the scene is worth looking at; the library only
+         * writes what the renderer holds at that moment. */
+        if (mr_capture(renderer, capture) != MR_OK) {
+            report("mr_capture failed");
+            mr_destroy(renderer);
+            return 1;
+        }
+        printf("mr_api_host: captured %s\n", capture);
     }
 
     mr_destroy(renderer);

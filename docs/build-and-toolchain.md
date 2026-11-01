@@ -341,7 +341,7 @@ out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --hidden
 out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --hidden --novsync --width 640 --height 360 --frames 200 --animation-time 0 --animation-paused --no-asset-registry --load-during 40=assets/models/lights_showcase.glb --load-during 120=assets/models/pbr_showcase.glb --capture-at 30=out\aba-off-a1.bmp --capture-at 110=out\aba-off-b.bmp --capture-at 160=out\aba-off-a2.bmp
 out\build\x64-release\bin\mr.exe --model tests\fixtures\registry_shared_a.gltf --hidden --novsync --width 640 --height 360 --frames 90 --animation-time 0 --animation-paused --registry-capacity 3 --registry-gpu-mib 512 --load-during 40=tests/fixtures/registry_shared_b.gltf --capture-at 70=out\share-on.bmp
 out\build\x64-release\bin\mr.exe --model assets\models\pbr_showcase.glb --hidden --novsync --width 640 --height 360 --frames 300 --animation-time 0 --animation-paused --registry-capacity 2 --load-during 40=assets/models/lights_showcase.glb --load-during 80=assets/models/transparency_showcase.glb --load-during 120=assets/models/instance_showcase.glb --load-during 160=assets/models/material_extensions_showcase.glb --load-during 200=assets/models/pbr_showcase.glb
-out\build\x64-release\bin\mr.exe --model assets\models\scale_block.glb --hidden --novsync --width 640 --height 360 --frames 1000 --animation-time 0 --animation-paused --load-budget 64 --load-during 300=assets/models/scale_block_small.glb --load-during 800=assets/models/scale_block.glb
+out\build\x64-release\bin\mr.exe --model assets\models\scale_block.glb --hidden --novsync --width 640 --height 360 --frames 1600 --animation-time 0 --animation-paused --load-budget 64 --load-during 300=assets/models/scale_block_small.glb --load-during 800=assets/models/scale_block.glb
 out\build\x64-release\bin\mr.exe --model assets\models\scale_block.glb --frames 165000 --heartbeat 5000 --hidden --novsync --width 1280 --height 720 --msaa 4
 out\build\x64-release\bin\mr.exe --model assets\models\scale_block.glb --benchmark --heartbeat 60 --hidden --novsync --width 1920 --height 1080 --msaa 4
 out\build\x64-release\bin\mr.exe --hidden --leak-probe
@@ -355,6 +355,8 @@ out\build\x64-release\abi\mr_api_host.exe --driver direct3d12 --frames 60
 out\build\x64-release\abi\mr_capi_tests.exe
 out\build\x64-release\bin\mr_dxil_validate.exe --dxil out\vcpkg_installed\x64-windows\bin\dxil.dll --selftest out\build\x64-release\shaders\scene.vert.dxil out\build\x64-release\shaders\scene.frag.dxil
 ```
+
+> **2026-11-01 的这条命令改了一个数字：`--frames 1000` → `--frames 1600`。** 它镜像的是 `out/m1-08-verify.sh` 的 `perf-scale-on/-off` 两臂，第三次换入在第 800 帧排队、`Swap split` 行要到场景 ready 才打印，1000 帧只给旁路臂留下 200 帧（640×360 `--novsync` 实测约 590 FPS ≈ 340 ms）；热缓存那一次这条换入是 178.76 ms，勉强放得下，2026-11-01 的 `out/m4-03-verify.sh` 复跑撞上冷缓存没跑完，整跑以 `AssertionError: [...两行...]`（`last_split()` 的 `len(rows) == 3`）收场，而同一份二进制的 `out/m1-08-verify.sh` 独立整跑 40 分钟前刚通过。加载点、`--load-budget 64`、`pair()` 里每一条阈值与中位数口径都不动，改的只是「行有没有机会打印出来」；1600 帧把最后一次排队的余量从 200 帧抬到 800 帧（≈1.4 s，最坏实测需求的 4 倍），复跑两臂各 3 行 `Swap split`（`out/m6-02-rerun/scale-window-probe/scale-{on,off}-1600.log`，registry 臂第三行仍是 `staging 0.00 ms` + `Upload window: 0 frame(s)` 的命中形状）。两种 1000 帧结局都留了档：`out/m6-02-rerun/m1-08-verify.log`（PASS）与 `out/m6-02-rerun/m4-03-verify-rerun3.log`（FAIL）。
 
 最后一行只是 `mr_dxil_validate` 的调用形态示例：cmd 不展开通配符，真实复校要把构建登记的 38 个 `.dxil` 逐个列出（`out/m0-close-verify.sh` 从 `out/build/x64-release/build.ninja` 的 `build shaders\dxil-validated.stamp` 行读取输入表，因此文件清单来自构建图而不是目录 glob）。
 

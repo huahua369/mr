@@ -220,7 +220,7 @@ def public_headers(header_path):
     ]
 
 
-def inspect(manifest_path, header_path, expect_symbols=4, dll_path=None):
+def inspect(manifest_path, header_path, expect_symbols=5, dll_path=None):
     problems = []
     stats = {
         "manifest": 0,
@@ -581,7 +581,7 @@ def main():
         help="public header to read declarations from (default: include/mr/mr.h)",
     )
     parser.add_argument("--dll", help="built module whose export table is compared (Windows only)")
-    parser.add_argument("--expect-symbols", type=int, default=4)
+    parser.add_argument("--expect-symbols", type=int, default=5)
     parser.add_argument(
         "--selftest", action="store_true", help="prove the census catches its failure modes"
     )
