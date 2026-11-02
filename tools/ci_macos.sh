@@ -7,7 +7,7 @@
 # The contract is the GPU-free half of the project on Apple Silicon: configure +
 # build both presets with zero warnings, ctest 6/6 in both (M7-00 S2 added
 # mr_capi), the metallib product
-# census against the configure-time manifest (44 products, no DXIL and no
+# census against the configure-time manifest (53 products, no DXIL and no
 # validator stamp, so --no-stamp), and the `mr --help` smoke. No render smoke:
 # a hosted runner does not guarantee a WindowServer session, and the pixel
 # baseline is the local Mac gate's job (docs/implementation-checklist.md, M4-03
@@ -162,7 +162,7 @@ run_config() {
 
     python3 "$ROOT/tools/ci_shader_census.py" \
         --manifest "$build/shader-manifest.txt" --shaders "$build/shaders" \
-        --expect-products 44 --expect-dxil 0 --expect-spv 0 --expect-metallib 44 --no-stamp \
+        --expect-products 53 --expect-dxil 0 --expect-spv 0 --expect-metallib 53 --no-stamp \
         > "$base-census.log" 2>&1
     code=$?
     echo "ci: shader census $cfg exit=$code $(grep -a '^shader census: manifest=' "$base-census.log" | tail -1)"

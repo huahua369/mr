@@ -6,8 +6,8 @@
 # The contract here is the GPU-free half of the project: configure + build both
 # presets with zero warnings, ctest 6/6 in both (M7-00 S2 added mr_capi, the C
 # half of the ABI), the shader product census against the configure-time
-# manifest (88 = 44 .dxil + 44 .spv, stamp fresh), a fresh dxil.dll validation
-# of all 44 containers, and the `mr.exe --help` smoke (returns before SDL_Init,
+# manifest (106 = 53 .dxil + 53 .spv, stamp fresh), a fresh dxil.dll validation
+# of all 53 containers, and the `mr.exe --help` smoke (returns before SDL_Init,
 # so no device is needed). Pixel, performance,
 # soak and packaging arms stay on the local gates: hosted runners have no GPU.
 #
