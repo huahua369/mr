@@ -246,6 +246,50 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
     return uniforms;
 }
 
+// The M6-04 ladder only has stages for a material whose bound maps are a prefix
+// of the bind order: the narrow entries name baseColor and nothing else, so a
+// sparse set stays on the twelve-map stage. Two maps already need a stage the
+// ladder does not compile, which is why only the zero and one lengths are ever
+// returned here.
+shader::MaterialTier materialTierOf(const asset::Material& material)
+{
+    const asset::TextureRef* textures[shader::kMaterialTextureSlots] = {
+        &material.baseColorTexture,
+        &material.metallicRoughnessTexture,
+        &material.normalTexture,
+        &material.occlusionTexture,
+        &material.emissiveTexture,
+        &material.specularTexture,
+        &material.specularColorTexture,
+        &material.clearcoatTexture,
+        &material.clearcoatNormalTexture,
+        &material.sheenColorTexture,
+        &material.anisotropyTexture,
+        &material.iridescenceThicknessTexture,
+    };
+    std::size_t declared = 0;
+    std::size_t prefix = 0;
+    for (std::size_t slot = 0; slot < shader::kMaterialTextureSlots; ++slot) {
+        if (!*textures[slot]) {
+            break;
+        }
+        ++prefix;
+    }
+    for (const asset::TextureRef* texture : textures) {
+        declared += *texture ? 1u : 0u;
+    }
+    if (declared != prefix) {
+        return shader::MaterialTier::Full;
+    }
+    if (prefix == 0u) {
+        return shader::MaterialTier::None;
+    }
+    if (prefix == 1u) {
+        return shader::MaterialTier::BaseColor;
+    }
+    return shader::MaterialTier::Full;
+}
+
 // Unlit and BLEND keep their existing paths and never refract; the caller ANDs
 // in the channel switch so --no-transmission sends these primitives to the
 // opaque bucket.
@@ -1342,6 +1386,9 @@ void Renderer::shutdown()
         shader.reset();
     }
     for (gpu::Shader& shader : shadowVertexShaders_) {
+        shader.reset();
+    }
+    for (gpu::Shader& shader : sceneTierFragmentShaders_) {
         shader.reset();
     }
 
@@ -2580,17 +2627,39 @@ bool Renderer::ensureSceneShaders(std::string& error)
         joinPath(config_.shaderDir, "scene.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         "PSMain",
-        shader::kSceneFragmentSamplers,
+        shader::kSceneFragmentSamplersFull,
         3,
         sceneFragmentShader_,
         error)) {
         return false;
     }
+    // The M6-04 narrow stages are the same entry compiled over a shorter
+    // material prefix, so each one is created with the sampler count its own
+    // declaration block ends up with. They only exist while the switch is on,
+    // and only the opaque pipelines of the legacy family ever bind them.
+    if (config_.materialTier) {
+        static constexpr std::array<const char*, shader::kMaterialTierCount - 1u>
+            kTierShaderNames = { "scene_mat1.frag.", "scene_mat0.frag." };
+        for (std::size_t index = 0; index < sceneTierFragmentShaders_.size(); ++index) {
+            const shader::MaterialTier tier =
+                static_cast<shader::MaterialTier>(index + 1u);
+            if (!sceneTierFragmentShaders_[index] && !device_->createShader(
+                joinPath(config_.shaderDir, kTierShaderNames[index] + extension),
+                SDL_GPU_SHADERSTAGE_FRAGMENT,
+                "PSMain",
+                shader::kSceneFragmentSamplers[static_cast<std::size_t>(tier)],
+                3,
+                sceneTierFragmentShaders_[index],
+                error)) {
+                return false;
+            }
+        }
+    }
     if (!oitFragmentShader_ && !device_->createShader(
         joinPath(config_.shaderDir, "oit.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         "PSMain",
-        shader::kSceneFragmentSamplers,
+        shader::kSceneFragmentSamplersFull,
         3,
         oitFragmentShader_,
         error)) {
@@ -2608,12 +2677,13 @@ bool Renderer::ensureSceneShaders(std::string& error)
     }
     // The Forward+ family keeps the same sampler and uniform counts and adds
     // the four cluster storage buffers, so the material bindings above stay
-    // untouched. Only the active family's stages are created.
+    // untouched. Only the active family's stages are created; the narrow tiers
+    // have no Forward+ twin, so its opaque stage stays the twelve-map entry.
     if (forwardPlusActive_ && !sceneFpFragmentShader_ && !device_->createShader(
         joinPath(config_.shaderDir, "scene_fp.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         "PSMain",
-        shader::kSceneFragmentSamplers,
+        shader::kSceneFragmentSamplersFull,
         3,
         sceneFpFragmentShader_,
         error,
@@ -2624,7 +2694,7 @@ bool Renderer::ensureSceneShaders(std::string& error)
         joinPath(config_.shaderDir, "oit_fp.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         "PSMain",
-        shader::kSceneFragmentSamplers,
+        shader::kSceneFragmentSamplersFull,
         3,
         oitFpFragmentShader_,
         error,
@@ -2927,27 +2997,40 @@ bool Renderer::ensureVariantPipelines(
                 if (forwardPlus != forwardPlusActive_) {
                     continue;
                 }
-                for (Uint32 side = 0; side < 2; ++side) {
-                    SDL_GPUGraphicsPipeline*& slot = scenePipelines_[
-                        scenePipelineSlot(variant, batch, forwardPlus) + side];
-                    if (slot) {
-                        continue;
+                // Narrow material tiers are opaque pipelines of the legacy
+                // family, and only while the switch is on; everything else
+                // keeps its single twelve-map block.
+                const std::size_t tierCount =
+                    batch == BatchPipeline::Opaque && !forwardPlus && config_.materialTier
+                        ? shader::kMaterialTierCount
+                        : 1u;
+                for (std::size_t tierIndex = 0; tierIndex < tierCount; ++tierIndex) {
+                    const shader::MaterialTier tier =
+                        static_cast<shader::MaterialTier>(tierIndex);
+                    for (Uint32 side = 0; side < 2; ++side) {
+                        SDL_GPUGraphicsPipeline*& slot = scenePipelines_[
+                            scenePipelineSlot(variant, batch, forwardPlus, tier) + side];
+                        if (slot) {
+                            continue;
+                        }
+                        const std::string debugName =
+                            std::string("scene-") + kBatchNames[kind] +
+                            tierSuffix(tier) +
+                            (side ? "-cull-none" : "-cull-back") + suffix +
+                            (forwardPlus ? "-fp" : "");
+                        if (!createScenePipeline(
+                                debugName.c_str(),
+                                batch,
+                                side != 0,
+                                variant,
+                                forwardPlus,
+                                tier,
+                                slot,
+                                error)) {
+                            return false;
+                        }
+                        ++scenePipelineCount;
                     }
-                    const std::string debugName =
-                        std::string("scene-") + kBatchNames[kind] +
-                        (side ? "-cull-none" : "-cull-back") + suffix +
-                        (forwardPlus ? "-fp" : "");
-                    if (!createScenePipeline(
-                            debugName.c_str(),
-                            batch,
-                            side != 0,
-                            variant,
-                            forwardPlus,
-                            slot,
-                            error)) {
-                        return false;
-                    }
-                    ++scenePipelineCount;
                 }
             }
         }
@@ -3062,6 +3145,7 @@ bool Renderer::createScenePipeline(
     bool doubleSided,
     VertexVariant variant,
     bool forwardPlus,
+    shader::MaterialTier tier,
     SDL_GPUGraphicsPipeline*& pipeline,
     std::string& error)
 {
@@ -3212,7 +3296,9 @@ bool Renderer::createScenePipeline(
                 ? (forwardPlus
                         ? transmissionFpFragmentShader_
                         : transmissionFragmentShader_)
-                : (forwardPlus ? sceneFpFragmentShader_ : sceneFragmentShader_));
+                : (forwardPlus
+                        ? sceneFpFragmentShader_
+                        : opaqueFragmentShaderFor(tier)));
     pipelineInfo.fragment_shader = fragmentShader.get();
     pipelineInfo.vertex_input_state = vertexInputState;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
@@ -4306,6 +4392,7 @@ bool Renderer::createMaterialBindings(std::string& error)
     for (std::size_t index = 0; index < scene_.materials.size(); ++index) {
         const asset::Material& material = scene_.materials[index];
         MaterialBinding& binding = materialBindings_[index];
+        binding.tier = materialTierOf(material);
 
         binding.slots[0] = TextureSlot{
             resolveTexture(material.baseColorTexture, true, defaultWhiteSrgb_.get()),
@@ -8299,11 +8386,17 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
 SDL_GPUGraphicsPipeline* Renderer::pipelineFor(
     bool blend,
     bool doubleSided,
-    VertexVariant variant) const
+    VertexVariant variant,
+    shader::MaterialTier tier) const
 {
     const BatchPipeline kind = blend ? BatchPipeline::Blend : BatchPipeline::Opaque;
     return scenePipelines_[
-        scenePipelineSlot(variant, kind, forwardPlusActive_) + (doubleSided ? 1u : 0u)];
+        scenePipelineSlot(
+            variant,
+            kind,
+            forwardPlusActive_,
+            opaqueTier(tier, kind, forwardPlusActive_, config_.materialTier)) +
+        (doubleSided ? 1u : 0u)];
 }
 
 SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
@@ -8606,6 +8699,21 @@ bool Renderer::oitComposited(const FrameResources& frame) const
     return oitFrameRecorded_ && oitEnabled_ && frame.oitAccum && frame.oitWeights;
 }
 
+std::array<SDL_GPUTextureSamplerBinding, shader::kEnvironmentSamplers>
+Renderer::sceneEnvironmentBindings() const
+{
+    std::array<SDL_GPUTextureSamplerBinding, shader::kEnvironmentSamplers> bindings{};
+    bindings[0].texture = shadowMap_.get();
+    bindings[0].sampler = shadowSampler_.get();
+    bindings[1].texture = irradianceCube_.get();
+    bindings[2].texture = prefilteredCube_.get();
+    bindings[3].texture = brdfLut_.get();
+    for (std::size_t index = 1; index < bindings.size(); ++index) {
+        bindings[index].sampler = cubeSampler_.get();
+    }
+    return bindings;
+}
+
 void Renderer::bindSceneResources(
     SDL_GPUCommandBuffer* command,
     SDL_GPURenderPass* renderPass,
@@ -8634,19 +8742,11 @@ void Renderer::bindSceneResources(
             shader::kClusterStorageBufferCount);
     }
 
-    SDL_GPUTextureSamplerBinding shadowBinding{};
-    shadowBinding.texture = shadowMap_.get();
-    shadowBinding.sampler = shadowSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, shader::kShadowTextureSlot, &shadowBinding, 1);
-
-    SDL_GPUTextureSamplerBinding iblBindings[3]{};
-    iblBindings[0].texture = irradianceCube_.get();
-    iblBindings[1].texture = prefilteredCube_.get();
-    iblBindings[2].texture = brdfLut_.get();
-    for (SDL_GPUTextureSamplerBinding& binding : iblBindings) {
-        binding.sampler = cubeSampler_.get();
-    }
-    SDL_BindGPUFragmentSamplers(renderPass, shader::kIblFirstTextureSlot, iblBindings, 3);
+    const auto environment = sceneEnvironmentBindings();
+    SDL_BindGPUFragmentSamplers(
+        renderPass, shader::kShadowTextureSlot, &environment[0], 1);
+    SDL_BindGPUFragmentSamplers(
+        renderPass, shader::kIblFirstTextureSlot, &environment[1], 3);
 
     SDL_GPUBufferBinding vertexBindings[2]{};
     vertexBindings[0].buffer = vertexBuffer_;
@@ -8673,25 +8773,51 @@ void Renderer::drawBatches(
     std::uint8_t boundVariant = kNoVariantBound;
     for (const InstanceBatch& batch : batches) {
         const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
+        const MaterialBinding& binding = materialBindings_[batch.key.material];
+        const shader::MaterialTier tier = opaqueTier(
+            binding.tier, kind, forwardPlusActive_, config_.materialTier);
         SDL_GPUGraphicsPipeline* pipeline = kind == BatchPipeline::Oit
             ? pipelineForOit(batch.key.doubleSided, variant)
-            : pipelineFor(kind == BatchPipeline::Blend, batch.key.doubleSided, variant);
+            : pipelineFor(kind == BatchPipeline::Blend, batch.key.doubleSided, variant, tier);
         if (pipeline != currentPipeline) {
             SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
             currentPipeline = pipeline;
         }
         bindVariantStorage(renderPass, frame, variant, boundVariant);
 
-        const MaterialBinding& binding = materialBindings_[batch.key.material];
-        SDL_GPUTextureSamplerBinding
-            textureBindings[shader::kMaterialTextureSlots]{};
-        for (std::size_t slot = 0; slot < shader::kMaterialTextureSlots; ++slot) {
-            textureBindings[slot].texture = binding.slots[slot].texture;
-            textureBindings[slot].sampler = binding.slots[slot].sampler;
+        // The full tier binds its twelve maps here and the environment once per
+        // pass, exactly as before M6-04. A narrow stage renumbers the shadow map
+        // and the IBL views to sit right behind its own prefix, so it takes one
+        // dense bind of prefix plus environment instead.
+        if (tier == shader::MaterialTier::Full) {
+            SDL_GPUTextureSamplerBinding
+                textureBindings[shader::kMaterialTextureSlots]{};
+            for (std::size_t slot = 0; slot < shader::kMaterialTextureSlots; ++slot) {
+                textureBindings[slot].texture = binding.slots[slot].texture;
+                textureBindings[slot].sampler = binding.slots[slot].sampler;
+            }
+            SDL_BindGPUFragmentSamplers(
+                renderPass, 0, textureBindings,
+                static_cast<Uint32>(shader::kMaterialTextureSlots));
+        } else {
+            const std::size_t materialSlots =
+                shader::kMaterialTierSlots[static_cast<std::size_t>(tier)];
+            SDL_GPUTextureSamplerBinding
+                textureBindings[shader::kSceneFragmentSamplersFull]{};
+            for (std::size_t slot = 0; slot < materialSlots; ++slot) {
+                textureBindings[slot].texture = binding.slots[slot].texture;
+                textureBindings[slot].sampler = binding.slots[slot].sampler;
+            }
+            const auto environment = sceneEnvironmentBindings();
+            for (std::size_t index = 0; index < environment.size(); ++index) {
+                textureBindings[materialSlots + index] = environment[index];
+            }
+            SDL_BindGPUFragmentSamplers(
+                renderPass,
+                0,
+                textureBindings,
+                static_cast<Uint32>(materialSlots) + shader::kEnvironmentSamplers);
         }
-        SDL_BindGPUFragmentSamplers(
-            renderPass, 0, textureBindings,
-            static_cast<Uint32>(shader::kMaterialTextureSlots));
 
         const shader::SceneMaterialPS materialPS =
             makeMaterialUniform(scene_.materials[batch.key.material]);

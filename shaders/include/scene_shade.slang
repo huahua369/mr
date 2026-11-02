@@ -7,8 +7,87 @@
 
 // Shared between scene.slang (opaque/alpha-blended batch) and oit.slang
 // (per-triangle accumulation pass). Both declare the same resource bindings so
-// the renderer can bind sixteen sampler pairs and three fragment buffers once
-// per batch regardless of which pass draws.
+// the renderer can bind one sampler table and three fragment buffers once per
+// batch regardless of which pass draws.
+
+// --- M6-04 material sampler tiers ----------------------------------------
+// MR_MAT_SLOTS is how many material texture slots this entry declares. The
+// shadow map and the three IBL views follow that prefix densely instead of
+// keeping their full-configuration registers, because the stage is charged by
+// the highest slot it declares: renumbering is what actually frees samplers.
+// Undefined selects the shipped twelve-slot configuration, so the entries that
+// existed before M6-04 declare exactly what they used to.
+#if !defined(MR_MAT_SLOTS)
+#define MR_MAT_SLOTS 12
+#endif
+#if MR_MAT_SLOTS > 0
+#define MR_HAS_BASECOLOR 1
+#else
+#define MR_HAS_BASECOLOR 0
+#endif
+#if MR_MAT_SLOTS > 1
+#define MR_HAS_METALLICROUGHNESS 1
+#else
+#define MR_HAS_METALLICROUGHNESS 0
+#endif
+#if MR_MAT_SLOTS > 2
+#define MR_HAS_NORMAL 1
+#else
+#define MR_HAS_NORMAL 0
+#endif
+#if MR_MAT_SLOTS > 3
+#define MR_HAS_OCCLUSION 1
+#else
+#define MR_HAS_OCCLUSION 0
+#endif
+#if MR_MAT_SLOTS > 4
+#define MR_HAS_EMISSIVE 1
+#else
+#define MR_HAS_EMISSIVE 0
+#endif
+#if MR_MAT_SLOTS > 5
+#define MR_HAS_SPECULAR 1
+#else
+#define MR_HAS_SPECULAR 0
+#endif
+#if MR_MAT_SLOTS > 6
+#define MR_HAS_SPECULARCOLOR 1
+#else
+#define MR_HAS_SPECULARCOLOR 0
+#endif
+#if MR_MAT_SLOTS > 7
+#define MR_HAS_CLEARCOAT 1
+#else
+#define MR_HAS_CLEARCOAT 0
+#endif
+#if MR_MAT_SLOTS > 8
+#define MR_HAS_CLEARCOATNORMAL 1
+#else
+#define MR_HAS_CLEARCOATNORMAL 0
+#endif
+#if MR_MAT_SLOTS > 9
+#define MR_HAS_SHEENCOLOR 1
+#else
+#define MR_HAS_SHEENCOLOR 0
+#endif
+#if MR_MAT_SLOTS > 10
+#define MR_HAS_ANISOTROPY 1
+#else
+#define MR_HAS_ANISOTROPY 0
+#endif
+#if MR_MAT_SLOTS > 11
+#define MR_HAS_IRIDESCENCETHICKNESS 1
+#else
+#define MR_HAS_IRIDESCENCETHICKNESS 0
+#endif
+
+// The twelve-map stage fills an absent normal-family slot with the CPU's 1x1
+// R8G8B8A8 placeholder, whose texel is 128/255 and not the ideal 0.5, so its
+// decode leaves every shading normal tilted a little. A narrow stage standing in
+// for that sample has to reproduce the placeholder texel exactly, or the two
+// paths differ by a stored pixel step on every map-free material.
+#define MR_FLAT_NORMAL_TEXEL float3(128.0, 128.0, 255.0) / 255.0
+#define MR_FLAT_NORMAL_TEXEL4 float4(128.0, 128.0, 255.0, 255.0) / 255.0
 
 [[vk::binding(0, 3)]]
 ConstantBuffer<SceneFramePS> framePS : register(b0, space3);
@@ -20,9 +99,30 @@ ConstantBuffer<SceneMaterialPS> materialPS : register(b1, space3);
 ConstantBuffer<SceneLightsPS> lightsPS : register(b2, space3);
 
 // The Vulkan branch keeps one combined sampler per material slot, numbered in
-// the order src/render/renderer.cpp binds them (twelve material slots, then the
-// shadow map at base slot 12, then the three IBL cubes at 13..15).
+// the order src/render/renderer.cpp binds them: the material prefix this entry
+// declares, then the shadow map, then the three IBL views.
 #if defined(MR_VULKAN)
+#if MR_MAT_SLOTS == 0
+[[vk::binding(0, 2)]]
+Sampler2D<float> shadowMap;
+[[vk::binding(1, 2)]]
+SamplerCube<float4> irradianceCube;
+[[vk::binding(2, 2)]]
+SamplerCube<float4> prefilteredCube;
+[[vk::binding(3, 2)]]
+Sampler2D<float4> brdfLut;
+#elif MR_MAT_SLOTS == 1
+[[vk::binding(0, 2)]]
+Sampler2D<float4> baseColorTexture;
+[[vk::binding(1, 2)]]
+Sampler2D<float> shadowMap;
+[[vk::binding(2, 2)]]
+SamplerCube<float4> irradianceCube;
+[[vk::binding(3, 2)]]
+SamplerCube<float4> prefilteredCube;
+[[vk::binding(4, 2)]]
+Sampler2D<float4> brdfLut;
+#elif MR_MAT_SLOTS == 12
 [[vk::binding(0, 2)]]
 Sampler2D<float4> baseColorTexture;
 [[vk::binding(1, 2)]]
@@ -56,6 +156,55 @@ SamplerCube<float4> prefilteredCube;
 [[vk::binding(15, 2)]]
 Sampler2D<float4> brdfLut;
 #else
+#error "MR_MAT_SLOTS must be 0, 1 or 12 (the M6-04 ladder)"
+#endif
+#else
+#if MR_MAT_SLOTS == 0
+[[vk::binding(0, 2)]]
+Texture2D<float> shadowMap : register(t0, space2);
+[[vk::binding(1, 2)]]
+SamplerState shadowSampler : register(s0, space2);
+
+[[vk::binding(2, 2)]]
+TextureCube<float4> irradianceCube : register(t1, space2);
+[[vk::binding(3, 2)]]
+SamplerState irradianceSampler : register(s1, space2);
+
+[[vk::binding(4, 2)]]
+TextureCube<float4> prefilteredCube : register(t2, space2);
+[[vk::binding(5, 2)]]
+SamplerState prefilteredSampler : register(s2, space2);
+
+[[vk::binding(6, 2)]]
+Texture2D<float4> brdfLut : register(t3, space2);
+[[vk::binding(7, 2)]]
+SamplerState brdfLutSampler : register(s3, space2);
+#elif MR_MAT_SLOTS == 1
+[[vk::binding(0, 2)]]
+Texture2D<float4> baseColorTexture : register(t0, space2);
+[[vk::binding(1, 2)]]
+SamplerState baseColorSampler : register(s0, space2);
+
+[[vk::binding(2, 2)]]
+Texture2D<float> shadowMap : register(t1, space2);
+[[vk::binding(3, 2)]]
+SamplerState shadowSampler : register(s1, space2);
+
+[[vk::binding(4, 2)]]
+TextureCube<float4> irradianceCube : register(t2, space2);
+[[vk::binding(5, 2)]]
+SamplerState irradianceSampler : register(s2, space2);
+
+[[vk::binding(6, 2)]]
+TextureCube<float4> prefilteredCube : register(t3, space2);
+[[vk::binding(7, 2)]]
+SamplerState prefilteredSampler : register(s3, space2);
+
+[[vk::binding(8, 2)]]
+Texture2D<float4> brdfLut : register(t4, space2);
+[[vk::binding(9, 2)]]
+SamplerState brdfLutSampler : register(s4, space2);
+#elif MR_MAT_SLOTS == 12
 [[vk::binding(0, 2)]]
 Texture2D<float4> baseColorTexture : register(t0, space2);
 [[vk::binding(1, 2)]]
@@ -135,6 +284,9 @@ SamplerState prefilteredSampler : register(s14, space2);
 Texture2D<float4> brdfLut : register(t15, space2);
 [[vk::binding(31, 2)]]
 SamplerState brdfLutSampler : register(s15, space2);
+#else
+#error "MR_MAT_SLOTS must be 0, 1 or 12 (the M6-04 ladder)"
+#endif
 #endif
 
 struct PSInput
@@ -572,12 +724,20 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
     float2 emissiveUv = applyMaterialUvTransform(
         input.uv, materialPS.uvTransformA[4], materialPS.uvTransformB[4]);
 
+#if MR_HAS_METALLICROUGHNESS
     float3 metallicRoughness =
         MR_SAMPLE(metallicRoughnessTexture, metallicRoughnessSampler, metallicRoughnessUv).rgb;
+#else
+    float3 metallicRoughness = float3(1.0, 1.0, 1.0);
+#endif
     float metallic = saturate(metallicRoughness.b * materialPS.factors.x);
     float roughness = clamp(metallicRoughness.g * materialPS.factors.y, 0.04, 1.0);
+#if MR_HAS_OCCLUSION
     float occlusion = lerp(1.0, MR_SAMPLE(occlusionTexture, occlusionSampler, occlusionUv).r,
         materialPS.textureParams.y);
+#else
+    float occlusion = 1.0;
+#endif
 
     float3 normal = normalize(input.worldNormal);
     if (!input.frontFace)
@@ -614,7 +774,11 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         rawBitangent = frame.bitangent;
     }
 
+#if MR_HAS_NORMAL
     float3 tangentNormal = MR_SAMPLE(normalTexture, normalSampler, normalUv).xyz * 2.0 - 1.0;
+#else
+    float3 tangentNormal = MR_FLAT_NORMAL_TEXEL * 2.0 - 1.0;
+#endif
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
@@ -671,10 +835,18 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
                 input.uv, materialPS.uvTransformA[5], materialPS.uvTransformB[5]);
             float2 specularColorUv = applyMaterialUvTransform(
                 input.uv, materialPS.uvTransformA[6], materialPS.uvTransformB[6]);
+#if MR_HAS_SPECULAR
             float specularStrength = materialPS.extensionParams.y *
                 MR_SAMPLE(specularTexture, specularSampler, specularUv).a;
+#else
+            float specularStrength = materialPS.extensionParams.y;
+#endif
+#if MR_HAS_SPECULARCOLOR
             float3 specularColor = materialPS.specularColorFactor.rgb *
                 MR_SAMPLE(specularColorTexture, specularColorSampler, specularColorUv).rgb;
+#else
+            float3 specularColor = materialPS.specularColorFactor.rgb;
+#endif
             // The clamp precedes the strength multiply so specularColorFactor
             // above one cannot reflect more than the incident light.
             dielectricF0 = min(dielectricF0 * specularColor, float3(1.0)) *
@@ -699,8 +871,12 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
     {
         float2 clearcoatUv = applyMaterialUvTransform(
             input.uv, materialPS.uvTransformA[7], materialPS.uvTransformB[7]);
+#if MR_HAS_CLEARCOAT
         clearcoatFactor = materialPS.clearcoatParams.x *
             MR_SAMPLE(clearcoatTexture, clearcoatSampler, clearcoatUv).r;
+#else
+        clearcoatFactor = materialPS.clearcoatParams.x;
+#endif
         clearcoatRoughness = clamp(materialPS.clearcoatParams.y, 0.04, 1.0);
         clearcoatActive = clearcoatFactor > 0.0;
         if (clearcoatActive)
@@ -714,8 +890,12 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
             }
             float2 coatNormalUv = applyMaterialUvTransform(
                 input.uv, materialPS.uvTransformA[8], materialPS.uvTransformB[8]);
+#if MR_HAS_CLEARCOATNORMAL
             float3 coatTangentNormal = MR_SAMPLE(
                 clearcoatNormalTexture, clearcoatNormalSampler, coatNormalUv).xyz * 2.0 - 1.0;
+#else
+            float3 coatTangentNormal = MR_FLAT_NORMAL_TEXEL * 2.0 - 1.0;
+#endif
             coatTangentNormal.xy *= materialPS.clearcoatParams.z;
             coatNormal = normalize(coatTangent * coatTangentNormal.x +
                 coatBitangent * coatTangentNormal.y + normal * coatTangentNormal.z);
@@ -731,8 +911,12 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
     {
         float2 sheenUv = applyMaterialUvTransform(
             input.uv, materialPS.uvTransformA[9], materialPS.uvTransformB[9]);
+#if MR_HAS_SHEENCOLOR
         sheenColor = materialPS.sheenParams.rgb *
             MR_SAMPLE(sheenColorTexture, sheenColorSampler, sheenUv).rgb;
+#else
+        sheenColor = materialPS.sheenParams.rgb;
+#endif
         sheenRoughness = clamp(materialPS.sheenParams.a, 0.07, 1.0);
         sheenActive = maxComponent(sheenColor) > 0.0;
     }
@@ -750,8 +934,12 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         {
             float2 anisotropyUv = applyMaterialUvTransform(
                 input.uv, materialPS.uvTransformA[10], materialPS.uvTransformB[10]);
+#if MR_HAS_ANISOTROPY
             float4 anisotropySample =
                 MR_SAMPLE(anisotropyTexture, anisotropySampler, anisotropyUv);
+#else
+            float4 anisotropySample = MR_FLAT_NORMAL_TEXEL4;
+#endif
             textureStrength = anisotropySample.b;
             float2 mapDirection = anisotropySample.rg * 2.0 - 1.0;
             float mapLengthSquared = dot(mapDirection, mapDirection);
@@ -798,10 +986,15 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         {
             float2 thicknessUv = applyMaterialUvTransform(
                 input.uv, materialPS.uvTransformA[11], materialPS.uvTransformB[11]);
+#if MR_HAS_IRIDESCENCETHICKNESS
             float thickness = lerp(materialPS.iridescenceParams.z,
                 materialPS.iridescenceParams.w,
                 MR_SAMPLE(iridescenceThicknessTexture, iridescenceThicknessSampler,
                     thicknessUv).g);
+#else
+            float thickness = lerp(materialPS.iridescenceParams.z,
+                materialPS.iridescenceParams.w, 1.0);
+#endif
             iridescenceFresnel = thinFilmReflectance(
                 f0, nDotV, max(materialPS.iridescenceParams.y, 1.0), thickness);
         }
@@ -1110,8 +1303,12 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         direct = direct * (1.0 - clearcoatFactor * coatViewFresnel) + coatDirect;
     }
 
+#if MR_HAS_EMISSIVE
     float3 emissive = MR_SAMPLE(emissiveTexture, emissiveSampler, emissiveUv).rgb *
         materialPS.emissiveFactor.rgb;
+#else
+    float3 emissive = float3(0.0, 0.0, 0.0);
+#endif
 
     return float4(direct + ambient + emissive, baseColor.a);
 }
@@ -1131,8 +1328,13 @@ float4 shadeScene(PSInput input)
     float2 emissiveUv = applyMaterialUvTransform(
         input.uv, materialPS.uvTransformA[4], materialPS.uvTransformB[4]);
 
+#if MR_HAS_BASECOLOR
     float4 baseColor = MR_SAMPLE(baseColorTexture, baseColorSampler, baseColorUv) *
         materialPS.baseColorFactor * input.color;
+#else
+    float4 baseColor = float4(1.0, 1.0, 1.0, 1.0) *
+        materialPS.baseColorFactor * input.color;
+#endif
 
     float alphaMode = materialPS.factors.w;
     if (alphaMode > 0.5 && alphaMode < 1.5 && baseColor.a < materialPS.factors.z)
@@ -1152,12 +1354,20 @@ float4 shadeScene(PSInput input)
         return shadeSceneLayered(input, baseColor, extensionFlags);
     }
 
+#if MR_HAS_METALLICROUGHNESS
     float3 metallicRoughness =
         MR_SAMPLE(metallicRoughnessTexture, metallicRoughnessSampler, metallicRoughnessUv).rgb;
+#else
+    float3 metallicRoughness = float3(1.0, 1.0, 1.0);
+#endif
     float metallic = saturate(metallicRoughness.b * materialPS.factors.x);
     float roughness = clamp(metallicRoughness.g * materialPS.factors.y, 0.04, 1.0);
+#if MR_HAS_OCCLUSION
     float occlusion = lerp(1.0, MR_SAMPLE(occlusionTexture, occlusionSampler, occlusionUv).r,
         materialPS.textureParams.y);
+#else
+    float occlusion = 1.0;
+#endif
 
     float3 normal = normalize(input.worldNormal);
     if (!input.frontFace)
@@ -1183,7 +1393,11 @@ float4 shadeScene(PSInput input)
         bitangent = frame.bitangent;
     }
 
+#if MR_HAS_NORMAL
     float3 tangentNormal = MR_SAMPLE(normalTexture, normalSampler, normalUv).xyz * 2.0 - 1.0;
+#else
+    float3 tangentNormal = MR_FLAT_NORMAL_TEXEL * 2.0 - 1.0;
+#endif
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
@@ -1240,10 +1454,18 @@ float4 shadeScene(PSInput input)
                 input.uv, materialPS.uvTransformA[5], materialPS.uvTransformB[5]);
             float2 specularColorUv = applyMaterialUvTransform(
                 input.uv, materialPS.uvTransformA[6], materialPS.uvTransformB[6]);
+#if MR_HAS_SPECULAR
             float specularStrength = materialPS.extensionParams.y *
                 MR_SAMPLE(specularTexture, specularSampler, specularUv).a;
+#else
+            float specularStrength = materialPS.extensionParams.y;
+#endif
+#if MR_HAS_SPECULARCOLOR
             float3 specularColor = materialPS.specularColorFactor.rgb *
                 MR_SAMPLE(specularColorTexture, specularColorSampler, specularColorUv).rgb;
+#else
+            float3 specularColor = materialPS.specularColorFactor.rgb;
+#endif
             // The clamp precedes the strength multiply so specularColorFactor
             // above one cannot reflect more than the incident light.
             dielectricF0 = min(dielectricF0 * specularColor, float3(1.0)) *
@@ -1409,8 +1631,12 @@ float4 shadeScene(PSInput input)
     }
     float3 ambient = (ambientDiffuse + ambientSpecular) * occlusion;
 
+#if MR_HAS_EMISSIVE
     float3 emissive = MR_SAMPLE(emissiveTexture, emissiveSampler, emissiveUv).rgb *
         materialPS.emissiveFactor.rgb;
+#else
+    float3 emissive = float3(0.0, 0.0, 0.0);
+#endif
 
     return float4(direct + ambient + emissive, baseColor.a);
 }
