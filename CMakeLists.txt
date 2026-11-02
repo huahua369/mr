@@ -450,6 +450,43 @@ add_custom_command(TARGET mr_api_host POST_BUILD
   VERBATIM)
 
 # ---------------------------------------------------------------------------
+# Optional physics backend (M10-00)
+# ---------------------------------------------------------------------------
+# Decision 6 says both physics builds are opt-in parameters, so this branch has
+# to stay out of the default configure: the license census, the package
+# whitelist and CTest all read the tree that a default build produces. The
+# vcpkg side is the non-default feature "jolt", which is why the failure text
+# names the second variable instead of guessing that one implies the other.
+option(MR_PHYSICS_JOLT "Build the Jolt-backed physics probe (needs the vcpkg feature 'jolt')" OFF)
+if(MR_PHYSICS_JOLT)
+  find_package(Jolt CONFIG QUIET)
+  if(NOT Jolt_FOUND)
+    message(FATAL_ERROR
+      "MR_PHYSICS_JOLT is ON but package Jolt was not found. Enable the vcpkg feature on the same "
+      "configure command: -DVCPKG_MANIFEST_FEATURES=jolt (vcpkg.json declares joltphysics there).")
+  endif()
+  message(STATUS "mr: Jolt config = ${Jolt_CONFIG}")
+  add_executable(mr_jolt_probe sample/physics/probe.cpp)
+  target_link_libraries(mr_jolt_probe PRIVATE Jolt::Jolt mr_build_options)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional self-authored narrow phase (M10-01)
+# ---------------------------------------------------------------------------
+# The other backend decision 6 asks for: AABB / sphere / capsule, written in
+# this repository. That means no port, no license text and no package entry, so
+# this branch configures against the default install root -- unlike the optional
+# third-party one above. The two switches are independent on purpose: turning
+# this one on does not satisfy the other, and both stay off by default so the
+# census, the package whitelist and CTest keep reading the default tree.
+option(MR_PHYSICS_NARROW "Build the self-authored minimal narrow-phase probe (no third-party dependency)" OFF)
+if(MR_PHYSICS_NARROW)
+  message(STATUS "mr: minimal narrow phase = AABB/sphere/capsule, capsule axis pinned to world Y")
+  add_executable(mr_narrow_probe sample/physics/narrow_probe.cpp)
+  target_link_libraries(mr_narrow_probe PRIVATE mr_build_options)
+endif()
+
+# ---------------------------------------------------------------------------
 # Release package layout (M4-04)
 # ---------------------------------------------------------------------------
 # Install rules are a whitelist, not a directory copy. The build shader dir
