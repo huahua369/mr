@@ -175,6 +175,36 @@ Texture2D<float4> brdfLut : register(t15, space2);
 SamplerState brdfLutSampler : register(s15, space2);
 #endif
 
+// --- M6-03 screen-space ambient occlusion --------------------------------
+// Same shape and same guard as scene_shade.slang: MR_SCREEN_AO is defined only
+// by the transmission AO twins, so the shipped products keep their bytecode.
+// This file duplicates the helper rather than including it, for the same reason
+// the shading helpers above do -- scene_shade.slang holds sixteen sampler
+// declarations this pass has no room for.
+#if defined(MR_SCREEN_AO)
+static const uint kAoHeaderElements = 4u;
+
+#if MR_FORWARD_PLUS
+[[vk::binding(20, 2)]]
+StructuredBuffer<float> screenAOBuffer : register(t20, space2);
+#else
+[[vk::binding(16, 2)]]
+StructuredBuffer<float> screenAOBuffer : register(t16, space2);
+#endif
+
+float screenSpaceAo(float2 pixel)
+{
+    const uint aoWidth = uint(screenAOBuffer[0]);
+    const uint aoHeight = uint(screenAOBuffer[1]);
+    if (aoWidth == 0u || aoHeight == 0u) {
+        return 1.0;
+    }
+    const uint aoX = uint(clamp(pixel.x, 0.0, float(aoWidth) - 0.5));
+    const uint aoY = uint(clamp(pixel.y, 0.0, float(aoHeight) - 0.5));
+    return screenAOBuffer[kAoHeaderElements + aoY * aoWidth + aoX];
+}
+#endif
+
 struct PSInput
 {
     float4 position : SV_Position;
@@ -836,6 +866,13 @@ float4 PSMain(PSInput input) : SV_Target
     // The transmitted background is not occluded: it is what lies behind the
     // surface, so the surface's own ambient occlusion must not darken it.
     float3 ambient = (ambientDiffuse + ambientSpecular) * occlusion;
+#if defined(MR_SCREEN_AO)
+    // The prepass holds opaque surfaces only, so this pixel's texel describes
+    // the occlusion of whatever opaque geometry the transmissive surface covers.
+    // That is the intended approximation; the transmitted background above stays
+    // unoccluded because it is what lies behind the surface.
+    ambient *= screenSpaceAo(input.position.xy);
+#endif
 
     float3 emissive = MR_SAMPLE(emissiveTexture, emissiveSampler, emissiveUv).rgb *
         materialPS.emissiveFactor.rgb;

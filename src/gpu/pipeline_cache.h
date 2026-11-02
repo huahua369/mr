@@ -18,7 +18,11 @@ enum class PipelineKind : std::uint8_t
     Blend,
     Oit,
     Transmission,
-    Shadow
+    Shadow,
+    // The M6-03 depth-normal prepass: no blend, its own single-sample depth,
+    // so it must not share a cache entry with the shading pipelines that read
+    // the same vertex shaders.
+    Prepass
 };
 
 // Everything that changes the compiled graphics pipeline state. Shader

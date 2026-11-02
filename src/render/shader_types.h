@@ -47,8 +47,8 @@ struct SceneFramePS
     glm::vec4 shadowTexel;
     glm::vec4 iblParams;
     glm::vec4 oitParams;
-    // x: 0 off, 1 normals, 2 material. Line debug views leave it zero so the
-    // scene shader takes the untouched lighting path.
+    // x: 0 off, 1 normals, 2 material, 3 screen-space ao. Line debug views leave
+    // it zero so the scene shader takes the untouched lighting path.
     glm::vec4 debugParams;
 };
 
@@ -102,6 +102,51 @@ inline constexpr std::uint32_t kIblFirstTextureSlot = 13;
 // 0..3: lights, counts, indices, params (M6-01 P2).
 inline constexpr std::uint32_t kClusterStorageFirstSlot = 0;
 inline constexpr std::uint32_t kClusterStorageBufferCount = 4;
+
+// --- M6-03 screen-space ambient occlusion --------------------------------
+// The AO factor reaches the pixel stage as a read-only storage buffer because
+// every sampler slot is spent. Its D3D12 register is the buffer's own slot plus
+// the sampler count of the stage, which is why the same slot number 0 lands on
+// t16 for a twelve-map stage and t20 once the four cluster buffers are there:
+// SDL charges pixel storage buffers right behind numSamplers + numStorageTextures.
+// A fragment storage slot therefore has to be read together with the family.
+inline constexpr std::uint32_t kAoStorageSlotLegacy = 0;
+inline constexpr std::uint32_t kAoStorageSlotForwardPlus =
+    kClusterStorageFirstSlot + kClusterStorageBufferCount;
+inline constexpr std::uint32_t kAoFragmentStorageCount = 1;
+// Float elements before the texels: width, height, reserved, reserved. The
+// header is how a fragment stage indexes the buffer without a screen-size
+// uniform; the scene stages have no free uniform slot to carry one.
+inline constexpr std::uint32_t kAoHeaderElements = 4;
+
+// The depth-normal prepass. Its fragment stage is one sampler (the base colour
+// map for the MASK cutout) and two uniform buffers, and it reuses the shipped
+// scene vertex shaders, so it has no vertex product of its own.
+struct PrepassPS
+{
+    glm::mat4 view;
+};
+
+inline constexpr std::uint32_t kPrepassFragmentSamplers = 1;
+inline constexpr std::uint32_t kPrepassFragmentUniformBuffers = 2;
+
+// ssao.slang and ao_blur.slang both run one thread per 8x8 texel tile.
+struct AoComputeParams
+{
+    glm::mat4 projection;
+    // x: width, y: height, zw: 1 / width, 1 / height.
+    glm::vec4 viewport;
+    // x: radius in view units, yz: unused, w: 1 when the prepass ran this frame.
+    glm::vec4 aoParams;
+};
+
+struct AoBlurComputeParams
+{
+    // x: width, y: height, z: intensity, w: unused.
+    glm::vec4 blurParams;
+};
+
+inline constexpr std::uint32_t kAoComputeTile = 8;
 
 // The transmission pass has its own fragment shader: the scene/OIT sixteen
 // slots are full, so it keeps the five core maps plus specular/specularColor
@@ -328,5 +373,20 @@ static_assert(sizeof(FxaaPSUniforms) == 16);
 static_assert(sizeof(ShadowDebugPSUniforms) == 16);
 static_assert(sizeof(SkyCubePSUniforms) == 96);
 static_assert(sizeof(IblFilterPSUniforms) == 32);
+static_assert(std::is_trivially_copyable_v<PrepassPS>);
+static_assert(std::is_trivially_copyable_v<AoComputeParams>);
+static_assert(std::is_trivially_copyable_v<AoBlurComputeParams>);
+static_assert(sizeof(PrepassPS) == 64);
+static_assert(sizeof(AoComputeParams) == 96);
+static_assert(offsetof(AoComputeParams, viewport) == 64);
+static_assert(offsetof(AoComputeParams, aoParams) == 80);
+static_assert(sizeof(AoBlurComputeParams) == 16);
+// The AO slot is a storage-buffer index, not a register, so the two families
+// differ only by the cluster block in front of them.
+static_assert(kAoStorageSlotLegacy == 0u);
+static_assert(kAoStorageSlotForwardPlus ==
+    kClusterStorageFirstSlot + kClusterStorageBufferCount);
+static_assert(kAoFragmentStorageCount == 1u);
+static_assert(kAoComputeTile == 8u);
 
 }

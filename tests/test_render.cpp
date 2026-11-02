@@ -1202,9 +1202,12 @@ void testMaterialVariants()
 
     // The legacy family is the pre-M6-04 core block plus one opaque block per
     // narrow material tier. Forward+ repeats only the core block, because its
-    // fragment stages always bind the twelve-map entry. A collision inside a
-    // family would bind the wrong blend or cull mode, and an overlap across the
-    // two would let a swap draw through the wrong fragment stage.
+    // fragment stages always bind the twelve-map entry, and M6-03 appends one AO
+    // twin block per family above that table: the block repeats the core slots,
+    // never the narrow tiers, because an AO stage only exists for the twelve-map
+    // entry. A collision inside a family would bind the wrong blend or cull
+    // mode, and an overlap across the blocks would let a swap draw through the
+    // wrong fragment stage.
     check(Renderer::kScenePipelineCoreSlots ==
             Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u,
         "the core block is the variant, batch and sidedness product");
@@ -1214,15 +1217,25 @@ void testMaterialVariants()
     check(Renderer::kScenePipelineFamilySlots ==
             Renderer::kScenePipelineCoreSlots + Renderer::kNarrowOpaquePipelineSlots,
         "the legacy family is the core block plus the two narrow blocks");
-    check(Renderer::kForwardPlusPipelineBase == Renderer::kScenePipelineFamilySlots &&
+    check(Renderer::kForwardPlusPipelineBase == Renderer::kScenePipelineFamilySlots,
+        "the Forward+ family starts after the legacy tiers");
+    check(Renderer::kScenePipelinePreAoSlots ==
+            Renderer::kForwardPlusPipelineBase + Renderer::kScenePipelineCoreSlots,
+        "the AO table starts above the pre-M6-03 slots");
+    check(Renderer::kScenePipelineAoBase == Renderer::kScenePipelinePreAoSlots &&
+            Renderer::kScenePipelineAoForwardPlusBase ==
+                Renderer::kScenePipelineAoBase + Renderer::kScenePipelineCoreSlots &&
             Renderer::kScenePipelineSlots ==
-                Renderer::kForwardPlusPipelineBase + Renderer::kScenePipelineCoreSlots,
-        "the Forward+ family starts after the legacy tiers and owns no narrow slots");
+                Renderer::kScenePipelineAoForwardPlusBase +
+                    Renderer::kScenePipelineCoreSlots,
+        "each family gets one AO twin block that repeats the core layout");
     check(Renderer::kScenePipelineCoreSlots == 32u &&
             Renderer::kNarrowOpaquePipelineSlots == 16u &&
             Renderer::kForwardPlusPipelineBase == 48u &&
-            Renderer::kScenePipelineSlots == 80u,
-        "the M6-04 slot counts are the frozen 32 + 16 + 32");
+            Renderer::kScenePipelineAoBase == 80u &&
+            Renderer::kScenePipelineAoForwardPlusBase == 112u &&
+            Renderer::kScenePipelineSlots == 144u,
+        "the M6-03 slot counts are the frozen 32 + 16 + 32 + 32 + 32");
 
     check(mr::shader::kMaterialTierSlots[0] == mr::shader::kMaterialTextureSlots &&
             mr::shader::kMaterialTierSlots[1] == 1u &&
@@ -1233,6 +1246,16 @@ void testMaterialVariants()
             mr::shader::kSceneFragmentSamplers[2] == 4u,
         "the scene fragment sampler budget shrinks with the tier");
 
+    // AO reaches the pixel stage as a storage buffer because the sixteen sampler
+    // slots are already spent, so the cap the earlier milestones pinned never
+    // moves and only the family decides which register the buffer lands on.
+    check(mr::shader::kAoFragmentStorageCount == 1u &&
+            mr::shader::kAoStorageSlotLegacy == 0u &&
+            mr::shader::kAoStorageSlotForwardPlus == 4u &&
+            mr::shader::kSceneFragmentSamplers[0] ==
+                mr::shader::kMaterialTextureSlots + mr::shader::kEnvironmentSamplers,
+        "AO adds a storage buffer behind the cluster block, not a sampler");
+
     check(std::string_view(Renderer::tierSuffix(Tier::Full)).empty(),
         "the full tier keeps the pre-M6-04 pipeline name");
     check(std::string_view(Renderer::tierSuffix(Tier::BaseColor)) == "-mat1" &&
@@ -1240,9 +1263,10 @@ void testMaterialVariants()
         "every narrow tier gets its own debug-name suffix");
 
     // Only a legacy opaque draw can reach a narrow stage: the blended, OIT and
-    // transmission batches, the Forward+ family and a switch-off scene all
-    // resolve to the twelve-map entry, and whatever they resolve to names a
-    // pipeline slot that actually exists.
+    // transmission batches, the Forward+ family, a switch-off scene and any AO
+    // draw all resolve to the twelve-map entry, because an AO fragment stage
+    // exists only for that entry, and whatever they resolve to names a pipeline
+    // slot that actually exists.
     for (std::size_t tierIndex = 0; tierIndex < kMaterialTierCount; ++tierIndex) {
         const Tier tier = static_cast<Tier>(tierIndex);
         for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
@@ -1250,16 +1274,18 @@ void testMaterialVariants()
             const Batch batch = static_cast<Batch>(kindIndex);
             for (const bool forwardPlus : { false, true }) {
                 for (const bool enabled : { false, true }) {
-                    const Tier resolved =
-                        Renderer::opaqueTier(tier, batch, forwardPlus, enabled);
-                    const bool keepsNarrow = enabled && !forwardPlus &&
-                        batch == Batch::Opaque && tier != Tier::Full;
-                    check(resolved == (keepsNarrow ? tier : Tier::Full),
-                        "only a legacy opaque draw keeps its narrow tier");
-                    check(Renderer::scenePipelineSlot(
-                                Variant::Static, batch, forwardPlus, resolved) <
-                            Renderer::kScenePipelineSlots,
-                        "a resolved tier addresses a pipeline slot that exists");
+                    for (const bool screenAo : { false, true }) {
+                        const Tier resolved = Renderer::opaqueTier(
+                            tier, batch, forwardPlus, enabled, screenAo);
+                        const bool keepsNarrow = enabled && !forwardPlus &&
+                            !screenAo && batch == Batch::Opaque && tier != Tier::Full;
+                        check(resolved == (keepsNarrow ? tier : Tier::Full),
+                            "only a legacy opaque draw without AO keeps its tier");
+                        check(Renderer::scenePipelineSlot(Variant::Static, batch,
+                                    forwardPlus, resolved, screenAo) <
+                                Renderer::kScenePipelineSlots,
+                            "a resolved tier addresses a pipeline slot that exists");
+                    }
                 }
             }
         }
@@ -1272,28 +1298,38 @@ void testMaterialVariants()
         Batch batch;
         bool forwardPlus;
         Tier tier;
+        bool screenAo;
     };
     std::vector<Request> requests;
-    for (const bool forwardPlus : { false, true }) {
-        for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
-            ++variantIndex) {
-            const Variant variant = static_cast<Variant>(variantIndex);
-            for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
-                ++kindIndex) {
-                requests.push_back(Request{
-                    variant, static_cast<Batch>(kindIndex), forwardPlus, Tier::Full });
-            }
-            for (std::size_t tierIndex = 1u;
-                !forwardPlus && tierIndex < kMaterialTierCount; ++tierIndex) {
-                requests.push_back(
-                    Request{ variant, Batch::Opaque, false, static_cast<Tier>(tierIndex) });
+    for (const bool screenAo : { false, true }) {
+        for (const bool forwardPlus : { false, true }) {
+            for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
+                ++variantIndex) {
+                const Variant variant = static_cast<Variant>(variantIndex);
+                for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+                    ++kindIndex) {
+                    requests.push_back(Request{ variant,
+                        static_cast<Batch>(kindIndex), forwardPlus, Tier::Full,
+                        screenAo });
+                }
+                // The narrow blocks exist only in the legacy family of the
+                // non-AO table, which is exactly what the creation loop walks.
+                for (std::size_t tierIndex = 1u;
+                    !screenAo && !forwardPlus && tierIndex < kMaterialTierCount;
+                    ++tierIndex) {
+                    requests.push_back(
+                        Request{ variant, Batch::Opaque, false,
+                            static_cast<Tier>(tierIndex), false });
+                }
             }
         }
     }
     check(requests.size() ==
             Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u +
-                (kMaterialTierCount - 1u) * Renderer::kVertexVariants,
-        "the enumeration is the core block of both families plus the narrow tiers");
+                (kMaterialTierCount - 1u) * Renderer::kVertexVariants +
+                Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u,
+        "the enumeration is the core block of both families plus the narrow tiers,"
+        " then the same core block once more as AO twins");
 
     // The frozen indices: a Full-tier request keeps the number the earlier
     // milestones pinned, and the narrow blocks sit above the core block.
@@ -1311,18 +1347,38 @@ void testMaterialVariants()
             Renderer::scenePipelineSlot(Variant::SkinMorph, Batch::Transmission, true) ==
                 78u,
         "the Forward+ family starts at 48 and keeps the core layout");
+    check(Renderer::scenePipelineSlot(
+                Variant::Static, Batch::Opaque, false, Tier::Full, true) == 80u &&
+            Renderer::scenePipelineSlot(
+                Variant::SkinMorph, Batch::Transmission, false, Tier::Full, true) == 110u,
+        "the legacy AO twins fill slots 80..111");
+    check(Renderer::scenePipelineSlot(
+                Variant::Static, Batch::Opaque, true, Tier::Full, true) == 112u &&
+            Renderer::scenePipelineSlot(
+                Variant::SkinMorph, Batch::Transmission, true, Tier::Full, true) == 142u,
+        "the Forward+ AO twins start at 112 and end on the last slot pair");
 
     std::array<bool, Renderer::kScenePipelineSlots> used{};
     std::size_t claimed = 0;
     for (const Request& request : requests) {
         const std::size_t slot = Renderer::scenePipelineSlot(
-            request.variant, request.batch, request.forwardPlus, request.tier);
+            request.variant, request.batch, request.forwardPlus, request.tier,
+            request.screenAo);
+        // One run of the array per block: the legacy family owns the narrow
+        // tiers, the other three blocks are a plain copy of the core layout.
+        const std::size_t blockBase = request.screenAo
+            ? (request.forwardPlus ? Renderer::kScenePipelineAoForwardPlusBase
+                                   : Renderer::kScenePipelineAoBase)
+            : (request.forwardPlus ? Renderer::kForwardPlusPipelineBase : 0u);
+        const std::size_t blockSlots = !request.screenAo && !request.forwardPlus
+            ? Renderer::kScenePipelineFamilySlots
+            : Renderer::kScenePipelineCoreSlots;
         check(slot % 2u == 0u && slot + 1u < Renderer::kScenePipelineSlots,
             "sidedness is the low bit of a slot and stays inside the array");
-        check(request.forwardPlus == (slot >= Renderer::kForwardPlusPipelineBase),
-            "each family stays inside its own half of the slot array");
-        check(request.tier == Tier::Full || !request.forwardPlus,
-            "a narrow tier is never asked for in the Forward+ family");
+        check(slot >= blockBase && slot - blockBase < blockSlots,
+            "every request lands inside its own block of the slot array");
+        check(request.tier == Tier::Full || (!request.forwardPlus && !request.screenAo),
+            "a narrow tier is asked for only in the legacy non-AO family");
         check(!used[slot] && !used[slot + 1u],
             "no two material variants claim the same pipeline slot");
         used[slot] = true;
@@ -1361,7 +1417,7 @@ void testMaterialVariants()
     // One key per pipeline the creation loop can actually request, built the way
     // createScenePipeline builds it, so the cache is exercised on real states.
     const auto keyFor = [](Variant variant, Batch batch, bool doubleSided,
-        bool forwardPlus, Tier tier) {
+        bool forwardPlus, Tier tier, bool screenAo) {
         const bool oit = Renderer::batchUsesOitTargets(batch);
         GraphicsPipelineKey key;
         key.vertexShader =
@@ -1370,11 +1426,13 @@ void testMaterialVariants()
             ? 0x2001
             : (batch == Batch::Transmission ? 0x2002 : 0x2000);
         // createScenePipeline chooses the fragment stage from the batch, the
-        // family and the tier, and nothing else in the key records the tier, so
-        // two stages one slot apart must differ through this pointer alone.
+        // family, the tier and whether the AO twin was requested, and nothing
+        // else in the key records the tier or AO, so two stages one slot apart
+        // must differ through this pointer alone.
         key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(
             fragmentBase + (forwardPlus ? 0x100u : 0u) +
-            static_cast<std::uintptr_t>(tier) * 0x1000u);
+            static_cast<std::uintptr_t>(tier) * 0x1000u +
+            (screenAo ? 0x20000u : 0u));
         key.vertexLayout = static_cast<std::uint8_t>(variant);
         key.kind = Renderer::pipelineKindFor(batch);
         key.doubleSided = doubleSided;
@@ -1396,14 +1454,16 @@ void testMaterialVariants()
     std::size_t written = 0;
     for (const Request& request : requests) {
         const std::size_t slot = Renderer::scenePipelineSlot(
-            request.variant, request.batch, request.forwardPlus, request.tier);
+            request.variant, request.batch, request.forwardPlus, request.tier,
+            request.screenAo);
         for (std::size_t side = 0; side < 2; ++side) {
             keys[slot + side] = keyFor(
                 request.variant,
                 request.batch,
                 side != 0,
                 request.forwardPlus,
-                request.tier);
+                request.tier,
+                request.screenAo);
             hashes[slot + side] = hash(keys[slot + side]);
             ++written;
         }

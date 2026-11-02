@@ -289,6 +289,53 @@ SamplerState brdfLutSampler : register(s15, space2);
 #endif
 #endif
 
+// --- M6-03 screen-space ambient occlusion --------------------------------
+// MR_SCREEN_AO is defined only by the AO twins, so every product that existed
+// before M6-03 keeps its preprocessed text and its bytecode. The factor reaches
+// the pixel stage as a read-only storage buffer rather than a texture because
+// all sixteen sampler slots are already spent. SDL charges pixel storage
+// buffers right behind the sampler block, so the buffer is slot 16 for the
+// twelve-map stages and slot 20 once the four cluster buffers take 16..19.
+// Narrow tiers never compile with AO: the renderer keeps every material on the
+// full tier while the pass is on, which is what makes the single base below
+// always right. A short-prefix stage would charge the same buffer at its own
+// shortened base and no wrapper could say so.
+#if defined(MR_SCREEN_AO)
+#if MR_MAT_SLOTS != 12
+#error "MR_SCREEN_AO requires the twelve-map tier"
+#endif
+
+// A float array with a four-element header (width, height, reserved, reserved)
+// followed by one visibility texel per pixel. The header is what lets this
+// stage index the buffer without a screen-size uniform: the scene stages hold
+// four uniform slots and none of them carries the target resolution.
+static const uint kAoHeaderElements = 4u;
+
+#if MR_FORWARD_PLUS
+[[vk::binding(20, 2)]]
+StructuredBuffer<float> screenAOBuffer : register(t20, space2);
+#else
+[[vk::binding(16, 2)]]
+StructuredBuffer<float> screenAOBuffer : register(t16, space2);
+#endif
+
+// Nearest texel, no filtering: the factor is already blurred on the GPU side
+// and a sampled read would need a sampler this stage does not have.
+float screenSpaceAo(float2 pixel)
+{
+    const uint aoWidth = uint(screenAOBuffer[0]);
+    const uint aoHeight = uint(screenAOBuffer[1]);
+    if (aoWidth == 0u || aoHeight == 0u) {
+        return 1.0;
+    }
+    // SV_Position is framebuffer coordinates with y down on both backends, the
+    // same order ssao.slang wrote its texels in.
+    const uint aoX = uint(clamp(pixel.x, 0.0, float(aoWidth) - 0.5));
+    const uint aoY = uint(clamp(pixel.y, 0.0, float(aoHeight) - 0.5));
+    return screenAOBuffer[kAoHeaderElements + aoY * aoWidth + aoX];
+}
+#endif
+
 struct PSInput
 {
     float4 position : SV_Position;
@@ -783,14 +830,26 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
 
-    // --debug-view normals/material: return unlit values the tonemap pass copies
-    // straight to the swapchain. Alpha-mask discard above still applies.
+#if defined(MR_SCREEN_AO)
+    // Fetched once per layer: --debug-view ao and the ambient multiply below
+    // share one read of the buffer.
+    const float aoFactor = screenSpaceAo(input.position.xy);
+#endif
+
+    // --debug-view normals/material/ao: return unlit values the tonemap pass
+    // copies straight to the swapchain. Alpha-mask discard above still applies.
     if (framePS.debugParams.x > 0.5)
     {
         if (framePS.debugParams.x < 1.5)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
         }
+#if defined(MR_SCREEN_AO)
+        if (framePS.debugParams.x > 2.5)
+        {
+            return float4(aoFactor, aoFactor, aoFactor, 1.0);
+        }
+#endif
         return float4(baseColor.rgb, 1.0);
     }
 
@@ -1293,6 +1352,11 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         ambient = ambient * (1.0 - clearcoatFactor * coatViewFresnel) + coatAmbient;
     }
     ambient *= occlusion;
+#if defined(MR_SCREEN_AO)
+    // Screen-space occlusion sits on top of the baked texture occlusion: the map
+    // is per-surface and this is per-pixel geometry, so both multiply.
+    ambient *= aoFactor;
+#endif
 
     if (sheenActive)
     {
@@ -1402,14 +1466,26 @@ float4 shadeScene(PSInput input)
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
 
-    // --debug-view normals/material: return unlit values the tonemap pass copies
-    // straight to the swapchain. Alpha-mask discard above still applies.
+#if defined(MR_SCREEN_AO)
+    // Fetched once per layer: --debug-view ao and the ambient multiply below
+    // share one read of the buffer.
+    const float aoFactor = screenSpaceAo(input.position.xy);
+#endif
+
+    // --debug-view normals/material/ao: return unlit values the tonemap pass
+    // copies straight to the swapchain. Alpha-mask discard above still applies.
     if (framePS.debugParams.x > 0.5)
     {
         if (framePS.debugParams.x < 1.5)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
         }
+#if defined(MR_SCREEN_AO)
+        if (framePS.debugParams.x > 2.5)
+        {
+            return float4(aoFactor, aoFactor, aoFactor, 1.0);
+        }
+#endif
         return float4(baseColor.rgb, 1.0);
     }
 
@@ -1630,6 +1706,11 @@ float4 shadeScene(PSInput input)
         ambientSpecular = f0 * ambientIrradiance * (1.0 - roughness) * (1.0 - roughness);
     }
     float3 ambient = (ambientDiffuse + ambientSpecular) * occlusion;
+#if defined(MR_SCREEN_AO)
+    // Screen-space occlusion sits on top of the baked texture occlusion: the map
+    // is per-surface and this is per-pixel geometry, so both multiply.
+    ambient *= aoFactor;
+#endif
 
 #if MR_HAS_EMISSIVE
     float3 emissive = MR_SAMPLE(emissiveTexture, emissiveSampler, emissiveUv).rgb *

@@ -49,6 +49,9 @@ struct Options
     bool instancing = true;
     bool oit = true;
     bool materialTier = false;
+    bool screenAo = false;
+    float aoIntensity = 1.0f;
+    float aoRadius = 0.5f;
     bool transmission = true;
     bool skinning = true;
     bool morph = true;
@@ -146,6 +149,10 @@ void printUsage()
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
         "  --material-tier      draw map-free and baseColor-only materials on narrow fragment stages\n"
+        "  --ssao               shade ambient occlusion from a depth-normal prepass\n"
+        "  --no-ssao            skip the prepass and both AO compute stages (default)\n"
+        "  --ssao-intensity V   blurred AO lerp weight, 0-1 (default 1)\n"
+        "  --ssao-radius V      AO occlusion reach in view units, 0.01-10 (default 0.5)\n"
         "  --no-transmission    draw transmissive and diffuse-transmissive primitives as opaque\n"
         "  --no-skinning        render skinned meshes in bind pose through node transforms\n"
         "  --no-morph           ignore morph targets and draw the base geometry\n"
@@ -165,7 +172,7 @@ void printUsage()
         "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
         "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
-        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material\n"
+        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material, ao\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --cluster-probe      build the Forward+ tile lists on the GPU and check them, then exit\n"
         "  --forward-plus       force Forward+ 2D light clustering on\n"
@@ -332,6 +339,28 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.oit = false;
         } else if (argument == "--material-tier") {
             options.materialTier = true;
+        } else if (argument == "--ssao") {
+            options.screenAo = true;
+        } else if (argument == "--no-ssao") {
+            options.screenAo = false;
+        } else if (argument == "--ssao-intensity") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --ssao-intensity");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.aoIntensity, 0.0f, 1.0f)) {
+                mr::logError("AO intensity must be between 0 and 1.");
+                return false;
+            }
+        } else if (argument == "--ssao-radius") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --ssao-radius");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.aoRadius, 0.01f, 10.0f)) {
+                mr::logError("AO radius must be between 0.01 and 10.");
+                return false;
+            }
         } else if (argument == "--no-transmission") {
             options.transmission = false;
         } else if (argument == "--no-skinning") {
@@ -733,6 +762,20 @@ bool parseOptions(int argc, char** argv, Options& options)
             mr::debugViewName(options.debugView));
         options.shadowDebug = false;
     }
+    // The AO view is an override inside the AO twin stages: without --ssao the
+    // bound fragment stage never reads the visibility buffer, so the view would
+    // silently fall back to the base colour. Reset instead of misleading.
+    if (options.debugView == mr::DebugView::Ao && !options.screenAo) {
+        mr::logWarn("--debug-view ao is ignored without --ssao.");
+        options.debugView = mr::DebugView::None;
+    }
+    // Narrow tiers have no AO twin; the renderer pins every opaque batch back to
+    // the twelve-map stage while the pass is on.
+    if (options.screenAo && options.materialTier) {
+        mr::logWarn("--material-tier is ignored with --ssao; "
+            "the AO fragment stages exist only for the twelve-map tier.");
+        options.materialTier = false;
+    }
 
     if (options.benchmark) {
         if (options.screenshotPath) {
@@ -1013,6 +1056,9 @@ int main(int argc, char** argv)
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;
         rendererConfig.materialTier = options.materialTier;
+        rendererConfig.screenAo = options.screenAo;
+        rendererConfig.aoIntensity = options.aoIntensity;
+        rendererConfig.aoRadius = options.aoRadius;
         rendererConfig.transmission = options.transmission;
         rendererConfig.skinning = options.skinning;
         rendererConfig.morph = options.morph;

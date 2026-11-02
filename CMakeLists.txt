@@ -228,6 +228,19 @@ mr_add_shader_variant(shadow_morph vertex VSMain)
 mr_add_shader_variant(shadow_skin vertex VSMain)
 mr_add_shader_variant(shadow_skin_morph vertex VSMain)
 mr_add_shader_variant(shadow fragment PSMain)
+# Screen-space ambient occlusion (M6-03): the depth-normal prepass fragment
+# stage, the two compute stages, and the six fragment twins that read the
+# visibility buffer. The entries that existed before M6-03 are unaffected
+# because all AO code sits behind MR_SCREEN_AO / MR_FORWARD_PLUS guards.
+mr_add_shader_variant(prepass fragment PSMain)
+mr_add_shader_variant(scene_ao fragment PSMain)
+mr_add_shader_variant(scene_fp_ao fragment PSMain)
+mr_add_shader_variant(oit_ao fragment PSMain)
+mr_add_shader_variant(oit_fp_ao fragment PSMain)
+mr_add_shader_variant(transmission_ao fragment PSMain)
+mr_add_shader_variant(transmission_fp_ao fragment PSMain)
+mr_add_shader_variant(ssao compute CSMain)
+mr_add_shader_variant(ao_blur compute CSMain)
 mr_add_shader_variant(sky vertex VSMain)
 mr_add_shader_variant(sky fragment PSMain)
 mr_add_shader_variant(sky_cube vertex VSMain)
@@ -441,8 +454,8 @@ add_custom_command(TARGET mr_api_host POST_BUILD
 # ---------------------------------------------------------------------------
 # Install rules are a whitelist, not a directory copy. The build shader dir
 # also holds four retired ibl_env.* products with no .slang source; packaging
-# MR_SHADER_OUTPUTS ships only the registered products (Windows 84 = 42 variants
-# x 2 formats, Apple 42 metallib) and leaves the orphans where they are.
+# MR_SHADER_OUTPUTS ships only the registered products (Windows 106 = 53 variants
+# x 2 formats, Apple 53 metallib) and leaves the orphans where they are.
 install(TARGETS mr RUNTIME DESTINATION .)
 install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mr.map" DESTINATION . OPTIONAL)
 install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders)
