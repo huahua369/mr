@@ -2,6 +2,7 @@
 
 #include "render/punctual_light.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -61,13 +62,38 @@ struct SceneFramePS
 // The stage has sixteen sampler slots and the shadow map plus the three IBL
 // views own the last four, which is why only five of the eight layered-material
 // maps fit: the other three fall back to their extension factors.
+//
+// M6-04 compiles the scene fragment entry once per material-prefix length. The
+// tier says how many maps the stage declares and the shadow map plus the three
+// IBL views are packed right behind that prefix, so a tier that declares fewer
+// maps owns fewer samplers. Full is index 0: every pre-M6-04 constant keeps its
+// position, and the narrow tiers are purely appended to the tables.
+enum class MaterialTier : std::uint8_t
+{
+    Full = 0,      // twelve maps, the shipped scene.frag and oit.frag
+    BaseColor = 1, // baseColor only, scene_mat1.frag
+    None = 2       // no material map at all, scene_mat0.frag
+};
+
+inline constexpr std::size_t kMaterialTierCount = 3;
 inline constexpr std::size_t kMaterialTextureSlots = 12;
-inline constexpr std::uint32_t kSceneFragmentSamplers = 16;
+// Declared material slots per tier; slot n of a tier is the n-th map.
+inline constexpr std::array<std::size_t, kMaterialTierCount> kMaterialTierSlots{
+    kMaterialTextureSlots, 1, 0};
+// The shadow map and the irradiance, prefiltered and BRDF-LUT views, always
+// dense behind the material prefix.
+inline constexpr std::uint32_t kEnvironmentSamplers = 4;
+inline constexpr std::uint32_t kSceneFragmentSamplersFull = 16;
+// Samplers each tier's fragment stage is created with.
+inline constexpr std::array<std::uint32_t, kMaterialTierCount> kSceneFragmentSamplers{
+    kSceneFragmentSamplersFull, 5, 4};
 inline constexpr std::uint32_t kMaterialSlotClearcoat = 7;
 inline constexpr std::uint32_t kMaterialSlotClearcoatNormal = 8;
 inline constexpr std::uint32_t kMaterialSlotSheenColor = 9;
 inline constexpr std::uint32_t kMaterialSlotAnisotropy = 10;
 inline constexpr std::uint32_t kMaterialSlotIridescenceThickness = 11;
+// The full tier's environment slots; a narrow tier moves them to
+// kMaterialTierSlots[tier] and kMaterialTierSlots[tier] + 1.
 inline constexpr std::uint32_t kShadowTextureSlot = 12;
 inline constexpr std::uint32_t kIblFirstTextureSlot = 13;
 
@@ -256,7 +282,15 @@ static_assert(offsetof(SceneFramePS, iblParams) == 176);
 static_assert(offsetof(SceneFramePS, oitParams) == 192);
 static_assert(offsetof(SceneFramePS, debugParams) == 208);
 static_assert(sizeof(SceneMaterialPS) == 544);
-static_assert(kSceneFragmentSamplers == kMaterialTextureSlots + 4);
+static_assert(kSceneFragmentSamplersFull == kMaterialTextureSlots + kEnvironmentSamplers);
+static_assert(kMaterialTierSlots[0] == kMaterialTextureSlots);
+static_assert(kSceneFragmentSamplers[0] == kSceneFragmentSamplersFull);
+// Every tier's sampler count is its own material prefix plus the environment,
+// which is what keeps a narrow stage under SDL's per-stage limit.
+static_assert(kSceneFragmentSamplers[1] ==
+    kMaterialTierSlots[1] + kEnvironmentSamplers);
+static_assert(kSceneFragmentSamplers[2] ==
+    kMaterialTierSlots[2] + kEnvironmentSamplers);
 static_assert(kTransmissionFragmentSamplers == kTransmissionSlotIblFirst + 3);
 static_assert(kMaterialBindingSlots == 16);
 static_assert(offsetof(SceneMaterialPS, specularColorFactor) == 64);

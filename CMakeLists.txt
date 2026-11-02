@@ -217,6 +217,12 @@ mr_add_shader_variant(transmission fragment PSMain)
 mr_add_shader_variant(scene_fp fragment PSMain)
 mr_add_shader_variant(oit_fp fragment PSMain)
 mr_add_shader_variant(transmission_fp fragment PSMain)
+# Material tiers (M6-04): the same scene fragment entry compiled with a short
+# material prefix. The variant function takes no defines, so the tier rides in
+# the wrapper's own #define, which is also what keeps the shipped scene.slang
+# byte-identical to the pre-M6-04 products.
+mr_add_shader_variant(scene_mat0 fragment PSMain)
+mr_add_shader_variant(scene_mat1 fragment PSMain)
 mr_add_shader_variant(shadow vertex VSMain)
 mr_add_shader_variant(shadow_morph vertex VSMain)
 mr_add_shader_variant(shadow_skin vertex VSMain)

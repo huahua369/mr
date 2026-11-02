@@ -48,6 +48,7 @@ struct Options
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
+    bool materialTier = false;
     bool transmission = true;
     bool skinning = true;
     bool morph = true;
@@ -144,6 +145,7 @@ void printUsage()
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
+        "  --material-tier      draw map-free and baseColor-only materials on narrow fragment stages\n"
         "  --no-transmission    draw transmissive and diffuse-transmissive primitives as opaque\n"
         "  --no-skinning        render skinned meshes in bind pose through node transforms\n"
         "  --no-morph           ignore morph targets and draw the base geometry\n"
@@ -328,6 +330,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.instancing = false;
         } else if (argument == "--no-oit") {
             options.oit = false;
+        } else if (argument == "--material-tier") {
+            options.materialTier = true;
         } else if (argument == "--no-transmission") {
             options.transmission = false;
         } else if (argument == "--no-skinning") {
@@ -1008,6 +1012,7 @@ int main(int argc, char** argv)
         rendererConfig.ibl = options.ibl;
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;
+        rendererConfig.materialTier = options.materialTier;
         rendererConfig.transmission = options.transmission;
         rendererConfig.skinning = options.skinning;
         rendererConfig.morph = options.morph;

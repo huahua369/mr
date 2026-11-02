@@ -1142,7 +1142,9 @@ void testMaterialVariants()
 {
     using Batch = mr::Renderer::BatchPipeline;
     using Variant = mr::Renderer::VertexVariant;
+    using Tier = mr::shader::MaterialTier;
     using mr::Renderer;
+    using mr::shader::kMaterialTierCount;
     using mr::gpu::GraphicsPipelineKey;
     using mr::gpu::GraphicsPipelineKeyHash;
     using mr::gpu::KeyedCache;
@@ -1198,39 +1200,137 @@ void testMaterialVariants()
             std::string_view(Renderer::variantSuffix(Variant::SkinMorph)) == "-skin-morph",
         "every other variant gets its own debug-name suffix");
 
-    // 4 variants x 4 batch pipelines x 2 sidedness is one complete family; the
-    // array holds the legacy family followed by the Forward+ one. A collision
-    // inside a family would bind the wrong blend or cull mode, and an overlap
-    // across the two would let a swap draw through the wrong fragment stage.
-    check(Renderer::kScenePipelineFamilySlots ==
+    // The legacy family is the pre-M6-04 core block plus one opaque block per
+    // narrow material tier. Forward+ repeats only the core block, because its
+    // fragment stages always bind the twelve-map entry. A collision inside a
+    // family would bind the wrong blend or cull mode, and an overlap across the
+    // two would let a swap draw through the wrong fragment stage.
+    check(Renderer::kScenePipelineCoreSlots ==
             Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u,
-        "one family is the variant, batch and sidedness product");
-    check(Renderer::kScenePipelineSlots == Renderer::kScenePipelineFamilySlots * 2u,
-        "the slot array holds the legacy and Forward+ families");
-    check(Renderer::kForwardPlusPipelineBase == Renderer::kScenePipelineFamilySlots,
-        "the Forward+ family starts right after the legacy slots");
-    std::array<bool, Renderer::kScenePipelineSlots> used{};
-    for (std::size_t family = 0; family < 2; ++family) {
-        const bool forwardPlus = family != 0u;
-        for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
-            ++variantIndex) {
-            for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
-                ++kindIndex) {
-                const std::size_t slot = Renderer::scenePipelineSlot(
-                    static_cast<Variant>(variantIndex),
-                    static_cast<Batch>(kindIndex),
-                    forwardPlus);
-                check(slot % 2u == 0u && slot + 1u < Renderer::kScenePipelineSlots,
-                    "sidedness is the low bit of a slot and stays inside the array");
-                check((family == 0u) == (slot < Renderer::kForwardPlusPipelineBase),
-                    "each family stays inside its own half of the slot array");
-                check(!used[slot] && !used[slot + 1u],
-                    "no two material variants claim the same pipeline slot");
-                used[slot] = true;
-                used[slot + 1u] = true;
+        "the core block is the variant, batch and sidedness product");
+    check(Renderer::kNarrowOpaquePipelineSlots ==
+            (kMaterialTierCount - 1u) * Renderer::kVertexVariants * 2u,
+        "every narrow tier adds one opaque block of its own");
+    check(Renderer::kScenePipelineFamilySlots ==
+            Renderer::kScenePipelineCoreSlots + Renderer::kNarrowOpaquePipelineSlots,
+        "the legacy family is the core block plus the two narrow blocks");
+    check(Renderer::kForwardPlusPipelineBase == Renderer::kScenePipelineFamilySlots &&
+            Renderer::kScenePipelineSlots ==
+                Renderer::kForwardPlusPipelineBase + Renderer::kScenePipelineCoreSlots,
+        "the Forward+ family starts after the legacy tiers and owns no narrow slots");
+    check(Renderer::kScenePipelineCoreSlots == 32u &&
+            Renderer::kNarrowOpaquePipelineSlots == 16u &&
+            Renderer::kForwardPlusPipelineBase == 48u &&
+            Renderer::kScenePipelineSlots == 80u,
+        "the M6-04 slot counts are the frozen 32 + 16 + 32");
+
+    check(mr::shader::kMaterialTierSlots[0] == mr::shader::kMaterialTextureSlots &&
+            mr::shader::kMaterialTierSlots[1] == 1u &&
+            mr::shader::kMaterialTierSlots[2] == 0u,
+        "the ladder is the twelve maps, baseColor alone, then nothing");
+    check(mr::shader::kSceneFragmentSamplers[0] == 16u &&
+            mr::shader::kSceneFragmentSamplers[1] == 5u &&
+            mr::shader::kSceneFragmentSamplers[2] == 4u,
+        "the scene fragment sampler budget shrinks with the tier");
+
+    check(std::string_view(Renderer::tierSuffix(Tier::Full)).empty(),
+        "the full tier keeps the pre-M6-04 pipeline name");
+    check(std::string_view(Renderer::tierSuffix(Tier::BaseColor)) == "-mat1" &&
+            std::string_view(Renderer::tierSuffix(Tier::None)) == "-mat0",
+        "every narrow tier gets its own debug-name suffix");
+
+    // Only a legacy opaque draw can reach a narrow stage: the blended, OIT and
+    // transmission batches, the Forward+ family and a switch-off scene all
+    // resolve to the twelve-map entry, and whatever they resolve to names a
+    // pipeline slot that actually exists.
+    for (std::size_t tierIndex = 0; tierIndex < kMaterialTierCount; ++tierIndex) {
+        const Tier tier = static_cast<Tier>(tierIndex);
+        for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+            ++kindIndex) {
+            const Batch batch = static_cast<Batch>(kindIndex);
+            for (const bool forwardPlus : { false, true }) {
+                for (const bool enabled : { false, true }) {
+                    const Tier resolved =
+                        Renderer::opaqueTier(tier, batch, forwardPlus, enabled);
+                    const bool keepsNarrow = enabled && !forwardPlus &&
+                        batch == Batch::Opaque && tier != Tier::Full;
+                    check(resolved == (keepsNarrow ? tier : Tier::Full),
+                        "only a legacy opaque draw keeps its narrow tier");
+                    check(Renderer::scenePipelineSlot(
+                                Variant::Static, batch, forwardPlus, resolved) <
+                            Renderer::kScenePipelineSlots,
+                        "a resolved tier addresses a pipeline slot that exists");
+                }
             }
         }
     }
+
+    // Every pipeline the creation loop can request, in the order it walks them.
+    struct Request
+    {
+        Variant variant;
+        Batch batch;
+        bool forwardPlus;
+        Tier tier;
+    };
+    std::vector<Request> requests;
+    for (const bool forwardPlus : { false, true }) {
+        for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
+            ++variantIndex) {
+            const Variant variant = static_cast<Variant>(variantIndex);
+            for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
+                ++kindIndex) {
+                requests.push_back(Request{
+                    variant, static_cast<Batch>(kindIndex), forwardPlus, Tier::Full });
+            }
+            for (std::size_t tierIndex = 1u;
+                !forwardPlus && tierIndex < kMaterialTierCount; ++tierIndex) {
+                requests.push_back(
+                    Request{ variant, Batch::Opaque, false, static_cast<Tier>(tierIndex) });
+            }
+        }
+    }
+    check(requests.size() ==
+            Renderer::kVertexVariants * Renderer::kBatchPipelines * 2u +
+                (kMaterialTierCount - 1u) * Renderer::kVertexVariants,
+        "the enumeration is the core block of both families plus the narrow tiers");
+
+    // The frozen indices: a Full-tier request keeps the number the earlier
+    // milestones pinned, and the narrow blocks sit above the core block.
+    check(Renderer::scenePipelineSlot(Variant::Static, Batch::Opaque) == 0u &&
+            Renderer::scenePipelineSlot(Variant::SkinMorph, Batch::Oit) == 22u &&
+            Renderer::scenePipelineSlot(Variant::Static, Batch::Transmission) == 24u &&
+            Renderer::scenePipelineSlot(Variant::SkinMorph, Batch::Transmission) == 30u,
+        "the Full-tier legacy block keeps its pre-M6-04 indices");
+    check(Renderer::scenePipelineSlot(
+                Variant::Static, Batch::Opaque, false, Tier::BaseColor) == 32u &&
+            Renderer::scenePipelineSlot(
+                Variant::SkinMorph, Batch::Opaque, false, Tier::None) == 46u,
+        "the two narrow opaque blocks fill slots 32..47");
+    check(Renderer::scenePipelineSlot(Variant::Static, Batch::Opaque, true) == 48u &&
+            Renderer::scenePipelineSlot(Variant::SkinMorph, Batch::Transmission, true) ==
+                78u,
+        "the Forward+ family starts at 48 and keeps the core layout");
+
+    std::array<bool, Renderer::kScenePipelineSlots> used{};
+    std::size_t claimed = 0;
+    for (const Request& request : requests) {
+        const std::size_t slot = Renderer::scenePipelineSlot(
+            request.variant, request.batch, request.forwardPlus, request.tier);
+        check(slot % 2u == 0u && slot + 1u < Renderer::kScenePipelineSlots,
+            "sidedness is the low bit of a slot and stays inside the array");
+        check(request.forwardPlus == (slot >= Renderer::kForwardPlusPipelineBase),
+            "each family stays inside its own half of the slot array");
+        check(request.tier == Tier::Full || !request.forwardPlus,
+            "a narrow tier is never asked for in the Forward+ family");
+        check(!used[slot] && !used[slot + 1u],
+            "no two material variants claim the same pipeline slot");
+        used[slot] = true;
+        used[slot + 1u] = true;
+        claimed += 2u;
+    }
+    check(claimed == Renderer::kScenePipelineSlots,
+        "the enumeration claims two sidedness slots per requested pipeline");
     for (const bool slot : used) {
         check(slot, "every pipeline slot is claimed by exactly one variant");
     }
@@ -1260,7 +1360,8 @@ void testMaterialVariants()
 
     // One key per pipeline the creation loop can actually request, built the way
     // createScenePipeline builds it, so the cache is exercised on real states.
-    const auto keyFor = [](Variant variant, Batch batch, bool doubleSided, bool forwardPlus) {
+    const auto keyFor = [](Variant variant, Batch batch, bool doubleSided,
+        bool forwardPlus, Tier tier) {
         const bool oit = Renderer::batchUsesOitTargets(batch);
         GraphicsPipelineKey key;
         key.vertexShader =
@@ -1268,8 +1369,12 @@ void testMaterialVariants()
         const std::uintptr_t fragmentBase = batch == Batch::Oit
             ? 0x2001
             : (batch == Batch::Transmission ? 0x2002 : 0x2000);
+        // createScenePipeline chooses the fragment stage from the batch, the
+        // family and the tier, and nothing else in the key records the tier, so
+        // two stages one slot apart must differ through this pointer alone.
         key.fragmentShader = reinterpret_cast<SDL_GPUShader*>(
-            fragmentBase + (forwardPlus ? 0x100u : 0u));
+            fragmentBase + (forwardPlus ? 0x100u : 0u) +
+            static_cast<std::uintptr_t>(tier) * 0x1000u);
         key.vertexLayout = static_cast<std::uint8_t>(variant);
         key.kind = Renderer::pipelineKindFor(batch);
         key.doubleSided = doubleSided;
@@ -1289,26 +1394,18 @@ void testMaterialVariants()
     std::array<std::size_t, Renderer::kScenePipelineSlots> hashes{};
     const GraphicsPipelineKeyHash hash;
     std::size_t written = 0;
-    for (std::size_t family = 0; family < 2; ++family) {
-        const bool forwardPlus = family != 0u;
-        for (std::size_t variantIndex = 0; variantIndex < Renderer::kVertexVariants;
-            ++variantIndex) {
-            for (std::size_t kindIndex = 0; kindIndex < Renderer::kBatchPipelines;
-                ++kindIndex) {
-                for (std::size_t side = 0; side < 2; ++side) {
-                    const std::size_t slot = Renderer::scenePipelineSlot(
-                        static_cast<Variant>(variantIndex),
-                        static_cast<Batch>(kindIndex),
-                        forwardPlus) + side;
-                    keys[slot] = keyFor(
-                        static_cast<Variant>(variantIndex),
-                        static_cast<Batch>(kindIndex),
-                        side != 0,
-                        forwardPlus);
-                    hashes[slot] = hash(keys[slot]);
-                    ++written;
-                }
-            }
+    for (const Request& request : requests) {
+        const std::size_t slot = Renderer::scenePipelineSlot(
+            request.variant, request.batch, request.forwardPlus, request.tier);
+        for (std::size_t side = 0; side < 2; ++side) {
+            keys[slot + side] = keyFor(
+                request.variant,
+                request.batch,
+                side != 0,
+                request.forwardPlus,
+                request.tier);
+            hashes[slot + side] = hash(keys[slot + side]);
+            ++written;
         }
     }
     check(written == Renderer::kScenePipelineSlots,

@@ -82,6 +82,10 @@ struct RendererConfig
     bool fxaa = true;
     bool instancing = true;
     bool oit = true;
+    // Material sampler tiers (M6-04). Off keeps every opaque draw on the
+    // twelve-map entry; on routes the materials whose bound maps form a prefix
+    // of length zero or one to the narrow fragment stages.
+    bool materialTier = false;
     // Screen-space transmission runs by default; false sends every transmissive
     // and diffuse-transmissive primitive back to the opaque bucket, which is the
     // A/B baseline.
@@ -374,6 +378,9 @@ private:
         // transmission fragment adds transmission, thickness and the two
         // diffuse-transmission maps at 12..15.
         TextureSlot slots[shader::kMaterialBindingSlots];
+        // M6-04 tier for the opaque batch: the material prefix length when the
+        // bound maps are dense from slot 0, else Full.
+        shader::MaterialTier tier = shader::MaterialTier::Full;
     };
 
     struct DrawItem
@@ -414,13 +421,24 @@ public:
     // milestones pinned; Transmission is appended after it.
     static constexpr std::size_t kCoreBatchPipelines = 3;
     static constexpr std::size_t kBatchPipelines = 4;
-    // The pre-M6-01 shading family owns slots 0..31 forever. Forward+ repeats
-    // the same 32 slots from kForwardPlusPipelineBase; only the active family's
-    // pipelines are created at runtime.
-    static constexpr std::size_t kScenePipelineFamilySlots =
+    // One family is the variant, batch and sidedness product the pre-M6-01
+    // shading states always owned. Forward+ repeats exactly these slots from
+    // kForwardPlusPipelineBase; only the active family's pipelines are created
+    // at runtime.
+    static constexpr std::size_t kScenePipelineCoreSlots =
         kVertexVariants * kBatchPipelines * 2;
+    // M6-04 adds one opaque block per narrow tier, and only to the legacy
+    // family: the Forward+ stages keep the twelve-map entry, so the extra
+    // sixteen slots sit above the original block rather than renumbering it.
+    static constexpr std::size_t kNarrowOpaquePipelineSlots =
+        (shader::kMaterialTierCount - 1u) * kVertexVariants * 2u;
+    // The pre-M6-01 shading family owns slots 0..31 forever and the narrow
+    // opaque tiers own 32..47.
+    static constexpr std::size_t kScenePipelineFamilySlots =
+        kScenePipelineCoreSlots + kNarrowOpaquePipelineSlots;
     static constexpr std::size_t kForwardPlusPipelineBase = kScenePipelineFamilySlots;
-    static constexpr std::size_t kScenePipelineSlots = kScenePipelineFamilySlots * 2;
+    static constexpr std::size_t kScenePipelineSlots =
+        kForwardPlusPipelineBase + kScenePipelineCoreSlots;
     static constexpr std::uint8_t kNoVariantBound = 0xff;
 
     // Debug-name suffix; empty for the static variant so the pre-M3 pipelines
@@ -440,10 +458,25 @@ public:
         return "";
     }
 
+    // Same rule for the M6-04 tiers: Full keeps the pre-M6-04 pipeline names.
+    static constexpr const char* tierSuffix(shader::MaterialTier tier)
+    {
+        switch (tier) {
+        case shader::MaterialTier::Full:
+            return "";
+        case shader::MaterialTier::BaseColor:
+            return "-mat1";
+        case shader::MaterialTier::None:
+            return "-mat0";
+        }
+        return "";
+    }
+
     static constexpr std::size_t scenePipelineSlot(
         VertexVariant variant,
         BatchPipeline kind,
-        bool forwardPlus = false)
+        bool forwardPlus = false,
+        shader::MaterialTier tier = shader::MaterialTier::Full)
     {
         // The transmission block sits above the twenty-four original slots so
         // every earlier index keeps its meaning.
@@ -452,8 +485,34 @@ public:
             return base + kVertexVariants * kCoreBatchPipelines * 2 +
                 static_cast<std::size_t>(variant) * 2;
         }
+        // A narrow tier is an opaque pipeline of the legacy family; the callers
+        // resolve anything else to Full, so the block below is never reached
+        // with a blended, OIT or Forward+ request.
+        if (tier != shader::MaterialTier::Full) {
+            return kScenePipelineCoreSlots +
+                (static_cast<std::size_t>(tier) - 1u) * kVertexVariants * 2u +
+                static_cast<std::size_t>(variant) * 2;
+        }
         return base + (static_cast<std::size_t>(variant) * kCoreBatchPipelines +
             static_cast<std::size_t>(kind)) * 2;
+    }
+
+    // The tier a batch actually draws with. Only opaque draws of the legacy
+    // family have narrow pipelines, so everything else keeps the twelve-map
+    // entry that every earlier milestone pinned.
+    static constexpr shader::MaterialTier opaqueTier(
+        shader::MaterialTier tier,
+        BatchPipeline kind,
+        bool forwardPlus,
+        bool tiersEnabled)
+    {
+        if (!tiersEnabled ||
+            forwardPlus ||
+            kind != BatchPipeline::Opaque ||
+            tier == shader::MaterialTier::Full) {
+            return shader::MaterialTier::Full;
+        }
+        return tier;
     }
 
     static constexpr VertexVariant variantFor(bool skinned, bool morphed)
@@ -476,6 +535,13 @@ public:
     // buffer so the nearest layer wins). The pipeline cache key has no
     // blend-state fields, so the kind below is what keeps those states from
     // sharing a compiled pipeline.
+    // M6-04 adds a second axis to the opaque block only: a draw's material tier
+    // picks which fragment stage reads its maps, and every other batch keeps the
+    // twelve-map entry. `pipelineKindFor` stays tier-blind on purpose — the key
+    // distinguishes the tiers through the fragment shader pointer, which is why
+    // `scenePipelineSlot` resolves its transmission block before it looks at the
+    // tier and `batchWritesDepth` keeps depth writes for all three opaque blocks
+    // unchanged.
     static constexpr bool batchBlends(BatchPipeline kind)
     {
         return kind == BatchPipeline::Blend;
@@ -633,6 +699,7 @@ private:
         bool doubleSided,
         VertexVariant variant,
         bool forwardPlus,
+        shader::MaterialTier tier,
         SDL_GPUGraphicsPipeline*& pipeline,
         std::string& error);
     // Cluster buffers are sized from the offscreen target and rebuilt with it.
@@ -861,8 +928,23 @@ private:
         bool srgbSlot,
         SDL_GPUTexture* fallback) const;
     SDL_GPUSampler* resolveSampler(const asset::TextureRef& reference) const;
+    // The opaque fragment stage of the legacy family. Full keeps the shipped
+    // twelve-map object so the pre-M6-04 pipeline is built from the same shader.
+    const gpu::Shader& opaqueFragmentShaderFor(shader::MaterialTier tier) const
+    {
+        return tier == shader::MaterialTier::Full
+            ? sceneFragmentShader_
+            : sceneTierFragmentShaders_[static_cast<std::size_t>(tier) - 1u];
+    }
+    // Shadow map then the three IBL views, in the order a narrow tier packs them
+    // right behind its own material prefix.
+    std::array<SDL_GPUTextureSamplerBinding, shader::kEnvironmentSamplers>
+    sceneEnvironmentBindings() const;
     SDL_GPUGraphicsPipeline* pipelineFor(
-        bool blend, bool doubleSided, VertexVariant variant) const;
+        bool blend,
+        bool doubleSided,
+        VertexVariant variant,
+        shader::MaterialTier tier) const;
     SDL_GPUGraphicsPipeline* pipelineForOit(bool doubleSided, VertexVariant variant) const;
     SDL_GPUGraphicsPipeline* pipelineForTransmission(
         bool doubleSided, VertexVariant variant) const;
@@ -1015,6 +1097,10 @@ private:
     std::array<gpu::Shader, kVertexVariants> sceneVertexShaders_;
     std::array<gpu::Shader, kVertexVariants> shadowVertexShaders_;
     gpu::Shader sceneFragmentShader_;
+    // The narrow M6-04 opaque stages, indexed by tier minus one so the Full
+    // tier keeps its own sceneFragmentShader_. They exist only while the tier
+    // switch is on.
+    std::array<gpu::Shader, shader::kMaterialTierCount - 1u> sceneTierFragmentShaders_;
     gpu::Shader oitFragmentShader_;
     gpu::Shader transmissionFragmentShader_;
     // The Forward+ family's fragment stages bind the four cluster storage

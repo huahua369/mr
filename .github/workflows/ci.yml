@@ -1,15 +1,15 @@
 # M4-05: the GPU-free half of the project on a hosted Windows runner.
 # Build (both presets, zero warnings), unit tests (ctest 6/6 after M7-00 S2
-# added mr_capi), shader product census + a fresh dxil.dll validation of all 42
+# added mr_capi), shader product census + a fresh dxil.dll validation of all 44
 # containers, and the `--help` smoke. Pixel, performance, soak and packaging
 # arms stay on the local gates:
 # hosted runners have no GPU (docs/implementation-checklist.md, M4-05 table).
 # M4-02: the same contract on a pinned ubuntu-24.04 runner -- configure/build
-# both presets with GCC, ctest, the 42 .spv census and the lavapipe Xvfb render
+# both presets with GCC, ctest, the 44 .spv census and the lavapipe Xvfb render
 # smoke. The Linux pixel baseline lives on the local gate too (table 3).
 # M4-03: the macOS half on a pinned macos-14 (arm64) runner -- configure/build
 # both presets with Apple clang and Xcode's metal compiler, ctest, the 38
-# 42 .metallib census and the `--help` smoke; no render smoke (no guaranteed
+# 44 .metallib census and the `--help` smoke; no render smoke (no guaranteed
 # WindowServer) and no macOS pixel baseline in CI (M4-03 table 3).
 name: CI M4-05
 
