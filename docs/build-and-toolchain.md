@@ -29,6 +29,7 @@
 | `draco` | 目标依赖 | `KHR_draco_mesh_compression` 位流解码（Google Draco，`draco::draco`）；运行期只拉取解码对象，离线编码器另用编码能力 |
 | `shader-slang` | **host 依赖** | 构建期 Slang → DXIL/SPIR-V 编译；不链接、不随程序发布 |
 | `directx-dxc` | **host 依赖**（由 shader-slang 传递安装，本项目的 `find_package` 直接取用） | 提供构建期 DXIL 校验用的 `dxil.dll` 与 `dxcapi.h`；只被 host 工具 `mr_dxil_validate` 在运行期 `LoadLibrary`，不进入 `mr.exe` |
+| `joltphysics` | **可选 feature 依赖**（`features.jolt`，写在 `default-features: []` 之外） | M10 刚体物理后端候选（JoltPhysics `5.6.0#1`，MIT）。默认配置不安装它：只有 `-DVCPKG_MANIFEST_FEATURES=jolt` 才进闭包，因此直接依赖仍是 7 个、许可普查仍是 14 端口 / 30 份文本、包体合同不受影响 |
 
 补充说明：
 
@@ -38,6 +39,7 @@
 - **host 包不在目标 triplet 路径上**：`directx-dxc` 与 `shader-slang` 都装在 `out/vcpkg_installed/x64-windows/`（host triplet），`find_package(directx-dxc CONFIG REQUIRED)` 必须显式 `HINTS` 到该目录，不能用 `x64-windows-static`。vcpkg 的 config 把 `Microsoft::DXIL` 的 `IMPORTED_LOCATION_RELEASE` 拼错了，因此 CMake 先读 `IMPORTED_LOCATION_DEBUG`（两者指向同一个 `dxil.dll`），读不到才回退 RELEASE，再读不到就 `FATAL_ERROR`。`mr_dxil_validate` 只取 `Microsoft::DirectXShaderCompiler` 的 `INTERFACE_INCLUDE_DIRECTORIES`（为了 `dxcapi.h`），`dxil.dll` 在运行期 `LoadLibrary` + `DxcCreateInstance(CLSID_DxcValidator)`，因此该工具对 DXC 没有链接期依赖，`mr.exe` 也不携带它。
 - **二进制缓存**：使用 vcpkg 默认的用户级二进制缓存；未配置自定义缓存或 CI 缓存。清空 `out/` 后首次构建会重新安装/解包依赖。
 - **不直接声明 stb/nlohmann-json**：由 tinygltf 传递引入；若后续写自定义图片解码器，再把 `stb` 提升为直接依赖。
+- **可选 feature 不改默认闭包（2026-11-02）**：`joltphysics` 以非默认 feature 进 manifest（顶层加 `"default-features": []` 与 `features.jolt`），本机 vcpkg 检出正好等于 `builtin-baseline`，所以 baseline 不动。三条 dry-run 取证：`out/m10-00-dryrun-before.log`（改前）与 `out/m10-00-dryrun-after-off.log`（改后）逐字节相同，15 行计划里没有 jolt；`out/m10-00-dryrun-on.log` 用 `--x-feature=jolt` 才多出 `joltphysics:x64-windows-static@5.6.0#1` 一行、其余 15 行不变（`vcpkg-cmake`/`vcpkg-cmake-config` 两个 host helper 已在闭包里，不新增）。真开这个 feature 属 M10，届时 `tools/collect_licenses.py` → `LICENSES/` → `docs/third-party-licenses.md` → `tools/check_licenses.py` 要同批重钉（现在实测仍是 14 端口 / 30 份文本 / 0 DLL）。另一条副作用与本机无关但值得记：`.github/workflows/ci.yml` 三个 job 的缓存 key 含 `hashFiles('vcpkg.json')`，manifest 一改，托管首跑面对的就是空缓存全量重建。
 
 ## 3. 三元组与 C/C++ 运行库
 

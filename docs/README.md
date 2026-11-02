@@ -72,7 +72,7 @@
 | 渲染架构 | 前向 PBR（Forward） | 起步简单、易调试；Forward+ 2D 分簇已于 M6-01 完成（架构 §5.42，点光/聚光分簇池 256 + 8 个全局槽，自动/强制激活与每帧 compute 分簇，门禁 `M6-01 verify: PASS`），未启用时保持全局 8 灯逐字节路径 |
 | 构建 | C++23、MSVC、Ninja、静态 CRT | vcpkg 使用 `x64-windows-static` 三元组 |
 | 平台范围 | Windows x64 完整；Linux x64 编译+运行+CI（M4-02） | 代码避免 Win32 泄漏；macOS 的 Metal 分支已按冻结设计落地（metallib、BC7 回退），真机验证待 Apple 硬件 |
-| 依赖入口 | vcpkg manifest | 固定 baseline，见根目录 `vcpkg.json` |
+| 依赖入口 | vcpkg manifest | 固定 baseline，见根目录 `vcpkg.json`；`features.jolt`（`joltphysics` 5.6.0#1）是非默认 feature，默认安装闭包不含它——M10 的依赖声明预置，2026-11-02 |
 
 ## 文档索引
 

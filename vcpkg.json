@@ -38,5 +38,14 @@
       "host": true,
       "platform": "windows"
     }
-  ]
+  ],
+  "default-features": [],
+  "features": {
+    "jolt": {
+      "description": "Optional rigid-body physics backend for the M10 step system. Off by default: enabling it needs -DVCPKG_MANIFEST_FEATURES=jolt, and doing so moves the license census (tools/collect_licenses.py -> LICENSES/ -> docs/third-party-licenses.md -> tools/check_licenses.py), which the default-off shape exists to keep still.",
+      "dependencies": [
+        "joltphysics"
+      ]
+    }
+  }
 }
