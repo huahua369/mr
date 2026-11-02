@@ -86,6 +86,15 @@ struct RendererConfig
     // twelve-map entry; on routes the materials whose bound maps form a prefix
     // of length zero or one to the narrow fragment stages.
     bool materialTier = false;
+    // Screen-space ambient occlusion (M6-03). Off keeps the prepass, both
+    // compute stages and the AO fragment twins out of the frame, so the products
+    // stay the pre-M6-03 byte for byte.
+    bool screenAo = false;
+    // Blurred AO lerp weight; 0 makes the blur stage publish exactly 1.0, which
+    // is the byte-identity escape hatch with --ssao on.
+    float aoIntensity = 1.0f;
+    // Occlusion reach in view-space units, scaled against the gbuffer depth.
+    float aoRadius = 0.5f;
     // Screen-space transmission runs by default; false sends every transmissive
     // and diffuse-transmissive primitive back to the opaque bucket, which is the
     // A/B baseline.
@@ -437,8 +446,17 @@ public:
     static constexpr std::size_t kScenePipelineFamilySlots =
         kScenePipelineCoreSlots + kNarrowOpaquePipelineSlots;
     static constexpr std::size_t kForwardPlusPipelineBase = kScenePipelineFamilySlots;
-    static constexpr std::size_t kScenePipelineSlots =
+    // M6-03 appends one AO twin block per shading family above that table, so
+    // every pre-M6-03 index keeps its meaning. The block repeats the core slots,
+    // not the narrow tiers: MR_SCREEN_AO requires the twelve-map entry, so a
+    // narrow opaque draw has no AO pipeline and falls back to the Full stage.
+    static constexpr std::size_t kScenePipelinePreAoSlots =
         kForwardPlusPipelineBase + kScenePipelineCoreSlots;
+    static constexpr std::size_t kScenePipelineAoBase = kScenePipelinePreAoSlots;
+    static constexpr std::size_t kScenePipelineAoForwardPlusBase =
+        kScenePipelineAoBase + kScenePipelineCoreSlots;
+    static constexpr std::size_t kScenePipelineSlots =
+        kScenePipelineAoForwardPlusBase + kScenePipelineCoreSlots;
     static constexpr std::uint8_t kNoVariantBound = 0xff;
 
     // Debug-name suffix; empty for the static variant so the pre-M3 pipelines
@@ -476,8 +494,23 @@ public:
         VertexVariant variant,
         BatchPipeline kind,
         bool forwardPlus = false,
-        shader::MaterialTier tier = shader::MaterialTier::Full)
+        shader::MaterialTier tier = shader::MaterialTier::Full,
+        bool screenAo = false)
     {
+        // The AO twins are the last block, so an AO request never disturbs a
+        // pre-M6-03 index. A narrow tier is impossible here: `opaqueTier` pins
+        // the tier to Full while AO is on, and the callers obey.
+        if (screenAo) {
+            const std::size_t aoBase = forwardPlus
+                ? kScenePipelineAoForwardPlusBase
+                : kScenePipelineAoBase;
+            if (kind == BatchPipeline::Transmission) {
+                return aoBase + kVertexVariants * kCoreBatchPipelines * 2 +
+                    static_cast<std::size_t>(variant) * 2;
+            }
+            return aoBase + (static_cast<std::size_t>(variant) * kCoreBatchPipelines +
+                static_cast<std::size_t>(kind)) * 2;
+        }
         // The transmission block sits above the twenty-four original slots so
         // every earlier index keeps its meaning.
         const std::size_t base = forwardPlus ? kForwardPlusPipelineBase : 0u;
@@ -500,13 +533,18 @@ public:
     // The tier a batch actually draws with. Only opaque draws of the legacy
     // family have narrow pipelines, so everything else keeps the twelve-map
     // entry that every earlier milestone pinned.
+    // M6-03 adds the second condition: an AO draw needs the AO pipeline, and an
+    // AO stage exists only for the twelve-map entry, so active AO pins every
+    // opaque batch back to Full.
     static constexpr shader::MaterialTier opaqueTier(
         shader::MaterialTier tier,
         BatchPipeline kind,
         bool forwardPlus,
-        bool tiersEnabled)
+        bool tiersEnabled,
+        bool screenAo = false)
     {
         if (!tiersEnabled ||
+            screenAo ||
             forwardPlus ||
             kind != BatchPipeline::Opaque ||
             tier == shader::MaterialTier::Full) {
@@ -646,6 +684,14 @@ private:
         gpu::TransferBuffer clusterParamsTransfer;
         gpu::Buffer clusterCountsBuffer;
         gpu::Buffer clusterIndicesBuffer;
+        // Screen-space AO (M6-03): the depth-normal gbuffer and its own
+        // write-only depth, then the raw visibility term and the blurred factor
+        // the fragment stages read. Allocated only while --ssao is on; the
+        // buffers carry a four-float header before the texels.
+        gpu::Texture aoGbuffer;
+        gpu::Texture aoDepth;
+        gpu::Buffer aoRawBuffer;
+        gpu::Buffer aoBuffer;
         // Weighted-blended OIT accumulation, allocated only while OIT is on.
         // The msaa* variants are resolve sources when MSAA is enabled.
         gpu::Texture oitAccum;
@@ -692,7 +738,8 @@ private:
     bool ensureVariantPipelines(
         std::string& error,
         std::uint32_t* createdScene = nullptr,
-        std::uint32_t* createdShadow = nullptr);
+        std::uint32_t* createdShadow = nullptr,
+        std::uint32_t* createdPrepass = nullptr);
     bool createScenePipeline(
         const char* debugName,
         BatchPipeline kind,
@@ -700,6 +747,7 @@ private:
         VertexVariant variant,
         bool forwardPlus,
         shader::MaterialTier tier,
+        bool screenAo,
         SDL_GPUGraphicsPipeline*& pipeline,
         std::string& error);
     // Cluster buffers are sized from the offscreen target and rebuilt with it.
@@ -715,6 +763,30 @@ private:
         const glm::mat4& projection,
         std::string& error);
     void logForwardPlus() const;
+    // Screen-space ambient occlusion (M6-03). The three entry points below are
+    // only reached while --ssao is on: the gbuffer streams follow the offscreen
+    // target like the cluster buffers do, the prepass reuses the shipped scene
+    // vertex shaders, and the two compute stages turn the gbuffer into the
+    // blurred ambient factor the AO fragment twins multiply in.
+    bool ensureAoBuffers(int width, int height, std::string& error);
+    bool ensureAoPipelines(std::string& error);
+    bool createPrepassPipeline(
+        const char* debugName,
+        bool doubleSided,
+        VertexVariant variant,
+        SDL_GPUGraphicsPipeline*& pipeline,
+        std::string& error);
+    bool renderPrepassPass(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const shader::SceneFrameVS& frameVS,
+        const glm::mat4& view);
+    bool recordAoCompute(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const glm::mat4& projection,
+        bool gbufferValid,
+        std::string& error);
     bool createSkyPipeline(std::string& error);
     bool createSkyCubeResources(std::string& error);
     bool generateSkyCube(std::string& error);
@@ -930,8 +1002,15 @@ private:
     SDL_GPUSampler* resolveSampler(const asset::TextureRef& reference) const;
     // The opaque fragment stage of the legacy family. Full keeps the shipped
     // twelve-map object so the pre-M6-04 pipeline is built from the same shader.
-    const gpu::Shader& opaqueFragmentShaderFor(shader::MaterialTier tier) const
+    // An AO request always lands on the twelve-map twin: a narrow stage has no
+    // AO product, because MR_SCREEN_AO requires the twelve-map tier.
+    const gpu::Shader& opaqueFragmentShaderFor(
+        shader::MaterialTier tier,
+        bool screenAo = false) const
     {
+        if (screenAo) {
+            return sceneAoFragmentShader_;
+        }
         return tier == shader::MaterialTier::Full
             ? sceneFragmentShader_
             : sceneTierFragmentShaders_[static_cast<std::size_t>(tier) - 1u];
@@ -1108,6 +1187,18 @@ private:
     gpu::Shader sceneFpFragmentShader_;
     gpu::Shader oitFpFragmentShader_;
     gpu::Shader transmissionFpFragmentShader_;
+    // The M6-03 AO twins: the same entries with MR_SCREEN_AO defined, so each
+    // one declares one more fragment storage buffer than its twin above. Only
+    // created while --ssao is on, and only the AO pipelines bind them.
+    gpu::Shader sceneAoFragmentShader_;
+    gpu::Shader oitAoFragmentShader_;
+    gpu::Shader transmissionAoFragmentShader_;
+    gpu::Shader sceneFpAoFragmentShader_;
+    gpu::Shader oitFpAoFragmentShader_;
+    gpu::Shader transmissionFpAoFragmentShader_;
+    // The depth-normal prepass is fragment-only and reuses the scene vertex
+    // shaders, so it has no vertex product of its own.
+    gpu::Shader prepassFragmentShader_;
     gpu::Shader shadowFragmentShader_;
     gpu::Shader skyVertexShader_;
     gpu::Shader skyFragmentShader_;
@@ -1138,6 +1229,10 @@ private:
     // The pipeline cache owns the objects; these are borrowed handles.
     std::array<SDL_GPUGraphicsPipeline*, kScenePipelineSlots> scenePipelines_{};
     std::array<SDL_GPUGraphicsPipeline*, kVertexVariants> shadowPipelines_{};
+    // The depth-normal prepass, indexed by variant then sidedness. It has no
+    // tier or family dimension: one fragment stage reads only the view and the
+    // material UBO, and it always renders single-sample.
+    std::array<SDL_GPUGraphicsPipeline*, kVertexVariants * 2> prepassPipelines_{};
     gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline skyPipeline_;
@@ -1209,6 +1304,11 @@ private:
     std::uint32_t clusterTilesX_ = 0;
     std::uint32_t clusterTilesY_ = 0;
     gpu::ComputePipeline clusterBuildPipeline_;
+    // The M6-03 compute stages: the hemisphere visibility term and the 4x4 blur
+    // that folds in the intensity. Created with the AO family, so an AO-free
+    // frame never compiles them.
+    gpu::ComputePipeline aoComputePipeline_;
+    gpu::ComputePipeline aoBlurComputePipeline_;
 
     gpu::Texture skyCube_;
     gpu::Texture irradianceCube_;
@@ -1418,6 +1518,8 @@ private:
         PassTimingDrawList,
         PassTimingCluster,
         PassTimingShadow,
+        PassTimingPrepass,
+        PassTimingAo,
         PassTimingScene,
         PassTimingTransmission,
         PassTimingOit,
@@ -1442,6 +1544,8 @@ private:
         { "draw list" },
         { "cluster" },
         { "shadow" },
+        { "prepass" },
+        { "ao" },
         { "scene" },
         { "transmission" },
         { "OIT" },

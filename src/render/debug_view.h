@@ -12,6 +12,7 @@ enum class DebugView : std::uint8_t {
     Frustum = 2,
     Normals = 3,
     Material = 4,
+    Ao = 5,
 };
 
 inline constexpr std::uint32_t kDebugBoxEdges = 12;
@@ -36,6 +37,8 @@ inline const char* debugViewName(DebugView view)
         return "normals";
     case DebugView::Material:
         return "material";
+    case DebugView::Ao:
+        return "ao";
     case DebugView::None:
         break;
     }
@@ -67,6 +70,8 @@ inline bool parseDebugView(std::string_view text, DebugView& view)
         view = DebugView::Normals;
     } else if (name == "material") {
         view = DebugView::Material;
+    } else if (name == "ao") {
+        view = DebugView::Ao;
     } else {
         return false;
     }
@@ -80,11 +85,14 @@ inline bool debugViewIsLines(DebugView view)
 
 inline bool debugShading(DebugView view)
 {
-    return view == DebugView::Normals || view == DebugView::Material;
+    return view == DebugView::Normals || view == DebugView::Material ||
+        view == DebugView::Ao;
 }
 
 // Encoded into SceneFramePS::debugParams.x and TonemapPSUniforms::debugView.
-// Line views have no shading override, so they encode as zero.
+// Line views have no shading override, so they encode as zero. The ao view is
+// only meaningful while --ssao is on: without the pass the fragment stage that
+// would read the buffer is not the one bound, and main.cpp resets the view.
 inline std::uint32_t debugShadingCode(DebugView view)
 {
     switch (view) {
@@ -92,6 +100,8 @@ inline std::uint32_t debugShadingCode(DebugView view)
         return 1;
     case DebugView::Material:
         return 2;
+    case DebugView::Ao:
+        return 3;
     default:
         break;
     }

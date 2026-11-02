@@ -1301,6 +1301,10 @@ void Renderer::shutdown()
         frame.clusterParamsTransfer.reset();
         frame.clusterCountsBuffer.reset();
         frame.clusterIndicesBuffer.reset();
+        frame.aoRawBuffer.reset();
+        frame.aoBuffer.reset();
+        frame.aoGbuffer.reset();
+        frame.aoDepth.reset();
     }
     frameSlot_ = 0;
 
@@ -1351,7 +1355,10 @@ void Renderer::shutdown()
     pipelineCache_.clear();
     scenePipelines_.fill(nullptr);
     shadowPipelines_.fill(nullptr);
+    prepassPipelines_.fill(nullptr);
     clusterBuildPipeline_.reset();
+    aoComputePipeline_.reset();
+    aoBlurComputePipeline_.reset();
 
     brdfLutFragmentShader_.reset();
     brdfLutVertexShader_.reset();
@@ -1382,6 +1389,13 @@ void Renderer::shutdown()
     sceneFpFragmentShader_.reset();
     oitFpFragmentShader_.reset();
     transmissionFpFragmentShader_.reset();
+    sceneAoFragmentShader_.reset();
+    oitAoFragmentShader_.reset();
+    transmissionAoFragmentShader_.reset();
+    sceneFpAoFragmentShader_.reset();
+    oitFpAoFragmentShader_.reset();
+    transmissionFpAoFragmentShader_.reset();
+    prepassFragmentShader_.reset();
     for (gpu::Shader& shader : sceneVertexShaders_) {
         shader.reset();
     }
@@ -2713,6 +2727,97 @@ bool Renderer::ensureSceneShaders(std::string& error)
             4)) {
         return false;
     }
+    // The M6-03 AO twins. Each one is the entry above with MR_SCREEN_AO defined,
+    // which adds exactly one read-only storage buffer on top of the family's
+    // storage range: the legacy stages put the AO term at slot 0 and Forward+
+    // appends it after the four cluster buffers.
+    if (config_.screenAo) {
+        const Uint32 aoStorageLegacy =
+            shader::kAoStorageSlotLegacy + shader::kAoFragmentStorageCount;
+        const Uint32 aoStorageForwardPlus =
+            shader::kAoStorageSlotForwardPlus + shader::kAoFragmentStorageCount;
+        if (!sceneAoFragmentShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "scene_ao.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            shader::kSceneFragmentSamplersFull,
+            3,
+            sceneAoFragmentShader_,
+            error,
+            aoStorageLegacy)) {
+            return false;
+        }
+        if (!oitAoFragmentShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "oit_ao.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            shader::kSceneFragmentSamplersFull,
+            3,
+            oitAoFragmentShader_,
+            error,
+            aoStorageLegacy)) {
+            return false;
+        }
+        if (transmissionNeeded_ && !transmissionAoFragmentShader_ &&
+            !device_->createShader(
+                joinPath(config_.shaderDir, "transmission_ao.frag." + extension),
+                SDL_GPU_SHADERSTAGE_FRAGMENT,
+                "PSMain",
+                shader::kTransmissionFragmentSamplers,
+                4,
+                transmissionAoFragmentShader_,
+                error,
+                aoStorageLegacy)) {
+            return false;
+        }
+        if (forwardPlusActive_ && !sceneFpAoFragmentShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "scene_fp_ao.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            shader::kSceneFragmentSamplersFull,
+            3,
+            sceneFpAoFragmentShader_,
+            error,
+            aoStorageForwardPlus)) {
+            return false;
+        }
+        if (forwardPlusActive_ && !oitFpAoFragmentShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "oit_fp_ao.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            shader::kSceneFragmentSamplersFull,
+            3,
+            oitFpAoFragmentShader_,
+            error,
+            aoStorageForwardPlus)) {
+            return false;
+        }
+        if (forwardPlusActive_ && transmissionNeeded_ &&
+            !transmissionFpAoFragmentShader_ && !device_->createShader(
+                joinPath(config_.shaderDir, "transmission_fp_ao.frag." + extension),
+                SDL_GPU_SHADERSTAGE_FRAGMENT,
+                "PSMain",
+                shader::kTransmissionFragmentSamplers,
+                4,
+                transmissionFpAoFragmentShader_,
+                error,
+                aoStorageForwardPlus)) {
+            return false;
+        }
+        // The depth-normal prepass is fragment-only and reuses the scene vertex
+        // shaders above: one sampler for the MASK cutout and two uniform
+        // buffers, the view matrix and the material factors.
+        if (!prepassFragmentShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "prepass.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            shader::kPrepassFragmentSamplers,
+            shader::kPrepassFragmentUniformBuffers,
+            prepassFragmentShader_,
+            error)) {
+            return false;
+        }
+    }
     if (!shadowFragmentShader_ && !device_->createShader(
         joinPath(config_.shaderDir, "shadow.frag." + extension),
         SDL_GPU_SHADERSTAGE_FRAGMENT,
@@ -2960,13 +3065,15 @@ bool Renderer::loadShaders(std::string& error)
 bool Renderer::ensureVariantPipelines(
     std::string& error,
     std::uint32_t* createdScene,
-    std::uint32_t* createdShadow)
+    std::uint32_t* createdShadow,
+    std::uint32_t* createdPrepass)
 {
     static constexpr std::array<const char*, kBatchPipelines> kBatchNames = {
         "opaque", "blend", "oit", "transmission" };
 
     Uint32 scenePipelineCount = 0;
     Uint32 shadowPipelineCount = 0;
+    Uint32 prepassPipelineCount = 0;
     for (std::size_t index = 0; index < kVertexVariants; ++index) {
         const VertexVariant variant = static_cast<VertexVariant>(index);
         if ((neededVariants_ & variantBit(variant)) == 0) {
@@ -3007,31 +3114,65 @@ bool Renderer::ensureVariantPipelines(
                 for (std::size_t tierIndex = 0; tierIndex < tierCount; ++tierIndex) {
                     const shader::MaterialTier tier =
                         static_cast<shader::MaterialTier>(tierIndex);
-                    for (Uint32 side = 0; side < 2; ++side) {
-                        SDL_GPUGraphicsPipeline*& slot = scenePipelines_[
-                            scenePipelineSlot(variant, batch, forwardPlus, tier) + side];
-                        if (slot) {
-                            continue;
+                    // The AO twins sit one block deeper, and only for the
+                    // twelve-map entry: a narrow stage has no AO product.
+                    const std::size_t aoCount =
+                        config_.screenAo && tierIndex == 0u ? 2u : 1u;
+                    for (std::size_t aoIndex = 0; aoIndex < aoCount; ++aoIndex) {
+                        const bool screenAo = aoIndex != 0u;
+                        for (Uint32 side = 0; side < 2; ++side) {
+                            SDL_GPUGraphicsPipeline*& slot = scenePipelines_[
+                                scenePipelineSlot(
+                                    variant, batch, forwardPlus, tier, screenAo) + side];
+                            if (slot) {
+                                continue;
+                            }
+                            const std::string debugName =
+                                std::string("scene-") + kBatchNames[kind] +
+                                tierSuffix(tier) +
+                                (side ? "-cull-none" : "-cull-back") + suffix +
+                                (forwardPlus ? "-fp" : "") +
+                                (screenAo ? "-ao" : "");
+                            if (!createScenePipeline(
+                                    debugName.c_str(),
+                                    batch,
+                                    side != 0,
+                                    variant,
+                                    forwardPlus,
+                                    tier,
+                                    screenAo,
+                                    slot,
+                                    error)) {
+                                return false;
+                            }
+                            ++scenePipelineCount;
                         }
-                        const std::string debugName =
-                            std::string("scene-") + kBatchNames[kind] +
-                            tierSuffix(tier) +
-                            (side ? "-cull-none" : "-cull-back") + suffix +
-                            (forwardPlus ? "-fp" : "");
-                        if (!createScenePipeline(
-                                debugName.c_str(),
-                                batch,
-                                side != 0,
-                                variant,
-                                forwardPlus,
-                                tier,
-                                slot,
-                                error)) {
-                            return false;
-                        }
-                        ++scenePipelineCount;
                     }
                 }
+            }
+        }
+
+        // The prepass draws the same vertex stage, so its two pipelines belong
+        // to this variant's lazy block: an asset that never skins also never
+        // compiles a skinned prepass.
+        if (config_.screenAo) {
+            for (Uint32 side = 0; side < 2; ++side) {
+                SDL_GPUGraphicsPipeline*& slot =
+                    prepassPipelines_[index * 2u + side];
+                if (slot) {
+                    continue;
+                }
+                const std::string debugName =
+                    std::string("prepass") + (side ? "-cull-none" : "-cull-back") + suffix;
+                if (!createPrepassPipeline(
+                        debugName.c_str(),
+                        side != 0,
+                        variant,
+                        slot,
+                        error)) {
+                    return false;
+                }
+                ++prepassPipelineCount;
             }
         }
     }
@@ -3041,12 +3182,19 @@ bool Renderer::ensureVariantPipelines(
     if (forwardPlusActive_ && !ensureClusterPipeline(error)) {
         return false;
     }
+    // Same laziness for the two AO stages: only an --ssao run compiles them.
+    if (config_.screenAo && !ensureAoPipelines(error)) {
+        return false;
+    }
 
     if (createdScene) {
         *createdScene = scenePipelineCount;
     }
     if (createdShadow) {
         *createdShadow = shadowPipelineCount;
+    }
+    if (createdPrepass) {
+        *createdPrepass = prepassPipelineCount;
     }
     return true;
 }
@@ -3055,10 +3203,12 @@ bool Renderer::createPipelines(std::string& error)
 {
     Uint32 scenePipelineCount = 0;
     Uint32 shadowPipelineCount = 0;
+    Uint32 prepassPipelineCount = 0;
     if (!ensureVariantPipelines(
             error,
             &scenePipelineCount,
-            &shadowPipelineCount)
+            &shadowPipelineCount,
+            &prepassPipelineCount)
         || !createSkyPipeline(error)
         || !createFullscreenPipeline(
             tonemapVertexShader_.get(),
@@ -3132,6 +3282,9 @@ bool Renderer::createPipelines(std::string& error)
             "3 bloom, 2 fxaa, overlay line",
         scenePipelineCount,
         shadowPipelineCount);
+    if (config_.screenAo) {
+        logInfo("AO pipelines created: %u prepass, 2 compute", prepassPipelineCount);
+    }
     logInfo("Pipeline cache: %zu miss(es), %zu hit(s), %zu live",
         pipelineCache_.misses(),
         pipelineCache_.hits(),
@@ -3139,22 +3292,18 @@ bool Renderer::createPipelines(std::string& error)
     return true;
 }
 
-bool Renderer::createScenePipeline(
-    const char* debugName,
-    BatchPipeline kind,
-    bool doubleSided,
-    VertexVariant variant,
-    bool forwardPlus,
-    shader::MaterialTier tier,
-    SDL_GPUGraphicsPipeline*& pipeline,
-    std::string& error)
+// The scene vertex family's input table: the geometry stream, the instance
+// payload and whatever attributes a variant adds on top. The shading pipelines
+// and the M6-03 depth-normal prepass bind the same two buffers with the same
+// layout, so both build their state here and cannot drift apart.
+Uint32 fillSceneVertexInput(
+    Renderer::VertexVariant variant,
+    SDL_GPUVertexBufferDescription* vertexBuffers,
+    SDL_GPUVertexAttribute* attributes)
 {
-    const bool skinned = variantSkinned(variant);
-    const bool morphed = variantMorphed(variant);
-    const bool blend = batchBlends(kind);
-    const bool oitTargets = batchUsesOitTargets(kind);
+    const bool skinned = Renderer::variantSkinned(variant);
+    const bool morphed = Renderer::variantMorphed(variant);
 
-    SDL_GPUVertexBufferDescription vertexBuffers[2]{};
     vertexBuffers[0].slot = 0;
     vertexBuffers[0].pitch = sizeof(asset::Vertex);
     vertexBuffers[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
@@ -3165,7 +3314,6 @@ bool Renderer::createScenePipeline(
     // unconditionally, so the field is left at its zero-initialised value.
     vertexBuffers[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
 
-    SDL_GPUVertexAttribute attributes[14]{};
     attributes[0].location = 0;
     attributes[0].buffer_slot = 0;
     attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
@@ -3245,12 +3393,31 @@ bool Renderer::createScenePipeline(
             offsetof(shader::SceneDrawVS, skinOffset));
         ++attributeCount;
     }
+    return attributeCount;
+}
 
+bool Renderer::createScenePipeline(
+    const char* debugName,
+    BatchPipeline kind,
+    bool doubleSided,
+    VertexVariant variant,
+    bool forwardPlus,
+    shader::MaterialTier tier,
+    bool screenAo,
+    SDL_GPUGraphicsPipeline*& pipeline,
+    std::string& error)
+{
+    const bool blend = batchBlends(kind);
+    const bool oitTargets = batchUsesOitTargets(kind);
+
+    SDL_GPUVertexBufferDescription vertexBuffers[2]{};
+    SDL_GPUVertexAttribute attributes[14]{};
     SDL_GPUVertexInputState vertexInputState{};
     vertexInputState.vertex_buffer_descriptions = vertexBuffers;
     vertexInputState.num_vertex_buffers = 2;
     vertexInputState.vertex_attributes = attributes;
-    vertexInputState.num_vertex_attributes = attributeCount;
+    vertexInputState.num_vertex_attributes =
+        fillSceneVertexInput(variant, vertexBuffers, attributes);
 
     SDL_GPUColorTargetDescription colorTargets[2]{};
     colorTargets[0].format = kHdrFormat;
@@ -3290,15 +3457,28 @@ bool Renderer::createScenePipeline(
 
     SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.vertex_shader = sceneVertexShaders_[static_cast<std::size_t>(variant)].get();
+    // The AO twins are the entries above recompiled with MR_SCREEN_AO defined,
+    // so the batch and the family pick the object and `screenAo` picks the twin.
+    // A narrow tier never reaches here with AO on: `opaqueTier` pins it to Full.
     const gpu::Shader& fragmentShader = oitTargets
-        ? (forwardPlus ? oitFpFragmentShader_ : oitFragmentShader_)
+        ? (screenAo
+                ? (forwardPlus ? oitFpAoFragmentShader_ : oitAoFragmentShader_)
+                : (forwardPlus ? oitFpFragmentShader_ : oitFragmentShader_))
         : (kind == BatchPipeline::Transmission
-                ? (forwardPlus
-                        ? transmissionFpFragmentShader_
-                        : transmissionFragmentShader_)
-                : (forwardPlus
-                        ? sceneFpFragmentShader_
-                        : opaqueFragmentShaderFor(tier)));
+                ? (screenAo
+                        ? (forwardPlus
+                                ? transmissionFpAoFragmentShader_
+                                : transmissionAoFragmentShader_)
+                        : (forwardPlus
+                                ? transmissionFpFragmentShader_
+                                : transmissionFragmentShader_))
+                : (screenAo
+                        ? (forwardPlus
+                                ? sceneFpAoFragmentShader_
+                                : sceneAoFragmentShader_)
+                        : (forwardPlus
+                                ? sceneFpFragmentShader_
+                                : opaqueFragmentShaderFor(tier))));
     pipelineInfo.fragment_shader = fragmentShader.get();
     pipelineInfo.vertex_input_state = vertexInputState;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
@@ -3517,6 +3697,95 @@ bool Renderer::createShadowPipeline(
     key.doubleSided =
         pipelineInfo.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE;
     key.colorTargetCount = 0;
+    key.depthFormat = targetInfo.depth_stencil_format;
+    key.depthCompare = pipelineInfo.depth_stencil_state.compare_op;
+    key.depthWrite = pipelineInfo.depth_stencil_state.enable_depth_write;
+    key.depthTest = pipelineInfo.depth_stencil_state.enable_depth_test;
+    key.sampleCount = pipelineInfo.multisample_state.sample_count;
+
+    std::string factoryError;
+    gpu::GraphicsPipeline& cached = pipelineCache_.acquire(key, [&] {
+        SDL_GPUGraphicsPipeline* handle =
+            SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+        if (!handle) {
+            factoryError = std::string("SDL_CreateGPUGraphicsPipeline failed for ")
+                + debugName + ": " + SDL_GetError();
+            return gpu::GraphicsPipeline{};
+        }
+        return gpu::GraphicsPipeline(device_->handle(), handle);
+    });
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!cached) {
+        error = factoryError;
+        return false;
+    }
+
+    pipeline = cached.get();
+    return true;
+}
+
+// The M6-03 depth-normal prepass: the scene vertex stage over a fragment stage
+// that writes view distance and view normal into one RGBA16F target. It always
+// renders single-sample, even while the shading pass uses MSAA, because the AO
+// compute stage reads gbuffer texels by index; the depth that goes with it is
+// written and never sampled, so it lives on its own rather than sharing the
+// multisample shading depth.
+bool Renderer::createPrepassPipeline(
+    const char* debugName,
+    bool doubleSided,
+    VertexVariant variant,
+    SDL_GPUGraphicsPipeline*& pipeline,
+    std::string& error)
+{
+    SDL_GPUVertexBufferDescription vertexBuffers[2]{};
+    SDL_GPUVertexAttribute attributes[14]{};
+    SDL_GPUVertexInputState vertexInputState{};
+    vertexInputState.vertex_buffer_descriptions = vertexBuffers;
+    vertexInputState.num_vertex_buffers = 2;
+    vertexInputState.vertex_attributes = attributes;
+    vertexInputState.num_vertex_attributes =
+        fillSceneVertexInput(variant, vertexBuffers, attributes);
+
+    SDL_GPUColorTargetDescription colorTarget{};
+    colorTarget.format = kHdrFormat;
+
+    SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
+    targetInfo.color_target_descriptions = &colorTarget;
+    targetInfo.num_color_targets = 1;
+    targetInfo.depth_stencil_format = kDepthFormat;
+    targetInfo.has_depth_stencil_target = true;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.vertex_shader =
+        sceneVertexShaders_[static_cast<std::size_t>(variant)].get();
+    pipelineInfo.fragment_shader = prepassFragmentShader_.get();
+    pipelineInfo.vertex_input_state = vertexInputState;
+    pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipelineInfo.rasterizer_state.cull_mode =
+        doubleSided ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipelineInfo.rasterizer_state.enable_depth_clip = true;
+    pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+    pipelineInfo.depth_stencil_state.enable_depth_test = true;
+    pipelineInfo.depth_stencil_state.enable_depth_write = true;
+    pipelineInfo.target_info = targetInfo;
+
+    SDL_PropertiesID properties = createPipelineProperties(debugName);
+    pipelineInfo.props = properties;
+
+    gpu::GraphicsPipelineKey key{};
+    key.vertexShader = pipelineInfo.vertex_shader;
+    key.fragmentShader = pipelineInfo.fragment_shader;
+    key.vertexLayout = static_cast<std::uint8_t>(variant);
+    key.kind = gpu::PipelineKind::Prepass;
+    key.doubleSided =
+        pipelineInfo.rasterizer_state.cull_mode == SDL_GPU_CULLMODE_NONE;
+    key.colorTargetCount = 1;
+    key.colorFormats[0] = colorTarget.format;
     key.depthFormat = targetInfo.depth_stencil_format;
     key.depthCompare = pipelineInfo.depth_stencil_state.compare_op;
     key.depthWrite = pipelineInfo.depth_stencil_state.enable_depth_write;
@@ -7332,13 +7601,17 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         if (fxaaEnabled_) {
             targetsReady = targetsReady && frame.ldrColor;
         }
+        if (config_.screenAo) {
+            targetsReady = targetsReady && frame.aoGbuffer && frame.aoDepth;
+        }
     }
     if (width == targetWidth_ && height == targetHeight_ && targetsReady) {
-        return ensureClusterBuffers(width, height, error);
+        return ensureAoBuffers(width, height, error) &&
+            ensureClusterBuffers(width, height, error);
     }
 
     std::vector<gpu::Texture> oldTargets;
-    oldTargets.reserve(kFramesInFlight * (8 + kBloomLevelCount + 1) + 1);
+    oldTargets.reserve(kFramesInFlight * (8 + kBloomLevelCount + 3) + 1);
     for (FrameResources& frame : frames_) {
         oldTargets.push_back(std::move(frame.hdrColor));
         oldTargets.push_back(std::move(frame.sceneColorCopy));
@@ -7348,6 +7621,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         oldTargets.push_back(std::move(frame.oitWeights));
         oldTargets.push_back(std::move(frame.msaaOitAccum));
         oldTargets.push_back(std::move(frame.msaaOitWeights));
+        oldTargets.push_back(std::move(frame.aoGbuffer));
+        oldTargets.push_back(std::move(frame.aoDepth));
         for (gpu::Texture& bloomMip : frame.bloomMips) {
             oldTargets.push_back(std::move(bloomMip));
         }
@@ -7525,6 +7800,41 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 return false;
             }
         }
+
+        // The AO gbuffer is single-sample even under MSAA: the compute stage
+        // reads texels by index, and its depth only has to reject the back
+        // faces of the same draw set, so it is written and never sampled.
+        if (config_.screenAo) {
+            const std::string gbufferName = "ao-gbuffer-" + std::to_string(slot);
+            frame.aoGbuffer = createTexture(
+                *device_,
+                kHdrFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                gbufferName.c_str(),
+                error);
+            if (!frame.aoGbuffer) {
+                return false;
+            }
+
+            const std::string aoDepthName = "ao-depth-" + std::to_string(slot);
+            frame.aoDepth = createTexture(
+                *device_,
+                kDepthFormat,
+                SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                aoDepthName.c_str(),
+                error);
+            if (!frame.aoDepth) {
+                return false;
+            }
+        }
     }
 
     targetWidth_ = width;
@@ -7564,7 +7874,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 msaaSamples_);
         }
     }
-    return ensureClusterBuffers(width, height, error);
+    return ensureAoBuffers(width, height, error) &&
+        ensureClusterBuffers(width, height, error);
 }
 
 // The four per-frame cluster buffers follow the offscreen target just like the
@@ -7862,6 +8173,287 @@ bool Renderer::recordClusterBuild(
         (clusterTilesY_ + 7u) / 8u,
         1u);
     SDL_EndGPUComputePass(pass);
+    return true;
+}
+
+// The M6-03 AO streams follow the offscreen target just like the cluster buffers
+// do: a resize rebuilds them and a run without --ssao never allocates them. The
+// gbuffer is one RGBA16F texel per pixel (view distance, view normal) plus a
+// write-only single-sample depth, and the two visibility buffers each carry a
+// four-float header ahead of one float per texel.
+bool Renderer::ensureAoBuffers(int width, int height, std::string& error)
+{
+    if (!config_.screenAo) {
+        return true;
+    }
+    if (width <= 0 || height <= 0) {
+        return true;
+    }
+
+    bool ready = true;
+    for (const FrameResources& frame : frames_) {
+        ready = ready && frame.aoRawBuffer && frame.aoBuffer;
+    }
+    if (ready) {
+        return true;
+    }
+
+    std::vector<gpu::Buffer> oldBuffers;
+    for (FrameResources& frame : frames_) {
+        oldBuffers.push_back(std::move(frame.aoRawBuffer));
+        oldBuffers.push_back(std::move(frame.aoBuffer));
+    }
+    if (!oldBuffers.empty()) {
+        retireTargets({}, std::move(oldBuffers), {});
+    }
+
+    const Uint32 aoBytes = static_cast<Uint32>(
+        (shader::kAoHeaderElements +
+            static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) *
+        sizeof(float));
+    for (FrameResources& frame : frames_) {
+        // The raw term is written by the hemisphere pass and read by the blur;
+        // the blurred term is written by the blur and read by the fragment
+        // stages, so each one declares exactly the two usages it is used for.
+        if (!device_->createBuffer(
+                SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
+                    SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                aoBytes,
+                frame.aoRawBuffer,
+                error) ||
+            !device_->createBuffer(
+                SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
+                    SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                aoBytes,
+                frame.aoBuffer,
+                error)) {
+            return false;
+        }
+    }
+
+    const double frameMiB =
+        static_cast<double>(aoBytes * 2u + width * height * (8u + 4u)) /
+        (1024.0 * 1024.0);
+    logInfo("Screen-space AO streams: %dx%d gbuffer + 2 visibility buffers, "
+            "%.2f MiB/frame, %.2f MiB for %zu frame(s)",
+        width,
+        height,
+        frameMiB,
+        frameMiB * static_cast<double>(frames_.size()),
+        frames_.size());
+    return true;
+}
+
+// Both compute stages run one thread per texel of the full-resolution target.
+bool Renderer::ensureAoPipelines(std::string& error)
+{
+    if (!config_.screenAo) {
+        return true;
+    }
+    if (aoComputePipeline_ && aoBlurComputePipeline_) {
+        return true;
+    }
+
+    const std::string extension = device_->shaderExtension();
+    if (!aoComputePipeline_ && !device_->createComputePipeline(
+        joinPath(config_.shaderDir, "ssao.compute." + extension),
+        "CSMain",
+        1u,
+        1u,
+        0u,
+        0u,
+        1u,
+        shader::kAoComputeTile,
+        shader::kAoComputeTile,
+        1u,
+        aoComputePipeline_,
+        error)) {
+        return false;
+    }
+    if (!aoBlurComputePipeline_ && !device_->createComputePipeline(
+        joinPath(config_.shaderDir, "ao_blur.compute." + extension),
+        "CSMain",
+        0u,
+        1u,
+        0u,
+        1u,
+        1u,
+        shader::kAoComputeTile,
+        shader::kAoComputeTile,
+        1u,
+        aoBlurComputePipeline_,
+        error)) {
+        return false;
+    }
+    return true;
+}
+
+// The prepass draws the camera-visible opaque and masked-alpha batches, exactly
+// the set the shading pass will light, so a texel is either this frame's surface
+// or cleared to sky. Transmissive and OIT surfaces are deliberately absent: they
+// do not own the pixel they cover, so writing them here would occlude what the
+// AO term is supposed to see through.
+bool Renderer::renderPrepassPass(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const shader::SceneFrameVS& frameVS,
+    const glm::mat4& view)
+{
+    if (!frame.aoGbuffer || !frame.aoDepth || !prepassFragmentShader_ ||
+        !prepassPipelines_[static_cast<std::size_t>(VertexVariant::Static) * 2u]) {
+        return false;
+    }
+
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = frame.aoGbuffer.get();
+    // A zero view distance is the gbuffer's sky marker, and the normal block
+    // stays a zero vector the compute stage never normalises into a direction.
+    colorTarget.clear_color = SDL_FColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPUDepthStencilTargetInfo depthTarget{};
+    depthTarget.texture = frame.aoDepth.get();
+    depthTarget.clear_depth = 1.0f;
+    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    // Nothing samples the prepass depth: the shading pass keeps its own buffer.
+    depthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
+    if (!renderPass) {
+        return false;
+    }
+
+    SDL_GPUBufferBinding vertexBindings[2]{};
+    vertexBindings[0].buffer = vertexBuffer_;
+    vertexBindings[1].buffer = frame.instanceBuffer.get();
+    SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
+
+    SDL_GPUBufferBinding indexBinding{};
+    indexBinding.buffer = indexBuffer_;
+    indexBinding.offset = 0;
+    SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+    SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+    shader::PrepassPS prepassPS{};
+    prepassPS.view = view;
+
+    SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
+    std::uint8_t boundVariant = kNoVariantBound;
+    for (const InstanceBatch& batch : opaqueBatches_) {
+        const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
+        SDL_GPUGraphicsPipeline* pipeline = prepassPipelines_[
+            static_cast<std::size_t>(variant) * 2u + (batch.key.doubleSided ? 1u : 0u)];
+        if (!pipeline) {
+            continue;
+        }
+        if (pipeline != currentPipeline) {
+            SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+            currentPipeline = pipeline;
+        }
+        bindVariantStorage(renderPass, frame, variant, boundVariant);
+
+        // Only the base colour map is bound: MASK cutout is the one material
+        // feature the gbuffer has to reproduce, and it needs no other map.
+        const MaterialBinding& binding = materialBindings_[batch.key.material];
+        SDL_GPUTextureSamplerBinding textureBinding{};
+        textureBinding.texture = binding.slots[0].texture;
+        textureBinding.sampler = binding.slots[0].sampler;
+        SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+
+        const shader::SceneMaterialPS materialPS =
+            makeMaterialUniform(scene_.materials[batch.key.material]);
+        SDL_PushGPUFragmentUniformData(command, 0, &prepassPS, sizeof(prepassPS));
+        SDL_PushGPUFragmentUniformData(command, 1, &materialPS, sizeof(materialPS));
+
+        SDL_DrawGPUIndexedPrimitives(
+            renderPass,
+            batch.key.indexCount,
+            batch.instanceCount,
+            batch.key.firstIndex,
+            0,
+            batch.firstInstance);
+    }
+
+    SDL_EndGPURenderPass(renderPass);
+    return true;
+}
+
+// Hemisphere visibility, then the 4x4 blur that folds in the intensity. The
+// intensity lives only in the second stage, so --ssao-intensity 0 publishes a
+// constant 1.0 and the shading multiply stays an exact identity.
+bool Renderer::recordAoCompute(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const glm::mat4& projection,
+    bool gbufferValid,
+    std::string& error)
+{
+    if (!frame.aoGbuffer || !frame.aoRawBuffer || !frame.aoBuffer ||
+        !aoComputePipeline_ || !aoBlurComputePipeline_) {
+        error = "The screen-space AO resources are not ready.";
+        return false;
+    }
+
+    const float width = static_cast<float>(targetWidth_);
+    const float height = static_cast<float>(targetHeight_);
+    const Uint32 groupsX =
+        (static_cast<Uint32>(targetWidth_) + shader::kAoComputeTile - 1u) /
+        shader::kAoComputeTile;
+    const Uint32 groupsY =
+        (static_cast<Uint32>(targetHeight_) + shader::kAoComputeTile - 1u) /
+        shader::kAoComputeTile;
+
+    shader::AoComputeParams aoParams{};
+    aoParams.projection = projection;
+    aoParams.viewport = glm::vec4(width, height, 1.0f / width, 1.0f / height);
+    aoParams.aoParams = glm::vec4(config_.aoRadius, 0.0f, 0.0f, gbufferValid ? 1.0f : 0.0f);
+
+    SDL_GPUStorageBufferReadWriteBinding rawWrite{};
+    rawWrite.buffer = frame.aoRawBuffer.get();
+    // Each frame slot owns its own streams, so no cycling is needed: the slot is
+    // only rewritten after its own fence passed.
+    rawWrite.cycle = false;
+    SDL_GPUComputePass* aoPass =
+        SDL_BeginGPUComputePass(command, nullptr, 0u, &rawWrite, 1u);
+    if (!aoPass) {
+        error = std::string("SDL_BeginGPUComputePass failed for the AO build: ") +
+            SDL_GetError();
+        return false;
+    }
+    SDL_GPUTextureSamplerBinding gbufferBinding{};
+    gbufferBinding.texture = frame.aoGbuffer.get();
+    // The stage fetches texels with Load, so the filter never runs; the sampler
+    // only has to exist for the combined-image binding.
+    gbufferBinding.sampler = postSampler_.get();
+    SDL_BindGPUComputePipeline(aoPass, aoComputePipeline_.get());
+    SDL_BindGPUComputeSamplers(aoPass, 0u, &gbufferBinding, 1u);
+    SDL_PushGPUComputeUniformData(command, 0u, &aoParams, sizeof(aoParams));
+    SDL_DispatchGPUCompute(aoPass, groupsX, groupsY, 1u);
+    SDL_EndGPUComputePass(aoPass);
+
+    shader::AoBlurComputeParams blurParams{};
+    blurParams.blurParams = glm::vec4(width, height, config_.aoIntensity, 0.0f);
+
+    SDL_GPUStorageBufferReadWriteBinding outWrite{};
+    outWrite.buffer = frame.aoBuffer.get();
+    outWrite.cycle = false;
+    SDL_GPUComputePass* blurPass =
+        SDL_BeginGPUComputePass(command, nullptr, 0u, &outWrite, 1u);
+    if (!blurPass) {
+        error = std::string("SDL_BeginGPUComputePass failed for the AO blur: ") +
+            SDL_GetError();
+        return false;
+    }
+    SDL_GPUBuffer* rawRead = frame.aoRawBuffer.get();
+    SDL_BindGPUComputePipeline(blurPass, aoBlurComputePipeline_.get());
+    SDL_BindGPUComputeStorageBuffers(blurPass, 0u, &rawRead, 1u);
+    SDL_PushGPUComputeUniformData(command, 0u, &blurParams, sizeof(blurParams));
+    SDL_DispatchGPUCompute(blurPass, groupsX, groupsY, 1u);
+    SDL_EndGPUComputePass(blurPass);
     return true;
 }
 
@@ -8395,7 +8987,9 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineFor(
             variant,
             kind,
             forwardPlusActive_,
-            opaqueTier(tier, kind, forwardPlusActive_, config_.materialTier)) +
+            opaqueTier(tier, kind, forwardPlusActive_, config_.materialTier,
+                       config_.screenAo),
+            config_.screenAo) +
         (doubleSided ? 1u : 0u)];
 }
 
@@ -8404,7 +8998,9 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineForOit(
     VertexVariant variant) const
 {
     return scenePipelines_[
-        scenePipelineSlot(variant, BatchPipeline::Oit, forwardPlusActive_) +
+        scenePipelineSlot(
+            variant, BatchPipeline::Oit, forwardPlusActive_,
+            shader::MaterialTier::Full, config_.screenAo) +
         (doubleSided ? 1u : 0u)];
 }
 
@@ -8413,7 +9009,9 @@ SDL_GPUGraphicsPipeline* Renderer::pipelineForTransmission(
     VertexVariant variant) const
 {
     return scenePipelines_[
-        scenePipelineSlot(variant, BatchPipeline::Transmission, forwardPlusActive_) +
+        scenePipelineSlot(
+            variant, BatchPipeline::Transmission, forwardPlusActive_,
+            shader::MaterialTier::Full, config_.screenAo) +
         (doubleSided ? 1u : 0u)];
 }
 
@@ -8493,6 +9091,28 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         const auto shadowStart = std::chrono::steady_clock::now();
         renderShadowPass(command, frame);
         recordPassTiming(PassTimingShadow, elapsedMilliseconds(shadowStart));
+
+        // M6-03: the gbuffer and both compute stages run ahead of any shading,
+        // so the ambient factor the AO twins multiply in is this frame's own.
+        // An empty draw set still clears the gbuffer, and a pass that could not
+        // record leaves the term at 1.0 rather than reading a stale texel.
+        if (config_.screenAo) {
+            const auto prepassStart = std::chrono::steady_clock::now();
+            shader::SceneFrameVS prepassVS{};
+            prepassVS.viewProjection = viewProjection;
+            const bool gbufferValid =
+                renderPrepassPass(command, frame, prepassVS, view);
+            recordPassTiming(PassTimingPrepass, elapsedMilliseconds(prepassStart));
+
+            const auto aoStart = std::chrono::steady_clock::now();
+            std::string aoError;
+            if (!recordAoCompute(
+                    command, frame, projection, gbufferValid, aoError)) {
+                logError("Screen-space AO compute failed: %s", aoError.c_str());
+                return;
+            }
+            recordPassTiming(PassTimingAo, elapsedMilliseconds(aoStart));
+        }
 
         // The tile lists are rebuilt every frame before the HDR pass: the
         // fragment stages sample this frame's counts/indices, never the previous
@@ -8742,6 +9362,21 @@ void Renderer::bindSceneResources(
             shader::kClusterStorageBufferCount);
     }
 
+    // The AO twins declare one more storage buffer than their non-AO twin, at
+    // the first free slot of the family's storage range: legacy takes slot 0,
+    // Forward+ takes the slot right after the four cluster buffers.
+    if (config_.screenAo && frame.aoBuffer) {
+        SDL_GPUBuffer* aoBindings[shader::kAoFragmentStorageCount] = {
+            frame.aoBuffer.get(),
+        };
+        SDL_BindGPUFragmentStorageBuffers(
+            renderPass,
+            forwardPlusActive_ ? shader::kAoStorageSlotForwardPlus
+                               : shader::kAoStorageSlotLegacy,
+            aoBindings,
+            shader::kAoFragmentStorageCount);
+    }
+
     const auto environment = sceneEnvironmentBindings();
     SDL_BindGPUFragmentSamplers(
         renderPass, shader::kShadowTextureSlot, &environment[0], 1);
@@ -8775,7 +9410,8 @@ void Renderer::drawBatches(
         const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
         const MaterialBinding& binding = materialBindings_[batch.key.material];
         const shader::MaterialTier tier = opaqueTier(
-            binding.tier, kind, forwardPlusActive_, config_.materialTier);
+            binding.tier, kind, forwardPlusActive_, config_.materialTier,
+            config_.screenAo);
         SDL_GPUGraphicsPipeline* pipeline = kind == BatchPipeline::Oit
             ? pipelineForOit(batch.key.doubleSided, variant)
             : pipelineFor(kind == BatchPipeline::Blend, batch.key.doubleSided, variant, tier);
@@ -8954,6 +9590,19 @@ void Renderer::bindTransmissionResources(
             shader::kClusterStorageFirstSlot,
             clusterBindings,
             shader::kClusterStorageBufferCount);
+    }
+
+    // The transmission AO twin has the same storage layout as the scene one.
+    if (config_.screenAo && frame.aoBuffer) {
+        SDL_GPUBuffer* aoBindings[shader::kAoFragmentStorageCount] = {
+            frame.aoBuffer.get(),
+        };
+        SDL_BindGPUFragmentStorageBuffers(
+            renderPass,
+            forwardPlusActive_ ? shader::kAoStorageSlotForwardPlus
+                               : shader::kAoStorageSlotLegacy,
+            aoBindings,
+            shader::kAoFragmentStorageCount);
     }
 
     // sceneColor sits right below the shadow map so the five bindings upload in
