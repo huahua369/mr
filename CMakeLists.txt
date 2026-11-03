@@ -425,7 +425,12 @@ set(MR_CAPI_SYMBOLS
   mr_set_batching_params
   mr_get_batching_params
   mr_set_load_tuning_params
-  mr_get_load_tuning_params)
+  mr_get_load_tuning_params
+  mr_load_model
+  mr_is_scene_ready
+  mr_is_pending_load
+  mr_load_failed
+  mr_scene_stats)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

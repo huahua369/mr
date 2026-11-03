@@ -17,7 +17,8 @@ static void usage(void)
         "usage: mr_api_host [--model PATH] [--driver NAME] [--frames N]\n"
         "                   [--width N] [--height N] [--msaa N] [--scene N]\n"
         "                   [--shader-dir PATH] [--capture FILE]\n"
-        "                   [--hidden] [--tier-a] [--selftest]\n",
+        "                   [--hidden] [--tier-a] [--selftest]\n"
+        "                   [--read-only] [--reload]\n",
         stderr);
 }
 
@@ -92,50 +93,61 @@ static int same_float(float a, float b)
     return delta < 1e-5f;
 }
 
-static int run_frames(MrRenderer* renderer, int count)
+static int run_frames(MrRenderer* renderer, int count, const char* arm)
 {
     int index;
+    char stage[64];
     for (index = 0; index < count; ++index) {
         if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
-            report("mr_begin_frame failed inside --tier-a");
+            snprintf(stage, sizeof(stage), "mr_begin_frame failed inside --%s", arm);
+            report(stage);
             return 0;
         }
     }
     return 1;
 }
 
-static int refused(const char* entry, MrResult result)
+static int refused(const char* arm, const char* entry, MrResult result)
 {
     char message[256];
     if (result != MR_ERR_INVALID_ARGUMENT) {
-        fprintf(stderr, "mr_api_host: tier-a: %s did not refuse what it must refuse\n", entry);
+        fprintf(stderr, "mr_api_host: %s: %s did not refuse what it must refuse\n", arm, entry);
         return 0;
     }
     if (mr_get_last_error(message, (uint32_t)sizeof(message)) != MR_OK || message[0] == '\0') {
-        fprintf(stderr, "mr_api_host: tier-a: %s refused without leaving a reason\n", entry);
+        fprintf(stderr, "mr_api_host: %s: %s refused without leaving a reason\n", arm, entry);
         return 0;
     }
     return 1;
 }
 
-#define TIER_EXPECT(condition, text)                      \
-    do {                                                  \
-        if (!(condition)) {                               \
-            fprintf(stderr, "mr_api_host: tier-a: " text "\n"); \
-            ++failures;                                   \
-        }                                                 \
+/* The two arms share the report shape, so the arm name is the only thing that
+ * differs in their failure lines. */
+#define ARM_EXPECT(arm, condition, text)                   \
+    do {                                                   \
+        if (!(condition)) {                                \
+            fprintf(stderr, "mr_api_host: " arm ": " text "\n"); \
+            ++failures;                                    \
+        }                                                  \
     } while (0)
+
+#define TIER_EXPECT(condition, text) ARM_EXPECT("tier-a", condition, text)
 
 /* The refusals are counted, not asserted as a literal, because the line the gate
  * greps has to say what actually happened. */
-#define TIER_REFUSE(entry, call)        \
-    do {                                \
-        if (refused(entry, call)) {     \
-            ++refusals;                 \
-        } else {                        \
-            ++failures;                 \
-        }                               \
+#define ARM_REFUSE(arm, entry, call, refusals) \
+    do {                                       \
+        if (refused(arm, entry, call)) {       \
+            ++(refusals);                      \
+        } else {                               \
+            ++failures;                        \
+        }                                      \
     } while (0)
+
+#define TIER_REFUSE(entry, call) ARM_REFUSE("tier-a", entry, call, refusals)
+
+#define READ_ONLY_EXPECT(condition, text) ARM_EXPECT("read-only", condition, text)
+#define READ_ONLY_REFUSE(entry, call) ARM_REFUSE("read-only", entry, call, refusals)
 
 static int tier_a(MrRenderer* renderer)
 {
@@ -166,7 +178,7 @@ static int tier_a(MrRenderer* renderer)
         post.bloom_threshold = 0.75f;
         post.bloom_intensity = 0.2f;
         TIER_EXPECT(mr_set_post_params(renderer, &post) == MR_OK, "group 1 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 1 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 1 frames failed");
         TIER_EXPECT(mr_get_post_params(renderer, &post) == MR_OK, "group 1 read failed");
         TIER_EXPECT(same_float(post.exposure, 1.25f) && same_float(post.bloom_threshold, 0.75f)
                 && same_float(post.bloom_intensity, 0.2f),
@@ -189,7 +201,7 @@ static int tier_a(MrRenderer* renderer)
         shadow.normal_offset_texels = 3.0f;
         shadow.pcf_radius = 2.0f;
         TIER_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK, "group 2 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 2 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 2 frames failed");
         TIER_EXPECT(mr_get_shadow_params(renderer, &shadow) == MR_OK, "group 2 read failed");
         TIER_EXPECT(shadow.shadows == 0u && shadow.shadow_debug == 0u
                 && shadow.shadow_map_debug == 0u && same_float(shadow.bias, 0.002f)
@@ -210,7 +222,7 @@ static int tier_a(MrRenderer* renderer)
         ao.intensity = 0.5f;
         ao.radius = 0.75f;
         TIER_EXPECT(mr_set_ao_params(renderer, &ao) == MR_OK, "group 3 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 3 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 3 frames failed");
         TIER_EXPECT(mr_get_ao_params(renderer, &ao) == MR_OK, "group 3 read failed");
         TIER_EXPECT(same_float(ao.intensity, 0.5f) && same_float(ao.radius, 0.75f),
             "group 3 did not land");
@@ -227,7 +239,7 @@ static int tier_a(MrRenderer* renderer)
         lod.enabled = 0u;
         lod.max_level = 1;
         TIER_EXPECT(mr_set_lod_params(renderer, &lod) == MR_OK, "group 4 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 4 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 4 frames failed");
         TIER_EXPECT(mr_get_lod_params(renderer, &lod) == MR_OK, "group 4 read failed");
         TIER_EXPECT(lod.enabled == 0u && lod.max_level == 1, "group 4 did not land");
         printf("mr_api_host: tier-a: lod enabled %u, max level %d\n", lod.enabled, lod.max_level);
@@ -245,7 +257,7 @@ static int tier_a(MrRenderer* renderer)
         playback.time = 0.25f;
         playback.speed = 2.0f;
         TIER_EXPECT(mr_set_playback_params(renderer, &playback) == MR_OK, "group 5 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 5 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 5 frames failed");
         TIER_EXPECT(mr_get_playback_params(renderer, &playback) == MR_OK, "group 5 read failed");
         TIER_EXPECT(same_float(playback.speed, 2.0f), "group 5 speed did not land");
         if (same_float(playback.time, 0.25f) && playback.paused == 1u && playback.loop == 0u) {
@@ -255,7 +267,7 @@ static int tier_a(MrRenderer* renderer)
             printf("mr_api_host: tier-a: playback inert, this scene has no clip to hold\n");
         }
         TIER_EXPECT(mr_reset_animation(renderer) == MR_OK, "mr_reset_animation failed");
-        TIER_EXPECT(run_frames(renderer, 2), "reset frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "reset frames failed");
         TIER_EXPECT(mr_get_playback_params(renderer, &playback) == MR_OK, "group 5 reread failed");
         TIER_EXPECT(mr_set_playback_params(renderer, &before) == MR_OK, "group 5 restore failed");
     }
@@ -268,7 +280,7 @@ static int tier_a(MrRenderer* renderer)
         const MrCameraParams before = camera;
         camera.mode = MR_CAMERA_FLY;
         TIER_EXPECT(mr_set_camera_params(renderer, &camera) == MR_OK, "group 6 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 6 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 6 frames failed");
         TIER_EXPECT(mr_get_camera_params(renderer, &camera) == MR_OK, "group 6 read failed");
         TIER_EXPECT(camera.mode == MR_CAMERA_FLY, "group 6 did not land");
         printf("mr_api_host: tier-a: camera mode %u\n", camera.mode);
@@ -286,7 +298,7 @@ static int tier_a(MrRenderer* renderer)
         diagnostics.pass_timings = before.pass_timings ? 0u : 1u;
         TIER_EXPECT(mr_set_diagnostics_params(renderer, &diagnostics) == MR_OK,
             "group 7 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 7 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 7 frames failed");
         TIER_EXPECT(mr_get_diagnostics_params(renderer, &diagnostics) == MR_OK,
             "group 7 read failed");
         printf("mr_api_host: tier-a: pass timings %u\n", diagnostics.pass_timings);
@@ -303,7 +315,7 @@ static int tier_a(MrRenderer* renderer)
         const MrBatchingParams before = batching;
         batching.instancing = 0u;
         TIER_EXPECT(mr_set_batching_params(renderer, &batching) == MR_OK, "group 8 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 8 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 8 frames failed");
         TIER_EXPECT(mr_get_batching_params(renderer, &batching) == MR_OK, "group 8 read failed");
         TIER_EXPECT(batching.instancing == 0u, "group 8 did not land");
         printf("mr_api_host: tier-a: instancing %u\n", batching.instancing);
@@ -319,7 +331,7 @@ static int tier_a(MrRenderer* renderer)
         tuning.budget_kib = 1024u;
         tuning.time_slice_ms = 8u;
         TIER_EXPECT(mr_set_load_tuning_params(renderer, &tuning) == MR_OK, "group 9 write failed");
-        TIER_EXPECT(run_frames(renderer, 2), "group 9 frames failed");
+        TIER_EXPECT(run_frames(renderer, 2, "tier-a"), "group 9 frames failed");
         TIER_EXPECT(mr_get_load_tuning_params(renderer, &tuning) == MR_OK, "group 9 read failed");
         TIER_EXPECT(tuning.budget_kib == 1024u && tuning.time_slice_ms == 8u,
             "group 9 did not land");
@@ -352,6 +364,170 @@ static int tier_a(MrRenderer* renderer)
 #undef TIER_EXPECT
 #undef TIER_REFUSE
 
+/* How long a swap may take before the arm calls it stuck. The budget is generous
+ * on purpose: the point is to tell a stuck renderer from a slow machine, and the
+ * line the arm prints reports how many frames it actually used. */
+#define WAIT_FRAMES 600
+
+/* Runs frames until the scene is adopted and nothing is in flight, answering the
+ * two queries the library publishes rather than counting frames: an FFI or script
+ * host has no other way to know, and this is the wait --capture-at does in the
+ * CLI. Returns 0 when the budget ran out or a call failed. */
+static int wait_for_scene(MrRenderer* renderer, const char* arm, int* waited)
+{
+    uint32_t ready = 0u;
+    uint32_t pending = 1u;
+
+    *waited = 0;
+    while (pending != 0u || ready == 0u) {
+        if (*waited >= WAIT_FRAMES) {
+            fprintf(stderr, "mr_api_host: %s: still loading after %d frame(s)\n", arm, WAIT_FRAMES);
+            return 0;
+        }
+        if (!run_frames(renderer, 1, arm)) {
+            return 0;
+        }
+        if (mr_is_pending_load(renderer, &pending) != MR_OK
+            || mr_is_scene_ready(renderer, &ready) != MR_OK) {
+            report("a wait query failed inside the wait loop");
+            return 0;
+        }
+        ++(*waited);
+    }
+    return 1;
+}
+
+/* The read-only face (M8-01 batch E2): four queries and the counters. A refused
+ * call must not have moved anything either, which the read-back after the
+ * refusals proves. */
+static int read_only(MrRenderer* renderer)
+{
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    MrSceneStats again = MR_SCENE_STATS_INIT;
+    MrSceneStats tiny = MR_SCENE_STATS_INIT;
+    uint32_t ready = 0u;
+    uint32_t pending = 1u;
+    uint32_t failed = 1u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    tiny.size = MR_SCENE_STATS_V0_SIZE - 4u;
+
+    READ_ONLY_EXPECT(wait_for_scene(renderer, "read-only", &waited), "the scene never arrived");
+    READ_ONLY_EXPECT(mr_is_scene_ready(renderer, &ready) == MR_OK, "mr_is_scene_ready failed");
+    READ_ONLY_EXPECT(mr_is_pending_load(renderer, &pending) == MR_OK, "mr_is_pending_load failed");
+    READ_ONLY_EXPECT(mr_load_failed(renderer, &failed) == MR_OK, "mr_load_failed failed");
+    READ_ONLY_EXPECT(ready == 1u && pending == 0u && failed == 0u,
+        "the wait loop and the queries disagree");
+    /* The frame budget above also has to have drawn: a skipped frame reports the
+     * counters of the last frame that did, so draw_calls would be stale rather
+     * than wrong, and the arm would be measuring nothing. */
+    READ_ONLY_EXPECT(run_frames(renderer, 2, "read-only"), "the two counting frames failed");
+    READ_ONLY_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "mr_scene_stats failed");
+    READ_ONLY_EXPECT(stats.size == (uint32_t)sizeof(MrSceneStats),
+        "mr_scene_stats wrote the host's size field");
+    READ_ONLY_EXPECT(stats.frame_skipped == 0u, "the last frame drew nothing");
+    READ_ONLY_EXPECT(stats.draw_calls > 0u, "a frame that drew reported no draw calls");
+    READ_ONLY_EXPECT(stats.visible_primitives > 0u, "the scene reported no visible primitives");
+    READ_ONLY_EXPECT(stats.batches > 0u, "the scene reported no batches");
+    READ_ONLY_EXPECT(stats.shadow_draw_calls > 0u, "the shadow pass reported no draw calls");
+    READ_ONLY_EXPECT(mr_scene_stats(renderer, &again) == MR_OK, "the second read failed");
+    READ_ONLY_EXPECT(memcmp(&stats, &again, sizeof(stats)) == 0,
+        "two reads of the counters disagreed: a query is consuming them");
+    printf("mr_api_host: read-only: ready %u, pending %u, failed %u in %d frame(s) | "
+        "draws %u + %u shadow, instances %u + %u shadow, batches %u, "
+        "culled %u, visible %u, casters %u, skipped %u, retired %u\n",
+        ready, pending, failed, waited,
+        stats.draw_calls, stats.shadow_draw_calls, stats.instances, stats.shadow_instances,
+        stats.batches, stats.culled_primitives, stats.visible_primitives,
+        stats.shadow_casters, stats.frame_skipped, stats.retired_target_groups);
+
+    /* The guards, which need no scene: five null handles, four null outputs, two
+     * bad paths and one struct that declares less than the published span. */
+    READ_ONLY_REFUSE("mr_load_model", mr_load_model(NULL, "assets/models/pbr_showcase.glb", -1));
+    READ_ONLY_REFUSE("mr_is_scene_ready", mr_is_scene_ready(NULL, &ready));
+    READ_ONLY_REFUSE("mr_is_pending_load", mr_is_pending_load(NULL, &pending));
+    READ_ONLY_REFUSE("mr_load_failed", mr_load_failed(NULL, &failed));
+    READ_ONLY_REFUSE("mr_scene_stats", mr_scene_stats(NULL, &stats));
+    READ_ONLY_REFUSE("mr_is_scene_ready", mr_is_scene_ready(renderer, NULL));
+    READ_ONLY_REFUSE("mr_is_pending_load", mr_is_pending_load(renderer, NULL));
+    READ_ONLY_REFUSE("mr_load_failed", mr_load_failed(renderer, NULL));
+    READ_ONLY_REFUSE("mr_scene_stats", mr_scene_stats(renderer, NULL));
+    READ_ONLY_REFUSE("mr_load_model", mr_load_model(renderer, NULL, -1));
+    READ_ONLY_REFUSE("mr_load_model", mr_load_model(renderer, "", -1));
+    READ_ONLY_REFUSE("mr_scene_stats", mr_scene_stats(renderer, &tiny));
+    printf("mr_api_host: read-only: guards refused %d call(s)\n", refusals);
+    READ_ONLY_EXPECT(mr_scene_stats(renderer, &again) == MR_OK,
+        "the refused stats span was not the only thing refused");
+    READ_ONLY_EXPECT(memcmp(&stats, &again, sizeof(stats)) == 0,
+        "a refused call moved the counters");
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: read-only: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: read-only: PASS\n");
+    return 0;
+}
+
+/* The swap entry point, asked for the model the renderer already has: the key it
+ * is filed under is built from the path string, so the identical string is what
+ * reaches the resident-hit path and makes the wait deterministic rather than a
+ * race against a decoder. */
+static int reload_model(MrRenderer* renderer, const char* model, int32_t scene_index)
+{
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    uint32_t pending = 0u;
+    uint32_t ready = 0u;
+    uint32_t failed = 1u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    READ_ONLY_REFUSE("mr_load_model", mr_load_model(NULL, model, scene_index));
+    READ_ONLY_REFUSE("mr_load_model", mr_load_model(renderer, NULL, scene_index));
+
+    if (mr_load_model(renderer, model, scene_index) != MR_OK) {
+        report("mr_load_model");
+        return 1;
+    }
+    printf("mr_api_host: reload: queued %s\n", model);
+    /* The model is already resident, so the request queues a hit instead of a
+     * decode and the very next query has to say a swap is on its way. A zero
+     * here would mean the identity of the key moved, which is a different story
+     * than a slow machine. */
+    if (mr_is_pending_load(renderer, &pending) != MR_OK || pending == 0u) {
+        fprintf(stderr, "mr_api_host: reload: the swap was not pending when it was queued\n");
+        return 1;
+    }
+    if (!wait_for_scene(renderer, "reload", &waited)) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "reload")) {
+        return 1;
+    }
+    READ_ONLY_EXPECT(mr_is_scene_ready(renderer, &ready) == MR_OK, "ready query failed");
+    READ_ONLY_EXPECT(mr_load_failed(renderer, &failed) == MR_OK, "failure query failed");
+    READ_ONLY_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "stats query failed");
+    READ_ONLY_EXPECT(ready == 1u && failed == 0u, "the swap left nothing drawable");
+    READ_ONLY_EXPECT(stats.draw_calls > 0u && stats.visible_primitives > 0u,
+        "the swapped scene drew nothing");
+    printf("mr_api_host: reload: adopted in %d frame(s), draws %u, visible %u, batches %u\n",
+        waited, stats.draw_calls, stats.visible_primitives, stats.batches);
+    printf("mr_api_host: reload: guards refused %d call(s)\n", refusals);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: reload: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: reload: PASS\n");
+    return 0;
+}
+
+#undef READ_ONLY_EXPECT
+#undef READ_ONLY_REFUSE
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -362,6 +538,8 @@ int main(int argc, char** argv)
     int frames = 120;
     int selftest_only = 0;
     int want_tier_a = 0;
+    int want_read_only = 0;
+    int want_reload = 0;
     int number = 0;
     int index;
     int frame;
@@ -379,6 +557,14 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--tier-a") == 0) {
             want_tier_a = 1;
+            continue;
+        }
+        if (strcmp(argument, "--read-only") == 0) {
+            want_read_only = 1;
+            continue;
+        }
+        if (strcmp(argument, "--reload") == 0) {
+            want_reload = 1;
             continue;
         }
         if (!value) {
@@ -420,6 +606,13 @@ int main(int argc, char** argv)
         fputs("mr_api_host: --frames must be within 0..10000\n", stderr);
         return 1;
     }
+    /* The swap arm is asked for the path the renderer already holds, and the host
+     * has no way to know that path unless the command line says it: mr.h publishes
+     * no query for the current model. */
+    if (want_reload && !model) {
+        fputs("mr_api_host: --reload needs --model PATH\n", stderr);
+        return 1;
+    }
 
     desc.model_path = model;
     desc.driver = driver;
@@ -453,6 +646,16 @@ int main(int argc, char** argv)
     }
 
     if (want_tier_a && tier_a(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_read_only && read_only(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_reload && reload_model(renderer, model, desc.scene_index) != 0) {
         mr_destroy(renderer);
         return 1;
     }

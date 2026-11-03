@@ -298,6 +298,60 @@ extern "C"
 #define MR_LOAD_TUNING_PARAMS_INIT \
     { (uint32_t)sizeof(MrLoadTuningParams), 0, 0 }
 
+    /* ---------------------------------------------------------------------
+     * Read-only scene statistics (M8-01 batch E2).
+     *
+     * One struct rather than ten entry points, because a host polls the whole
+     * set at once, and size-first for the same reason the parameter groups are,
+     * so a later batch can append a counter at the tail without breaking a host
+     * built against this header. It is the only published struct a host may not
+     * fill in: mr_scene_stats writes it and nothing reads it.
+     *
+     * Every number describes the last frame the renderer submitted, and the
+     * frame it describes is not necessarily the one that was presented -- a
+     * skipped frame leaves all ten at the values of the last frame that drew,
+     * which is why frame_skipped is part of the layout. Reading right after a
+     * successful mr_begin_frame is therefore always meaningful; reading zero
+     * everywhere means no frame has drawn yet.
+     * ------------------------------------------------------------------- */
+    typedef struct MrSceneStats
+    {
+        uint32_t size;
+        /* Draw commands of the last drawn frame, post-process and debug views
+         * included. The shadow pass is counted separately below, so this never
+         * double-counts it. */
+        uint32_t draw_calls;
+        uint32_t shadow_draw_calls;
+        /* Instances those commands drew: the sum over the batches, so a frame
+         * rendered with batching off reports one instance per primitive. */
+        uint32_t instances;
+        uint32_t shadow_instances;
+        /* Batch lists the last drawn frame built, across the opaque,
+         * transparent and transmission passes. */
+        uint32_t batches;
+        /* Primitives the cull pass rejected and accepted. Visible plus culled
+         * is the number it considered. */
+        uint32_t culled_primitives;
+        uint32_t visible_primitives;
+        /* Shadow casters the cull pass accepted, before batching, which is why
+         * it can exceed shadow_draw_calls while the shadow pass is off. */
+        uint32_t shadow_casters;
+        /* Non-zero when the last mr_begin_frame drew nothing: the scene was
+         * still arriving or the window had no drawable size. */
+        uint32_t frame_skipped;
+        /* Targets queued for deferred release but not yet destroyed. Steady
+         * rendering queues none, so growth means the host is resizing faster
+         * than the renderer drains. The library's own count is wider than this
+         * field and is saturated here rather than wrapped. */
+        uint32_t retired_target_groups;
+    } MrSceneStats;
+
+/* Span of the layout first published: every field through retired_target_groups. */
+#define MR_SCENE_STATS_V0_SIZE MR_FIELD_SPAN(MrSceneStats, retired_target_groups)
+
+#define MR_SCENE_STATS_INIT \
+    { (uint32_t)sizeof(MrSceneStats), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+
     /* Creates a renderer with a library-owned convenience window and loads the
      * scene. The host owns the window and the event loop in the attached path,
      * which is not part of this spike. Returns NULL on failure, with the reason
@@ -396,6 +450,45 @@ extern "C"
     MR_API MrResult mr_get_load_tuning_params(
         MrRenderer* renderer,
         MrLoadTuningParams* params);
+
+    /* ---------------------------------------------------------------------
+     * The model swap and the read-only surface (M8-01 batch E2).
+     *
+     * These add no knobs: the four queries report what the renderer already
+     * knows, and mr_load_model is the same request the CLI's model switch
+     * makes. The guards are the ones every entry above uses -- a null handle, a
+     * null output and a struct declaring less than MR_SCENE_STATS_V0_SIZE all
+     * return MR_ERR_INVALID_ARGUMENT with the reason on mr_get_last_error.
+     * The three boolean queries write 0 or 1 into a uint32_t rather than a C
+     * bool, because that is the width every other flag in this ABI has.
+     * ------------------------------------------------------------------- */
+
+    /* Queues a background decode of another model, which a later mr_begin_frame
+     * adopts whole; mr_is_pending_load says when that has happened. The path is
+     * copied during the call, and a negative scene_index picks the default
+     * scene, the way MrDesc's does. A second call replaces a load still in
+     * progress rather than failing, and a path already resident is adopted
+     * without a new decode. NULL and an empty path are refused instead of being
+     * read as "keep the current model": this entry point loads a model. */
+    MR_API MrResult mr_load_model(MrRenderer* renderer, const char* path, int32_t scene_index);
+
+    /* Non-zero once the first scene has been adopted. Frames before that draw
+     * the sky only, so a host that captures on the first MR_OK can get a
+     * picture with no model in it. */
+    MR_API MrResult mr_is_scene_ready(MrRenderer* renderer, uint32_t* out);
+
+    /* Non-zero while a decode, a chunked upload or a queued resident hit is
+     * still on its way to the display. */
+    MR_API MrResult mr_is_pending_load(MrRenderer* renderer, uint32_t* out);
+
+    /* Non-zero when a load or a swap left the renderer with nothing drawable.
+     * The library does not tear itself down for that: the host reads this and
+     * decides, the same way the CLI treats it as fatal. */
+    MR_API MrResult mr_load_failed(MrRenderer* renderer, uint32_t* out);
+
+    /* Fills the counters of the last drawn frame. Writes every field the
+     * declared span reaches and nothing past it; never writes size. */
+    MR_API MrResult mr_scene_stats(MrRenderer* renderer, MrSceneStats* stats);
 
 #if defined(__cplusplus)
 }
