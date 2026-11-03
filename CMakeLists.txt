@@ -430,7 +430,19 @@ set(MR_CAPI_SYMBOLS
   mr_is_scene_ready
   mr_is_pending_load
   mr_load_failed
-  mr_scene_stats)
+  mr_scene_stats
+  mr_set_pass_toggle_params
+  mr_get_pass_toggle_params
+  mr_set_scene_resource_params
+  mr_get_scene_resource_params
+  mr_set_animation_params
+  mr_get_animation_params
+  mr_select_animation
+  mr_get_animation_selection
+  mr_set_overlay_params
+  mr_get_overlay_params
+  mr_set_light_tuning_params
+  mr_get_light_tuning_params)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

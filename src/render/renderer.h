@@ -268,6 +268,48 @@ public:
     std::uint32_t loadBudgetKib() const { return config_.loadBudgetKib; }
     std::uint32_t loadTimeSliceMs() const { return config_.loadTimeSliceMs; }
 
+    // Runtime requests behind the libmr C ABI that need a rebuild (M8-00 batch
+    // E3, tier B). Eight of these write config_ only: the member the frame path
+    // reads is re-derived by the next load tail, which is where each of them is
+    // consumed, so a write between two frames is deliberately inert until that
+    // tail runs. Six are the exception and the reason this block is not uniform:
+    // the four pass toggles and the debug view have members that the frame path
+    // itself reads, and setShadowFrustumDebug ORs into the shadow pass gate the
+    // same way the other three shadow views do.
+    void setBloomEnabled(bool enabled);
+    void setFxaaEnabled(bool enabled);
+    void setOitEnabled(bool enabled);
+    void setTransmissionEnabled(bool enabled);
+    void setSkinningEnabled(bool enabled);
+    void setMorphEnabled(bool enabled);
+    void setIblEnabled(bool enabled);
+    void setShadowMapSize(int size);
+    void setAnimationEnabled(bool enabled);
+    void setAnimationSelection(const std::string& selection);
+    void setLodDebug(bool enabled);
+    void setDebugView(DebugView view);
+    void setShadowFrustumDebug(bool enabled);
+    void setLightScale(float scale);
+
+    // The read side of those requests. Each reports what the host asked for
+    // rather than the state the current frame is drawing with, because between a
+    // write and the next load tail the two differ on purpose -- the same split
+    // shadowsRequested() draws for tier A. debugView() above already reads
+    // config_, so the overlay view needs no second getter.
+    bool bloomRequested() const { return config_.bloom; }
+    bool fxaaRequested() const { return config_.fxaa; }
+    bool oitRequested() const { return config_.oit; }
+    bool transmissionRequested() const { return config_.transmission; }
+    bool skinningRequested() const { return config_.skinning; }
+    bool morphRequested() const { return config_.morph; }
+    bool iblRequested() const { return config_.ibl; }
+    int shadowMapSizeRequested() const { return config_.shadowMapSize; }
+    bool animationRequested() const { return config_.animation; }
+    const std::string& animationSelectionRequested() const { return config_.animationSelection; }
+    bool lodDebugRequested() const { return config_.lodDebug; }
+    bool shadowFrustumDebugRequested() const { return config_.shadowFrustumDebug; }
+    float lightScaleRequested() const { return config_.lightScale; }
+
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
     std::uint32_t lastShadowDrawCalls() const { return lastShadowDrawCalls_; }
     std::uint32_t lastInstances() const { return lastInstances_; }
@@ -848,6 +890,12 @@ private:
     // Refilters the sky cubemap and the IBL when a swapped-in scene names a
     // different key light than the one they were built from.
     bool refreshEnvironment(std::string& error);
+    // The two tier-B-2 requests that no per-frame gate can serve (M8-00 batch E3):
+    // a shadow map whose live size differs from the request is rebuilt, and IBL
+    // resources are rebuilt when the request they were built for has changed. The
+    // load tail calls this once, after every frame fence has passed and after the
+    // environment refilter, so an unchanged request costs nothing.
+    bool rebuildStaleResources(std::string& error);
     bool createShadowPipeline(
         const char* debugName,
         VertexVariant variant,
@@ -1372,6 +1420,13 @@ private:
     gpu::Sampler cubeSampler_;
     bool skyCubeEnabled_ = false;
     bool iblEnabled_ = false;
+    // The request the resident IBL resources were built for, written where they
+    // are built. `config_.ibl` alone cannot answer that: a request that fell back
+    // to placeholders because the device has no sky cubemap is satisfied by the
+    // placeholders it got, and re-running the build on every swap would fail the
+    // same way each time. shadowMapSize_ plays this role for the shadow map,
+    // which doubles as the size its texture was actually created at.
+    bool iblResourcesRequested_ = false;
     float iblPrefilterMaxMip_ = 0.0f;
     // The key light the sky cubemap and the filtered IBL were built from. Only
     // a loaded scene names it, so this is what a swap compares against.

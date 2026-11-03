@@ -77,6 +77,24 @@ extern "C"
         MR_CAMERA_FLY = 1
     } MrCameraMode;
 
+    /* Mirrors mr::DebugView (src/render/debug_view.h). The numbers are the ABI
+     * and stay. aabb and frustum draw overlay lines over the lit frame; normals,
+     * material and ao replace the lighting itself, and the three that replace it
+     * also bypass bloom, FXAA and OIT and take the transmission channel out of
+     * the frame, because they publish values that must not be post-processed.
+     * MR_DEBUG_VIEW_AO is only meaningful when the scene was created with screen
+     * space AO on: the switch that decides which fragment stages exist is a
+     * create-face knob, so asking for this view without it draws the lit frame. */
+    typedef enum MrDebugView
+    {
+        MR_DEBUG_VIEW_NONE = 0,
+        MR_DEBUG_VIEW_AABB = 1,
+        MR_DEBUG_VIEW_FRUSTUM = 2,
+        MR_DEBUG_VIEW_NORMALS = 3,
+        MR_DEBUG_VIEW_MATERIAL = 4,
+        MR_DEBUG_VIEW_AO = 5
+    } MrDebugView;
+
     /* Opaque renderer instance. Created by mr_create, released by mr_destroy. */
     typedef struct MrRenderer MrRenderer;
 
@@ -352,6 +370,128 @@ extern "C"
 #define MR_SCENE_STATS_INIT \
     { (uint32_t)sizeof(MrSceneStats), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 
+    /* ---------------------------------------------------------------------
+     * Tier B parameter groups (M8-01 batch E3).
+     *
+     * These carry the knobs whose consumers create or recreate device objects, so
+     * a set is a request and not a state change: a get of this batch reports what
+     * the host asked for, which is allowed to differ from what the current frame
+     * draws. Two channels deliver the request, and every field below says which
+     * one it takes:
+     *   - the target gate. It runs at the start of every frame and rebuilds the
+     *     offscreen targets inside that frame when a toggle changed which targets
+     *     exist. The four pass toggles take it, so their picture changes on the
+     *     next mr_begin_frame and no scene load is needed.
+     *   - the load tail. It runs when a scene is adopted, which a host asks for
+     *     with mr_load_model -- the same model path is enough, and a resident
+     *     scene is adopted without a new decode. Every other field in this batch
+     *     takes it and is inert until it runs.
+     * The split is not cosmetic: a host that turns skinning off and keeps drawing
+     * sees the same frame, while a host that turns OIT off sees the transparent
+     * primitives resolved differently one frame later. The log line each entry
+     * prints names the channel it took, so a host can tell which one it is on.
+     * Non-zero is on for every boolean, _INIT zeroes all but size, and a set
+     * applies every field inside the declared span literally -- read first with
+     * the matching get unless the whole struct is meant as written.
+     * ------------------------------------------------------------------- */
+
+    /* Group 10: the four post-processing and blending passes. Disabling one
+     * retires its targets, enabling one allocates them again, and both happen
+     * inside the frame that first sees the change. oit additionally decides
+     * whether the weight and accumulation textures exist, which is also what the
+     * MSAA support probe looked at when the device was set up; a host that turns
+     * it on at a sample count the probe had rejected gets no new probe. */
+    typedef struct MrPassToggleParams
+    {
+        uint32_t size;
+        uint32_t bloom;
+        uint32_t fxaa;
+        uint32_t oit;
+        uint32_t transmission;
+    } MrPassToggleParams;
+
+/* Span of the layout first published: every field through transmission. */
+#define MR_PASS_TOGGLE_PARAMS_V0_SIZE MR_FIELD_SPAN(MrPassToggleParams, transmission)
+
+#define MR_PASS_TOGGLE_PARAMS_INIT \
+    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0 }
+
+    /* Group 11: the two skinned-animation channels and the two device objects
+     * sized by a request. skinning and morph are read by the load of the next
+     * scene, which is where their buffers are allocated or skipped. ibl switches
+     * between the filtered cubemaps and the placeholder textures the hemispheric
+     * ambient uses, and shadow_map_size recreates the depth texture and its
+     * sampler; those two are the only fields in this ABI whose rebuild is not a
+     * side effect of a pass gate, and both happen at the load tail. A size under
+     * 256 or over 4096 is stored as given and used at that bound. */
+    typedef struct MrSceneResourceParams
+    {
+        uint32_t size;
+        uint32_t skinning;
+        uint32_t morph;
+        uint32_t ibl;
+        int32_t shadow_map_size;
+    } MrSceneResourceParams;
+
+/* Span of the layout first published: every field through shadow_map_size. */
+#define MR_SCENE_RESOURCE_PARAMS_V0_SIZE \
+    MR_FIELD_SPAN(MrSceneResourceParams, shadow_map_size)
+
+#define MR_SCENE_RESOURCE_PARAMS_INIT \
+    { (uint32_t)sizeof(MrSceneResourceParams), 0, 0, 0, 0 }
+
+    /* Group 12, struct half: whether the scene's clips advance at all. The clip
+     * a load picks is the other half of the group, and it is a string, which no
+     * size-first POD of this ABI carries -- see mr_select_animation. */
+    typedef struct MrAnimationParams
+    {
+        uint32_t size;
+        uint32_t enabled;
+    } MrAnimationParams;
+
+/* Span of the layout first published: every field through enabled. */
+#define MR_ANIMATION_PARAMS_V0_SIZE MR_FIELD_SPAN(MrAnimationParams, enabled)
+
+#define MR_ANIMATION_PARAMS_INIT \
+    { (uint32_t)sizeof(MrAnimationParams), 0 }
+
+    /* Group 13: the three overlays. debug_view is an MrDebugView value and the
+     * field is uint32_t so its width does not depend on how a compiler sizes an
+     * enum; an out-of-range value is refused rather than clamped, because the
+     * six names are the whole set and a typo is not a request. lod_debug and
+     * shadow_frustum_debug fill their line buffers at the load tail; a view that
+     * replaces the lighting takes effect with the frame, since it needs no
+     * buffer to draw into. */
+    typedef struct MrOverlayParams
+    {
+        uint32_t size;
+        uint32_t lod_debug;
+        uint32_t debug_view;
+        uint32_t shadow_frustum_debug;
+    } MrOverlayParams;
+
+/* Span of the layout first published: every field through shadow_frustum_debug. */
+#define MR_OVERLAY_PARAMS_V0_SIZE MR_FIELD_SPAN(MrOverlayParams, shadow_frustum_debug)
+
+#define MR_OVERLAY_PARAMS_INIT \
+    { (uint32_t)sizeof(MrOverlayParams), 0, 0, 0 }
+
+    /* Group 14: the one knob over the imported light list. It scales every
+     * light's intensity, including the key light the shadow pass and the sky
+     * filter are built from, and the bake happens at the load tail. Negative
+     * values are stored as given and used as zero, the way the CLI clamps it. */
+    typedef struct MrLightTuningParams
+    {
+        uint32_t size;
+        float scale;
+    } MrLightTuningParams;
+
+/* Span of the layout first published: every field through scale. */
+#define MR_LIGHT_TUNING_PARAMS_V0_SIZE MR_FIELD_SPAN(MrLightTuningParams, scale)
+
+#define MR_LIGHT_TUNING_PARAMS_INIT \
+    { (uint32_t)sizeof(MrLightTuningParams), 0.0f }
+
     /* Creates a renderer with a library-owned convenience window and loads the
      * scene. The host owns the window and the event loop in the attached path,
      * which is not part of this spike. Returns NULL on failure, with the reason
@@ -489,6 +629,67 @@ extern "C"
     /* Fills the counters of the last drawn frame. Writes every field the
      * declared span reaches and nothing past it; never writes size. */
     MR_API MrResult mr_scene_stats(MrRenderer* renderer, MrSceneStats* stats);
+
+    /* ---------------------------------------------------------------------
+     * Tier B entry points (M8-01 batch E3).
+     *
+     * The guards and the error channel are the ones every entry above uses: a
+     * null handle, a null struct, an output pointer or path, a size below the
+     * group's _V0_SIZE and an out-of-range enum value each return
+     * MR_ERR_INVALID_ARGUMENT with the reason on mr_get_last_error. A set that
+     * returns MR_OK has stored a request; whether the frame already shows it is
+     * the channel question each group's comment answers, and each entry prints
+     * one log line naming it.
+     * ------------------------------------------------------------------- */
+
+    /* Group 10: the four passes, landing with the next frame's target gate. */
+    MR_API MrResult mr_set_pass_toggle_params(
+        MrRenderer* renderer,
+        const MrPassToggleParams* params);
+    MR_API MrResult mr_get_pass_toggle_params(
+        MrRenderer* renderer,
+        MrPassToggleParams* params);
+
+    /* Group 11: skinning, morph, image-based lighting and the shadow map size,
+     * landing at the next load tail. */
+    MR_API MrResult mr_set_scene_resource_params(
+        MrRenderer* renderer,
+        const MrSceneResourceParams* params);
+    MR_API MrResult mr_get_scene_resource_params(
+        MrRenderer* renderer,
+        MrSceneResourceParams* params);
+
+    /* Group 12, struct half: whether the clips advance, landing at the next load
+     * tail. Playback itself is tier A and lives in MrPlaybackParams. */
+    MR_API MrResult mr_set_animation_params(MrRenderer* renderer, const MrAnimationParams* params);
+    MR_API MrResult mr_get_animation_params(MrRenderer* renderer, MrAnimationParams* params);
+
+    /* Which clip the next load picks, by name or as a 0-based index written in
+     * decimal; an empty string keeps the default, which is the first clip. The
+     * request is stored as written and resolved at the load tail, so a name the
+     * scene does not have is a load that fails -- mr_load_failed then reports it
+     * and mr_get_last_error names the clips the scene does have. NULL is refused
+     * rather than read as an empty string. */
+    MR_API MrResult mr_select_animation(MrRenderer* renderer, const char* selection);
+
+    /* Copies the clip request above, always NUL-terminating and truncating with
+     * MR_ERR_OUT_OF_MEMORY when the buffer was too small, the way
+     * mr_get_last_error does. It reports the request, not the clip that is
+     * playing: a scene that never resolved the request still answers with what
+     * the host wrote here. */
+    MR_API MrResult mr_get_animation_selection(MrRenderer* renderer, char* out, uint32_t capacity);
+
+    /* Group 13: the three overlays, with the debug view as an MrDebugView value. */
+    MR_API MrResult mr_set_overlay_params(MrRenderer* renderer, const MrOverlayParams* params);
+    MR_API MrResult mr_get_overlay_params(MrRenderer* renderer, MrOverlayParams* params);
+
+    /* Group 14: the light list scale, landing at the next load tail. */
+    MR_API MrResult mr_set_light_tuning_params(
+        MrRenderer* renderer,
+        const MrLightTuningParams* params);
+    MR_API MrResult mr_get_light_tuning_params(
+        MrRenderer* renderer,
+        MrLightTuningParams* params);
 
 #if defined(__cplusplus)
 }

@@ -18,7 +18,7 @@ static void usage(void)
         "                   [--width N] [--height N] [--msaa N] [--scene N]\n"
         "                   [--shader-dir PATH] [--capture FILE]\n"
         "                   [--hidden] [--tier-a] [--selftest]\n"
-        "                   [--read-only] [--reload]\n",
+        "                   [--read-only] [--reload] [--tier-b]\n",
         stderr);
 }
 
@@ -148,6 +148,8 @@ static int refused(const char* arm, const char* entry, MrResult result)
 
 #define READ_ONLY_EXPECT(condition, text) ARM_EXPECT("read-only", condition, text)
 #define READ_ONLY_REFUSE(entry, call) ARM_REFUSE("read-only", entry, call, refusals)
+#define TIER_B_EXPECT(condition, text) ARM_EXPECT("tier-b", condition, text)
+#define TIER_B_REFUSE(entry, call) ARM_REFUSE("tier-b", entry, call, refusals)
 
 static int tier_a(MrRenderer* renderer)
 {
@@ -397,6 +399,438 @@ static int wait_for_scene(MrRenderer* renderer, const char* arm, int* waited)
     return 1;
 }
 
+/* Queues a path and waits for the scene it names, answering the queries the library
+ * publishes rather than counting frames. It is the tier B arm's own wait: the swap
+ * arm above has the same shape, and its printf texts are pinned by the m8-02 gate's
+ * source assertions, so folding the two would move E2's evidence out of E2. */
+static int swap_and_wait(
+    MrRenderer* renderer,
+    const char* model,
+    int32_t scene_index,
+    const char* arm,
+    int* waited)
+{
+    uint32_t pending = 0u;
+    uint32_t ready = 0u;
+    uint32_t failed = 1u;
+
+    *waited = 0;
+    if (mr_load_model(renderer, model, scene_index) != MR_OK) {
+        report("mr_load_model");
+        return 0;
+    }
+    /* The model is resident or nearly so, so the request queues and the very next
+     * query has to say a swap is on its way. A zero here would mean the identity of
+     * the key moved, which is a different story than a slow machine. */
+    if (mr_is_pending_load(renderer, &pending) != MR_OK || pending == 0u) {
+        fprintf(stderr, "mr_api_host: %s: the swap was not pending when it was queued\n", arm);
+        return 0;
+    }
+    if (!wait_for_scene(renderer, arm, waited)) {
+        return 0;
+    }
+    if (!run_frames(renderer, 2, arm)) {
+        return 0;
+    }
+    if (mr_is_scene_ready(renderer, &ready) != MR_OK || mr_load_failed(renderer, &failed) != MR_OK) {
+        report("a scene query failed after the swap");
+        return 0;
+    }
+    if (ready != 1u || failed != 0u) {
+        fprintf(stderr, "mr_api_host: %s: the swap left nothing drawable (ready %u, failed %u)\n",
+            arm,
+            ready,
+            failed);
+        return 0;
+    }
+    return 1;
+}
+
+/* The tier B arm (M8-00 batch E3). Five groups of requests round-trip, the
+ * malformed calls are refused without moving a request, and the requests survive
+ * the load tail that consumes them. The tail is reached by asking mr_load_model for
+ * the path the renderer already holds: the resident-hit path is deterministic, puts
+ * no byte on the bus, and is the only entry point that runs after every frame fence
+ * has passed, which is what makes it the landing channel for the two B-2 fields.
+ *
+ * The five getters report requests, not the state the current frame is drawing
+ * with, so a round trip alone proves storage. The proof that a request landed is in
+ * the log lines the tail writes -- the rebuilt shadow map, the rebuilt image based
+ * lighting, the light bake's scale, the summary's skinning and morph rows -- and
+ * those are what the gate greps. This arm prints only what the C face can see, and
+ * it restores every request it moved, including one from tier A, because a load tail
+ * that reset a knob the host had already written would be the bug this arm is here
+ * to catch. */
+static int tier_b(MrRenderer* renderer, const char* model, int32_t scene_index)
+{
+    MrPassToggleParams passes = MR_PASS_TOGGLE_PARAMS_INIT;
+    MrPassToggleParams passesBefore = MR_PASS_TOGGLE_PARAMS_INIT;
+    MrPassToggleParams tinyPasses = MR_PASS_TOGGLE_PARAMS_INIT;
+    MrSceneResourceParams resources = MR_SCENE_RESOURCE_PARAMS_INIT;
+    MrSceneResourceParams resourcesBefore = MR_SCENE_RESOURCE_PARAMS_INIT;
+    MrAnimationParams animation = MR_ANIMATION_PARAMS_INIT;
+    MrAnimationParams animationBefore = MR_ANIMATION_PARAMS_INIT;
+    MrOverlayParams overlays = MR_OVERLAY_PARAMS_INIT;
+    MrOverlayParams overlaysBefore = MR_OVERLAY_PARAMS_INIT;
+    MrOverlayParams tinyOverlays = MR_OVERLAY_PARAMS_INIT;
+    MrLightTuningParams lights = MR_LIGHT_TUNING_PARAMS_INIT;
+    MrLightTuningParams lightsBefore = MR_LIGHT_TUNING_PARAMS_INIT;
+    MrPlaybackParams playback = MR_PLAYBACK_PARAMS_INIT;
+    MrPlaybackParams playbackBefore = MR_PLAYBACK_PARAMS_INIT;
+    MrPostParams post = MR_POST_PARAMS_INIT;
+    MrPostParams postBefore = MR_POST_PARAMS_INIT;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    char clip[64];
+    char clipBefore[64];
+    char shortClip[8];
+    int shadowSize = 1024;
+    int ibl = 0;
+    int hasClip = 0;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    tinyPasses.size = MR_PASS_TOGGLE_PARAMS_V0_SIZE - 4u;
+    tinyOverlays.size = MR_OVERLAY_PARAMS_V0_SIZE - 4u;
+    clip[0] = '\0';
+    clipBefore[0] = '\0';
+
+    if (mr_get_pass_toggle_params(renderer, &passes) != MR_OK
+        || mr_get_scene_resource_params(renderer, &resources) != MR_OK
+        || mr_get_animation_params(renderer, &animation) != MR_OK
+        || mr_get_overlay_params(renderer, &overlays) != MR_OK
+        || mr_get_light_tuning_params(renderer, &lights) != MR_OK
+        || mr_get_animation_selection(renderer, clip, (uint32_t)sizeof(clip)) != MR_OK
+        || mr_get_post_params(renderer, &post) != MR_OK) {
+        report("the first tier-b read of the requests");
+        return 1;
+    }
+    passesBefore = passes;
+    resourcesBefore = resources;
+    animationBefore = animation;
+    overlaysBefore = overlays;
+    lightsBefore = lights;
+    postBefore = post;
+    snprintf(clipBefore, sizeof(clipBefore), "%s", clip);
+    ibl = resources.ibl ? 0 : 1;
+    /* The arm rebuilds the shadow map by asking for a size the create path did not
+     * use. The desc face carries no size, so the value read above is the library's
+     * own default, and an arm that happened to pick it would prove nothing. */
+    TIER_B_EXPECT(resourcesBefore.shadow_map_size != shadowSize,
+        "the create path already asked for the arm's shadow map size");
+    TIER_B_EXPECT(clipBefore[0] == '\0', "the clip request was not empty before the arm wrote it");
+    printf("mr_api_host: tier-b: create asked bloom %u, fxaa %u, oit %u, transmission %u, "
+        "skinning %u, morph %u, ibl %u, shadow map %d, animation %u, lod debug %u, view %u, "
+        "frustum %u, scale %.6f\n",
+        passesBefore.bloom,
+        passesBefore.fxaa,
+        passesBefore.oit,
+        passesBefore.transmission,
+        resourcesBefore.skinning,
+        resourcesBefore.morph,
+        resourcesBefore.ibl,
+        resourcesBefore.shadow_map_size,
+        animationBefore.enabled,
+        overlaysBefore.lod_debug,
+        overlaysBefore.debug_view,
+        overlaysBefore.shadow_frustum_debug,
+        lightsBefore.scale);
+
+    /* Group 10: both directions, because disabling retires the pass targets and
+     * enabling allocates them again, and the frame that first sees the change is
+     * where either happens. */
+    passes.bloom = 0u;
+    passes.fxaa = 0u;
+    passes.oit = 0u;
+    passes.transmission = 0u;
+    TIER_B_EXPECT(mr_set_pass_toggle_params(renderer, &passes) == MR_OK, "group 10 off write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "group 10 off frames failed");
+    TIER_B_EXPECT(mr_get_pass_toggle_params(renderer, &passes) == MR_OK, "group 10 off read failed");
+    TIER_B_EXPECT(passes.bloom == 0u && passes.fxaa == 0u && passes.oit == 0u
+            && passes.transmission == 0u,
+        "group 10 did not hold the off request");
+    passes.bloom = 1u;
+    passes.fxaa = 1u;
+    passes.oit = 1u;
+    passes.transmission = 1u;
+    TIER_B_EXPECT(mr_set_pass_toggle_params(renderer, &passes) == MR_OK, "group 10 on write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "group 10 on frames failed");
+    TIER_B_EXPECT(mr_get_pass_toggle_params(renderer, &passes) == MR_OK, "group 10 on read failed");
+    TIER_B_EXPECT(passes.bloom == 1u && passes.fxaa == 1u && passes.oit == 1u
+            && passes.transmission == 1u,
+        "group 10 did not hold the on request");
+    printf("mr_api_host: tier-b: pass toggles held off and then on, targets rebuilt either way\n");
+
+    /* Group 11: the two channels the next load reads plus the two fields that
+     * rebuild a device object. Flipping image based lighting and asking for a
+     * smaller depth map are the changes this arm carries into the swap below. */
+    resources.skinning = 1u;
+    resources.morph = 1u;
+    resources.ibl = (uint32_t)ibl;
+    resources.shadow_map_size = shadowSize;
+    TIER_B_EXPECT(mr_set_scene_resource_params(renderer, &resources) == MR_OK,
+        "group 11 write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "group 11 frames failed");
+    TIER_B_EXPECT(mr_get_scene_resource_params(renderer, &resources) == MR_OK,
+        "group 11 read failed");
+    TIER_B_EXPECT(resources.skinning == 1u && resources.morph == 1u
+            && resources.ibl == (uint32_t)ibl && resources.shadow_map_size == shadowSize,
+        "group 11 did not land");
+    printf("mr_api_host: tier-b: skinning %u -> %u, morph %u -> %u, ibl %u -> %d, "
+        "shadow map %d -> %d\n",
+        resourcesBefore.skinning,
+        resources.skinning,
+        resourcesBefore.morph,
+        resources.morph,
+        resourcesBefore.ibl,
+        resources.ibl,
+        resourcesBefore.shadow_map_size,
+        resources.shadow_map_size);
+
+    /* Group 12, struct half: turning the clips off and back on. The request lands
+     * at the load tail either way, so both writes here are inert by design until the
+     * swap below. */
+    animation.enabled = 0u;
+    TIER_B_EXPECT(mr_set_animation_params(renderer, &animation) == MR_OK, "group 12 off write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "group 12 off frames failed");
+    TIER_B_EXPECT(mr_get_animation_params(renderer, &animation) == MR_OK, "group 12 off read failed");
+    TIER_B_EXPECT(animation.enabled == 0u, "group 12 did not hold the off request");
+    animation.enabled = 1u;
+    TIER_B_EXPECT(mr_set_animation_params(renderer, &animation) == MR_OK, "group 12 on write failed");
+    TIER_B_EXPECT(mr_get_animation_params(renderer, &animation) == MR_OK, "group 12 on read failed");
+    TIER_B_EXPECT(animation.enabled == 1u, "group 12 did not hold the on request");
+    printf("mr_api_host: tier-b: animation request held off and then on\n");
+
+    /* Group 13: two overlays whose buffers are built at the load tail and one view
+     * that needs no buffer at all. A view that replaces the lighting also takes
+     * bloom, FXAA and OIT out of the frame, which is why this group runs after
+     * group 10 restored nothing and before the swap that follows. */
+    overlays.lod_debug = 1u;
+    overlays.debug_view = MR_DEBUG_VIEW_NORMALS;
+    overlays.shadow_frustum_debug = 1u;
+    TIER_B_EXPECT(mr_set_overlay_params(renderer, &overlays) == MR_OK, "group 13 write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "group 13 frames failed");
+    TIER_B_EXPECT(mr_get_overlay_params(renderer, &overlays) == MR_OK, "group 13 read failed");
+    TIER_B_EXPECT(overlays.lod_debug == 1u && overlays.debug_view == MR_DEBUG_VIEW_NORMALS
+            && overlays.shadow_frustum_debug == 1u,
+        "group 13 did not land");
+    /* The last published view name is the one a scene without screen space AO draws
+     * as the lit frame: the request still lands, and what it is worth is the
+     * create-face switch E4 carries. */
+    overlays.debug_view = MR_DEBUG_VIEW_AO;
+    TIER_B_EXPECT(mr_set_overlay_params(renderer, &overlays) == MR_OK,
+        "group 13 ao view write failed");
+    TIER_B_EXPECT(mr_get_overlay_params(renderer, &overlays) == MR_OK,
+        "group 13 ao view read failed");
+    TIER_B_EXPECT(overlays.debug_view == MR_DEBUG_VIEW_AO, "group 13 ao view did not land");
+    overlays.debug_view = MR_DEBUG_VIEW_NORMALS;
+    TIER_B_EXPECT(mr_set_overlay_params(renderer, &overlays) == MR_OK,
+        "group 13 normals write failed");
+    TIER_B_EXPECT(mr_get_overlay_params(renderer, &overlays) == MR_OK,
+        "group 13 normals read failed");
+    printf("mr_api_host: tier-b: lod debug %u, view %u -> %u -> %u, shadow frustum %u\n",
+        overlays.lod_debug,
+        overlaysBefore.debug_view,
+        (uint32_t)MR_DEBUG_VIEW_AO,
+        overlays.debug_view,
+        overlays.shadow_frustum_debug);
+
+    /* Group 14: the scale, and the negative request the header says is stored as
+     * given and used as zero. The store is what the getter reports. */
+    lights.scale = -1.0f;
+    TIER_B_EXPECT(mr_set_light_tuning_params(renderer, &lights) == MR_OK,
+        "group 14 negative write failed");
+    TIER_B_EXPECT(mr_get_light_tuning_params(renderer, &lights) == MR_OK,
+        "group 14 negative read failed");
+    TIER_B_EXPECT(same_float(lights.scale, -1.0f), "group 14 did not store a negative request");
+    lights.scale = 0.5f;
+    TIER_B_EXPECT(mr_set_light_tuning_params(renderer, &lights) == MR_OK, "group 14 write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "group 14 frames failed");
+    TIER_B_EXPECT(mr_get_light_tuning_params(renderer, &lights) == MR_OK, "group 14 read failed");
+    TIER_B_EXPECT(same_float(lights.scale, 0.5f), "group 14 did not land");
+    printf("mr_api_host: tier-b: light scale %.6f -> %.6f, negative request %.6f\n",
+        lightsBefore.scale,
+        lights.scale,
+        -1.0f);
+
+    /* Group 12, string half. A selection the fixture cannot answer is a load error,
+     * and the C face publishes no clip count, so the playback group is the probe: a
+     * seek that holds is a clip. Until the swap below, a written selection is only a
+     * request, which is why a name the scene has never heard of is safe here. */
+    TIER_B_EXPECT(mr_get_playback_params(renderer, &playback) == MR_OK, "probe read failed");
+    playbackBefore = playback;
+    playback.paused = 1u;
+    playback.loop = 1u;
+    playback.time = 0.25f;
+    TIER_B_EXPECT(mr_set_playback_params(renderer, &playback) == MR_OK, "probe write failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "probe frames failed");
+    TIER_B_EXPECT(mr_get_playback_params(renderer, &playback) == MR_OK, "probe reread failed");
+    hasClip = same_float(playback.time, 0.25f) ? 1 : 0;
+    TIER_B_EXPECT(mr_set_playback_params(renderer, &playbackBefore) == MR_OK,
+        "probe restore failed");
+    TIER_B_EXPECT(run_frames(renderer, 2, "tier-b"), "probe restore frames failed");
+    if (hasClip) {
+        printf("mr_api_host: tier-b: playback seek held %.6f, the fixture holds a clip\n",
+            playback.time);
+    } else {
+        printf("mr_api_host: tier-b: playback seek inert, the fixture has no clip to hold\n");
+    }
+
+    /* The string round trip and the copy convention, on a name the scene cannot
+     * resolve: mr_get_animation_selection reports requests, so nothing here reaches
+     * the load tail and nothing here can fail one. */
+    TIER_B_EXPECT(mr_select_animation(renderer, "gate-probe-clip") == MR_OK,
+        "mr_select_animation write failed");
+    TIER_B_EXPECT(mr_get_animation_selection(renderer, clip, (uint32_t)sizeof(clip)) == MR_OK,
+        "clip request read failed");
+    TIER_B_EXPECT(strcmp(clip, "gate-probe-clip") == 0, "the clip request did not land");
+    TIER_B_EXPECT(mr_get_animation_selection(renderer, shortClip, (uint32_t)sizeof(shortClip))
+            == MR_ERR_OUT_OF_MEMORY,
+        "a short buffer was not reported as too short");
+    TIER_B_EXPECT(strcmp(shortClip, "gate-pr") == 0, "a short buffer was not truncated as given");
+    TIER_B_EXPECT(mr_select_animation(renderer, "") == MR_OK, "clearing the clip request failed");
+    TIER_B_EXPECT(mr_get_animation_selection(renderer, clip, (uint32_t)sizeof(clip)) == MR_OK,
+        "cleared clip request read failed");
+    TIER_B_EXPECT(clip[0] == '\0', "an empty selection did not clear the request");
+    printf("mr_api_host: tier-b: clip request round-tripped '%s' and truncated to '%s'\n",
+        "gate-probe-clip",
+        shortClip);
+
+    /* The one tier A request the arm keeps across the tail. A load tail re-derives
+     * members from the config it was handed, and an exposure the host wrote is not
+     * the startup one; if the swap reset it, every knob E1 exported would be a
+     * request the library forgets at the next load. */
+    post.exposure = 1.125f;
+    TIER_B_EXPECT(mr_set_post_params(renderer, &post) == MR_OK, "tier-a exposure write failed");
+
+    /* A clip-bearing fixture is the only scene this can carry a selection into, and
+     * "0" is a valid request for every one of them: the name is tried first and the
+     * digits are the index, so the first clip answers whatever it is called. */
+    if (hasClip) {
+        TIER_B_EXPECT(mr_select_animation(renderer, "0") == MR_OK, "clip 0 write failed");
+    }
+
+    if (!swap_and_wait(renderer, model, scene_index, "tier-b", &waited)) {
+        return 1;
+    }
+    TIER_B_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "stats after the swap failed");
+    TIER_B_EXPECT(stats.draw_calls > 0u && stats.visible_primitives > 0u,
+        "the swapped scene drew nothing");
+    printf("mr_api_host: tier-b: swap adopted in %d frame(s), draws %u, visible %u, batches %u\n",
+        waited,
+        stats.draw_calls,
+        stats.visible_primitives,
+        stats.batches);
+
+    /* Every request the arm wrote has to be what the getters still report: the tail
+     * consumed them, and consuming a request does not clear it. */
+    TIER_B_EXPECT(mr_get_pass_toggle_params(renderer, &passes) == MR_OK,
+        "post-swap group 10 read failed");
+    TIER_B_EXPECT(passes.bloom == 1u && passes.fxaa == 1u && passes.oit == 1u
+            && passes.transmission == 1u,
+        "the swap moved a pass toggle request");
+    TIER_B_EXPECT(mr_get_scene_resource_params(renderer, &resources) == MR_OK,
+        "post-swap group 11 read failed");
+    TIER_B_EXPECT(resources.skinning == 1u && resources.morph == 1u
+            && resources.ibl == (uint32_t)ibl && resources.shadow_map_size == shadowSize,
+        "the swap moved a scene resource request");
+    TIER_B_EXPECT(mr_get_animation_params(renderer, &animation) == MR_OK,
+        "post-swap group 12 read failed");
+    TIER_B_EXPECT(animation.enabled == 1u, "the swap moved the animation request");
+    TIER_B_EXPECT(mr_get_overlay_params(renderer, &overlays) == MR_OK,
+        "post-swap group 13 read failed");
+    TIER_B_EXPECT(overlays.lod_debug == 1u && overlays.debug_view == MR_DEBUG_VIEW_NORMALS
+            && overlays.shadow_frustum_debug == 1u,
+        "the swap moved an overlay request");
+    TIER_B_EXPECT(mr_get_light_tuning_params(renderer, &lights) == MR_OK,
+        "post-swap group 14 read failed");
+    TIER_B_EXPECT(same_float(lights.scale, 0.5f), "the swap moved the light scale request");
+    TIER_B_EXPECT(mr_get_animation_selection(renderer, clip, (uint32_t)sizeof(clip)) == MR_OK,
+        "post-swap clip request read failed");
+    TIER_B_EXPECT(hasClip ? strcmp(clip, "0") == 0 : clip[0] == '\0',
+        "the swap moved the clip request");
+    TIER_B_EXPECT(mr_get_post_params(renderer, &post) == MR_OK,
+        "post-swap tier-a exposure read failed");
+    TIER_B_EXPECT(same_float(post.exposure, 1.125f), "the load tail reset a tier A request");
+    printf("mr_api_host: tier-b: after the swap the five requests and the exposure held, "
+        "clip request '%s'\n",
+        clip);
+
+    /* Back to what the create path asked for, through the same tail, so the gate's
+     * pixels and the next arm both start where this one started. */
+    passes = passesBefore;
+    resources = resourcesBefore;
+    animation = animationBefore;
+    overlays = overlaysBefore;
+    lights = lightsBefore;
+    post = postBefore;
+    TIER_B_EXPECT(mr_set_pass_toggle_params(renderer, &passes) == MR_OK, "group 10 restore failed");
+    TIER_B_EXPECT(mr_set_scene_resource_params(renderer, &resources) == MR_OK,
+        "group 11 restore failed");
+    TIER_B_EXPECT(mr_set_animation_params(renderer, &animation) == MR_OK,
+        "group 12 restore failed");
+    TIER_B_EXPECT(mr_set_overlay_params(renderer, &overlays) == MR_OK, "group 13 restore failed");
+    TIER_B_EXPECT(mr_set_light_tuning_params(renderer, &lights) == MR_OK,
+        "group 14 restore failed");
+    TIER_B_EXPECT(mr_set_post_params(renderer, &post) == MR_OK, "tier-a exposure restore failed");
+    TIER_B_EXPECT(mr_select_animation(renderer, clipBefore) == MR_OK, "clip request restore failed");
+
+    if (!swap_and_wait(renderer, model, scene_index, "tier-b", &waited)) {
+        return 1;
+    }
+    TIER_B_EXPECT(mr_get_pass_toggle_params(renderer, &passes) == MR_OK,
+        "restored group 10 read failed");
+    TIER_B_EXPECT(mr_get_scene_resource_params(renderer, &resources) == MR_OK,
+        "restored group 11 read failed");
+    TIER_B_EXPECT(mr_get_animation_params(renderer, &animation) == MR_OK,
+        "restored group 12 read failed");
+    TIER_B_EXPECT(mr_get_overlay_params(renderer, &overlays) == MR_OK,
+        "restored group 13 read failed");
+    TIER_B_EXPECT(mr_get_light_tuning_params(renderer, &lights) == MR_OK,
+        "restored group 14 read failed");
+    TIER_B_EXPECT(mr_get_animation_selection(renderer, clip, (uint32_t)sizeof(clip)) == MR_OK,
+        "restored clip request read failed");
+    TIER_B_EXPECT(mr_get_post_params(renderer, &post) == MR_OK, "restored exposure read failed");
+    TIER_B_EXPECT(memcmp(&passes, &passesBefore, sizeof(passes)) == 0
+            && memcmp(&resources, &resourcesBefore, sizeof(resources)) == 0
+            && memcmp(&animation, &animationBefore, sizeof(animation)) == 0
+            && memcmp(&overlays, &overlaysBefore, sizeof(overlays)) == 0
+            && memcmp(&lights, &lightsBefore, sizeof(lights)) == 0
+            && same_float(post.exposure, postBefore.exposure) && strcmp(clip, clipBefore) == 0,
+        "the second swap did not restore every request");
+    printf("mr_api_host: tier-b: the second swap restored every request, %d frame(s)\n", waited);
+
+    /* The guards, none of which needs a frame: a struct that declares less than the
+     * published span, four nulls, a view past the six names and a null selection.
+     * The reads after them prove a refused call wrote nothing at all. */
+    TIER_B_REFUSE("mr_set_pass_toggle_params", mr_set_pass_toggle_params(renderer, &tinyPasses));
+    TIER_B_REFUSE("mr_get_overlay_params", mr_get_overlay_params(renderer, &tinyOverlays));
+    TIER_B_REFUSE("mr_set_scene_resource_params", mr_set_scene_resource_params(renderer, NULL));
+    TIER_B_REFUSE("mr_set_animation_params", mr_set_animation_params(NULL, &animation));
+    TIER_B_REFUSE("mr_get_light_tuning_params", mr_get_light_tuning_params(NULL, &lights));
+    TIER_B_REFUSE("mr_select_animation", mr_select_animation(NULL, "0"));
+    TIER_B_REFUSE("mr_select_animation", mr_select_animation(renderer, NULL));
+    TIER_B_REFUSE("mr_get_animation_selection", mr_get_animation_selection(renderer, NULL, 16u));
+    TIER_B_REFUSE("mr_get_animation_selection", mr_get_animation_selection(renderer, clip, 0u));
+    overlays.debug_view = 6u;
+    TIER_B_REFUSE("mr_set_overlay_params", mr_set_overlay_params(renderer, &overlays));
+    printf("mr_api_host: tier-b: size-first and guards refused %d call(s)\n", refusals);
+    TIER_B_EXPECT(mr_get_overlay_params(renderer, &overlays) == MR_OK,
+        "the refused overlay span was not the only thing refused");
+    TIER_B_EXPECT(memcmp(&overlays, &overlaysBefore, sizeof(overlays)) == 0,
+        "a refused call moved an overlay request");
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: tier-b: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: tier-b: PASS\n");
+    return 0;
+}
+
+#undef TIER_B_EXPECT
+#undef TIER_B_REFUSE
+
 /* The read-only face (M8-01 batch E2): four queries and the counters. A refused
  * call must not have moved anything either, which the read-back after the
  * refusals proves. */
@@ -538,6 +972,7 @@ int main(int argc, char** argv)
     int frames = 120;
     int selftest_only = 0;
     int want_tier_a = 0;
+    int want_tier_b = 0;
     int want_read_only = 0;
     int want_reload = 0;
     int number = 0;
@@ -557,6 +992,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--tier-a") == 0) {
             want_tier_a = 1;
+            continue;
+        }
+        if (strcmp(argument, "--tier-b") == 0) {
+            want_tier_b = 1;
             continue;
         }
         if (strcmp(argument, "--read-only") == 0) {
@@ -613,6 +1052,11 @@ int main(int argc, char** argv)
         fputs("mr_api_host: --reload needs --model PATH\n", stderr);
         return 1;
     }
+    /* The tier B arm reaches the load tail the same way, so it needs the same path. */
+    if (want_tier_b && !model) {
+        fputs("mr_api_host: --tier-b needs --model PATH\n", stderr);
+        return 1;
+    }
 
     desc.model_path = model;
     desc.driver = driver;
@@ -646,6 +1090,11 @@ int main(int argc, char** argv)
     }
 
     if (want_tier_a && tier_a(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_tier_b && tier_b(renderer, model, desc.scene_index) != 0) {
         mr_destroy(renderer);
         return 1;
     }
