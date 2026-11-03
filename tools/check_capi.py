@@ -8,7 +8,10 @@ fact. Three sources must agree on one set of names -- the manifest, the
 declarations in include/mr/mr.h and, with --dll, the export table of the built
 module.
 
-Checks: the manifest holds --expect-symbols entries with no duplicates; every
+Checks: the manifest holds --expect-symbols entries with no duplicates; the
+expected count is derived from the MR_CAPI_SYMBOLS list in CMakeLists.txt unless
+--expect-symbols overrides it, and the derived arm also requires the two name sets
+to agree, which is how a stale build directory shows up. Every
 name matches the mr_* function prefix rule and carries no C++ decoration; the
 header declares exactly the manifest set, keeps extern "C" for C++ hosts,
 includes no SDL header and stays pure ASCII (a target that links libmr PRIVATE
@@ -45,6 +48,13 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+CMAKE_LISTS = ROOT / "CMakeLists.txt"
+
+# The list CMake writes api-manifest.txt from. The census reads it out of the
+# build file instead of carrying a count of its own: M7-00 pinned five names in
+# three places at once, and every batch since has had to remember to move all
+# three together.
+REGISTERED = re.compile(r"^set\(MR_CAPI_SYMBOLS(.*?)\)", re.S | re.M)
 
 # The frozen prefix rule: functions are mr_*. Anything else is either a new rule
 # or a mistake, and this census is what notices.
@@ -204,6 +214,16 @@ def manifest_symbols(path):
     return names
 
 
+def registered_symbols(cmake_path):
+    """The MR_CAPI_SYMBOLS list as the build file holds it, which is what the
+    manifest is generated from at configure time."""
+    text = Path(cmake_path).read_text(encoding="utf-8")
+    match = REGISTERED.search(text)
+    if match is None:
+        raise CensusError(f"{Path(cmake_path).name} has no set(MR_CAPI_SYMBOLS ...) list")
+    return [token for token in match.group(1).split() if token]
+
+
 def header_declarations(path):
     text = Path(path).read_text(encoding="utf-8")
     return HEADER_DECL.findall(text), text
@@ -220,7 +240,13 @@ def public_headers(header_path):
     ]
 
 
-def inspect(manifest_path, header_path, expect_symbols=5, dll_path=None):
+def inspect(
+    manifest_path,
+    header_path,
+    expect_symbols=None,
+    dll_path=None,
+    cmake_path=str(CMAKE_LISTS),
+):
     problems = []
     stats = {
         "manifest": 0,
@@ -243,6 +269,25 @@ def inspect(manifest_path, header_path, expect_symbols=5, dll_path=None):
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         problems.append(f"manifest lists duplicate(s): {' '.join(duplicates)}")
+    if expect_symbols is None:
+        # Derived rather than remembered. The build file is the register the
+        # manifest is generated from, so a count that only the census knew would
+        # go stale on every batch that adds a symbol.
+        try:
+            registered = registered_symbols(cmake_path)
+        except (CensusError, OSError) as error:
+            problems.append(f"cannot derive the expected symbol count: {error}")
+            return stats, problems
+        expect_symbols = len(registered)
+        absent = sorted(set(registered) - set(names))
+        unregistered = sorted(set(names) - set(registered))
+        if absent or unregistered:
+            # Both lists are internally consistent, so the only way they differ is
+            # a build directory configured before the list changed.
+            problems.append(
+                "manifest and MR_CAPI_SYMBOLS differ: "
+                f"missing={absent} extra={unregistered} (re-run cmake configure)"
+            )
     if len(names) != expect_symbols:
         problems.append(f"manifest lists {len(names)} symbol(s), expected {expect_symbols}")
 
@@ -474,6 +519,29 @@ def selftest():
         _, problems = inspect(manifest, header, expect_symbols=3)
         expect(not problems, "clean fixture must pass")
 
+        cmake = root / "CMakeLists.txt"
+        cmake.write_text(
+            "set(MR_CAPI_SYMBOLS\n  mr_alpha\n  mr_beta_frame\n  mr_destroy)\n",
+            encoding="utf-8",
+        )
+        _, problems = inspect(manifest, header, cmake_path=str(cmake))
+        expect(not problems, "the derived count must pass a manifest from the same list")
+
+        write_manifest(names + ["mr_gamma"])
+        header.write_text(header_text("MR_API void mr_gamma(void);\n"), encoding="utf-8")
+        _, problems = inspect(manifest, header, cmake_path=str(cmake))
+        expect(problems, "a manifest ahead of the build file must fail the derivation")
+        write_manifest(names)
+        header.write_text(header_text(), encoding="utf-8")
+
+        cmake.write_text("project(x)\n", encoding="utf-8")
+        _, problems = inspect(manifest, header, cmake_path=str(cmake))
+        expect(problems, "a build file without the symbol list must fail with the reason")
+        cmake.write_text(
+            "set(MR_CAPI_SYMBOLS\n  mr_alpha\n  mr_beta_frame\n  mr_destroy)\n",
+            encoding="utf-8",
+        )
+
         dll = root / "mr.dll"
         clean_dll = build_pe(names, [("KERNEL32.dll", ["GetProcAddress", "LoadLibraryA"])])
         dll.write_bytes(clean_dll)
@@ -581,7 +649,17 @@ def main():
         help="public header to read declarations from (default: include/mr/mr.h)",
     )
     parser.add_argument("--dll", help="built module whose export table is compared (Windows only)")
-    parser.add_argument("--expect-symbols", type=int, default=5)
+    parser.add_argument(
+        "--expect-symbols",
+        type=int,
+        default=None,
+        help="count the manifest must hold (default: derive it from MR_CAPI_SYMBOLS)",
+    )
+    parser.add_argument(
+        "--cmake-list",
+        default=str(CMAKE_LISTS),
+        help="build file the MR_CAPI_SYMBOLS list is read from (default: CMakeLists.txt)",
+    )
     parser.add_argument(
         "--selftest", action="store_true", help="prove the census catches its failure modes"
     )
@@ -592,7 +670,9 @@ def main():
     if not args.manifest:
         parser.error("--manifest is required unless --selftest is used")
 
-    stats, problems = inspect(args.manifest, args.header, args.expect_symbols, args.dll)
+    stats, problems = inspect(
+        args.manifest, args.header, args.expect_symbols, args.dll, args.cmake_list
+    )
     print_report(stats, problems)
     return 1 if problems else 0
 

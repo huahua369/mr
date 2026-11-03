@@ -2581,6 +2581,210 @@ void Renderer::advanceAnimation(float deltaSeconds)
     applyAnimationTime(animationTime_);
 }
 
+// Tier A runtime tunables (M8-00). Each one stores into config_ and re-derives
+// the member the frame path reads, with the expression initialize uses, so the
+// next load tail restores the host's value rather than the startup one. Log lines
+// mark a change that actually happened; an unchanged write is silent.
+void Renderer::applyShadowSwitches()
+{
+    shadowsEnabled_ = config_.shadows || config_.shadowDebug ||
+        config_.shadowMapDebug || config_.shadowFrustumDebug;
+}
+
+void Renderer::setCameraMode(CameraMode mode)
+{
+    if (config_.cameraMode == mode && camera_.mode() == mode) {
+        return;
+    }
+    config_.cameraMode = mode;
+    camera_.setMode(mode, window_);
+    logInfo("Knob: camera mode %s", camera_.modeName());
+}
+
+void Renderer::setBloomThreshold(float threshold)
+{
+    const float stored = std::max(threshold, 0.0f);
+    if (config_.bloomThreshold == threshold && bloomThreshold_ == stored) {
+        return;
+    }
+    config_.bloomThreshold = threshold;
+    bloomThreshold_ = stored;
+    logInfo("Knob: bloom threshold %.3f", bloomThreshold_);
+}
+
+void Renderer::setBloomIntensity(float intensity)
+{
+    const float stored = std::max(intensity, 0.0f);
+    if (config_.bloomIntensity == intensity && bloomIntensity_ == stored) {
+        return;
+    }
+    config_.bloomIntensity = intensity;
+    bloomIntensity_ = stored;
+    logInfo("Knob: bloom intensity %.3f", bloomIntensity_);
+}
+
+void Renderer::setShadowsEnabled(bool enabled)
+{
+    if (config_.shadows == enabled) {
+        return;
+    }
+    config_.shadows = enabled;
+    applyShadowSwitches();
+    logInfo("Knob: shadows %s", shadowsEnabled_ ? "on" : "off");
+}
+
+void Renderer::setShadowDebug(bool enabled)
+{
+    if (config_.shadowDebug == enabled) {
+        return;
+    }
+    config_.shadowDebug = enabled;
+    applyShadowSwitches();
+    logInfo("Knob: shadow debug %s (shadow pass %s)",
+        enabled ? "on" : "off",
+        shadowsEnabled_ ? "on" : "off");
+}
+
+void Renderer::setShadowMapDebug(bool enabled)
+{
+    if (config_.shadowMapDebug == enabled) {
+        return;
+    }
+    config_.shadowMapDebug = enabled;
+    applyShadowSwitches();
+    // The same suppression initialize applies: the shadow map view replaces whole
+    // pixels, so the transmission channel has to leave the frame with them.
+    transmissionEnabled_ = config_.transmission &&
+        !(debugShading(config_.debugView) || enabled);
+    logInfo("Knob: shadow map view %s (shadow pass %s, transmission %s)",
+        enabled ? "on" : "off",
+        shadowsEnabled_ ? "on" : "off",
+        transmissionEnabled_ ? "on" : "off");
+}
+
+void Renderer::setShadowBias(float bias)
+{
+    const float stored = std::max(bias, 0.0f);
+    if (config_.shadowBias == bias && shadowBias_ == stored) {
+        return;
+    }
+    config_.shadowBias = bias;
+    shadowBias_ = stored;
+    logInfo("Knob: shadow bias %.5f", shadowBias_);
+}
+
+void Renderer::setShadowNormalOffsetTexels(float texels)
+{
+    const float stored = std::max(texels, 0.0f);
+    if (config_.shadowNormalOffsetTexels == texels &&
+        shadowNormalOffsetTexels_ == stored) {
+        return;
+    }
+    config_.shadowNormalOffsetTexels = texels;
+    shadowNormalOffsetTexels_ = stored;
+    logInfo("Knob: shadow normal offset %.3f texels", shadowNormalOffsetTexels_);
+}
+
+void Renderer::setShadowPcfRadius(float radius)
+{
+    const float stored = std::max(radius, 0.0f);
+    if (config_.shadowPcfRadius == radius && shadowPcfRadius_ == stored) {
+        return;
+    }
+    config_.shadowPcfRadius = radius;
+    shadowPcfRadius_ = stored;
+    logInfo("Knob: shadow PCF radius %.3f texels", shadowPcfRadius_);
+}
+
+void Renderer::setAoIntensity(float intensity)
+{
+    if (config_.aoIntensity == intensity) {
+        return;
+    }
+    config_.aoIntensity = intensity;
+    logInfo("Knob: AO intensity %.3f", config_.aoIntensity);
+}
+
+void Renderer::setAoRadius(float radius)
+{
+    if (config_.aoRadius == radius) {
+        return;
+    }
+    config_.aoRadius = radius;
+    logInfo("Knob: AO radius %.3f view units", config_.aoRadius);
+}
+
+void Renderer::setInstancingEnabled(bool enabled)
+{
+    if (config_.instancing == enabled) {
+        return;
+    }
+    config_.instancing = enabled;
+    instancingEnabled_ = enabled;
+    logInfo("Knob: instancing %s", instancingEnabled_ ? "on" : "off");
+}
+
+void Renderer::setLodEnabled(bool enabled)
+{
+    if (config_.lod == enabled) {
+        return;
+    }
+    config_.lod = enabled;
+    lodEnabled_ = enabled;
+    logInfo("Knob: LOD %s", lodEnabled_ ? "on" : "off");
+}
+
+void Renderer::setLodMaxLevel(int level)
+{
+    const std::uint32_t stored = static_cast<std::uint32_t>(
+        std::clamp(level, 0, static_cast<int>(lod::kMaxLevels) - 1));
+    if (config_.lodMaxLevel == level && lodMaxLevel_ == stored) {
+        return;
+    }
+    config_.lodMaxLevel = level;
+    lodMaxLevel_ = stored;
+    logInfo("Knob: LOD max level %u", lodMaxLevel_);
+}
+
+void Renderer::setAnimationSpeed(float speed)
+{
+    const float stored = std::clamp(speed, 0.0f, 10.0f);
+    if (config_.animationSpeed == speed && animationSpeed_ == stored) {
+        return;
+    }
+    config_.animationSpeed = speed;
+    animationSpeed_ = stored;
+    logInfo("Knob: animation speed %.3f", animationSpeed_);
+}
+
+void Renderer::setPassTimingsEnabled(bool enabled)
+{
+    if (config_.passTimings == enabled) {
+        return;
+    }
+    config_.passTimings = enabled;
+    passTimingsEnabled_ = enabled;
+    logInfo("Knob: pass timings %s", passTimingsEnabled_ ? "on" : "off");
+}
+
+void Renderer::setLoadBudgetKib(std::uint32_t kib)
+{
+    if (config_.loadBudgetKib == kib) {
+        return;
+    }
+    config_.loadBudgetKib = kib;
+    logInfo("Knob: load budget %u KiB per frame (clamped 64-262144 at use)", kib);
+}
+
+void Renderer::setLoadTimeSliceMs(std::uint32_t ms)
+{
+    if (config_.loadTimeSliceMs == ms) {
+        return;
+    }
+    config_.loadTimeSliceMs = ms;
+    logInfo("Knob: load time slice %u ms per frame (clamped 1-500 at use)", ms);
+}
+
 // Loads the stages a scene draw needs: one vertex shader per variant the scene
 // actually draws with plus the three shared fragment stages. Anything already
 // loaded is kept, so a swap only builds the variants the new scene adds.

@@ -405,7 +405,27 @@ set(MR_CAPI_SYMBOLS
   mr_begin_frame
   mr_destroy
   mr_get_last_error
-  mr_capture)
+  mr_capture
+  mr_set_post_params
+  mr_get_post_params
+  mr_set_shadow_params
+  mr_get_shadow_params
+  mr_set_ao_params
+  mr_get_ao_params
+  mr_set_lod_params
+  mr_get_lod_params
+  mr_set_playback_params
+  mr_get_playback_params
+  mr_reset_animation
+  mr_set_camera_params
+  mr_get_camera_params
+  mr_mark_camera_user_adjusted
+  mr_set_diagnostics_params
+  mr_get_diagnostics_params
+  mr_set_batching_params
+  mr_get_batching_params
+  mr_set_load_tuning_params
+  mr_get_load_tuning_params)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

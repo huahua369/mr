@@ -16,6 +16,17 @@
  *     the GPU, and the library never calls back into the host.
  *   - Pipeline variants are created synchronously by the driver, so the set of
  *     drawable variants changes only while loading, never inside a frame.
+ *
+ * The tier A parameter groups below carry the knobs the frame path reads every
+ * frame: a write lands on the next mr_begin_frame and needs no rebuild. Each
+ * group is one struct with a size-first preamble, so a host built against an
+ * older header keeps working when fields are appended to the tail. The rule for
+ * appending is the one MrDesc already follows: new fields go at the tail, the
+ * accepted minimum span keeps its old value, and the library reads a tail field
+ * only when the declared size reaches it. Callers that want the current values
+ * read first (the _INIT macros zero everything but size, which is not the same
+ * as the library default). Knobs that need a rebuild or that decide the drawable
+ * variant set are not in this batch and are not accepted here.
  */
 #ifndef MR_MR_H
 #define MR_MR_H
@@ -55,6 +66,16 @@ extern "C"
         MR_ERR_ASSET = 4,
         MR_ERR_INTERNAL = 5
     } MrResult;
+
+    /* Mirrors mr::CameraMode (src/render/camera.h). The numbers are the ABI and
+     * stay; the C++ enumerator names stay inside the library. Stored as
+     * uint32_t in MrCameraParams so the field width does not depend on how a
+     * given compiler sizes an enum. */
+    typedef enum MrCameraMode
+    {
+        MR_CAMERA_ORBIT = 0,
+        MR_CAMERA_FLY = 1
+    } MrCameraMode;
 
     /* Opaque renderer instance. Created by mr_create, released by mr_destroy. */
     typedef struct MrRenderer MrRenderer;
@@ -105,6 +126,178 @@ extern "C"
         0, 0, 0, 0, -1, 0, 0             \
     }
 
+    /* ---------------------------------------------------------------------
+     * Tier A parameter groups (M8-01 batch E1).
+     *
+     * These carry the knobs the frame path reads every frame, so a write lands
+     * on the next mr_begin_frame and creates no GPU object. Two differences
+     * from MrDesc matter to a host:
+     *   - The fields are live values, not creation requests. A set applies every
+     *     field inside the declared span literally, zero included, so a struct
+     *     that was initialised by its _INIT macro and not read first would drive
+     *     those knobs to zero. Read first with the matching mr_get_* to change
+     *     one knob; fill the whole struct to change several at once.
+     *   - Non-zero is on for every boolean, and the value is the state, not a
+     *     toggle request. Writing the value a knob already has is a no-op.
+     * A group is one struct so appending a knob is a tail field, never a new
+     * entry point. *_V0_SIZE is the span this batch publishes and the minimum a
+     * host may declare: it is anchored to the last field of the current layout,
+     * so appending a field later cannot raise it. Booleans precede the floats in
+     * every group, which keeps all nine layouts padding-free and therefore
+     * identical to what an FFI binding reads.
+     * ------------------------------------------------------------------- */
+
+    /* The byte span up to and including one field. Every _V0_SIZE below anchors
+     * it to that layout's last field, which is how MrDesc already publishes
+     * MR_DESC_V0_SIZE, and it is what lets a later batch append a field without
+     * raising the minimum a host may declare. */
+#define MR_FIELD_SPAN(type, field) \
+    ((uint32_t)(offsetof(type, field) + sizeof(((type*)0)->field)))
+
+    /* Colour grading and bloom strength. Clamped like the CLI: thresholds and
+     * intensities below zero are stored as zero. */
+    typedef struct MrPostParams
+    {
+        uint32_t size;
+        float exposure;
+        float bloom_threshold;
+        float bloom_intensity;
+    } MrPostParams;
+
+/* Span of the layout first published: every field through bloom_intensity. */
+#define MR_POST_PARAMS_V0_SIZE MR_FIELD_SPAN(MrPostParams, bloom_intensity)
+
+#define MR_POST_PARAMS_INIT \
+    { (uint32_t)sizeof(MrPostParams), 0.0f, 0.0f, 0.0f }
+
+    /* The shadow pass and its filter. shadow_map_debug also forces the shadow
+     * pass on, and, exactly as the startup path does, takes screen-space
+     * transmission out of the frame while it is on. */
+    typedef struct MrShadowParams
+    {
+        uint32_t size;
+        uint32_t shadows;
+        uint32_t shadow_debug;
+        uint32_t shadow_map_debug;
+        float bias;
+        float normal_offset_texels;
+        float pcf_radius;
+    } MrShadowParams;
+
+/* Span of the layout first published: every field through pcf_radius. */
+#define MR_SHADOW_PARAMS_V0_SIZE MR_FIELD_SPAN(MrShadowParams, pcf_radius)
+
+#define MR_SHADOW_PARAMS_INIT \
+    { (uint32_t)sizeof(MrShadowParams), 0, 0, 0, 0.0f, 0.0f, 0.0f }
+
+    /* Screen-space ambient occlusion strength and reach. Both are inert unless
+     * the scene was created with AO on, because that switch decides which
+     * fragment stages get compiled. */
+    typedef struct MrAoParams
+    {
+        uint32_t size;
+        float intensity;
+        float radius;
+    } MrAoParams;
+
+/* Span of the layout first published: every field through radius. */
+#define MR_AO_PARAMS_V0_SIZE MR_FIELD_SPAN(MrAoParams, radius)
+
+#define MR_AO_PARAMS_INIT \
+    { (uint32_t)sizeof(MrAoParams), 0.0f, 0.0f }
+
+    /* Automatic level of detail. max_level clamps to the chain's own depth, and
+     * disabling LOD pins every chain to level 0 rather than dropping them. */
+    typedef struct MrLodParams
+    {
+        uint32_t size;
+        uint32_t enabled;
+        int32_t max_level;
+    } MrLodParams;
+
+/* Span of the layout first published: every field through max_level. */
+#define MR_LOD_PARAMS_V0_SIZE MR_FIELD_SPAN(MrLodParams, max_level)
+
+#define MR_LOD_PARAMS_INIT \
+    { (uint32_t)sizeof(MrLodParams), 0, 0 }
+
+    /* Clip playback. time is wrapped into the clip by the same rule the running
+     * frame uses, so out-of-range values seek rather than fail. Speed clamps to
+     * 0..10 and 0 holds the clip at the current position. */
+    typedef struct MrPlaybackParams
+    {
+        uint32_t size;
+        uint32_t paused;
+        uint32_t loop;
+        float time;
+        float speed;
+    } MrPlaybackParams;
+
+/* Span of the layout first published: every field through speed. */
+#define MR_PLAYBACK_PARAMS_V0_SIZE MR_FIELD_SPAN(MrPlaybackParams, speed)
+
+#define MR_PLAYBACK_PARAMS_INIT \
+    { (uint32_t)sizeof(MrPlaybackParams), 0, 0, 0.0f, 0.0f }
+
+    /* Camera navigation mode. Orbit re-frames on the next scene load, Fly does
+     * not; the field is what the re-framing reads, so a host that switched modes
+     * keeps the mode it chose. */
+    typedef struct MrCameraParams
+    {
+        uint32_t size;
+        uint32_t mode;
+    } MrCameraParams;
+
+/* Span of the layout first published: every field through mode. */
+#define MR_CAMERA_PARAMS_V0_SIZE MR_FIELD_SPAN(MrCameraParams, mode)
+
+#define MR_CAMERA_PARAMS_INIT \
+    { (uint32_t)sizeof(MrCameraParams), 0 }
+
+    /* Per-pass CPU timing samples. Turning it on changes only log output; the
+     * summary prints when the renderer is destroyed. */
+    typedef struct MrDiagnosticsParams
+    {
+        uint32_t size;
+        uint32_t pass_timings;
+    } MrDiagnosticsParams;
+
+/* Span of the layout first published: every field through pass_timings. */
+#define MR_DIAGNOSTICS_PARAMS_V0_SIZE MR_FIELD_SPAN(MrDiagnosticsParams, pass_timings)
+
+#define MR_DIAGNOSTICS_PARAMS_INIT \
+    { (uint32_t)sizeof(MrDiagnosticsParams), 0 }
+
+    /* Instance batching. Affects how visible primitives are grouped, not which
+     * pipelines exist, so the instance buffer is already allocated either way. */
+    typedef struct MrBatchingParams
+    {
+        uint32_t size;
+        uint32_t instancing;
+    } MrBatchingParams;
+
+/* Span of the layout first published: every field through instancing. */
+#define MR_BATCHING_PARAMS_V0_SIZE MR_FIELD_SPAN(MrBatchingParams, instancing)
+
+#define MR_BATCHING_PARAMS_INIT \
+    { (uint32_t)sizeof(MrBatchingParams), 0 }
+
+    /* Background upload budget. Both take effect on the next upload slice of a
+     * load still in progress and are clamped at that point: 64..262144 KiB and
+     * 1..500 ms. */
+    typedef struct MrLoadTuningParams
+    {
+        uint32_t size;
+        uint32_t budget_kib;
+        uint32_t time_slice_ms;
+    } MrLoadTuningParams;
+
+/* Span of the layout first published: every field through time_slice_ms. */
+#define MR_LOAD_TUNING_PARAMS_V0_SIZE MR_FIELD_SPAN(MrLoadTuningParams, time_slice_ms)
+
+#define MR_LOAD_TUNING_PARAMS_INIT \
+    { (uint32_t)sizeof(MrLoadTuningParams), 0, 0 }
+
     /* Creates a renderer with a library-owned convenience window and loads the
      * scene. The host owns the window and the event loop in the attached path,
      * which is not part of this spike. Returns NULL on failure, with the reason
@@ -130,6 +323,79 @@ extern "C"
      * presented. Waiting for the scene to be ready is the host's job -- count
      * frames in its own loop, the way --capture-at counts them in the CLI. */
     MR_API MrResult mr_capture(MrRenderer* renderer, const char* path);
+
+    /* ---------------------------------------------------------------------
+     * Tier A entry points (M8-01 batch E1).
+     *
+     * A set applies every field inside the declared span and takes effect on the
+     * next mr_begin_frame; a get fills the fields the declared span reaches with
+     * the live values and writes nothing past it. A null handle, a null struct
+     * and a size below the group's _V0_SIZE all return MR_ERR_INVALID_ARGUMENT
+     * with the reason on mr_get_last_error: the library will not guess which
+     * knobs a shorter struct meant. Knobs that need a rebuild, and the ones that
+     * decide the drawable variant set, are not in this batch, so passing them is
+     * not possible here rather than refused at runtime.
+     * ------------------------------------------------------------------- */
+
+    /* Group 1: tone mapping exposure and the two bloom strengths. */
+    MR_API MrResult mr_set_post_params(MrRenderer* renderer, const MrPostParams* params);
+    MR_API MrResult mr_get_post_params(MrRenderer* renderer, MrPostParams* params);
+
+    /* Group 2: the shadow pass, its two debug views and the three filter
+     * weights. Bias, normal offset and PCF radius below zero are stored zero. */
+    MR_API MrResult mr_set_shadow_params(MrRenderer* renderer, const MrShadowParams* params);
+    MR_API MrResult mr_get_shadow_params(MrRenderer* renderer, MrShadowParams* params);
+
+    /* Group 3: ambient occlusion strength and reach. */
+    MR_API MrResult mr_set_ao_params(MrRenderer* renderer, const MrAoParams* params);
+    MR_API MrResult mr_get_ao_params(MrRenderer* renderer, MrAoParams* params);
+
+    /* Group 4: automatic level of detail and the level it may choose. */
+    MR_API MrResult mr_set_lod_params(MrRenderer* renderer, const MrLodParams* params);
+    MR_API MrResult mr_get_lod_params(MrRenderer* renderer, MrLodParams* params);
+
+    /* Group 5: clip playback. Seek wraps into the clip, so a time past the end
+     * lands where a looping clip would have gone rather than failing. Speed
+     * clamps to 0..10. Both functions are inert while the scene has no animation
+     * clip, which the get reports as a time of zero. */
+    MR_API MrResult mr_set_playback_params(MrRenderer* renderer, const MrPlaybackParams* params);
+    MR_API MrResult mr_get_playback_params(MrRenderer* renderer, MrPlaybackParams* params);
+
+    /* Seeks the clip back to its start and leaves the pause state as it is, the
+     * same thing the CLI's Home key does. */
+    MR_API MrResult mr_reset_animation(MrRenderer* renderer);
+
+    /* Group 6: camera navigation mode. */
+    MR_API MrResult mr_set_camera_params(MrRenderer* renderer, const MrCameraParams* params);
+    MR_API MrResult mr_get_camera_params(MrRenderer* renderer, MrCameraParams* params);
+
+    /* Claims the viewpoint, so the next scene load keeps the pose the host moved
+     * to instead of re-framing the model. The library sets it from its own mouse
+     * and keyboard handling; a host that drives the camera itself through the
+     * accessors, or that positions it from a script, has to call this once or a
+     * reload silently restores the automatic framing. */
+    MR_API MrResult mr_mark_camera_user_adjusted(MrRenderer* renderer);
+
+    /* Group 7: per-pass CPU timing samples. The summary prints when the renderer
+     * is destroyed, so a host that never turns it on sees no timing lines. */
+    MR_API MrResult mr_set_diagnostics_params(
+        MrRenderer* renderer,
+        const MrDiagnosticsParams* params);
+    MR_API MrResult mr_get_diagnostics_params(MrRenderer* renderer, MrDiagnosticsParams* params);
+
+    /* Group 8: instance batching. */
+    MR_API MrResult mr_set_batching_params(MrRenderer* renderer, const MrBatchingParams* params);
+    MR_API MrResult mr_get_batching_params(MrRenderer* renderer, MrBatchingParams* params);
+
+    /* Group 9: the background upload budget. Both are read when the next slice
+     * of an in-progress load runs and are clamped there, so a value out of range
+     * is stored as given and used at the bound. */
+    MR_API MrResult mr_set_load_tuning_params(
+        MrRenderer* renderer,
+        const MrLoadTuningParams* params);
+    MR_API MrResult mr_get_load_tuning_params(
+        MrRenderer* renderer,
+        MrLoadTuningParams* params);
 
 #if defined(__cplusplus)
 }

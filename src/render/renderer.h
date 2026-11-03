@@ -210,6 +210,10 @@ public:
 
     Camera& camera() { return camera_; }
     const Camera& camera() const { return camera_; }
+    // Startup mode and live mode move together: a swap re-frames the camera from
+    // config_.cameraMode, so a host that changed the mode mid-session has to have
+    // written that field or the next scene silently restores the original one.
+    void setCameraMode(CameraMode mode);
     const asset::Scene& scene() const { return scene_; }
     const std::string& modelName() const { return modelName_; }
 
@@ -217,6 +221,52 @@ public:
     float exposure() const { return exposure_; }
     // The clamped --light-scale the loaded scene is ranked and shaded with.
     float lightScale() const { return lightScale_; }
+
+    // Runtime tunables behind the libmr C ABI (M8-00 tier A): every one writes
+    // config_ and re-derives the member the frame path actually reads, with the
+    // same expression initialize uses. Writing only the member would make the
+    // next load tail restore the startup value, because initializeAnimation,
+    // initializeLod and the shadow block all re-derive from config_.
+    void setBloomThreshold(float threshold);
+    void setBloomIntensity(float intensity);
+    void setShadowsEnabled(bool enabled);
+    void setShadowDebug(bool enabled);
+    void setShadowMapDebug(bool enabled);
+    void setShadowBias(float bias);
+    void setShadowNormalOffsetTexels(float texels);
+    void setShadowPcfRadius(float radius);
+    void setAoIntensity(float intensity);
+    void setAoRadius(float radius);
+    void setInstancingEnabled(bool enabled);
+    void setLodEnabled(bool enabled);
+    void setLodMaxLevel(int level);
+    void setAnimationSpeed(float speed);
+    void setPassTimingsEnabled(bool enabled);
+    void setLoadBudgetKib(std::uint32_t kib);
+    void setLoadTimeSliceMs(std::uint32_t ms);
+
+    // The read side of the same tunables. These report what the frame path uses,
+    // which for the clamped weights is the clamped value rather than the number
+    // a host asked for; the three without a member are read straight out of
+    // config_ because their only consumers read config_ at the point of use.
+    float bloomThreshold() const { return bloomThreshold_; }
+    float bloomIntensity() const { return bloomIntensity_; }
+    // The switch the host asked for, not the pass state: shadowsEnabled() is the
+    // OR of the three debug views with it, so reporting that as the knob value
+    // would turn a read-modify-write round trip into a shadow switch that can
+    // never be turned off again.
+    bool shadowsRequested() const { return config_.shadows; }
+    bool shadowDebug() const { return config_.shadowDebug; }
+    bool shadowMapDebug() const { return config_.shadowMapDebug; }
+    float shadowBias() const { return shadowBias_; }
+    float shadowNormalOffsetTexels() const { return shadowNormalOffsetTexels_; }
+    float shadowPcfRadius() const { return shadowPcfRadius_; }
+    float aoIntensity() const { return config_.aoIntensity; }
+    float aoRadius() const { return config_.aoRadius; }
+    bool instancingEnabled() const { return instancingEnabled_; }
+    bool passTimingsEnabled() const { return passTimingsEnabled_; }
+    std::uint32_t loadBudgetKib() const { return config_.loadBudgetKib; }
+    std::uint32_t loadTimeSliceMs() const { return config_.loadTimeSliceMs; }
 
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
     std::uint32_t lastShadowDrawCalls() const { return lastShadowDrawCalls_; }
@@ -289,6 +339,11 @@ public:
     int targetHeight() const { return targetHeight_; }
 
 private:
+    // The four shadow switches OR into one gate, the same expression initialize
+    // uses at the top of the member copies. Only the runtime setters route through
+    // here; the startup path keeps its literal line.
+    void applyShadowSwitches();
+
     struct SamplerEntry
     {
         asset::SamplerDesc description;
