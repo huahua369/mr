@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""M7-00 S4 / M8-01 E1 ctypes arm: drive libmr's C ABI from a scripting host.
+"""M7-00 S4 / M8-01 E1+E2 ctypes arm: drive libmr's C ABI from a scripting host.
 
 This is the "C ABI is also the script seam" criterion (docs/implementation-checklist.md,
 M7-00 table 5) reduced to what a foreign host can actually observe, plus the tier A
 knob round trip M8-00 table 6 asks for. ctypes is in the standard library, so the arm
-needs no new dependency and no C compiler: it mirrors MrDesc and the nine parameter
-groups itself and passes size = ctypes.sizeof(mirror), which is exactly the situation
-every FFI binding is in -- the layout is re-declared, not inherited.
+needs no new dependency and no C compiler: it mirrors MrDesc, the nine parameter
+groups and the counter struct itself and passes size = ctypes.sizeof(mirror), which is
+exactly the situation every FFI binding is in -- the layout is re-declared, not
+inherited.
 
-Three arms. The first two share a process, the way they did before E1:
+Four arms. The first two share a process, the way they did before E1:
 
   1. v0 shape. A host compiled against the header before shader_dir passes sizeof
      of its own struct, 56 bytes -- two more than the 52 byte v0 span the library
@@ -29,6 +30,13 @@ Three arms. The first two share a process, the way they did before E1:
      read-back then proves. sizeof(mirror) is pinned against the header's _V0_SIZE
      before anything loads, so a tail append or a reorder is named here rather than
      surfacing as a wrong value read back from a renderer.
+  4. The read-only face and the model swap (--arm read-only, M8-01 batch E2). The
+     four queries and MrSceneStats report what the renderer already holds, so this
+     arm creates nothing to measure: it waits for the scene with the same bounded
+     loop the C host uses, reads the ten counters twice and compares the two mirror
+     images byte for byte -- a query that consumed a counter would show up there and
+     nowhere else. Then it asks mr_load_model for the path the descriptor handed
+     over, which is the asset-registry hit path, so the wait is deterministic.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -44,6 +52,7 @@ move the pixel baseline.
 
 Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pixel/ctypes.bmp
                         or:    python tools/abi_ctypes.py --arm tier
+                        or:    python tools/abi_ctypes.py --arm read-only
 """
 
 import argparse
@@ -226,6 +235,33 @@ _GROUP_TYPES = [
 # The span gate's own sentence, pinned the way the create arm pins its v0 text.
 GROUP_REFUSAL = "{entry}: struct size is below the v0 layout size."
 
+# The read-only layout (M8-01 batch E2). It is the one published struct a host
+# never fills in: mr_scene_stats writes it and nothing reads it, so the size field
+# is the host's own and must come back unchanged. Eleven four-byte fields, so
+# sizeof and the header span are again the same number.
+MR_SCENE_STATS_SIZE = 44
+_SCENE_STATS_FIELDS = [
+    ("size", ctypes.c_uint32),
+    ("draw_calls", ctypes.c_uint32),
+    ("shadow_draw_calls", ctypes.c_uint32),
+    ("instances", ctypes.c_uint32),
+    ("shadow_instances", ctypes.c_uint32),
+    ("batches", ctypes.c_uint32),
+    ("culled_primitives", ctypes.c_uint32),
+    ("visible_primitives", ctypes.c_uint32),
+    ("shadow_casters", ctypes.c_uint32),
+    ("frame_skipped", ctypes.c_uint32),
+    ("retired_target_groups", ctypes.c_uint32),
+]
+
+
+class MrSceneStats(ctypes.Structure):
+    _fields_ = _SCENE_STATS_FIELDS
+
+
+# The counter fields, without the size slot the library never owns.
+STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
+
 # MrResult, restated: a foreign host compares numbers, not enumerators.
 MR_OK = 0
 MR_INVALID_ARGUMENT = 1
@@ -233,8 +269,15 @@ MR_INVALID_ARGUMENT = 1
 # Frames between a write and the read-back, not args.frames: see run_tier_arm.
 TIER_FRAMES = 2
 
+# The scene-wait budget of the E2 arms, frames rather than seconds, for the same
+# reason the C host uses one: it tells a stuck renderer from a slow machine.
+WAIT_FRAMES = 600
+
 # Every exported name, so bind() can prove it declared them all. The two entries
-# without a struct sit with their group.
+# without a struct sit with their group, and so do the five of batch E2: three
+# queries report into one host-owned integer, one reports the counter struct above
+# and one takes a path. An untyped c_void_p would let a wrong argument width pass
+# the manifest census and corrupt the call, so each restates its own signature.
 _PLAIN_FUNCTIONS = {
     "mr_create": (ctypes.c_void_p, [ctypes.c_void_p]),
     "mr_begin_frame": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_float]),
@@ -243,6 +286,11 @@ _PLAIN_FUNCTIONS = {
     "mr_capture": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p]),
     "mr_reset_animation": (ctypes.c_uint32, [ctypes.c_void_p]),
     "mr_mark_camera_user_adjusted": (ctypes.c_uint32, [ctypes.c_void_p]),
+    "mr_load_model": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32]),
+    "mr_is_scene_ready": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_is_pending_load": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_load_failed": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_scene_stats": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(MrSceneStats)]),
 }
 
 
@@ -286,7 +334,7 @@ def last_error(lib) -> str:
     return buffer.value.decode("utf-8", errors="replace")
 
 
-def fill(desc, args, asset_root: bytes, shader_dir: bytes | None) -> None:
+def fill(desc, args, asset_root: bytes, shader_dir: bytes | None, model: bytes | None = None) -> None:
     desc.size = ctypes.sizeof(desc)
     desc.asset_root = asset_root
     desc.driver = args.driver.encode("utf-8")
@@ -296,6 +344,8 @@ def fill(desc, args, asset_root: bytes, shader_dir: bytes | None) -> None:
     desc.scene_index = -1
     if shader_dir is not None:
         desc.shader_dir = shader_dir
+    if model is not None:
+        desc.model_path = model
 
 
 def run_v0_arm(lib, args, asset_root: bytes) -> int:
@@ -480,6 +530,252 @@ def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def query_one(lib, entry: str, handle):
+    """One of the three boolean queries, into the integer the header asks for.
+
+    The ABI publishes 0 or 1 in a uint32_t rather than a C bool, so a mirror of
+    c_bool here would read a byte the library never writes.
+    """
+    out = ctypes.c_uint32(0)
+    if getattr(lib, entry)(handle, ctypes.byref(out)) != MR_OK:
+        print(f"abi_ctypes: FAIL {entry}: {last_error(lib)}")
+        return None
+    return out.value
+
+
+def stats_snapshot(lib, handle):
+    """mr_scene_stats into a mirror whose size the host owns, or None."""
+    value = MrSceneStats()
+    value.size = ctypes.sizeof(value)
+    if lib.mr_scene_stats(handle, ctypes.byref(value)) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_scene_stats: {last_error(lib)}")
+        return None
+    return value
+
+
+def counters_of(value) -> bytes:
+    """The mirror's own bytes, which is what a host can compare without a header."""
+    return ctypes.string_at(ctypes.byref(value), ctypes.sizeof(value))
+
+
+def wait_for_scene(lib, handle, label: str):
+    """Frames until the scene is adopted and nothing is in flight, or the budget
+    runs out. Answers the two queries the library publishes rather than counting
+    frames: an FFI host has no other way to know. Returns (ok, frames used), and
+    the count is evidence rather than a constant.
+    """
+    waited = 0
+    while True:
+        ready = query_one(lib, "mr_is_scene_ready", handle)
+        pending = query_one(lib, "mr_is_pending_load", handle)
+        if ready is None or pending is None:
+            return False, waited
+        if ready == 1 and pending == 0:
+            return True, waited
+        if waited >= WAIT_FRAMES:
+            print(f"abi_ctypes: FAIL {label}: still loading after {WAIT_FRAMES} frame(s)")
+            return False, waited
+        if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+            print(f"abi_ctypes: FAIL {label} at frame {waited}: {last_error(lib)}")
+            return False, waited
+        waited += 1
+
+
+def count_refusals(guards):
+    """One call per guard: refused with the argument error, or a problem.
+
+    The list is built by the caller, so every call has already happened by the time
+    the tally runs -- which is what lets the read-back after it ask whether a refused
+    call moved a counter.
+    """
+    failures = refused = 0
+    for entry, result in guards:
+        if result == MR_INVALID_ARGUMENT:
+            refused += 1
+        else:
+            print(f"abi_ctypes: FAIL {entry} returned {result}, the guard says "
+                  f"{MR_INVALID_ARGUMENT}")
+            failures += 1
+    return failures, refused
+
+
+def read_only_face(lib, handle, model: bytes):
+    """The four queries and the ten counters, then the guards around them.
+
+    Two reads of the counters are compared as bytes rather than field by field:
+    every one of them is a snapshot the renderer keeps for the frame that just
+    drew, so a query that consumed or recomputed instead of reported would differ
+    here and nowhere else. No value assertion sees that class of bug, because one
+    plausible number looks as right as the next.
+    """
+    failures = 0
+    refused = 0
+
+    ok, waited = wait_for_scene(lib, handle, "read-only")
+    if not ok:
+        return failures + 1, refused
+    ready = query_one(lib, "mr_is_scene_ready", handle)
+    pending = query_one(lib, "mr_is_pending_load", handle)
+    failed = query_one(lib, "mr_load_failed", handle)
+    if (ready, pending, failed) != (1, 0, 0):
+        print(f"abi_ctypes: FAIL the wait ended with ready {ready}, pending {pending}, "
+              f"failed {failed}")
+        failures += 1
+
+    stats = stats_snapshot(lib, handle)
+    again = stats_snapshot(lib, handle)
+    if stats is None or again is None:
+        return failures + 1, refused
+    before = counters_of(stats)
+    if stats.size != ctypes.sizeof(stats):
+        print(f"abi_ctypes: FAIL mr_scene_stats wrote the host's size field: {stats.size}")
+        failures += 1
+    if stats.frame_skipped != 0:
+        print("abi_ctypes: FAIL the last frame drew nothing, so the counters are stale")
+        failures += 1
+    for field in ("draw_calls", "shadow_draw_calls", "batches", "visible_primitives"):
+        if getattr(stats, field) == 0:
+            print(f"abi_ctypes: FAIL a scene that adopted reported {field} 0")
+            failures += 1
+    if counters_of(again) != before:
+        print("abi_ctypes: FAIL two reads of the counters disagreed: a query is consuming them")
+        failures += 1
+    summary = ", ".join(f"{field} {getattr(stats, field):g}" for field in STATS_COUNTERS)
+    print(f"abi_ctypes: read-only: ready {ready}, pending {pending}, failed {failed} "
+          f"in {waited} frame(s) | {summary}")
+
+    # The guards, which need no scene: five null handles, four null outputs, two
+    # unusable paths and one struct that declares less than the published span.
+    tiny = MrSceneStats()
+    tiny.size = MR_SCENE_STATS_SIZE - 1
+    guards = (
+        ("mr_load_model", lib.mr_load_model(None, model, -1)),
+        ("mr_is_scene_ready", lib.mr_is_scene_ready(None, None)),
+        ("mr_is_pending_load", lib.mr_is_pending_load(None, None)),
+        ("mr_load_failed", lib.mr_load_failed(None, None)),
+        ("mr_scene_stats", lib.mr_scene_stats(None, None)),
+        ("mr_is_scene_ready", lib.mr_is_scene_ready(handle, None)),
+        ("mr_is_pending_load", lib.mr_is_pending_load(handle, None)),
+        ("mr_load_failed", lib.mr_load_failed(handle, None)),
+        ("mr_scene_stats", lib.mr_scene_stats(handle, None)),
+        ("mr_load_model", lib.mr_load_model(handle, None, -1)),
+        ("mr_load_model", lib.mr_load_model(handle, b"", -1)),
+        ("mr_scene_stats", lib.mr_scene_stats(handle, ctypes.byref(tiny))),
+    )
+    problems, count = count_refusals(guards)
+    failures += problems
+    refused += count
+    refusal = last_error(lib)
+    if refusal != GROUP_REFUSAL.format(entry="mr_scene_stats"):
+        print(f"abi_ctypes: FAIL the stats span refusal text changed: {refusal}")
+        failures += 1
+    else:
+        print(f"abi_ctypes: read-only span refusal: {refusal}")
+
+    # And the read-back: a refused call is only a guard if the counters it was
+    # aimed at are still the ones the accepted read reported.
+    after = stats_snapshot(lib, handle)
+    if after is None:
+        return failures + 1, refused
+    if counters_of(after) != before:
+        print("abi_ctypes: FAIL a refused call moved the counters")
+        failures += 1
+    return failures, refused
+
+
+def reload_face(lib, handle, model: bytes):
+    """Ask for the path the descriptor already handed over, twice refused first.
+
+    The registry keys a scene by the path text, so the identical string takes the
+    resident-hit path: the swap is adopted on the next frame rather than whenever a
+    decoder finishes, which is what makes the wait below evidence instead of a race
+    against a machine that happens to be busy.
+    """
+    failures = 0
+    refused = 0
+
+    problems, count = count_refusals(
+        (("mr_load_model", lib.mr_load_model(None, model, -1)),
+         ("mr_load_model", lib.mr_load_model(handle, None, -1))))
+    failures += problems
+    refused += count
+
+    if lib.mr_load_model(handle, model, -1) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_load_model: {last_error(lib)}")
+        return failures + 1, refused
+    print(f"abi_ctypes: reload: queued {model.decode('utf-8', errors='replace')}")
+
+    # Already resident, so the request queues a hit and the very next query has to
+    # say a swap is on its way. A zero here means the key's identity moved, which
+    # is a different story than a slow machine.
+    pending = query_one(lib, "mr_is_pending_load", handle)
+    if pending != 1:
+        print("abi_ctypes: FAIL the swap was not pending when it was queued")
+        failures += 1
+
+    ok, waited = wait_for_scene(lib, handle, "reload")
+    if not ok:
+        return failures + 1, refused
+    for index in range(TIER_FRAMES):
+        if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_begin_frame at frame {index} after the swap: "
+                  f"{last_error(lib)}")
+            return failures + 1, refused
+    ready = query_one(lib, "mr_is_scene_ready", handle)
+    failed = query_one(lib, "mr_load_failed", handle)
+    stats = stats_snapshot(lib, handle)
+    if stats is None:
+        return failures + 1, refused
+    if (ready, failed) != (1, 0):
+        print(f"abi_ctypes: FAIL the swap left ready {ready}, failed {failed}")
+        failures += 1
+    if stats.draw_calls == 0 or stats.visible_primitives == 0:
+        print("abi_ctypes: FAIL the swapped scene drew nothing")
+        failures += 1
+    print(f"abi_ctypes: reload: adopted in {waited} frame(s), draws {stats.draw_calls}, "
+          f"visible {stats.visible_primitives}, batches {stats.batches}")
+    return failures, refused
+
+
+def run_read_only_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The read-only face and the swap (M8-01 batch E2), one renderer lifetime.
+
+    One session rather than two because the gate counts the drained ledger line
+    that comes out of mr_destroy, and a second renderer would make "exactly one"
+    say nothing. The layout pin runs before the renderer exists, the way the tier
+    arm pins the nine group spans: a foreign host learns the shape changed without
+    compiling anything.
+    """
+    if ctypes.sizeof(MrSceneStats) != MR_SCENE_STATS_SIZE:
+        print(f"abi_ctypes: FAIL MrSceneStats mirrors to {ctypes.sizeof(MrSceneStats)} "
+              f"byte(s), not the header span {MR_SCENE_STATS_SIZE}")
+        return 1
+    # The same string for the descriptor and the swap: the registry key is built
+    # from the path text, so the two have to be the same bytes.
+    model = asset_root + b"/assets/models/pbr_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+    failures = 0
+    refused = 0
+    try:
+        for face in (read_only_face, reload_face):
+            problems, count = face(lib, handle, model)
+            failures += problems
+            refused += count
+        print(f"abi_ctypes: read-only and reload guards refused {refused} call(s)")
+    finally:
+        # Destroy on every path: the ledger line the gate greps comes out of here.
+        lib.mr_destroy(handle)
+    if not failures:
+        print(f"abi_ctypes: read-only 11 counters stable, swap adopted, "
+              f"{refused} guard(s) refused")
+    return failures
+
+
 
 def run_full_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     failures = 0
@@ -536,10 +832,12 @@ def main() -> int:
     parser.add_argument("--msaa", type=int, default=0, help="0 keeps the library default")
     parser.add_argument("--frames", type=int, default=40)
     parser.add_argument("--capture", help="write a BMP from the full-layout run")
-    # both keeps its M7-00 meaning: the v0 pair plus the full layout. tier is only
-    # ever asked for on its own, so a knob write cannot add a renderer lifetime to
-    # the process whose destroy ledger and BMP out/m7-00-verify.sh compares.
-    parser.add_argument("--arm", choices=("both", "v0", "full", "tier"), default="both")
+    # both keeps its M7-00 meaning: the v0 pair plus the full layout. tier and
+    # read-only are only ever asked for on their own, so a knob write, a query or a
+    # swap cannot add a renderer lifetime to the process whose destroy ledger and BMP
+    # out/m7-00-verify.sh compares.
+    parser.add_argument(
+        "--arm", choices=("both", "v0", "full", "tier", "read-only"), default="both")
     args = parser.parse_args()
 
     lib = bind(Path(args.dll), Path(args.manifest))
@@ -558,6 +856,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "tier":
         failures += run_tier_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "read-only":
+        failures += run_read_only_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

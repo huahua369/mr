@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <cstdint>
 #include <cstddef>
 #include <cstring>
 #include <exception>
@@ -136,6 +137,23 @@ bool beginGroup(
     std::memcpy(&declared, params, sizeof(declared));
     if (declared < v0Size) {
         remember(std::string(entry) + ": struct size is below the v0 layout size.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    return true;
+}
+
+// The read-only queries of M8-01 batch E2 report into one host-owned integer
+// rather than a struct, so they share the handle guard and a null-output check
+// with the same wording shape: one gate needle covers a refused guard across the
+// whole ABI.
+bool beginQuery(const char* entry, MrRenderer* handle, const void* out, Session*& session)
+{
+    if (!beginHandle(entry, handle, session)) {
+        return false;
+    }
+    if (!out) {
+        remember(std::string(entry) + ": out is null.");
         mr::logError("%s", g_lastError.c_str());
         return false;
     }
@@ -664,6 +682,105 @@ MR_API MrResult mr_get_load_tuning_params(MrRenderer* renderer, MrLoadTuningPara
         const mr::Renderer& value = session->renderer;
         params->budget_kib = value.loadBudgetKib();
         params->time_slice_ms = value.loadTimeSliceMs();
+    });
+}
+
+// The model swap and the read-only surface (M8-01 batch E2). Nothing is
+// computed here: the renderer already answers these, and the CLI drives the same
+// three queries with the same members for its own heartbeat and --capture-at.
+
+MR_API MrResult mr_load_model(MrRenderer* renderer, const char* path, int32_t scene_index)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_load_model", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!path || *path == '\0') {
+        remember("mr_load_model: path is null or empty.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        // One forwarding call, so the newest-wins cancellation and the resident
+        // hit that skips the decode are the renderer's, not a second version of
+        // them. The CLI's own wording names the only reason this can be refused:
+        // a descriptor that turned background loading off leaves no loader to
+        // queue with.
+        if (!session->renderer.requestModelLoad(path, static_cast<int>(scene_index))) {
+            remember("mr_load_model: could not queue '" + std::string(path) +
+                "': background loading is off.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_ASSET;
+        }
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_load_model: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_load_model: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+MR_API MrResult mr_is_scene_ready(MrRenderer* renderer, uint32_t* out)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_is_scene_ready", renderer, out, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_is_scene_ready", [&] {
+        *out = session->renderer.sceneReady() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_is_pending_load(MrRenderer* renderer, uint32_t* out)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_is_pending_load", renderer, out, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_is_pending_load", [&] {
+        *out = session->renderer.pendingLoad() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_load_failed(MrRenderer* renderer, uint32_t* out)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_load_failed", renderer, out, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_load_failed", [&] {
+        *out = session->renderer.loadFailed() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_scene_stats(MrRenderer* renderer, MrSceneStats* stats)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_scene_stats", renderer, stats, MR_SCENE_STATS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_scene_stats", [&] {
+        const mr::Renderer& value = session->renderer;
+        stats->draw_calls = value.lastDrawCalls();
+        stats->shadow_draw_calls = value.lastShadowDrawCalls();
+        stats->instances = value.lastInstances();
+        stats->shadow_instances = value.lastShadowInstances();
+        stats->batches = value.lastBatches();
+        stats->culled_primitives = value.lastCulledPrimitives();
+        stats->visible_primitives = value.lastVisiblePrimitives();
+        stats->shadow_casters = value.lastShadowCasters();
+        stats->frame_skipped = value.lastFrameSkipped() ? 1u : 0u;
+        // The renderer's own count is a container size, so a queue longer than
+        // this field can hold saturates instead of wrapping back to a small
+        // number a host watching for growth would read as a drain.
+        const std::size_t retired = value.retiredTargetGroupCount();
+        stats->retired_target_groups = retired > static_cast<std::size_t>(UINT32_MAX)
+            ? UINT32_MAX
+            : static_cast<uint32_t>(retired);
     });
 }
 
