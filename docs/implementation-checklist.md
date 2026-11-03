@@ -2367,12 +2367,12 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 
 ## M7+ 路线登记（2026-11-01，仅登记、未冻结实施）
 
-以下是按游戏引擎目标排的台阶，只有 M7-00 完成设计冻结、其 S1、S2、S3 与 S4 拆分已于同日全部落地（门面 + C spike 宿主 + 符号普查与第 6 个 C CTest + `src/app` → `sample/app` 迁移 + `mr_capture`/`shader_dir` 追加面与 ctypes/像素等价臂，见本节末「S1 实施快照」「S2 实施快照」「M7-00 S3 实施快照」「M7-00 S4 实施快照」）；M7 及之后每档进入实施前都要各自做一次「实施前冻结」。**M4-03 仍是本清单唯一的未勾选交付项**，除 M7-00 的 S1/S2/S3/S4 与 M6-02 的门禁口径迁移之外这些条目都还没有可执行代码。
+以下是按游戏引擎目标排的台阶，只有 M7-00 完成设计冻结、其 S1、S2、S3 与 S4 拆分已于同日全部落地（门面 + C spike 宿主 + 符号普查与第 6 个 C CTest + `src/app` → `sample/app` 迁移 + `mr_capture`/`shader_dir` 追加面与 ctypes/像素等价臂，见本节末「S1 实施快照」「S2 实施快照」「M7-00 S3 实施快照」「M7-00 S4 实施快照」）；M7 及之后每档进入实施前都要各自做一次「实施前冻结」。**M4-03 仍是本清单唯一的未勾选交付项**，除 M7-00 的 S1/S2/S3/S4 与 M6-02 的门禁口径迁移之外这些条目都还没有可执行代码。（**2026-11-03 追加**：`M7-01` 交付的是**评估稿**而不是实施前冻结——见本节末「M7-01 场景形态三选一评估」；它一个字都没有改变「M7 及以后全部未实施」与「形态未拍板」这两句，只是把三选一的代价摊开成可核的表。）
 
 | 里程碑 | 内容 | 为什么在这个位置 |
 | --- | --- | --- |
 | M7-00 | ABI 契约冻结 + 3 函数 spike（本节） | 便宜、零像素风险，先把 DLL/CMake/checker/迁移链路验证通。 |
-| M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。 |
+| M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。**`M7-01 的「三选一摊开」已交付（2026-11-03）**：本清单末「M7-01 场景形态三选一评估」一节给出 19 处单源钉点（逐条 `file:line`）、三形态各自改动面、九条不变量矩阵、七项门禁影响、五个 P0 探针与八个必须由作者回答的问题；**冻结动作没做，该行上面那句「未拍板」照旧成立**。同轮核出这一行的 `renderer.cpp:4721` 是 2026-11-01 冻结时的行号、2026-11-03 实测在 `:5077`（原句按「就地标注、不重写历史记录」保留，其余七处同类漂移见该节表 6）。（**同日 2026-11-03 补跑追加**：五个 P0 探针里不碰产品源码的两条已跑——P0-c 给 C 的出路 ① 定价（31 源 CPU 几何 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB），P0-b 把「不重编号会静默合批」从论证升级为实测（八条断言全 PASS，并测出 `InstanceKey` 里没有源这一维）；P0-a / P0-d / P0-e 仍未跑。数字与判据在该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；这一轮仍未构建、未跑门禁、未拍板。） |
 | M8 | libmr C ABI v0 全表面（表 4） | 在「多源 + 每实体」的内容模型上切第一版，避免 API 被 M7 打断重来（决策 4）。 |
 | M9 | 固定步长 tick、更新顺序契约、seed 化确定性 | 物理与脚本绑定的前置，也给 M8 门禁提供可复现输入。 |
 | M10 | 物理作为 `step` 系统落地：Jolt 与自研最小 AABB/球/胶囊两套都做成可选构建参数（决策 6） | 验证 `MrSystem` 扩展点足够，不动渲染器 ABI。启用 Jolt 会改依赖与许可普查（`tools/collect_licenses.py` → `docs/third-party-licenses.md` → `check_licenses.py`）。**依赖声明已预置**（2026-11-02）：`vcpkg.json` 的 `features.jolt` → `joltphysics` 5.6.0#1，非默认、`builtin-baseline` 不动、默认安装计划逐字节不变；CMake 开关命名与 `find_package(Jolt)` 接线仍是 M10-01 的事，见开放项 12。**开关与消费者已落地**（同日 M10-00，2026-11-02）：`MR_PHYSICS_JOLT`（默认 OFF，`CMakeLists.txt:452-471`）+ `find_package(Jolt CONFIG QUIET)` + `sample/physics/probe.cpp` 三条断言；那句「启用 Jolt 会改许可普查」被绕开而不是偿还——ON 臂把包装在隔离的 classic 根 `out/vcpkg_installed_jolt`、只经 `-DCMAKE_PREFIX_PATH` 喂进配置，默认根的 `status` 恒 0 行，所以 30 份文本 / 14 端口 / FROZEN 包表一条未动；真正的账在「物理进 `MrSystem`」那天到期（那需要 M8 表面）。机制见架构 §5.47、偏离见 §12 第 56 条、验收见本节末「M10-00 实施快照」。**决策 6 的另一半也已落地**（同日 M10-01，2026-11-02）：`MR_PHYSICS_NARROW`（默认 OFF，`CMakeLists.txt:473-487`）+ 本仓库自己写的 `sample/physics/narrow_probe.cpp`（408 行、九条 CPU 断言、AABB/球/胶囊且胶囊轴钉死世界 Y、目标 `mr_narrow_probe` 仍不是第 7 个 CTest 项）。它与 Jolt 档的形状差别只有一条且代价为零：**不引入任何第三方依赖**，所以 ON 臂直接用默认安装根、不需要 `-DCMAKE_PREFIX_PATH` 也不需要隔离根，`out/vcpkg_installed/vcpkg/status` 的 `joltphysics` 行在这条 ON 臂前后都实测 0——许可普查、FROZEN 包表、M4-04 白名单与 CI 缓存键是被**绕开**而不是被偿还的那笔账照旧挂在 M10-00 表 3。两个开关互不联动也互不排斥（红臂把两个一起打开、一个前缀都不给，仍停在 `CMakeLists.txt:464`）。数值上两条臂刻意共用同一套积分约定（速度先行、`h = 1/60`、无阻尼 ⇒ 落体都打印 `15.013252`），而接触模型不同（自研一次修正到零穿透、停在几何值 `0.500000` / `1.000000`；Jolt 求解器停在 `0.480000` 的接触皮深），门禁第 12 段因此同时要求落体相等与静止不相等。自研档还能给一条 Jolt 档给不了的证据：Debug 与 Release 两次独立构建的探针 stdout `cmp` 逐字节相同（Jolt 档的 ON 臂只冻了 Release）。仍没做的是「物理进 `MrSystem`」——那是 M8 表面，且卡开放项 10；本轮既没有宽相、也没有求解器 / 摩擦 / 休眠 / 关节 / 旋转。机制见架构 §5.48、偏离见 §12 第 57 条、验收见本节末「M10-01 实施快照」 |
@@ -2725,6 +2725,166 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 
 **文档收口与复跑（2026-11-02，同一日）**。快照写完后改了 6 份 Markdown（`docs/architecture.md` 新增 §5.48 与 §12 第 57 条、本清单的 M10-01 快照 + M10 路线行 + 开放项 12 自研那一半的闭合与笔误改正、`docs/build-and-toolchain.md` §2 的第二条开关、`docs/release-notes.md`「构建」段一条加「未做 / 下一步」一条、`docs/README.md` 的状态段 / M7+ 段 / 依赖入口行 / 物理与脚本行、根 `README.md` 的状态段与「引擎化能力」条），产品面一字未动：`CMakeLists.txt`、`sample/physics/narrow_probe.cpp`、`vcpkg.json`、`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`CMakePresets.json` 与三个检查器都不在收口 diff 里。**收口时改正两处此前写歪的话**：① 表 0 确定性口径那行的「静止后 197 步」在实现里不存在（落地臂是 240 步到静止 + 60 步保持，重建臂是两次各 240 步），本轮不改表 0 原文、只在偏离 ⑩ 就地登记；② `docs/release-notes.md`「未做 / 下一步」的 M10-00 那条原写「自研窄相只留下预留名」，本轮在同一条里点名它是 M10-00 收口当时的实况、并新增一条 M10-01 的未做清单，而不是覆盖历史。**收口当轮的三个检查器**（`out/m10-01-docs/check-docs.log` / `check-licenses.log` / `check-ci-workflow.log`，三份 exit 0：`m4-08 docs check: 0 failure(s)` 且禁串段打印 `7 document(s), no unfinished marker, 5 machine path(s) pinned as recorded evidence`、`m4-06 license census check: 0 failure(s)`、`workflow: 81/81 checks, eol_rules 12/12, PASS`）。**收口后的整门禁**：`bash out/m10-01-verify.sh` 在这棵含最终文档的树上重跑，末行 `M10-01 verify: PASS`、`.exit` = 0、墙钟 `2m53.530s`（`out/m10-01-verify-run3-docs.log` 与同名段目录，`.exit` 文件同前缀），十四段读数与收口前那次 `2m42.147s`（`out/m10-01-verify-run2.log`）**逐字节相同**——`diff out/m10-01-verify-run2.log out/m10-01-verify-run3-docs.log` 无输出，所以「同一棵树复跑数字相同」在本轮是 `cmp` 级的实测而不是转述——两配置 `exit=0 warning lines=0`、CTest `6/6` ×2、OFF 树两个物理探针各 0 份、`106 = 53 .dxil + 53 .spv` 对 110 行快照 `0 changed`、默认根 `joltphysics` 行 ON 前后各 0、九行断言与 `narrow probe: PASS`、跨配置 stdout `cmp` 相同、非联动两条、红臂仍在 `:464`、跨后端「落体相等 / 静止不等」、两份 BMP 与冻结 pbr 基线同为 `md5 359091f00954bd0ab1184af73d8c1f4b`、三个检查器与两配置普查全绿。**引用这次墙钟的那批文字改动晚于 run3**（六份 Markdown 里那句「再跑第三次 `2m53.530s`」与偏离 ⑩ 都是它之后写下的），它们的判据用单独复跑的三个检查器取证（`out/m10-01-docs/check-docs-final.log`、`out/m10-01-docs/check-licenses-final.log`、`out/m10-01-docs/check-ci-workflow-final.log`，三份 exit 0、docs 检查 `0 failure(s)`、许可普查 `0 failure(s)`、workflow `81/81` PASS），没有为这几行字开第四次整门禁——门禁第 14 段跑的正是同样这三个检查器，而 run3 之后的改动没有一处落在前十三段的断言面上。**仍未跑**：`out/m4-04-verify.sh`（按登记不重打包，钉着的 sha256 不能碰）、那七份仍按 M6-01 时代分母的历史门禁，以及 M10-00 门禁的第四次——本轮重钉只改了它的 option 口径，`out/m10-00-verify-run3-repin.log` 就是它的现行证据。
 
+## M7-01 场景形态三选一评估（2026-11-03，作者指令「继续」；**仅评估、不拍板——开放项 10 的未决状态一字不改，只加指针**）
+
+**表 0：本节的性质与边界（先划清）**
+
+| 项 | 内容 |
+| --- | --- |
+| 交付形态 | 评估稿。路线行那句「`M7-01` 形态三选一冻结」这一轮只完成「把三选一摊开」这半，**冻结动作留给作者**；开放项 10 仍写「未决」。 |
+| 改动面 | 只有 Markdown：本清单（本节 + M7 路线行 + 开放项 10 的日期注）、架构（§5.49 与 §12 第 58 条）、`docs/README.md` 的 M7+ 段、`docs/release-notes.md` 的「未做 / 下一步」。`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`sample/`、`CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照/历史日志一字未动。 |
+| 取证方式 | 现场读码 + 行号实测。评估稿那一轮**没有构建、没有跑渲染器、没有跑门禁**，所以表 1/表 2/表 3 里没有任何一条实测的毫秒或字节；先例是 M6-01 的 P3-6 预热评估（同为一轮只改文档的评估，它的数字来自当场跑臂，本轮没有）。（**同日 2026-11-03 补跑后追加**：作者指令「继续」授权的是**不碰产品源码的取证**，于是 P0-c 与 P0-b 当场跑完——31 + 4 臂现役 `mr.exe` 的日志读数与一个 header-only CPU 探针，数字见「P0 取证快照」的表 8/表 9。仍未构建、仍未跑任何 `*-verify.sh`、产品树一行未动，所以本节仍不是里程碑收口，形态也仍未拍板。） |
+| 三条沿用不动的硬约束 | ① 单模型臂逐字节不变（路线行原文）；② `mr_world_*` 与 `mr_entity_set_transform` 在拍板前不进 ABI（开放项 10 原文）；③ 「管线变体集合只在装载窗口允许变化，不在帧内」——这条不是文档愿望，它已经写进公开头的注释块 `include/mr/mr.h:17-18`，是宿主读得到的承诺，因此动它的代价等于动 ABI 文档。 |
+| 不做的事 | 不给三形态排性价比、不下结论、不预估工时、不改 `M7-02`…`M7-07` 任何一档的范围、不替作者决定灯 / LOD / 蒙皮的跨源语义。表 7 把必须作者回答的八个问题原样摊开，本节一条都不作答。 |
+
+**表 1：现场事实——「只支持单源」到底钉在哪 19 处**（行号为 2026-11-03 现场实测；本轮之后任何一轮改到这些文件都会让它们再漂移，引用时必须带这个日期，先例见表 6）
+
+| # | 事实 | 出处 | 它对「多源」的限制 |
+| --- | --- | --- | --- |
+| 1 | 顶层容器只有一个：`struct mr::asset::Scene` 是 16 个 `std::vector` + 2 个 `std::string` + 2 个 `glm::vec3` + 2 个标量（`dracoPrimitives`、`selectedVariant`），没有第二种场景表示 | `src/asset/gltf.h:347-383` | A 改的是这个结构体的内容、B 在它之上加一层、C 在提交前把多份变成一份——三形态的差别全部落在这一个类型上 |
+| 2 | 没有任何 Entity / World / Prefab / 子场景概念：`src/`、`include/`、`sample/`、`tests/` 里 grep `world`/`entity`/`prefab`/`sub-scene` 只命中世界空间词汇（`worldTransform`、`pose.world`、`worldMin`） | 同上四目录全量 grep | B 不是「把已有的东西暴露出来」，是从零起一层 |
+| 3 | 每个渲染器恰好一份场景，按值持有；ABI 侧每个句柄也就恰好一份 | `src/render/renderer.h:1120`（`asset::Scene scene_`）、`src/api/capi.cpp:57`（`struct Session { mr::Renderer renderer; … }`） | 「一个 `MrRenderer` = 一个世界」是现役事实，M8 的 `mr_world_*` 语义要在这里落地 |
+| 4 | 跨表引用全是稠密数组下标，没有 id 也没有句柄：`SceneNode::parent`、`nodeOrder`、`Primitive::node`/`material`/`skin`/`morph`/`lod`、`LodChain::root`、`PunctualLight::node`、`AnimationChannel::node`、`Skin::joints`、`TextureRef::image`/`sampler`、`nodeMorphWeights[node]` | `gltf.h:100`、`:359-360`、`:301`、`:294`、`:314`、`:322`、`:333-334`、`:281`、`:92`、`:204`、`:56-57`、`:366`，`src/asset/animation.h:44` | 任何合并都要重编号，三形态的区别只是**谁做、什么时候做、做几次**，没有哪一形态能靠"句柄化"绕开它 |
+| 5 | 几何是两根扁平数组，`Primitive` 只带偏移 | `gltf.h:352-353`（`vertices`/`indices`）、`:292-299`（`firstIndex`/`indexCount`/`baseVertex`/`vertexCount`） | 合并的充要条件是把 `firstIndex`/`baseVertex` 重新基线，这一步无法省略 |
+| 6 | 上传成一根 vertex + 一根 index，归该条注册表条目所有 | `src/render/renderer.cpp:3945-3994`（`uploadGeometry`，两次 `createBufferWithData` 在 `:3966` 与 `:3975`）、`renderer.h:333-334`（`RetainedScene::vertexBuffer`/`indexBuffer`） | B 若要「每源一根」就要改这个所有权形状；A/C 不需要 |
+| 7 | 每 pass 只 bind 一次几何，帧内没有"换一根缓冲"的位置 | `renderer.cpp:9386-9397`（主 pass：`vertexBindings[0] = vertexBuffer_`、`indexBinding.offset = 0`、32 位索引）、`:8330-8338`（阴影 pass 同形） | B 的 draw 提交形状必须在这里改；A/C 一行不改 |
+| 8 | 合批键里就带着几何段：`InstanceKey{firstIndex, indexCount, material, doubleSided, skinned, morphed}`，头注直说「读同一段合并后的 index buffer」才算同一批 | `src/render/instance_batch.h:17-28`、`:11-12` | **不重编号直接并两源是错的而不是贵的**：两段不同几何会因 `(0, 36, 1)` 同键被并进同一批，出图错但不报错 |
+| 9 | 实例流一根、四个 region 顺序拼进同一个 `instanceScratch_`：先 `clear()`，再 `appendRegion` 四次（opaque / transparent / transmission / shadow），每次 `offsetBatchInstances(batches, instanceScratch_.size())` | `renderer.cpp:8929`、`:8930-8966`、`:8968-8975`；`renderer.h:1358` | 树内唯一的「往已有实例缓冲追加」钩子 `offsetBatchInstances`（`instance_batch.h:106-113`）**追加的是 region，不是 source**——不能拿它当「C 已有半成品」的证据 |
+| 10 | 实例容量在装载期算死一次，且没有越界检查 | `renderer.cpp:3998-3999`（`instanceCapacity_ = scene_.primitives.size() * 2u`）、调用点只有 `:903` 与 `:6018` | 多源后这一条仍然成立的前提是「所有源的 primitive 都在同一个 `scene_.primitives` 里」，即 A 或 C；B 要重新定义这个 2× 的含义 |
+| 11 | 装载尾是一条必须整体重跑的推导链：`installSceneTail` 依次 initializeSkinning → initializeMorph → initializeAnimation → initializeLod → refreshMorphWeights → prepareLights → refreshEnvironment → `camera_.frame` → 八个 `create*` → `updateShadowMatrix(true)` → 五个 `reserve` → `sceneReady_ = true` → `releaseSceneCpuCopies()` | `renderer.cpp:5953`（定义），序列在 `:5985`-`:6043` | 三形态都要回答「这条链重跑几次、按什么粒度」：A/C 是一次（被喂更大的 `scene_`），B 是 N 次或分层 |
+| 12 | **换场景之后 CPU 侧几何就不存在了**：`releaseSceneCpuCopies` swap 掉 `vertices`、`indices`、每份 `images[].rgba` 与 `mips`、每份 `morphs[].deltas`；`RetainedScene` 的注释直说「scene_ keeps no vertices once the snapshot emptied them」。**同日补跑 P0-c 后精确化**：全树 grep 这个名字只有**一个调用点** `:6043`（在 `installSceneTail` 内，即异步装载尾），`Renderer::initialize` 的同步上传链 `:900-911`（`--no-async-load` 走的那条）从不走到它 | `renderer.cpp:6150-6171`、`renderer.h:338-339` 与 `:979`，释放量由 `:6081` 的 `CPU copies released: %.2f MiB` 当场打印；单调用点与同步路径为 2026-11-03 实测，四份 `sync-*.txt` 日志里 `Scene swap:` 与 `CPU copies released:` 两条的 `grep -cE` 都是 0（表 8 第 1 行） | 这一条直接决定 C 的可行形状（表 2 的 C 列与表 5 的 P0-c）：**异步装载尾之后「提交前扁平化」没有可扁平化的顶点可读**；同步首帧路径是唯一的例外，而那条例外不是运行期换场景的通路 |
+| 13 | 灯在装载期选死，不在帧内：`prepareLights` 只有三个调用点（init 两处、装载尾一处）；选中结果存的是**指向 `scene_.lights` 的下标** | `renderer.cpp:6874`（定义）、`:819`、`:886`、`:5994`；`renderer.h:1289`（`selectedLightIndices_`）、`:1296`（`clusterLightSourceIndices_`，注释「source indices into `scene_.lights`」） | 多源的灯要么先合并（= 把 A 的重编号问题请回一遍），要么每源一套池（= 改着色器绑定与 cluster 数据布局） |
+| 14 | 两套灯池都是编译期常量：全局 8 支、簇内 256 | `src/render/punctual_light.h:17`（`kMaxPunctualLights = 8`）、`src/render/cluster.h:30`（`kMaxLights = 256u`，同处 `kTileSize = 16`、`kMaxIndicesPerTile = 64`）、`src/render/shader_types.h:241-245` 与 `:364`（`SceneLightsPS` 的 `static_assert` 由 8 推出） | 「一帧一套灯」是现役合同；跨源灯数一旦超过 8 + 256 就是策略问题而不是容量问题 |
+| 15 | 阴影是**一份**正交拟合，读整场景 AABB；帧内唯一的触发条件是主光方向旋转 | `renderer.cpp:7034-7100`（定义，AABB 读取在 `:7036-7040`）、调用点 `:931`、`:6028`、`:1814`、`:2490`（后者在 `refreshSelectedLights` 内、只在主光方向变化时） | M7-03 的空位被精确定位在这里：不是「没做 refit」，而是「帧内改变换不会让 `scene_.boundsMin/Max` 与 `updateShadowMatrix` 重算」 |
+| 16 | LOD 链是 per-source，而且导入期会**动节点图**：三个 LOD 表都按 `scene_.lodChains.size()` 分配、`lodChainLevel0_[chain]` 存 primitive 下标；`MSFT_lod` 成员在导入时被重新挂到 root 节点下 | `renderer.cpp:1641-1671`（`initializeLod`）、`gltf.h:333`（`Primitive::lod` 是链下标）、`src/asset/gltf.cpp:4303-4319`（`traverseNode(…, static_cast<int>(root), rootWorld, 0, …)`） | 「链能不能跨源」不是可以留到实现再问的问题：现役导入器已经把成员重挂到 root 之下，跨源链要先定义新的父语义 |
+| 17 | 蒙皮 / 形变 / 动画全按 node 下标，且只有一条 clip 在跑；跨源 joint 重映射不存在 | `src/asset/animation.h:42-66`（`AnimationChannel::node`、`AnimationPose` 的六个 node 长度向量）、`gltf.h:204`（`Skin::joints`）、`:318-324`（`morphWeightBase` 是 owning node 权重切片的偏移）；单 clip：`renderer.cpp:1502`、`:2185`、`:2259`（`animationIndex_`）。现有两处 remap 是 CPU→GPU 的 palette offset（`renderer.h:1370-1384`）与 sampler 按值去重（`ensureSampler` `:4291`） | 跨源蒙皮/动画是独立的语义决定（表 7 的第 4、5 问），不是合并器的附属品 |
+| 18 | 注册表身份是「一个 key 一个场景」：`key.id = 路径|sceneIndex|kd|variant|size|mtime`，`Options{capacity = 3, gpuBudgetBytes = 256 MiB}`，CLI 只有 `--no-asset-registry`（注册表默认开）与 `--registry-capacity`（1-64，含显示那份）/`--registry-gpu-mib`；跨条目唯一真正共享的是 image view | `src/asset/registry.cpp:73-76`、`registry.h:75`、`:78`、`sample/app/main.cpp:165-167` 与 `:437-453`；共享路径 `ImageData::sourceKey` → `renderer.cpp:4795`（`imageToken()`）→ `retainView`/`releaseView` | 「多源算几个 key」直接决定 LRU、命中统计与 256 MiB 的口径；这个预算现在**只算设备字节**，CPU 侧不在账上 |
+| 19 | 两条契约级障碍：`loadGltf` 的第一句是 `scene = Scene{};`（销毁调用方传进来的场景）；导入期上限全是**每场景**的（`kMaxVertices` 8,000,000 / `kMaxIndices` 24,000,000 / `kMaxPrimitives` 65,536 / 256 MiB 两根 / `kMaxImages` 128 / `kMaxNodeDepth` 64 / 材质 4096 字面量），几何去重键与缺材质回退也都是文件内身份 | `src/asset/gltf.cpp:5009`、`:48-55`、`:5155`、`:2714-2721`（`GeometryKey{mesh, primitive, skin, mirrored}`）与 `:2739`（`GeometryCache`）、`:2791-2795`（`fallbackMaterialIndex` 首次见就 append） | 任何「往已有场景追加」的写法都要先改 `loadGltf` 的签名级契约；跨源的去重键会撞在 `(0,0,-1,false)` 上，缺材质回退要么共享要么各源一份，两个选择都要写清 |
+
+**表 2：三形态各自的改动面**（同一套现场事实，三种落点；「GPU 面 0 改动」是 A 与 C 共同的、也是它们相对 B 的全部优势来源）
+
+| 面 | A：多源合并进单个 `Scene` | B：Entity/SceneGraph 层持多份 `Scene` | C：CPU 侧多源 + 提交前扁平化 |
+| --- | --- | --- | --- |
+| 新增的公共类型 | 一个合并器 + 一张 per-source 下标映射；`Scene` 形状不变（可加 `sources` 区间表） | 一层 World/Entity 容器持有 N 个 `Scene`（或其元数据外壳） | 一个 source 账本（多份已解码场景）+ 一个扁平化步骤 + 同一张下标映射 |
+| 导入期 | 必改：`loadGltf` 的 `scene = Scene{}`（表 1 第 19 行）、`GeometryKey` 加源维、`fallbackMaterialIndex` 决定共享还是各份 | 不必改：每源各走各的现有路径 | 不必改（与 B 同）——**这是 C 相对 A 唯一的省事处** |
+| 重编号在哪一步 | 装载窗口内，一次 | 不需要（各源下标自成一体），但代价全部转成 GPU 面 | 装载窗口末（若选「只一次」）或每帧（若选「提交前」）——见本表最后一行 |
+| GPU 资源形状 | 不变：一根 vertex + 一根 index + 一根 instance 流（表 1 第 6/7/9/10 行全保住） | 变：每源两根几何缓冲或一份大缓冲、bind 从一次变 N 次、`instanceCapacity_` 的 2× 定义要重写、四个 region 与 N 个源的笛卡尔积 | 不变（与 A 同） |
+| 材质 / sampler | 索引进合并表，`materialBindings_` 与 `samplerRemap_` 按合并后的尺寸重建（一次） | 每源一套绑定表，着色器绑定要么带源前缀、要么在帧内换绑——与 `mr.h:17-18` 相撞 | 与 A 同，只是可以在扁平化时顺手去重 |
+| 灯与阴影 | 一份世界灯 + 一份 `shadowViewProjection_`，语义与现役完全同构 | 要么合并各源灯（把 A 的重编号再付一遍），要么每源一套池（改 `SceneLightsPS` 与 cluster 布局，见表 1 第 14 行） | 与 A 同 |
+| 装载尾 `installSceneTail` | 不改，只是被喂更大的 `scene_` | 变成「每源一次」或拆成两层——这条链的 24 个步骤（表 1 第 11 行）每一步都要重审归属 | 不改（与 A 同） |
+| 单模型臂逐字节判据 | 可满足：源数 = 1 时合并是恒等映射，可以断言 | 不能按原样满足：bind 次数与提交顺序变了，像素基线要重新归因 | 可满足：与 A 同一条理由，且恒等性比 A 更容易单独测 |
+| ABI 影响 | 0（`mr_world_*` 不进头文件即不动，5 个导出符号与普查口径不变） | 0 直接改动，但 `mr.h:17-18` 那句契约要重新表述 | 0 |
+| 依赖 / 许可 / 包体 | 0（不新增端口，14 端口 / 30 份文本 / FROZEN 包表 / M4-04 白名单 / CI `hashFiles('vcpkg.json')` 全不动） | 同左 | 同左 |
+| 最大的一块未知 | 跨源去重语义（材质、纹理、几何三份表要不要合并）——表 7 第 2 问 | 帧内换绑与契约的冲突、像素基线重新归因的成本——表 7 第 6 问 | **`releaseSceneCpuCopies` 之后没有可扁平化的几何**（表 1 第 12 行）——三条出路见下面「C 的关键难点」 |
+| 与 M7-03/05/06 的关系 | 三档都在合并后的形状上做，范围最小 | 三档都被扩大：运行期变换要按源、灯要按源、增删要按源回收 GPU | 与 A 同，另加一条「重跑扁平化的粒度」 |
+
+**C 的关键难点（本轮新发现，此前文档没写）**：表 1 第 12 行意味着「提交前扁平化」这个措辞所隐含的每帧重排，在现役树上没有输入可读——`scene_` 的 CPU 几何在装载尾已经被 swap 掉、注册表的条目只保留元数据（`SceneMetadata` 把 bulk 数组清空）。所以 C 只有三条出路，每一条都是一个不同的产品：**① 保留各源的 CPU 几何**（直接顶撞 `releaseSceneCpuCopies` 省下的那笔内存，且 256 MiB 预算只算设备字节、CPU 侧现在完全不在账上）；**② 只在装载窗口扁平化一次**（那 C 就退化成「A + 一份 source 账本」，与 A 的实质差别只剩重编号发生在导入前还是导入后）；**③ 扁平化只覆盖元数据与变换、几何仍每源一根缓冲**（那就进了 B 的 GPU 面，只是把「N 次 bind」换成「N 根缓冲 + 一次 bind 数组」）。**本节不选这三条中的任何一条**——但必须先承认：在此前所有文档里，C 被当作「比 A 更保守的那个选项」，而这个保守性恰恰依赖一笔不存在的数据。（**同日 2026-11-03 补跑 P0-c 后的两处精确化，原句一字未改**：其一，「装载尾已经被 swap 掉」的准确范围是异步 `installSceneTail` 的那**一个**调用点 `renderer.cpp:6043`，同步引导路径 `:900-911` 从不走到它——所以「这笔数据不存在」应读作「运行期换场景之后不存在」，而这恰好就是 C 需要它的那条路径，三条出路的形状因此一条没变。其二，出路 ① 从「无价」变成「已定价」（表 8）：全树 31 源的 CPU 几何只有 45.22 MiB、八源演示集 3.83 MiB、最贵单源 `load_stress` 23.31 MiB，而它顶撞的那笔释放量 118.10 MiB 里含 ≈72.88 MiB 的图像字节。结论是 **① 不会因内存被自动淘汰**，表 7 第 8 问的真问题因此不是「留不留得起」，而是「按什么资产画像留、以及这笔 CPU 账要不要进 `registry.h:78` 那个只算设备字节的预算」。②③ 两条的定性不受影响。）
+
+**表 3：不变量矩阵**（保住 = 现役判据不用重新归因；需扩大 = 判据仍成立但分母变；打破 = 判据本身要重写）
+
+| 不变量 | 出处 | A | B | C |
+| --- | --- | --- | --- | --- |
+| 合批键含「同一段合并后的 index buffer」 | `instance_batch.h:11-12` | 保住 | 打破（每源一段，键的含义变了） | 保住。**2026-11-03 P0-b 实测**：不重编号并两源确实合成 1 批 × 2 实例、幸存索引是第一份的（表 9 第 2/3 条），且键里根本没有源这一维（第 5 条）——这一行从读码结论升级为实测 |
+| 一根 vertex + 一根 index，每 pass bind 一次 | `renderer.cpp:3966`/`:3975`/`:9386-9397` | 保住 | 打破 | 保住 |
+| 一根 instance 流、四 region 顺序拼 + `offsetBatchInstances` | `renderer.cpp:8923-8975` | 保住 | 需扩大（region × source） | 保住 |
+| `instanceCapacity_ = primitives.size() × 2`，只在 init/swap 建 | `renderer.cpp:3998-3999`、`:903`、`:6018` | 保住 | 需扩大 | 保住 |
+| 装载尾一条链 | `renderer.cpp:5953-6043` | 保住 | 打破（每源一次） | 保住 |
+| 全局 8 支 + 簇 256，一帧一套 | `punctual_light.h:17`、`cluster.h:30` | 保住 | 需扩大或打破（取决于灯是否合并） | 保住 |
+| 一份 `shadowViewProjection_` 罩一个 AABB | `renderer.cpp:7034-7100` | 保住 | 打破 | 保住 |
+| 像素基线逐字节（`out/m3-06-baseline/` 与 `out/m4-09-pixel-baseline/` 各臂） | M3-06 / M4-09 / M6-01 第 4 段 | 保住（源数 = 1 恒等） | 需重新归因 | 保住（同一条理由） |
+| 管线变体集合只在装载窗口变化 | `include/mr/mr.h:17-18` | 保住 | **文字冲突**（该注释已分发给宿主） | 保住 |
+
+**表 4：门禁与合同影响**（现役分母逐个列出；「不动」的意思是本节判定它与形态选择无关，不是承诺）
+
+| 现役判据 | 数值 | 与形态选择的关系 |
+| --- | --- | --- |
+| 着色器产物 census | 现役 106 份 = 53 `.dxil` + 53 `.spv`，对 110 行 M6-03 快照 0 changed | A/C 不动（0 个新变体）；B 只有在**不改绑定形状**时才不动，一旦每源换绑就可能加变体，届时 `out/m6-04-verify.sh` 那批累积快照要重钉 |
+| CTest 项数 | `add_test(` 实测 6，`tools/check_docs.py` 按行数把 release-notes「单元测试」钉成 6 | 三形态都不该新增测试项；若要加，必须同批改 release-notes 行与 4 处 CI 注释（先例：M7-00 S2 的 5→6） |
+| 符号普查 | 两配置 `manifest=5 header=5 exported=5 missing=0 extra=0` | 拍板前 `mr_world_*`/`mr_entity_*` 不进 ABI ⇒ 三形态在 M7 阶段都不动这条；实施合并器不产生导出符号 |
+| 许可普查与包体 | 14 端口 / 30 份文本 / `bin/` 零 DLL / FROZEN 包表 134 文件 / M4-04 白名单 | 三形态都不新增第三方依赖 ⇒ 全部不动。Jolt 那笔 14→15 的账仍按 M10-00 表 3 挂着，与 M7 无关 |
+| CI 缓存键 | 三个 job 都含 `hashFiles('vcpkg.json')` | `vcpkg.json` 不在 M7-01 范围 ⇒ 不动 |
+| 内存与账本 | 注册表 `Stats` 的 `decodedBytes`/`uploadedBytes`、`Entry::geometryBytes` + `views[].bytes` 对 256 MiB 预算 | B 与 C① 会改这两个语义（多源同时驻留），要决定是否把 CPU 侧计入预算——这是产品决定，见表 7 第 3 问 |
+| 历史门禁分母 | 六份 `*-verify.sh`（`m4-01`、`m4-02`、`m4-05`、`m4-09`、`m5-01`、`m5-02`）加 `m4-02-linux-arm.sh` 仍读 M6-01 前那张 `out/m5-04-shader-md5.txt`；另 `m4-04-verify.sh:173-178` 把包体钉成 140 文件 / 76 着色器 / 38+38 / 31 资产 | M6-02 还的是另外七份，这笔是另一笔登记；与形态选择无关 ⇒ 本轮一条不动 |
+
+**表 5：P0 探针设计（拍板前能做的取证，成本从低到高；本行的原文是「本节只设计、不跑」，那是评估稿那一轮的实况——同日 2026-11-03 补跑了不碰产品源码的两条，P0-b 与 P0-c，判据与数字见下面「P0 取证快照」的表 8/表 9；P0-a、P0-d、P0-e 仍未跑，因为它们要动 `src/` 或 GPU 绑定路径）**
+
+| 探针 | 怎么跑 | 它把哪一条从推理升级为证据 | 失败时最可能红在哪 |
+| --- | --- | --- | --- |
+| P0-a 恒等与重编号 | 新增默认 OFF 的开关与 `sample/` 下一个 CPU 探针（沿用 M10-00/M10-01 的「开关 + 探针 + 门禁臂、不进 CTest」形状），链 `mr_core` 以取 `asset::loadGltf`；把 `assets/models/pbr_showcase.glb` 装两次。**仍未跑（2026-11-03）**：这一条要动 `CMakeLists.txt` 与 `sample/`，属产品源码改动，未获授权 | 表 1 第 4/5 行：重编号是否真是机械的。判据①单源恒等——候选合并器只吃一份时，输出的 `vertices`/`indices` 长度与内容、每个 `Primitive` 的 `firstIndex`/`baseVertex`/`material`/`node`、每个 `SceneNode::parent` 与输入逐字段相同；判据②双源偏移——计数 = 单源 ×2，第 k 个 primitive 的 `material` = 单源值 + 第一份的 `materials.size()`、`firstIndex` = 单源值 + 第一份的 `indices.size()` | 表 1 第 19 行的两处文件内身份：`GeometryKey` 在 `(0,0,-1,false)` 撞、`fallbackMaterialIndex` 该共享还是各份。这两处一红就说明「合并器只需吃 asset 层」这个前提是错的。**注意：P0-b 已经把「键里没有源身份」这一半测实了，剩下的「重编号是否机械」那一半仍只有论证** |
+| P0-b 合批键冲突实证 | 纯 CPU，`makeBatches` 是 header-only 模板（`instance_batch.h:59-104`），探针可直接调用而完全不碰 GPU：把两段未重编号但同为 `(firstIndex 0, indexCount 36, material 1)` 的候选并成一串喂进去，打印批数与每批 `instanceCount`。**已跑（2026-11-03）**：八条断言全 PASS，见表 9 | 表 1 第 8 行与表 3 第一行：不重编号会静默合批。**成本最低的一条**——不需要合并器、不需要 GPU、不需要新资产。**升级结果：这条现在是实测证据**，且测出一句此前没写的「键里没有源身份」 | 不该红；它红了就说明表 1 第 8 行的读码结论错了，那条结论是本轮最不该出错的推理。**实测：没红** |
+| P0-c CPU 几何保留的定价 | 不需要新代码：现役日志行 `CPU copies released: %.2f MiB`（`renderer.cpp:6081`）在每次装载尾都打印，取 N 个不同模型各读一次，再核 `registry.h:78` 的预算只算设备字节（`Entry::geometryBytes` 与 `views[].bytes` 全是设备侧）。**已跑（2026-11-03）**：31 份 `.glb` 各一臂 + 4 份 `--no-async-load` 交叉核对臂，见表 8。**两处原文需精确化**：这句「每次装载尾」只在异步 swap 路径成立（表 1 第 12 行），而释放量是几何**加图像**，所以定价不能直接拿这行读数当几何价 | C 的三条出路里 ① 的价格：保留 N 源 CPU 几何要多吃多少 RAM，以及这笔账现在**完全不在任何预算里** | 可能证明 ① 比想象中便宜（小资产），也可能贵到直接淘汰 ①；无论哪种都缩小表 7 第 8 问的范围。**实测落在「比想象中小」那一侧**：八源演示集 3.83 MiB，最贵单源 23.31 MiB；`load_stress` 那一档才是淘汰线 |
+| P0-d bind 次数代价 | 只在作者倾向 B 时才付：在 `out/` 副本上把主 pass 的绑定改成两源各 bind 一次（现役形状 `:9386-9397`），出一张与现基线可比的图。**仍未跑（2026-11-03）**：它必须动 GPU 绑定路径，按本节边界「倾向 B 才立项」，而形态尚未拍板 | 表 3 第二行：像素是否只依赖几何而不依赖 bind 次序。若红，B 的像素基线全部要重新归因，这条就是 B 的价格标签 | 与 P0-a/b 不同，这一条**必须动 GPU 路径**，因此它属于「倾向 B 才立项」，不是三形态共用 |
+| P0-e 阴影 refit 粒度 | 一个 CPU 探针：固定相机与主光，把某个 node 的变换平移一个已知量，打印 `updateShadowMatrix` 前后 texel-snap 之后的 `shadowViewProjection_` 差异。**仍未跑（2026-11-03）**：它不改产品源码，但结论属于 M7-03 而不是三选一，本轮按边界不扩范围 | 与形态无关，但给 M7-03 定判据：refit 要每帧还是脏标记、texel snap 会把多小的位移量化成跳变 | 这不是形态证据而是 M7-03 的可行性证据；它红不红都不影响三选一 |
+
+**表 6：引用行号实况（本轮读码顺带核出的漂移；冻结文本一律不改写，按「就地标注、不重写历史记录」处理）**
+
+| 冻结文本的位置 | 它写的 | 2026-11-03 实测 | 处置 |
+| --- | --- | --- | --- |
+| 本清单 M7 路线行 | `requestModelLoad` 最新请求胜出在 `renderer.cpp:4721` | **5077** | 路线行加日期注，原句保留 |
+| M7-00 表 1 第 3 行 | 实例缓冲定义 `renderer.cpp:3641`，两处调用 `:859` 与 `:5662` | 定义 **3996**，调用 **903** 与 **6018** | 不改冻结表；在此登记 |
+| 同上 | `recomputeSceneBounds` 在 `:1567` | **1628** | 同上 |
+| 同上 | 阴影拟合读整场景 AABB `:6678` | **7034**（AABB 读取在 `:7036-7040`） | 同上；该行「一切在装载期定型」的**语义**本轮进一步具体化：不仅只在 init/swap 建，容量还是 `primitives.size() × 2` 一次算死（表 1 第 10 行） |
+| M7-00 表 3「公开头」行 | `include/mr/mr.h` 与 `include/mr/mr_interop.h` | `include/mr/` 实测只有 `mr.h` 与 `mr_version.h.in`，**interop 头仍未建** | S1 偏差① 已登记「安装规则未做」；本行补一句「文件本身也还没建」。属 M8 前的欠账，不在 M7-01 范围 |
+| 我自己的一个错误前提（本轮纠正） | 「注册表容量 3 / 256 MiB」一度被理解为存在一个正向的 `--asset-registry` flag | 现役只有 `--no-asset-registry`（注册表默认开）与 `--registry-capacity` / `--registry-gpu-mib`（`sample/app/main.cpp:165-167`、`:437-453`） | 表 1 第 18 行用实测措辞；路线行 M12+ 那句「现 capacity 3 / 256 MiB」本身是对的，不动 |
+| 本节表 1 第 1 行（架构 §5.49 同批纠正） | 初稿写 `Scene` 是「19 个 `std::vector` + 2 个 `glm::vec3` + 3 个标量」 | 数 `gltf.h:347-383` 的分号声明实测 **16 个 `std::vector` + 2 个 `std::string` + 2 个 `glm::vec3` + 2 个标量**（`dracoPrimitives`、`selectedVariant`）；19 是那一段的行数跨度，不是成员数 | 两处都已改成实测值。这条不影响任何结论：表 1 第 2 行「跨表引用全是稠密下标」逐条重数过，16 份向量里 `nodes`/`primitives`/`materials`/`images`/`samplers`/`lights`/`lodChains`/`morphs`/`skins`/`animations` 全部仍是下标互引 |
+| 本节表 1 第 12 行、表 5 的 P0-c 行与开放项 10 的日期注（补跑 P0-c 时的当场纠正，同日架构 §5.49 第 8 条同批） | 三处都写「`releaseSceneCpuCopies` 在**每次装载尾** swap 掉……所以 `CPU copies released` 每臂可读」 | `grep -rn releaseSceneCpuCopies src/` 实测**只有一个调用点** `renderer.cpp:6043`（`installSceneTail` 内）；`Renderer::initialize` 的同步上传链 `:900-911`（`--no-async-load`）不经过它。四份 `sync-*.txt` 里 `Scene swap:` 与 `CPU copies released:` 两行的 `grep -cE` 都是 **0**，而同步臂确实打了 `Geometry uploaded:` ——同步首帧之后 CPU 顶点是**在**的 | 三处都改成「异步装载尾之后」并加「同步首帧路径是例外、而它不是运行期换场景的通路」。这不推翻 C 的三条出路（运行期换场景只有 swap 那条），但把「这笔数据不存在」精确成「这笔数据在装载尾之后不存在」；表 8 第 1 行是取证 |
+
+**表 7：拍板必须由作者回答的（本节一条都不作答）**
+
+| # | 问题 | 为什么机器替不了 |
+| --- | --- | --- |
+| 1 | 世界是「一份合并后的 `Scene`」还是「多份 `Scene` 的集合」？ | 这一条决定 A/B/C 的全部差别；表 3 显示的只是代价分布，不是答案 |
+| 2 | 多源是否共享材质 / 纹理 / 几何（去重语义）？还是允许各源重复一份？ | 去重会把改动落进已有 `ensureSampler`/`imageToken` 那一层；不去重则三张表按源数线性膨胀。这是产品口径 |
+| 3 | 同时显示的场景数上限是多少？ | 现役 `capacity = 3` 是 **LRU 保留数（含显示那份）**，不是同时显示数；B/C 需要另一个数字，且要决定 CPU 侧是否进预算 |
+| 4 | LOD 链可否跨源？ | 现役导入期会把链成员重挂到 root 之下（表 1 第 16 行），跨源链要先定义父语义与世界矩阵来源，这不是实现细节 |
+| 5 | 跨源蒙皮与动画要不要？ | 现役单 clip（`animationIndex_`）、所有索引都按 node；「每源各播各的」是独立特性，范围远超 M7-01 |
+| 6 | 各源灯合并成一套世界灯，还是每源一套池？ | 前者把 A 的重编号再付一遍，后者与 `mr.h:17-18` 的已分发契约相撞（表 3 最后一行） |
+| 7 | M7-03 的 refit 预算：每帧还是脏标记？接受 texel snap 的量化抖动吗？ | 这是画质与成本的取舍，P0-e 只能给数字不能给选择 |
+| 8 | 若选 C：CPU 几何保留到哪一步（①/②/③ 三条出路选哪条）？ | 「提交前扁平化」这句话本身没规定时机，而时机决定它是 A 的变体还是 B 的变体 |
+
+**这一节改变了什么判断（只列本轮读码得到的、此前文档没写的五条）**：① **C 的「提交前」这个时机现在被 `releaseSceneCpuCopies` 挡着**（表 1 第 12 行 + 「C 的关键难点」三条出路），所以开放项 10 里那句「C 是推荐项，因为它保住 `makeBatches`/实例流/LOD/Forward+ 的既有不变量」**成立但不够**——它保住的是 GPU 不变量，代价是把一笔不存在的 CPU 数据请回来；本轮不据此改推荐，只把缺口登记在表 7 第 8 问。② A 与 C 的差别不在 GPU 面（两者都是 0 改动），只在**什么时候付重编号的代价、付几次**；「C 比 A 便宜」这个此前隐含的判断在本轮证据下不成立。③ 树内已有的 `offsetBatchInstances` 追加的是 region 不是 source（表 1 第 9 行），不能当作「多源支持已有半成品」的证据。④ B 与 `include/mr/mr.h:17-18` 是**文字冲突而非实现冲突**：那句注释已随公开头分发给宿主，B 要么承诺「每源变体集合在装载窗口并集成一份」（又把合并问题请回来），要么给 v0 契约加尾注。⑤ M7-03 的空位被精确定位：不是「没做 refit」，而是「帧内改变换不会让 `scene_.boundsMin/Max` 与 `updateShadowMatrix` 重算」，帧内唯一触发是主光方向旋转（`renderer.cpp:2490`）。
+
+（**同日 2026-11-03 补跑 P0-b / P0-c 后新增两条，都来自实测而不是读码**：⑥ **`InstanceKey` 里没有「源」这一维**——键只比 `firstIndex`/`indexCount`/`material`/`doubleSided`/`skinned`/`morphed`，实测两段不同几何同键必合批且幸存的是第一份的索引区间（表 9 第 2/3/5 条）。这把「合并器要写一张重编号映射」从「省事的实现细节」抬成「正确性前置条件」：多源不是让键多认一个字段，而是必须由上层保证键唯一。附带一条此前没写的：`mergeSameKey=true` 会**重排绘制顺序**（`payloads=1,3,2`，表 9 第 6 条），这就是 BLEND/透射走 `false` 那一臂的原因，也是 A/C 合并后透明排序语义的既有事实。⑦ **出路 ① 已被定价**：全树 31 源 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB，`CPU copies released` 那行 118.10 MiB 里约 62 % 是图像字节而不是几何（表 8 第 3/4/6/7 条）——所以「C 的保守性依赖一笔不存在的数据」这句仍然成立，但那笔数据**买回来的价格是可忽略量**，淘汰 ① 的理由只剩下「要不要为它单独设一笔 CPU 预算」。）
+
+**这一节没证明什么**：全部结论来自读码，本轮没有构建、没有跑渲染器、没有跑门禁，所以没有一条毫秒或字节是实测；表 5 的五个探针一条都没跑。「A/C 的单模型臂必然逐字节不变」目前是**论证**（源数 = 1 时恒等映射），只有 P0-a 与 P0-b 跑绿才升级为证据；「B 会打破像素基线」同理只是形状推断，需要 P0-d 才算数。表 1/表 6 的行号是 2026-11-03 的现场实测，后续任何一轮改到 `src/render/renderer.cpp` 或 `src/asset/gltf.*` 都会让它们再漂移——按表 6 的先例，引用它们必须带日期。**登记本轮未做**：不拍板、不改开放项 10 的状态、不动 `M7-02`…`M7-07` 的范围、不进 `out/` 门禁（docs-only 轮按 P3-6 先例只复跑三个检查器，日志 `out/m7-01-eval/`）、不新增 CLI flag、不动 `vcpkg.json`。
+
+**本轮唯一执行过的东西（取证）**：三个检查器复跑全绿并归档 `out/m7-01-eval/`——`check_docs.py` exit 0、末行 `m4-08 docs check: 0 failure(s)`（6 条 `ok`，含包表 134 文件那条与「forbidden strings: 7 document(s), no unfinished marker, 5 machine path(s) pinned as recorded evidence」）；`check_licenses.py` exit 0、末行 `m4-06 license census check: 0 failure(s)`（7 条 `ok`）；`check_ci_workflow.py` 末行 `workflow=ci.yml gitattributes=.gitattributes checks=81/81 eol_rules=12/12` + `workflow: PASS`。三份同名 `.exit` 文件都是 `0`。除此之外本轮没有构建、没有跑渲染器、没有跑任何 `*-verify.sh`，所以这三份日志只证明「本轮的 Markdown 没有牵动文档口径判据」，不证明本节任何一条技术结论。
+
+（**2026-11-03 同日补跑取证后追加**：上面那段与前面「这一节没证明什么」里的「没有跑渲染器」「五个探针一条都没跑」都是**评估稿那一轮**的实况、一字未改地保留；作者其后指令「继续」授权的是**不碰产品源码的取证**，于是 P0-c 与 P0-b 两条在同一天补跑，产品树 `src/`、`shaders/`、`include/`、`tests/`、`assets/`、`sample/`、`CMakeLists.txt`、`CMakePresets.json` 与 `vcpkg.json` 仍一行未动，只是把现役 `mr.exe` 跑了 35 次读它的日志、并在 `out/` 里编了一个不链任何产品库的 header-only CPU 探针。补跑改写了本节的一处措辞（表 1 第 12 行「每次装载尾」）与一条隐含判断（出路 ① 从「无价」变成「已定价」），其余结论的形状不变。**补跑之后三个检查器再复跑一次**，同样全绿并归档为 `out/m7-01-eval/check_*-p0backfill.log`（同名 `.exit` 三份都是 `0`）：`check_docs.py` 6 条 `ok`、末行 `m4-08 docs check: 0 failure(s)`，其中「forbidden strings: 7 document(s), no unfinished marker, 5 machine path(s) pinned as recorded evidence」与「package: 134 files = … （M4-04 frozen）」两条和评估稿那一轮逐字相同——本轮新写的表 8/表 9 没有引入未竟标记，也没有多钉一条机器路径；`check_licenses.py` 7 条 `ok`、末行 `m4-06 license census check: 0 failure(s)`，`prose: 14 ports, 30 license files (493,986 B), 156 asset files (21,145,612 B)` 的口径没被补跑的日志动过（35 份 `mr.exe` 日志与探针输出全在 gitignore 的 `out/` 里）；`check_ci_workflow.py` 末行 `workflow=ci.yml gitattributes=.gitattributes checks=81/81 eol_rules=12/12` + `workflow: PASS`。这三份证明的仍是同一件事——「本轮的 Markdown 没有牵动文档口径判据」，而不是本节任何一条技术结论；技术结论的证据是表 8/表 9 那两个目录里的原始读数。形态仍未拍板。）
+
+**P0 取证快照（2026-11-03 补跑：五条里跑了 P0-b 与 P0-c 两条，P0-a / P0-d / P0-e 仍未跑）**
+
+选择标准只有一条：**这一条要不要动产品源码或 GPU 路径**。要动的（P0-a 要 `sample/` 新目标 + `CMakeLists.txt`；P0-d 要改主 pass 绑定；P0-e 结论属于 M7-03）一律留到拍板后。不动的这两条当场跑完，归档在 `out/m7-01-eval/p0c/` 与 `out/m7-01-eval/p0b/`。
+
+**表 8：P0-c——C 的出路 ①（保留各源 CPU 几何）定价**（臂：`out/build/x64-release/bin/mr.exe --model <每份 .glb> --driver direct3d12 --hidden --frames 2`，`assets/models/` 全量 31 份，每份一臂、日志逐份归档为 `log-*.txt`；算术由 `out/m7-01-eval/p0c/collect.py` 从这些日志读，不重跑渲染器）
+
+| # | 实测 | 数值 | 它是什么 |
+| --- | --- | --- | --- |
+| 1 | 单调用点与两条路径 | `releaseSceneCpuCopies` 全树只有 `renderer.cpp:6043` 一处调用（异步 `installSceneTail`）；四份 `--no-async-load` 臂（`sync-*.txt`）的 `Scene swap:` 与 `CPU copies released:` `grep -cE` 均为 **0**，但同一份日志打了 `Geometry uploaded:` | 「C 没数据可读」精确化为「异步装载尾之后没数据」；同步首帧之后 CPU 顶点**在**，只是那条不是运行期换场景的通路 |
+| 2 | 字节算术被二进制自己复核过 | 顶点 96 B（`renderer.cpp:76` 的 `static_assert(sizeof(asset::Vertex) == 96)`）、索引 4 B、morph 增量 16 B。四份同步臂的 `Geometry uploaded: N vertex bytes, M index bytes`（`renderer.cpp:3990`）对 `verts×96` / `idx×4` **8/8 逐项相等**（`minimal_cube` 24×96=2,304、`pbr_showcase` 3,763×96=361,248、`morph_showcase` 2,410×96=231,360、`load_stress` 205,380×96=19,716,480，索引侧 36/20,868/12,810/1,181,958×4 同样命中）；同一份 `pbr` 同步臂的账本行还把这笔拆成 `geometry 0.34, index 0.08`，与 361,248 / 83,472 B 对得上 | 下面的 MiB 不是「估计」而是和上传字节同一把尺 |
+| 3 | 全树 31 源的几何价 | 顶点+索引 **44.97 MiB** + morph 增量 **0.25 MiB** = **45.22 MiB**；中位 **0.47 MiB**（494,824 B，`morph_showcase`）、均值 **1.46 MiB** | 把现树每份模型都各留一份 CPU 几何的总代价——比多数人的直觉小 |
+| 4 | 同一批的 `CPU copies released` 读数 | **118.10 MiB**（28/31 臂 >0），减去几何+morph 得 **CPU 侧图像字节 ≈72.88 MiB** | 关键换算：那行日志量的是**几何 + 图像**，不是几何。直接把这行当出路 ① 的价格会把账翻 2.6 倍 |
+| 5 | 与磁盘文件的比 | 31 份 `.glb` 在盘上共 **19.08 MiB**，解码后 CPU 几何 45.22 MiB ⇒ 膨胀约 **2.4×**；单份比 `load_stress` 2.7×、`lod_showcase` 2.6×、`draco_showcase` 3.7×、`pbr_showcase` 2.3×、`scale_block` 1.6× | 「按 `.glb` 文件大小估内存」低估 2–4 倍；Draco 那一份最低估最多（压缩比在这里反转成 CPU 代价） |
+| 6 | 最贵的单源 | `load_stress.glb` **23.31 MiB**（205,380 顶点 / 1,181,958 索引）；其后 `lod_showcase` 2.22、`draco_showcase` 与 `draco_showcase_raw` 各 2.14、`scale_block` 1.80 | 单源上限比全树总和更决定预算；`load_stress` 一份就吃掉 256 MiB 的 9 % |
+| 7 | 一个像样的多源演示 | 八源集（`pbr` / `lights` / `material_extensions` / `transparency` / `morph` / `skinning` / `lod` / `instance`）合计 **3.83 MiB**；`scale_block` 平铺 4 份 **7.22 MiB**、8 份 **14.43 MiB** | 出路 ① 在「八源 showcase」这一档的价格只有 3.83 MiB——相对现役 `Resident GPU memory: 251.10 MiB`（同步 `pbr_showcase` 臂的账本行）是可忽略量 |
+| 8 | 预算口径核对 | `registry.h:75` 的 `capacity = 3`、`:78` 的 `gpuBudgetBytes = 256 MiB`；注册表每臂打印的 `geometry %.2f MiB` 与表内几何列一致（`morph_showcase` 0.47 vs 计算 0.47，含 morph），但它统计的是**设备**字节 | 这笔 CPU 账现在**完全不在任何预算里**，且现成的账本行无法承载它——出路 ① 若要落地，第一步是给 CPU 侧一个新计数而不是复用 `geometryBytes` |
+| 9 | 把 256 MiB 当 CPU 上限（只为给量级，不是提案） | 中位 0.47 MiB ⇒ **542** 份源；`load_stress` 级 23.31 MiB ⇒ **10** 份（256/23.31 = 10.98） | 出路 ① 的「保留全部源 CPU 几何」在小资产上根本不构成约束，只有 `load_stress` 那一档才需要淘汰线——表 7 第 8 问因此从「选哪条出路」细化成「按什么资产画像选」 |
+
+**表 9：P0-b——`makeBatches` 的键里没有源身份**（`out/m7-01-eval/p0b/probe.cpp`，只 `#include "../../src/render/instance_batch.h"`，header-only 模板、不链 `mr_core`、不碰 GPU；MSVC `/std:c++20 /EHsc /W4` 单独编译，产物 `out/m7-01-eval/p0b/work/mr_batch_probe.exe`，日志 `out/m7-01-eval/p0b/probe-run.log`）
+
+| # | 断言（日志原文标签） | 实测输出 | 结论 |
+| --- | --- | --- | --- |
+| 1 | `single-source identity` | 1 批 × 1 实例，`key 0/36/1`，`payloads=7` | 单源路径没有被探针改变形状：源数 = 1 时合批输出与输入顺序恒等（这条**只到批层面**，不覆盖 P0-a 的场景合并） |
+| 2 | `collision merges two different geometry into one batch` | 两段不同几何、同键 `(firstIndex 0, indexCount 36, material 1)` ⇒ **1 批 × 2 实例**，`key 0/36/1`，`payloads=101,202` | 表 1 第 8 行的读码结论**升级为实测**：不重编号直接并两源会静默合批，无警告、无错误、无崩溃 |
+| 3 | `the surviving index range is source A's` | 合并后 `firstIndex=0 indexCount=36` | 后果的形状定了：B 的变换画的是 A 的三角形。**这不是画质问题，是画错东西**，且像素门禁很难发现（每批仍在画合法索引） |
+| 4 | `renumbering restores one batch per draw` | 第二段改成 `36/36/1` ⇒ 2 批 × 1 实例 | 重编号确实是**机械**的（`firstIndex` 加偏移就恢复正确分批）——此前只属于「A/C 必然成立」的论证，现在这一半有证据，另一半（场景层的字段级恒等）仍等 P0-a |
+| 5 | `no source id in the key` | 只差材质号同 `firstIndex`/`indexCount` 的两段（`0/36/2`）仍**不合并**，而完全同键的两段必合并；键里没有任何源字段参与比较 | **此前文档没写的一条**：`InstanceKey` 的身份**只有几何段 + 材质 + 双面性/蒙皮/形变**（`instance_batch.h:17-28`），根本没有「源」这个维度。多源不是「让键多认一个字段」，而是必须由上层先保证键唯一 |
+| 6 | `interleaved keys pack contiguous ranges` | 输入键序 `[K1, K2, K1]` ⇒ 批 `(first 0, count 2, key 0/36/1)` 与 `(first 2, count 1, key 36/36/2)`，`payloads=1,3,2` | `mergeSameKey=true` 会**重排绘制顺序**（第 3 个 payload 被拉到第 2 位）。这就是 BLEND/透射必须走 `false` 那一臂的原因，也是 A/C 合并后透明排序语义的既有事实来源 |
+| 7 | `mergeSameKey=false preserves order` | 两段同键 ⇒ **2 批** × 1 实例，`payloads` 保持进入序 | 不合并那一臂逐实例一根记录；多源若走「每源一批」在 API 层面已经可选，但代价是实例流条数上升 |
+| 8 | `offset moves instance ranges only` | `offsetBatchInstances(b, 1)` 后 `a.firstInstance=0`、`b.firstInstance=1`，而 `b.key.firstIndex` 仍是 **36** | 表 1 第 9 行**升级为实测**：这个钩子只平移实例区间，不碰几何区间——它追加的是 region 不是 source，拿它当「C 已有半成品」是误读 |
+
+八条断言全 PASS，末行 `instance batch probe: PASS (failures 0)`，退出码 0。编译期只有两条 `C4819` 码页提示（非 ASCII 破折号在 cp936 下的告警，来自 `out/` 那份探针自身与 `instance_batch.h:56` 的注释），`/W4` 无其他警告；探针不链任何产品库，故本节其余的产物 census、CTest 计数与包体白名单一条未牵动。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
@@ -2736,6 +2896,6 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 7. MikkTSpace 切线生成的引入时机（影响法线贴图与 glTF 规范一致性）。
 8. 资产规范的最终约束（最大纹理尺寸、压缩格式、模型面数/材质数上限）。
 9. libmr C ABI 的九项参数（库形态、窗口归属、interop 头、切入时点、公开头落点、物理、脚本、版本承诺、CLI 改写）。（**已决 2026-11-01**：动静两态并存、宿主拥有窗口与事件且 `src/app` 迁为 `sample/app` 示例、提供 `void*` interop 头、v0 全表面随 M8、公开头落 `include/mr/`、Jolt 与自研最小窄相都做成可选构建参数、不内置脚本 VM（C ABI 即脚本缝）、`MR_ABI_VERSION` 口径不变、CLI 不改写为 C API 宿主。逐项冻结内容见「M7-00 libmr C ABI 契约冻结与 spike」表 0）
-10. M7 场景组合的形态三选一（A 合并进单个 `Scene`、B Entity/SceneGraph 层持多份 `Scene`、C CPU 侧多源 + 提交前扁平化）。（未决：M7-01 的第一件事，也是 M8 全表面的语义地基；C 是推荐项，因为它保住 `makeBatches`/实例流/LOD/Forward+ 的既有不变量。在拍板前 `mr_world_*` 与 `mr_entity_set_transform` 不进 ABI）
+10. M7 场景组合的形态三选一（A 合并进单个 `Scene`、B Entity/SceneGraph 层持多份 `Scene`、C CPU 侧多源 + 提交前扁平化）。（未决：M7-01 的第一件事，也是 M8 全表面的语义地基；C 是推荐项，因为它保住 `makeBatches`/实例流/LOD/Forward+ 的既有不变量。在拍板前 `mr_world_*` 与 `mr_entity_set_transform` 不进 ABI）（**评估稿已交付、仍未拍板，2026-11-03**：见本节末「M7-01 场景形态三选一评估」。这句的判定一字未改，该节只补一条此前不存在的前提——「C 保住既有不变量」成立，但「提交前扁平化」所依赖的 CPU 几何在每次装载尾已被 `releaseSceneCpuCopies` swap 掉（定义 `src/render/renderer.cpp:6150-6171`，调用 `:6043`，释放量由 `:6081` 的 `CPU copies released: %.2f MiB` 打印），所以 C 实际有三条出路、选哪条是一个新的决定项（该节表 7 第 8 问）。开放项 10 的状态因此从「未决」变为「已摊开、待拍板」，**不是「已决」**；表 0 那三条硬约束——含这句「拍板前不进 ABI」——在该节原样沿用，未行使、未放宽。）（**同日 2026-11-03 补跑 P0-b / P0-c 后追加**：上面这段的「每次装载尾」按实测精确化为「异步 `installSceneTail` 的 `:6043` 那一个调用点」，同步首帧路径不经过它——这不改变 C 的三条出路的形状，因为运行期换场景只有 swap 那条。三条出路里 ①「保留各源 CPU 几何」现在**有价了**：八源演示集 3.83 MiB、全树 31 源 45.22 MiB、最贵单源 `load_stress` 23.31 MiB，相对现役 `Resident GPU memory: 251.10 MiB` 属可忽略量，因此 ① 不再因内存被自动淘汰，表 7 第 8 问的取舍从「贵不贵」变成「按什么资产画像保留」；②③ 两条的定性不变。另有两条从论证升级为实测：不重编号并两源**确实**静默合批且幸存的是第一份的索引区间（画错东西，不是画丑），而 `InstanceKey` 里**根本没有源这一维**。数字与判据见该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；形态仍未拍板，这一句的状态字仍是「待拍板」。P0-a / P0-d / P0-e 要动产品源码或 GPU 绑定路径，未获授权、未跑。）
 11. ABI 制品是否需要独立分发（SDK 包：`mr.dll` + 导入库 + 头 + 符号清单）。（未决：M4-04 的运行包合同是静态 CRT + 零 DLL + 白名单 134 文件，`tools/check_docs.py:38` 的 `FROZEN` 表把它钉死；M7-00 的 `mr.dll` 只活在构建树。真要分发就是第二件制品，需重钉包体判据并单独门禁）
 12. 物理两套可选构建的开关命名与 Jolt 是否进 `vcpkg.json` manifest。（**拆成两半，2026-11-02**：**「Jolt 是否进 manifest」已决**——作者指令「jolt进vcpkg.json」，落法是顶层 `"default-features": []` + `features.jolt`（依赖 `joltphysics`），因为直接依赖项会立刻把 Jolt 装进默认闭包、违反「默认全 OFF 才能保住许可普查与包体不变」这条冻结约束。取证三臂：改前 `out/m10-00-dryrun-before.log` 与改后 `out/m10-00-dryrun-after-off.log` **逐字节相同**（15 行、无 jolt），`--x-feature=jolt` 的 `out/m10-00-dryrun-on.log` 只多 `joltphysics:x64-windows-static@5.6.0#1` 一行；本机 vcpkg 检出等于 `builtin-baseline`，故 baseline 未动；`tools/check_licenses.py` 复跑仍 14 端口 / 30 份文本 / 0 DLL（`out/m10-00-check-licenses.log`），`tools/check_ci_workflow.py` 81/81（`out/m10-00-check-ci.log`），本轮 `CMakeLists.txt`、`src/`、`shaders/` 一行未动。**「开关命名」仍开放**：`features.jolt` 现在没有消费者——`CMakeLists.txt` 里 `option(` 计数为 0，`find_package(Jolt)` 与那条自研最小窄相（AABB/球/胶囊）的开关名都要等 M10-01 冻结时一起定；本轮只把依赖声明的位置占住，不构成 M10 开工）（**同日 2026-11-02 M10-00 落地，两半到此都决**：上面「仍开放」与「`option(` 计数为 0」是依赖声明那一轮的实况、保留原样。Jolt 那一半的名字就是表 0 钉的 `MR_PHYSICS_JOLT`，`CMakeLists.txt:452-471` 的 21 行块是本项目第一个 `option(`（实测现树计数 1），配 `find_package(Jolt CONFIG QUIET)` 与一条点名 `-DVCPKG_MANIFEST_FEATURES=jolt` 的 `FATAL_ERROR`，消费者是 `sample/physics/probe.cpp`；隔离臂（Jolt 只进 `out/vcpkg_installed_jolt`、由 `-DCMAKE_PREFIX_PATH` 喂）保住默认闭包与普查不动，`out/m10-00-verify.sh` 十四段末行 `M10-00 verify: PASS`、机制见架构 §5.47、偏离见 §12 第 56 条。**剩下开放的只有自研那一档**：`MR_PHYSICS_MINIMAL`（AABB/球/胶囊）还没有名字也没有代码，它与 Jolt 档是否互斥、要不要共用一条 `step` 系统，都等 M10-01 冻结时定；「物理进 `MrSystem`」本身仍是 M8 表面）（**2026-11-02 M10-01 落地，自研那一档到此也决**：上面那句「还没有名字也没有代码」是 M10-00 那一轮的实况、保留原样。名字先改正——上句写的 `MR_PHYSICS_MINIMAL` 是我收口时的笔误，M10-00 表 0 预留、本轮落地的都是 **`MR_PHYSICS_NARROW`**（`CMakeLists.txt` 里第二个 `option(`，紧跟 Jolt 块之后）。互斥问题按「不互斥也不联动」答：两个开关各自独立、默认都 OFF，`NARROW=ON` 替 `JOLT` 找不到包（红臂在 `CMakeLists.txt:464` 证）。「要不要共用一条 `step` 系统」这一半**本轮没资格答**，因为 `step` 系统要 `MrSystem`、那是 M8 表面；现在有的是一条 `option` 加一个 CPU 探针（`sample/physics/narrow_probe.cpp` → `mr_narrow_probe`，仍是门禁臂、`add_test(` 计数不动）。与 Jolt 档的形状差别只有一条：自研档零第三方依赖，所以 ON 臂用默认安装根、许可普查与包体白名单一条不碰。机制见架构 §5.48、偏离见 §12 第 57 条、验收见「M10-01 自研最小窄相开关」一节）
