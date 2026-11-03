@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""M7-00 S4 / M8-01 E1+E2 ctypes arm: drive libmr's C ABI from a scripting host.
+"""M7-00 S4 / M8-01 E1+E2+E3 ctypes arm: drive libmr's C ABI from a scripting host.
 
 This is the "C ABI is also the script seam" criterion (docs/implementation-checklist.md,
 M7-00 table 5) reduced to what a foreign host can actually observe, plus the tier A
 knob round trip M8-00 table 6 asks for. ctypes is in the standard library, so the arm
-needs no new dependency and no C compiler: it mirrors MrDesc, the nine parameter
-groups and the counter struct itself and passes size = ctypes.sizeof(mirror), which is
-exactly the situation every FFI binding is in -- the layout is re-declared, not
-inherited.
+needs no new dependency and no C compiler: it mirrors MrDesc, the knob groups and the
+counter struct itself and passes size = ctypes.sizeof(mirror), which is exactly the
+situation every FFI binding is in -- the layout is re-declared, not inherited.
 
-Four arms. The first two share a process, the way they did before E1:
+Five arms. The first two share a process, the way they did before E1:
 
   1. v0 shape. A host compiled against the header before shader_dir passes sizeof
      of its own struct, 56 bytes -- two more than the 52 byte v0 span the library
@@ -37,6 +36,16 @@ Four arms. The first two share a process, the way they did before E1:
      images byte for byte -- a query that consumed a counter would show up there and
      nowhere else. Then it asks mr_load_model for the path the descriptor handed
      over, which is the asset-registry hit path, so the wait is deterministic.
+  5. The tier B requests and the load tail (--arm tier-b, M8-01 batch E3). Five more
+     groups and the string pair round trip the way the tier A nine do, but a tier B
+     write is a request until a channel lands it, and the channel that is not a
+     per-frame pass gate is the tail mr_load_model reaches. So this arm writes the
+     requests, queues the path its own descriptor already handed over, waits for the
+     swap and reads the groups back: a tail that re-derived the members from the
+     startup config instead of consuming the requests would show up in that read-back
+     and nowhere else. The clip-less fixture keeps the string half on the request side
+     of the ABI -- mr_get_animation_selection reports what was asked, so a name the
+     scene never heard of is safe as long as the swap carries the cleared request.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -52,6 +61,7 @@ move the pixel baseline.
 
 Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pixel/ctypes.bmp
                         or:    python tools/abi_ctypes.py --arm tier
+                        or:    python tools/abi_ctypes.py --arm tier-b
                         or:    python tools/abi_ctypes.py --arm read-only
 """
 
@@ -215,22 +225,104 @@ _GROUPS = [
     ),
 ]
 
+# The five tier B groups (M8-01 batch E3), restated the same way. The spans are the
+# header's _V0_SIZE values again, and every field is four bytes, so a mirror whose
+# sizeof differs from its span is a layout the host read wrong -- which is the only
+# thing an FFI binding can check before it calls anything.
+#
+# The values are the ones the shipped defaults are not, so the read-back discriminates
+# and the load tail that follows has a request to consume rather than a no-op: bloom,
+# fxaa, oit, transmission, skinning, morph and ibl are all on at create, the shadow
+# map is 2048, the light scale is 1.0, the debug view is none and both overlay lines
+# are off. required is empty for all five because every getter in this group reports
+# the request as written -- nothing here is allowed to decline, so unlike playback
+# there is no field whose landing depends on the model loaded.
+_GROUPS_TIER_B = [
+    (
+        "MrPassToggleParams",
+        20,
+        [
+            ("size", ctypes.c_uint32),
+            ("bloom", ctypes.c_uint32),
+            ("fxaa", ctypes.c_uint32),
+            ("oit", ctypes.c_uint32),
+            ("transmission", ctypes.c_uint32),
+        ],
+        {"bloom": 0, "fxaa": 0, "oit": 0, "transmission": 0},
+        "pass_toggle",
+        (),
+    ),
+    (
+        "MrSceneResourceParams",
+        20,
+        [
+            ("size", ctypes.c_uint32),
+            ("skinning", ctypes.c_uint32),
+            ("morph", ctypes.c_uint32),
+            ("ibl", ctypes.c_uint32),
+            ("shadow_map_size", ctypes.c_int32),
+        ],
+        {"skinning": 0, "morph": 0, "ibl": 0, "shadow_map_size": 1024},
+        "scene_resource",
+        (),
+    ),
+    (
+        "MrAnimationParams",
+        8,
+        [("size", ctypes.c_uint32), ("enabled", ctypes.c_uint32)],
+        {"enabled": 0},
+        "animation",
+        (),
+    ),
+    (
+        "MrOverlayParams",
+        16,
+        [
+            ("size", ctypes.c_uint32),
+            ("lod_debug", ctypes.c_uint32),
+            ("debug_view", ctypes.c_uint32),
+            ("shadow_frustum_debug", ctypes.c_uint32),
+        ],
+        {"lod_debug": 1, "debug_view": 3, "shadow_frustum_debug": 1},
+        "overlay",
+        (),
+    ),
+    (
+        "MrLightTuningParams",
+        8,
+        [("size", ctypes.c_uint32), ("scale", ctypes.c_float)],
+        {"scale": 0.5},
+        "light_tuning",
+        (),
+    ),
+]
+
+
 # The class name and the entry-point stem are written out rather than derived: a
 # scripting host that guessed "MrLoadTuningParams" into "loadtuning" would bind a
 # name that does not exist, and the arm is here to catch exactly that class of
 # mistake.
-_GROUP_TYPES = [
-    (
-        name,
-        span,
-        type(name, (ctypes.Structure,), {"_fields_": fields}),
-        changes,
-        f"mr_set_{stem}_params",
-        f"mr_get_{stem}_params",
-        required,
-    )
-    for name, span, fields, changes, stem, required in _GROUPS
-]
+def _mirrors(entries):
+    return [
+        (
+            name,
+            span,
+            type(name, (ctypes.Structure,), {"_fields_": fields}),
+            changes,
+            f"mr_set_{stem}_params",
+            f"mr_get_{stem}_params",
+            required,
+        )
+        for name, span, fields, changes, stem, required in entries
+    ]
+
+
+# Two lists because two arms read them, and the tier A tally line out/m8-01-verify.sh
+# pins counts its own list. _GROUP_TYPES is the union and exists for bind() alone: the
+# register census is the one place the batches have to agree.
+_GROUP_TYPES_TIER_A = _mirrors(_GROUPS)
+_GROUP_TYPES_TIER_B = _mirrors(_GROUPS_TIER_B)
+_GROUP_TYPES = _GROUP_TYPES_TIER_A + _GROUP_TYPES_TIER_B
 
 # The span gate's own sentence, pinned the way the create arm pins its v0 text.
 GROUP_REFUSAL = "{entry}: struct size is below the v0 layout size."
@@ -262,9 +354,12 @@ class MrSceneStats(ctypes.Structure):
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
-# MrResult, restated: a foreign host compares numbers, not enumerators.
+# MrResult, restated: a foreign host compares numbers, not enumerators. The third is
+# the string output convention's answer -- mr_get_animation_selection copies what fits
+# and says the buffer was too small, rather than failing without a partial result.
 MR_OK = 0
 MR_INVALID_ARGUMENT = 1
+MR_OUT_OF_MEMORY = 2
 
 # Frames between a write and the read-back, not args.frames: see run_tier_arm.
 TIER_FRAMES = 2
@@ -276,8 +371,10 @@ WAIT_FRAMES = 600
 # Every exported name, so bind() can prove it declared them all. The two entries
 # without a struct sit with their group, and so do the five of batch E2: three
 # queries report into one host-owned integer, one reports the counter struct above
-# and one takes a path. An untyped c_void_p would let a wrong argument width pass
-# the manifest census and corrupt the call, so each restates its own signature.
+# and one takes a path. Batch E3 adds the string pair that carries the other half of
+# group 12, and they sit last because that is where the register lists them. An
+# untyped c_void_p would let a wrong argument width pass the manifest census and
+# corrupt the call, so each restates its own signature.
 _PLAIN_FUNCTIONS = {
     "mr_create": (ctypes.c_void_p, [ctypes.c_void_p]),
     "mr_begin_frame": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_float]),
@@ -291,6 +388,9 @@ _PLAIN_FUNCTIONS = {
     "mr_is_pending_load": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
     "mr_load_failed": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
     "mr_scene_stats": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(MrSceneStats)]),
+    "mr_select_animation": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p]),
+    "mr_get_animation_selection": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p,
+                                                     ctypes.c_uint32]),
 }
 
 
@@ -489,7 +589,7 @@ def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     # exists. The fields are all four bytes, so sizeof and span are the same
     # number; a tail append or a reorder breaks one and this is where an FFI host
     # learns about it without compiling anything.
-    for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES:
+    for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES_TIER_A:
         if ctypes.sizeof(struct) != span:
             print(f"abi_ctypes: FAIL {name} mirrors to {ctypes.sizeof(struct)} byte(s), "
                   f"not the header span {span}")
@@ -505,7 +605,7 @@ def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         return 1
     refused = 0
     try:
-        for name, span, struct, changes, setter, getter, required in _GROUP_TYPES:
+        for name, span, struct, changes, setter, getter, required in _GROUP_TYPES_TIER_A:
             problems, count = round_trip(
                 lib, handle, name, span, struct, changes, setter, getter, required)
             failures += problems
@@ -525,7 +625,7 @@ def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     finally:
         lib.mr_destroy(handle)
     if not failures:
-        print(f"abi_ctypes: tier-a {len(_GROUP_TYPES)} group(s) round-tripped, "
+        print(f"abi_ctypes: tier-a {len(_GROUP_TYPES_TIER_A)} group(s) round-tripped, "
               f"{TIER_FRAMES} frame(s) between write and read-back")
     return failures
 
@@ -776,6 +876,243 @@ def run_read_only_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+# The string half of group 12 (M8-01 batch E3). A name the scene cannot resolve is
+# only a request as long as no load tail consumes it, which is why the arm clears it
+# before the swap and the swap runs on the fixture that has no clips at all.
+CLIP_PROBE_REQUEST = b"gate-probe-clip"
+SELECTION_CAPACITY = 64
+TRUNCATED_CAPACITY = 8
+VIEW_REFUSAL = "mr_set_overlay_params: debug_view is not one of the six published views."
+
+
+def view_guard(lib, handle, entry):
+    """One refusal the span gate cannot make: a debug view past the six names.
+
+    It is a second gate inside an accepted struct, so an FFI host learns of it only
+    from the reason text -- the enum lives inside the library and there is no number
+    here to compare against. The read-back after it asks whether the refused call
+    left the three fields the earlier write landed, which is the same proof the span
+    refusal gets from round_trip.
+    """
+    failures = 0
+    _name, _span, struct, changes, setter, getter, _required = entry
+
+    value = read_group(lib, handle, struct, getter)
+    if value is None:
+        return 1, 0
+    value.debug_view = 6
+    if getattr(lib, setter)(handle, ctypes.byref(value)) != MR_INVALID_ARGUMENT:
+        print(f"abi_ctypes: FAIL {setter} accepted debug_view 6")
+        return 1, 0
+    refusal = last_error(lib)
+    if refusal != VIEW_REFUSAL:
+        print(f"abi_ctypes: FAIL the view refusal text changed: {refusal}")
+        return 1, 1
+    after = read_group(lib, handle, struct, getter)
+    if after is None:
+        return 1, 1
+    for field, want in changes.items():
+        got = getattr(after, field)
+        if abs(float(got) - float(want)) > 1e-5:
+            print(f"abi_ctypes: FAIL the refused view call moved {field}: asked {want:g}, "
+                  f"read back {got:g}")
+            failures += 1
+    print(f"abi_ctypes: tier-b view refusal: {refusal}")
+    return failures, 1
+
+
+def selection_face(lib, handle):
+    """The two string entries, on a request the scene has never been asked to resolve.
+
+    mr_get_animation_selection reports what the host wrote rather than the clip a load
+    picked, so this half of the group needs no clip-bearing fixture to prove the copy
+    convention: the five guards run first, and the read that follows them is what shows
+    a refused call wrote nothing -- including the truncated one, which lands seven of
+    the fifteen bytes and answers with the out-of-memory code.
+    """
+    failures = 0
+
+    if lib.mr_select_animation(handle, CLIP_PROBE_REQUEST) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_select_animation: {last_error(lib)}")
+        return 1, 0
+
+    probe = ctypes.create_string_buffer(SELECTION_CAPACITY)
+    problems, refused = count_refusals(
+        (("mr_select_animation", lib.mr_select_animation(None, b"0")),
+         ("mr_select_animation", lib.mr_select_animation(handle, None)),
+         ("mr_get_animation_selection",
+          lib.mr_get_animation_selection(handle, None, SELECTION_CAPACITY)),
+         ("mr_get_animation_selection",
+          lib.mr_get_animation_selection(None, probe, SELECTION_CAPACITY)),
+         ("mr_get_animation_selection", lib.mr_get_animation_selection(handle, probe, 0))))
+    failures += problems
+
+    full = ctypes.create_string_buffer(SELECTION_CAPACITY)
+    if lib.mr_get_animation_selection(handle, full, SELECTION_CAPACITY) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_get_animation_selection: {last_error(lib)}")
+        return failures + 1, refused
+    short = ctypes.create_string_buffer(TRUNCATED_CAPACITY)
+    result = lib.mr_get_animation_selection(handle, short, TRUNCATED_CAPACITY)
+    if result != MR_OUT_OF_MEMORY:
+        print(f"abi_ctypes: FAIL a {TRUNCATED_CAPACITY} byte buffer returned {result}, "
+              f"the convention says {MR_OUT_OF_MEMORY}")
+        failures += 1
+    elif short.value != CLIP_PROBE_REQUEST[:TRUNCATED_CAPACITY - 1]:
+        print(f"abi_ctypes: FAIL the short buffer was not truncated as given: {short.value!r}")
+        failures += 1
+    if full.value != CLIP_PROBE_REQUEST:
+        print(f"abi_ctypes: FAIL a refused call moved the clip request: {full.value!r}")
+        failures += 1
+    asked = full.value.decode("utf-8", errors="replace")
+    cut = short.value.decode("utf-8", errors="replace")
+    print(f"abi_ctypes: tier-b: clip request round-tripped '{asked}' and truncated to '{cut}'")
+
+    if lib.mr_select_animation(handle, b"") != MR_OK:
+        print(f"abi_ctypes: FAIL clearing the clip request: {last_error(lib)}")
+        return failures + 1, refused
+    if lib.mr_get_animation_selection(handle, full, SELECTION_CAPACITY) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_get_animation_selection after the clear: {last_error(lib)}")
+        return failures + 1, refused
+    if full.value:
+        print(f"abi_ctypes: FAIL an empty selection did not clear the request: {full.value!r}")
+        failures += 1
+    return failures, refused
+
+
+def tier_b_swap(lib, handle, model: bytes):
+    """The load tail that consumes the requests, on the resident-hit path.
+
+    The same path text the descriptor handed over keys the same asset-registry entry,
+    so the swap is adopted on the next frame rather than whenever a decoder finishes --
+    which is what makes the wait below evidence rather than a race. Then every request
+    the arm wrote has to be what the getters still report: the tail consumed them, and
+    consuming a request does not clear it.
+    """
+    failures = 0
+
+    if lib.mr_load_model(handle, model, -1) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_load_model: {last_error(lib)}")
+        return 1
+    if query_one(lib, "mr_is_pending_load", handle) != 1:
+        print("abi_ctypes: FAIL the swap was not pending when it was queued")
+        return 1
+    ok, waited = wait_for_scene(lib, handle, "tier-b swap")
+    if not ok:
+        return 1
+    for index in range(TIER_FRAMES):
+        if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_begin_frame at frame {index} after the swap: "
+                  f"{last_error(lib)}")
+            return 1
+    ready = query_one(lib, "mr_is_scene_ready", handle)
+    failed = query_one(lib, "mr_load_failed", handle)
+    stats = stats_snapshot(lib, handle)
+    if stats is None:
+        return 1
+    if (ready, failed) != (1, 0):
+        print(f"abi_ctypes: FAIL the swap left ready {ready}, failed {failed}")
+        failures += 1
+    if stats.draw_calls == 0 or stats.visible_primitives == 0:
+        print("abi_ctypes: FAIL the swapped scene drew nothing")
+        failures += 1
+    print(f"abi_ctypes: tier-b: swap adopted in {waited} frame(s), draws "
+          f"{stats.draw_calls}, visible {stats.visible_primitives}, batches {stats.batches}")
+    return failures
+
+
+def run_tier_b_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The five tier B groups, the string pair and the load tail (M8-01 batch E3).
+
+    A tier B write is a request until a channel lands it. Two of those channels are per
+    frame -- the pass gate that sizes the post targets and the debug view that replaces
+    the lighting -- and the rest only run at the load tail, so this arm cannot stop at
+    the round trip the tier A nine get away with. It writes, swaps, and reads the groups
+    back: a tail that re-derived the members from the config the descriptor carried,
+    instead of from what the host asked for afterwards, would show up in that read-back
+    and nowhere else. No value here is asserted about pixels; the log lines the same
+    tail prints are out/m8-03-verify.sh's, and they need a C host to name them.
+    """
+    failures = 0
+
+    for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES_TIER_B:
+        if ctypes.sizeof(struct) != span:
+            print(f"abi_ctypes: FAIL {name} mirrors to {ctypes.sizeof(struct)} byte(s), "
+                  f"not the header span {span}")
+            failures += 1
+    if failures:
+        return failures
+
+    # The clip-less showcase, the same string in the descriptor and the swap, and no
+    # selection carried into the tail: this arm measures the request half of the ABI.
+    model = asset_root + b"/assets/models/pbr_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+    refused = 0
+    by_name = {entry[0]: entry for entry in _GROUP_TYPES_TIER_B}
+    try:
+        ok, _waited = wait_for_scene(lib, handle, "tier-b")
+        if not ok:
+            return failures + 1
+        for entry in _GROUP_TYPES_TIER_B:
+            name, span, struct, changes, setter, getter, required = entry
+            problems, count = round_trip(lib, handle, name, span, struct, changes,
+                                         setter, getter, required)
+            failures += problems
+            refused += count
+        problems, count = view_guard(lib, handle, by_name["MrOverlayParams"])
+        failures += problems
+        refused += count
+        problems, count = selection_face(lib, handle)
+        failures += problems
+        refused += count
+        failures += tier_b_swap(lib, handle, model)
+
+        # The read-back, and only after it the tally: every field here is a request the
+        # getters publish as written, so the create default reappearing would be the
+        # tail forgetting that the host asked, not a value the renderer chose to ignore.
+        if not failures:
+            held = 0
+            for entry in _GROUP_TYPES_TIER_B:
+                _name, _span, struct, changes, _setter, getter, _required = entry
+                value = read_group(lib, handle, struct, getter)
+                if value is None:
+                    failures += 1
+                    break
+                for field, want in changes.items():
+                    got = getattr(value, field)
+                    if abs(float(got) - float(want)) > 1e-5:
+                        print(f"abi_ctypes: FAIL the swap moved {getter}.{field}: "
+                              f"asked {want:g}, read back {got:g}")
+                        failures += 1
+                    held += 1
+            selection = ctypes.create_string_buffer(SELECTION_CAPACITY)
+            code = lib.mr_get_animation_selection(handle, selection, SELECTION_CAPACITY)
+            if code != MR_OK:
+                print(f"abi_ctypes: FAIL the post-swap selection read returned {code}")
+                failures += 1
+            elif selection.value:
+                print("abi_ctypes: FAIL the swap moved the cleared clip request: "
+                      f"{selection.value!r}")
+                failures += 1
+            if not failures:
+                print(f"abi_ctypes: tier-b: after the swap {held} request field(s) across "
+                      f"{len(_GROUP_TYPES_TIER_B)} group(s) held, the clip request stayed "
+                      "cleared")
+        print(f"abi_ctypes: tier-b size-first, value and null guards refused "
+              f"{refused} call(s)")
+    finally:
+        # Destroy on every path: the ledger line the gate greps comes out of here.
+        lib.mr_destroy(handle)
+    if not failures:
+        print(f"abi_ctypes: tier-b {len(_GROUP_TYPES_TIER_B)} group(s) round-tripped, "
+              f"{TIER_FRAMES} frame(s) between write and read-back, tail consumed them")
+    return failures
+
+
 
 def run_full_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     failures = 0
@@ -832,12 +1169,12 @@ def main() -> int:
     parser.add_argument("--msaa", type=int, default=0, help="0 keeps the library default")
     parser.add_argument("--frames", type=int, default=40)
     parser.add_argument("--capture", help="write a BMP from the full-layout run")
-    # both keeps its M7-00 meaning: the v0 pair plus the full layout. tier and
+    # both keeps its M7-00 meaning: the v0 pair plus the full layout. tier, tier-b and
     # read-only are only ever asked for on their own, so a knob write, a query or a
     # swap cannot add a renderer lifetime to the process whose destroy ledger and BMP
     # out/m7-00-verify.sh compares.
     parser.add_argument(
-        "--arm", choices=("both", "v0", "full", "tier", "read-only"), default="both")
+        "--arm", choices=("both", "v0", "full", "tier", "tier-b", "read-only"), default="both")
     args = parser.parse_args()
 
     lib = bind(Path(args.dll), Path(args.manifest))
@@ -856,6 +1193,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "tier":
         failures += run_tier_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "tier-b":
+        failures += run_tier_b_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "read-only":
         failures += run_read_only_arm(

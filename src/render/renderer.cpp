@@ -2785,6 +2785,216 @@ void Renderer::setLoadTimeSliceMs(std::uint32_t ms)
     logInfo("Knob: load time slice %u ms per frame (clamped 1-500 at use)", ms);
 }
 
+// Tier B behind the libmr C ABI (M8-00 batch E3). The six writes below that touch
+// a member do it because the frame path reads that member and nothing else would
+// carry the request; the eight that touch only config_ are read again by the next
+// load tail, which is where initializeSkinning, initializeMorph, initializeAnimation,
+// prepareLights and the two B-2 rebuilds consume them. Both shapes replay the two
+// couplings initialize applies, so a runtime write cannot produce a frame that the
+// command line could not have started with.
+void Renderer::setBloomEnabled(bool enabled)
+{
+    if (config_.bloom == enabled) {
+        return;
+    }
+    config_.bloom = enabled;
+    // The debug views that replace lighting also replace the pixels bloom works
+    // on, so they keep it out of the frame whatever the request says.
+    bloomEnabled_ = enabled && !debugShading(config_.debugView);
+    logInfo("Knob: bloom request %s (pass %s)",
+        enabled ? "on" : "off",
+        bloomEnabled_ ? "on" : "off");
+}
+
+void Renderer::setFxaaEnabled(bool enabled)
+{
+    if (config_.fxaa == enabled) {
+        return;
+    }
+    config_.fxaa = enabled;
+    fxaaEnabled_ = enabled && !debugShading(config_.debugView);
+    logInfo("Knob: FXAA request %s (pass %s)",
+        enabled ? "on" : "off",
+        fxaaEnabled_ ? "on" : "off");
+}
+
+void Renderer::setOitEnabled(bool enabled)
+{
+    if (config_.oit == enabled) {
+        return;
+    }
+    config_.oit = enabled;
+    oitEnabled_ = enabled && !debugShading(config_.debugView);
+    // The OIT weight target only exists while this is on, and MSAA was probed
+    // against the state initialize found; a reprobe is not part of this channel.
+    logInfo("Knob: OIT request %s (pass %s)",
+        enabled ? "on" : "off",
+        oitEnabled_ ? "on" : "off");
+}
+
+void Renderer::setTransmissionEnabled(bool enabled)
+{
+    if (config_.transmission == enabled) {
+        return;
+    }
+    config_.transmission = enabled;
+    transmissionEnabled_ = enabled &&
+        !(debugShading(config_.debugView) || config_.shadowMapDebug);
+    logInfo("Knob: transmission request %s (pass %s)",
+        enabled ? "on" : "off",
+        transmissionEnabled_ ? "on" : "off");
+}
+
+void Renderer::setSkinningEnabled(bool enabled)
+{
+    if (config_.skinning == enabled) {
+        return;
+    }
+    config_.skinning = enabled;
+    logInfo("Knob: skinning request %s (applies on the next scene load)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setMorphEnabled(bool enabled)
+{
+    if (config_.morph == enabled) {
+        return;
+    }
+    config_.morph = enabled;
+    logInfo("Knob: morph request %s (applies on the next scene load)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setIblEnabled(bool enabled)
+{
+    if (config_.ibl == enabled) {
+        return;
+    }
+    config_.ibl = enabled;
+    logInfo("Knob: image-based lighting request %s (rebuilt on the next scene load)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setShadowMapSize(int size)
+{
+    if (config_.shadowMapSize == size) {
+        return;
+    }
+    config_.shadowMapSize = size;
+    logInfo("Knob: shadow map size request %d (clamped 256-4096 and rebuilt on the next scene load)",
+        size);
+}
+
+void Renderer::setAnimationEnabled(bool enabled)
+{
+    if (config_.animation == enabled) {
+        return;
+    }
+    config_.animation = enabled;
+    logInfo("Knob: animation request %s (applies on the next scene load)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setAnimationSelection(const std::string& selection)
+{
+    if (config_.animationSelection == selection) {
+        return;
+    }
+    config_.animationSelection = selection;
+    logInfo("Knob: animation clip request '%s' (applies on the next scene load)",
+        selection.empty() ? "<default>" : selection.c_str());
+}
+
+void Renderer::setLodDebug(bool enabled)
+{
+    if (config_.lodDebug == enabled) {
+        return;
+    }
+    config_.lodDebug = enabled;
+    logInfo("Knob: LOD overlay request %s (its buffers are built on the next scene load)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setDebugView(DebugView view)
+{
+    if (config_.debugView == view) {
+        return;
+    }
+    config_.debugView = view;
+    // The same two couplings initialize applies, replayed for the view that is
+    // now current: a shading-replacing view bypasses three post passes and the
+    // transmission channel, and leaving it restores what each request asked for.
+    if (debugShading(view)) {
+        oitEnabled_ = false;
+        bloomEnabled_ = false;
+        fxaaEnabled_ = false;
+    } else {
+        oitEnabled_ = config_.oit;
+        bloomEnabled_ = config_.bloom;
+        fxaaEnabled_ = config_.fxaa;
+    }
+    transmissionEnabled_ = config_.transmission &&
+        !(debugShading(view) || config_.shadowMapDebug);
+    logInfo("Knob: debug view %s (OIT %s, bloom %s, FXAA %s, transmission %s)",
+        debugViewName(view),
+        oitEnabled_ ? "on" : "off",
+        bloomEnabled_ ? "on" : "off",
+        fxaaEnabled_ ? "on" : "off",
+        transmissionEnabled_ ? "on" : "off");
+}
+
+void Renderer::setShadowFrustumDebug(bool enabled)
+{
+    if (config_.shadowFrustumDebug == enabled) {
+        return;
+    }
+    config_.shadowFrustumDebug = enabled;
+    // Like the other three shadow views this one ORs the shadow pass open, and
+    // only the tail fills the line buffer the view draws from.
+    applyShadowSwitches();
+    logInfo("Knob: shadow frustum view %s (shadow pass %s, lines on the next scene load)",
+        enabled ? "on" : "off",
+        shadowsEnabled_ ? "on" : "off");
+}
+
+void Renderer::setLightScale(float scale)
+{
+    if (config_.lightScale == scale) {
+        return;
+    }
+    config_.lightScale = scale;
+    logInfo("Knob: light scale request %.3f (the key light is baked on the next scene load)",
+        scale);
+}
+
+bool Renderer::rebuildStaleResources(std::string& error)
+{
+    const int requestedShadowMapSize = std::clamp(config_.shadowMapSize, 256, 4096);
+    if (requestedShadowMapSize != shadowMapSize_) {
+        // The tail's caller has waited every frame fence, which is what makes
+        // dropping the live map here as safe as the scratch streams above it.
+        shadowMapSize_ = requestedShadowMapSize;
+        shadowMap_.reset();
+        shadowSampler_.reset();
+        if (!createShadowResources(error)) {
+            error = "Shadow map rebuild: " + error;
+            return false;
+        }
+        logInfo("Knob: shadow map rebuilt at %dx%d", shadowMapSize_, shadowMapSize_);
+    }
+
+    if (config_.ibl != iblResourcesRequested_) {
+        releaseIblResources();
+        if (!createIblResources(error)) {
+            error = "IBL rebuild: " + error;
+            return false;
+        }
+        logInfo("Knob: image-based lighting rebuilt for request %s",
+            config_.ibl ? "on" : "off");
+    }
+    return true;
+}
+
 // Loads the stages a scene draw needs: one vertex shader per variant the scene
 // actually draws with plus the three shared fragment stages. Anything already
 // loaded is kept, so a swap only builds the variants the new scene adds.
@@ -6199,6 +6409,13 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     if (!refreshEnvironment(error)) {
         return false;
     }
+    // The two tier-B-2 requests are served here because the tail is the only
+    // entry point that runs after every frame fence has passed. An unchanged
+    // request makes this a pair of comparisons and nothing else, so the historical
+    // arms that reload the same model see the same device objects as before.
+    if (!rebuildStaleResources(error)) {
+        return false;
+    }
 
     int width = 0;
     int height = 0;
@@ -6594,6 +6811,10 @@ bool Renderer::createIblResources(std::string& error)
 {
     iblEnabled_ = false;
     iblPrefilterMaxMip_ = 0.0f;
+    // Whatever this call ends up building -- real filtered maps or the
+    // placeholders the fallbacks hand back -- it was built for this request, so
+    // the rebuild entry can compare against it instead of retrying every swap.
+    iblResourcesRequested_ = config_.ibl;
 
     if (!config_.ibl) {
         logInfo("Image-based lighting: disabled, ambient uses the hemispheric approximation");
@@ -6876,6 +7097,9 @@ void Renderer::releaseIblResources()
     prefilteredCube_.reset();
     irradianceCube_.reset();
     iblEnabled_ = false;
+    // No request is satisfied any more, so the next build always runs -- the
+    // shutdown path reaches here with a config_ that describes the next window.
+    iblResourcesRequested_ = false;
     iblPrefilterMaxMip_ = 0.0f;
 }
 

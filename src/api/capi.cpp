@@ -187,6 +187,18 @@ static_assert(
         static_cast<uint32_t>(mr::CameraMode::Fly) == MR_CAMERA_FLY,
     "MrCameraMode has drifted from mr::CameraMode");
 
+// The same rule for the overlay view: the published numbers are what a host
+// writes into MrOverlayParams, and six names is the whole set, so the range the
+// guard below checks is the agreement this assertion records.
+static_assert(
+    static_cast<uint32_t>(mr::DebugView::None) == MR_DEBUG_VIEW_NONE &&
+        static_cast<uint32_t>(mr::DebugView::Aabb) == MR_DEBUG_VIEW_AABB &&
+        static_cast<uint32_t>(mr::DebugView::Frustum) == MR_DEBUG_VIEW_FRUSTUM &&
+        static_cast<uint32_t>(mr::DebugView::Normals) == MR_DEBUG_VIEW_NORMALS &&
+        static_cast<uint32_t>(mr::DebugView::Material) == MR_DEBUG_VIEW_MATERIAL &&
+        static_cast<uint32_t>(mr::DebugView::Ao) == MR_DEBUG_VIEW_AO,
+    "MrDebugView has drifted from mr::DebugView");
+
 }
 
 extern "C" {
@@ -781,6 +793,250 @@ MR_API MrResult mr_scene_stats(MrRenderer* renderer, MrSceneStats* stats)
         stats->retired_target_groups = retired > static_cast<std::size_t>(UINT32_MAX)
             ? UINT32_MAX
             : static_cast<uint32_t>(retired);
+    });
+}
+
+// Tier B group entries (M8-01 batch E3). Like tier A these are a guard plus one
+// forwarding call per field, and the reason the forwarding matters is sharper
+// here: every one of these knobs has a coupling or a rebuild, and the renderer
+// owns both. So the ABI never derives a state a setter would not have produced --
+// a host writing the same values through this face and the CLI face gets the same
+// frame, which is what lets the tier B arm reuse the CLI's own log lines.
+// The gets report the request, not the frame: between a write and the channel
+// that serves it the two differ on purpose.
+
+MR_API MrResult mr_set_pass_toggle_params(
+    MrRenderer* renderer,
+    const MrPassToggleParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_pass_toggle_params",
+            renderer,
+            params,
+            MR_PASS_TOGGLE_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_pass_toggle_params", [&] {
+        // The target gate runs at the start of every frame and reads these four
+        // members, so this group is served without a scene load -- unlike every
+        // other tier B group below.
+        session->renderer.setBloomEnabled(params->bloom != 0u);
+        session->renderer.setFxaaEnabled(params->fxaa != 0u);
+        session->renderer.setOitEnabled(params->oit != 0u);
+        session->renderer.setTransmissionEnabled(params->transmission != 0u);
+    });
+}
+
+MR_API MrResult mr_get_pass_toggle_params(MrRenderer* renderer, MrPassToggleParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_pass_toggle_params",
+            renderer,
+            params,
+            MR_PASS_TOGGLE_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_pass_toggle_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->bloom = value.bloomRequested() ? 1u : 0u;
+        params->fxaa = value.fxaaRequested() ? 1u : 0u;
+        params->oit = value.oitRequested() ? 1u : 0u;
+        params->transmission = value.transmissionRequested() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_set_scene_resource_params(
+    MrRenderer* renderer,
+    const MrSceneResourceParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_scene_resource_params",
+            renderer,
+            params,
+            MR_SCENE_RESOURCE_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_scene_resource_params", [&] {
+        session->renderer.setSkinningEnabled(params->skinning != 0u);
+        session->renderer.setMorphEnabled(params->morph != 0u);
+        session->renderer.setIblEnabled(params->ibl != 0u);
+        session->renderer.setShadowMapSize(params->shadow_map_size);
+    });
+}
+
+MR_API MrResult mr_get_scene_resource_params(
+    MrRenderer* renderer,
+    MrSceneResourceParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_scene_resource_params",
+            renderer,
+            params,
+            MR_SCENE_RESOURCE_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_scene_resource_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->skinning = value.skinningRequested() ? 1u : 0u;
+        params->morph = value.morphRequested() ? 1u : 0u;
+        params->ibl = value.iblRequested() ? 1u : 0u;
+        // The request as written, clamp included: the bound is applied where the
+        // texture is created, so a host that asked for 128 reads 128 back and sees
+        // a 256 map on the device.
+        params->shadow_map_size = value.shadowMapSizeRequested();
+    });
+}
+
+MR_API MrResult mr_set_animation_params(MrRenderer* renderer, const MrAnimationParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_animation_params",
+            renderer,
+            params,
+            MR_ANIMATION_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_animation_params", [&] {
+        session->renderer.setAnimationEnabled(params->enabled != 0u);
+    });
+}
+
+MR_API MrResult mr_get_animation_params(MrRenderer* renderer, MrAnimationParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_animation_params",
+            renderer,
+            params,
+            MR_ANIMATION_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_animation_params", [&] {
+        params->enabled = session->renderer.animationRequested() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_select_animation(MrRenderer* renderer, const char* selection)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_select_animation", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!selection) {
+        // Unlike mr_load_model, an empty string here is a value: it clears the
+        // request and lets the next load take the scene's first clip again.
+        remember("mr_select_animation: selection is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_select_animation", [&] {
+        session->renderer.setAnimationSelection(std::string(selection));
+    });
+}
+
+MR_API MrResult mr_get_animation_selection(MrRenderer* renderer, char* out, uint32_t capacity)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_get_animation_selection", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out || capacity == 0) {
+        remember("mr_get_animation_selection: out is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // The request is a reference into the config and the copy is a memcpy, so this
+    // entry has no throw to catch, exactly like mr_get_last_error. It does not
+    // clear g_lastError either: a successful copy is not a failure to forget.
+    const std::string& selection = session->renderer.animationSelectionRequested();
+    const std::size_t textBytes = selection.size();
+    if (textBytes + 1 > static_cast<std::size_t>(capacity)) {
+        const std::size_t copyBytes = capacity - 1;
+        std::memcpy(out, selection.data(), copyBytes);
+        out[copyBytes] = '\0';
+        return MR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out, selection.c_str(), textBytes + 1);
+    return MR_OK;
+}
+
+MR_API MrResult mr_set_overlay_params(MrRenderer* renderer, const MrOverlayParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_overlay_params", renderer, params, MR_OVERLAY_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->debug_view > MR_DEBUG_VIEW_AO) {
+        // Refused rather than clamped: the six names are the whole set, and a
+        // value past the last one is a host that misread the enum, not a host
+        // that meant the closest view. Nothing in the struct is applied.
+        remember("mr_set_overlay_params: debug_view is not one of the six published views.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_overlay_params", [&] {
+        session->renderer.setLodDebug(params->lod_debug != 0u);
+        session->renderer.setDebugView(static_cast<mr::DebugView>(params->debug_view));
+        session->renderer.setShadowFrustumDebug(params->shadow_frustum_debug != 0u);
+    });
+}
+
+MR_API MrResult mr_get_overlay_params(MrRenderer* renderer, MrOverlayParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_overlay_params", renderer, params, MR_OVERLAY_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_overlay_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->lod_debug = value.lodDebugRequested() ? 1u : 0u;
+        params->debug_view = static_cast<uint32_t>(value.debugView());
+        params->shadow_frustum_debug = value.shadowFrustumDebugRequested() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_set_light_tuning_params(
+    MrRenderer* renderer,
+    const MrLightTuningParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_light_tuning_params",
+            renderer,
+            params,
+            MR_LIGHT_TUNING_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_light_tuning_params", [&] {
+        session->renderer.setLightScale(params->scale);
+    });
+}
+
+MR_API MrResult mr_get_light_tuning_params(MrRenderer* renderer, MrLightTuningParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_light_tuning_params",
+            renderer,
+            params,
+            MR_LIGHT_TUNING_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_light_tuning_params", [&] {
+        params->scale = session->renderer.lightScaleRequested();
     });
 }
 
