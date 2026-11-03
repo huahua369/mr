@@ -101,6 +101,74 @@ MrRenderer* failCreate(
     return nullptr;
 }
 
+// The guards the tier A group entries share (M8-01 E1). `size` is the first
+// member of all nine structs, so the declared span reads through one view rather
+// than nine copies of the same check, and the wording keeps mr_create's so a gate
+// needle for a refused span is one pattern for the whole ABI.
+bool beginHandle(const char* entry, MrRenderer* handle, Session*& session)
+{
+    g_lastError.clear();
+    if (!handle) {
+        remember(std::string(entry) + ": renderer is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    session = reinterpret_cast<Session*>(handle);
+    return true;
+}
+
+bool beginGroup(
+    const char* entry,
+    MrRenderer* handle,
+    const void* params,
+    uint32_t v0Size,
+    Session*& session)
+{
+    if (!beginHandle(entry, handle, session)) {
+        return false;
+    }
+    if (!params) {
+        remember(std::string(entry) + ": params is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    uint32_t declared = 0;
+    std::memcpy(&declared, params, sizeof(declared));
+    if (declared < v0Size) {
+        remember(std::string(entry) + ": struct size is below the v0 layout size.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    return true;
+}
+
+// A knob write has no failure of its own, so the only way one of these entries
+// stops short is a throw -- and the boundary must not unwind into a host frame.
+template <typename Action>
+MrResult applyKnob(const char* entry, const Action& action)
+{
+    try {
+        action();
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string(entry) + ": " + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember(std::string(entry) + ": unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+// The C enumerators are the ABI and the C++ ones are the implementation. The
+// published mode field only means what this library writes into it while the two
+// orders agree, so the agreement is compiled in rather than remembered.
+static_assert(
+    static_cast<uint32_t>(mr::CameraMode::Orbit) == MR_CAMERA_ORBIT &&
+        static_cast<uint32_t>(mr::CameraMode::Fly) == MR_CAMERA_FLY,
+    "MrCameraMode has drifted from mr::CameraMode");
+
 }
 
 extern "C" {
@@ -301,6 +369,302 @@ MR_API MrResult mr_capture(MrRenderer* handle, const char* path)
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INTERNAL;
     }
+}
+
+// Tier A group entries (M8-01 E1). Each one is a guard plus a forwarding call
+// per field: the clamping, the coupling between the shadow switches and the
+// re-derivation the load tail performs all live in the renderer setters, so the
+// ABI face and the CLI arm drive the same code and cannot drift apart.
+
+MR_API MrResult mr_set_post_params(MrRenderer* renderer, const MrPostParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_post_params", renderer, params, MR_POST_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_post_params", [&] {
+        session->renderer.setExposure(params->exposure);
+        session->renderer.setBloomThreshold(params->bloom_threshold);
+        session->renderer.setBloomIntensity(params->bloom_intensity);
+    });
+}
+
+MR_API MrResult mr_get_post_params(MrRenderer* renderer, MrPostParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_post_params", renderer, params, MR_POST_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_post_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->exposure = value.exposure();
+        params->bloom_threshold = value.bloomThreshold();
+        params->bloom_intensity = value.bloomIntensity();
+    });
+}
+
+MR_API MrResult mr_set_shadow_params(MrRenderer* renderer, const MrShadowParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_shadow_params", renderer, params, MR_SHADOW_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_shadow_params", [&] {
+        session->renderer.setShadowsEnabled(params->shadows != 0u);
+        session->renderer.setShadowDebug(params->shadow_debug != 0u);
+        // Last of the three, because this one also recomputes the transmission
+        // channel from the switches the two above just set.
+        session->renderer.setShadowMapDebug(params->shadow_map_debug != 0u);
+        session->renderer.setShadowBias(params->bias);
+        session->renderer.setShadowNormalOffsetTexels(params->normal_offset_texels);
+        session->renderer.setShadowPcfRadius(params->pcf_radius);
+    });
+}
+
+MR_API MrResult mr_get_shadow_params(MrRenderer* renderer, MrShadowParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_shadow_params", renderer, params, MR_SHADOW_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_shadow_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->shadows = value.shadowsRequested() ? 1u : 0u;
+        params->shadow_debug = value.shadowDebug() ? 1u : 0u;
+        params->shadow_map_debug = value.shadowMapDebug() ? 1u : 0u;
+        params->bias = value.shadowBias();
+        params->normal_offset_texels = value.shadowNormalOffsetTexels();
+        params->pcf_radius = value.shadowPcfRadius();
+    });
+}
+
+MR_API MrResult mr_set_ao_params(MrRenderer* renderer, const MrAoParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_ao_params", renderer, params, MR_AO_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_ao_params", [&] {
+        session->renderer.setAoIntensity(params->intensity);
+        session->renderer.setAoRadius(params->radius);
+    });
+}
+
+MR_API MrResult mr_get_ao_params(MrRenderer* renderer, MrAoParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_ao_params", renderer, params, MR_AO_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_ao_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->intensity = value.aoIntensity();
+        params->radius = value.aoRadius();
+    });
+}
+
+MR_API MrResult mr_set_lod_params(MrRenderer* renderer, const MrLodParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_lod_params", renderer, params, MR_LOD_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_lod_params", [&] {
+        session->renderer.setLodEnabled(params->enabled != 0u);
+        session->renderer.setLodMaxLevel(params->max_level);
+    });
+}
+
+MR_API MrResult mr_get_lod_params(MrRenderer* renderer, MrLodParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_lod_params", renderer, params, MR_LOD_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_lod_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->enabled = value.lodEnabled() ? 1u : 0u;
+        params->max_level = static_cast<int32_t>(value.lodMaxLevel());
+    });
+}
+
+MR_API MrResult mr_set_playback_params(MrRenderer* renderer, const MrPlaybackParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_playback_params", renderer, params, MR_PLAYBACK_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_playback_params", [&] {
+        mr::Renderer& value = session->renderer;
+        value.setAnimationSpeed(params->speed);
+        value.setAnimationLoop(params->loop != 0u);
+        value.setAnimationPaused(params->paused != 0u);
+        // The seek runs last so a clip resumed into a new position applies the
+        // pose once, at the speed and loop mode the same call just stored.
+        value.seekAnimation(params->time);
+    });
+}
+
+MR_API MrResult mr_get_playback_params(MrRenderer* renderer, MrPlaybackParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_playback_params", renderer, params, MR_PLAYBACK_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_playback_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->paused = value.animationPaused() ? 1u : 0u;
+        params->loop = value.animationLoop() ? 1u : 0u;
+        params->time = value.animationTime();
+        params->speed = value.animationSpeed();
+    });
+}
+
+MR_API MrResult mr_reset_animation(MrRenderer* renderer)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_reset_animation", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_reset_animation", [&] { session->renderer.resetAnimation(); });
+}
+
+MR_API MrResult mr_set_camera_params(MrRenderer* renderer, const MrCameraParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_camera_params", renderer, params, MR_CAMERA_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // The one field a wrong value would corrupt silently, because mr::CameraMode
+    // has no enumerator that an out-of-range number maps onto usefully.
+    if (params->mode > MR_CAMERA_FLY) {
+        remember("mr_set_camera_params: mode is not an MrCameraMode value.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_camera_params", [&] {
+        session->renderer.setCameraMode(static_cast<mr::CameraMode>(params->mode));
+    });
+}
+
+MR_API MrResult mr_get_camera_params(MrRenderer* renderer, MrCameraParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_camera_params", renderer, params, MR_CAMERA_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_camera_params", [&] {
+        params->mode = static_cast<uint32_t>(session->renderer.camera().mode());
+    });
+}
+
+MR_API MrResult mr_mark_camera_user_adjusted(MrRenderer* renderer)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_mark_camera_user_adjusted", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_mark_camera_user_adjusted", [&] {
+        session->renderer.markCameraUserAdjusted();
+    });
+}
+
+MR_API MrResult mr_set_diagnostics_params(
+    MrRenderer* renderer,
+    const MrDiagnosticsParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_diagnostics_params",
+            renderer,
+            params,
+            MR_DIAGNOSTICS_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_diagnostics_params", [&] {
+        session->renderer.setPassTimingsEnabled(params->pass_timings != 0u);
+    });
+}
+
+MR_API MrResult mr_get_diagnostics_params(MrRenderer* renderer, MrDiagnosticsParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_diagnostics_params",
+            renderer,
+            params,
+            MR_DIAGNOSTICS_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_diagnostics_params", [&] {
+        params->pass_timings = session->renderer.passTimingsEnabled() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_set_batching_params(MrRenderer* renderer, const MrBatchingParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_batching_params", renderer, params, MR_BATCHING_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_batching_params", [&] {
+        session->renderer.setInstancingEnabled(params->instancing != 0u);
+    });
+}
+
+MR_API MrResult mr_get_batching_params(MrRenderer* renderer, MrBatchingParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_batching_params", renderer, params, MR_BATCHING_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_batching_params", [&] {
+        params->instancing = session->renderer.instancingEnabled() ? 1u : 0u;
+    });
+}
+
+MR_API MrResult mr_set_load_tuning_params(
+    MrRenderer* renderer,
+    const MrLoadTuningParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_load_tuning_params",
+            renderer,
+            params,
+            MR_LOAD_TUNING_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_load_tuning_params", [&] {
+        mr::Renderer& value = session->renderer;
+        value.setLoadBudgetKib(params->budget_kib);
+        value.setLoadTimeSliceMs(params->time_slice_ms);
+    });
+}
+
+MR_API MrResult mr_get_load_tuning_params(MrRenderer* renderer, MrLoadTuningParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_load_tuning_params",
+            renderer,
+            params,
+            MR_LOAD_TUNING_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_load_tuning_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        params->budget_kib = value.loadBudgetKib();
+        params->time_slice_ms = value.loadTimeSliceMs();
+    });
 }
 
 }
