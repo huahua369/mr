@@ -44,6 +44,7 @@ bool Window::create(const WindowConfig& config, std::string& error)
         error = SDL_GetError();
         return false;
     }
+    owned_ = true;
 
     SDL_SetWindowMinimumSize(window_, 320, 240);
     logInfo("Window created: %dx%d (pixel size %dx%d), flags 0x%llx",
@@ -55,11 +56,26 @@ bool Window::create(const WindowConfig& config, std::string& error)
     return true;
 }
 
+void Window::adopt(SDL_Window* window)
+{
+    destroy();
+    window_ = window;
+    if (window_) {
+        owned_ = false;
+        logInfo("Window adopted from host: %dx%d, ownership stays with the host.",
+            pixelWidth(),
+            pixelHeight());
+    }
+}
+
 void Window::destroy()
 {
     if (window_) {
-        SDL_DestroyWindow(window_);
+        if (owned_) {
+            SDL_DestroyWindow(window_);
+        }
         window_ = nullptr;
+        owned_ = false;
     }
 }
 

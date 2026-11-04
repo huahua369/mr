@@ -489,6 +489,48 @@ add_custom_command(TARGET mr_api_host POST_BUILD
   VERBATIM)
 
 # ---------------------------------------------------------------------------
+# The static form of the same facade, and the host that adopts SDL handles
+# ---------------------------------------------------------------------------
+# mr_interop.h lets a host hand the library its own SDL_Window and
+# SDL_GPUDevice. Those pointers only mean something to the SDL that made them,
+# so the sharing host and the library must resolve to one SDL runtime: the
+# vcpkg triplet is x64-windows-static and mr.dll links no SDL module at all
+# (tools/check_capi.py makes that a rule), so a host that loaded mr.dll would
+# own a second copy and pass handles into a device list the library never saw.
+# Linking this archive instead puts capi.cpp in the host image, next to the
+# same SDL3::SDL3 that mr_core already carries -- and the exported-symbol
+# census keeps measuring mr.dll, which this target does not touch.
+add_library(libmr_static STATIC src/api/capi.cpp)
+set_target_properties(libmr_static PROPERTIES
+  OUTPUT_NAME mr_static
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi")
+target_include_directories(libmr_static PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_BINARY_DIR}/include")
+# No MR_BUILD_SHARED: the declarations land as plain names in this archive.
+# mr_core is PUBLIC here, unlike the DLL above, because the host has to link
+# the very SDL that owns the handles it is about to pass in.
+target_link_libraries(libmr_static PUBLIC mr_core)
+
+# The interop host is the proof: it creates the window and the device itself,
+# hands them over, and destroys them only after mr_destroy, so the ownership
+# rule in mr_interop.h is exercised rather than asserted.
+add_executable(mr_interop_host sample/interop/host.c)
+set_target_properties(mr_interop_host PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi")
+target_link_libraries(mr_interop_host PRIVATE libmr_static)
+target_compile_definitions(mr_interop_host PRIVATE
+  "MR_HOST_ASSET_ROOT=\"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}\"")
+add_dependencies(mr_interop_host mr_shaders mr_runtime_assets)
+add_custom_command(TARGET mr_interop_host POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_directory
+    "${MR_SHADER_OUTPUT_DIR}" "${CMAKE_BINARY_DIR}/abi/shaders"
+  COMMENT "Copying shader products next to mr_interop_host"
+  VERBATIM)
+
+# ---------------------------------------------------------------------------
 # Optional physics backend (M10-00)
 # ---------------------------------------------------------------------------
 # Decision 6 says both physics builds are opt-in parameters, so this branch has

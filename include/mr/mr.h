@@ -7,7 +7,11 @@
  *     rejects a size smaller than the layout it was built to accept and reads no
  *     field past that declared size. MR_DESC_V0_SIZE is where the rule was
  *     first exercised: a descriptor of the v0 span still reaches mr_create, and
- *     the fields added after it stay untouched.
+ *     the fields added after it stay untouched. Each generation after that one
+ *     gets its own named span (MR_DESC_SHADER_DIR_SIZE, MR_DESC_INTEROP_SIZE),
+ *     and MR_DESC_LATEST_SIZE is only an alias for the newest of them: reading
+ *     a tail field through LATEST rather than through its own span would make
+ *     the first host that appends a field lose the one before it.
  *   - Handles are opaque. Never take the address of an internal object and
  *     never free a handle yourself: mr_destroy is the only release.
  *   - Whoever allocates frees. Desc structs live on the host stack, handles
@@ -146,25 +150,43 @@ extern "C"
          * the executable directory then belongs to that host. Added in S4 as a
          * tail field; size is what tells the library whether it is there. */
         const char* shader_dir;
+        /* Host-owned SDL handles, or NULL to keep the library's own convenience
+         * window and device. Points at a MrInteropDesc declared in
+         * include/mr/mr_interop.h -- void* here so this header keeps naming no
+         * SDL type at all, and so it stays includable in either order. The
+         * library adopts what it is handed and frees nothing it did not create;
+         * mr_interop.h states when a host is able to share its handles at all. */
+        const void* interop;
     } MrDesc;
 
     /* The byte span a v0 descriptor covers: every field up to and including
      * hidden. mr_create accepts a descriptor that declares at least this much
-     * and reads shader_dir only when the declared size reaches it, so a v0 host
-     * never has its memory read past what it handed over. */
+     * and reads what comes after it only when the declared size reaches it, so
+     * a v0 host never has its memory read past what it handed over. */
 #define MR_DESC_V0_SIZE ((uint32_t)(offsetof(MrDesc, hidden) + sizeof(((MrDesc*)0)->hidden)))
 
-    /* The byte span this header's layout covers, tail field included. A host
-     * that declares less than this gets the pre-shader_dir behaviour, which is
-     * why the two macros are both published: they are the readable boundary,
-     * not an implementation detail of the library. */
-#define MR_DESC_LATEST_SIZE \
+    /* One named span per generation, each frozen at the value it was published
+     * with: S4 appended shader_dir, E6 appended interop. A tail field is read
+     * only when the declared size reaches its own span, which is what lets a
+     * host built against any earlier header keep the behaviour it was written
+     * for -- reading a tail field through LATEST instead would make the first
+     * batch that appends a field cost the host the field before it. */
+#define MR_DESC_SHADER_DIR_SIZE \
     ((uint32_t)(offsetof(MrDesc, shader_dir) + sizeof(((MrDesc*)0)->shader_dir)))
 
-#define MR_DESC_INIT                     \
-    {                                    \
-        (uint32_t)sizeof(MrDesc), 0, 0,  \
-        0, 0, 0, 0, -1, 0, 0             \
+#define MR_DESC_INTEROP_SIZE \
+    ((uint32_t)(offsetof(MrDesc, interop) + sizeof(((MrDesc*)0)->interop)))
+
+    /* The byte span this header's layout covers, tail field included. A host
+     * that declares less than this gets the behaviour of the generation it does
+     * reach, and all three macros are published because they are the readable
+     * boundary, not an implementation detail of the library. */
+#define MR_DESC_LATEST_SIZE MR_DESC_INTEROP_SIZE
+
+#define MR_DESC_INIT                        \
+    {                                       \
+        (uint32_t)sizeof(MrDesc), 0, 0,     \
+        0, 0, 0, 0, -1, 0, 0, 0             \
     }
 
     /* ---------------------------------------------------------------------
@@ -561,10 +583,13 @@ extern "C"
 #define MR_PIPELINE_PARAMS_INIT \
     { (uint32_t)sizeof(MrPipelineParams), 0, 0, 0, 0, 0 }
 
-    /* Creates a renderer with a library-owned convenience window and loads the
-     * scene. The host owns the window and the event loop in the attached path,
-     * which is not part of this spike. Returns NULL on failure, with the reason
-     * available from mr_get_last_error and already on the log. */
+    /* Creates a renderer and loads the scene. Without MrDesc.interop it builds
+     * its own convenience window -- the path the samples and the regression arms
+     * use. With it, the host owns the window and the event loop and hands the
+     * handles in as void*, which is what include/mr/mr_interop.h is for; that
+     * header also states the one runtime precondition that makes a host handle
+     * usable here. Returns NULL on failure, with the reason available from
+     * mr_get_last_error and already on the log. */
     MR_API MrRenderer* mr_create(const MrDesc* desc);
 
     /* Advances exactly one frame: time step, draw and present. dt_seconds is

@@ -185,6 +185,36 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
 #endif
         return false;
     }
+    deviceOwned_ = true;
+
+    return configure(window, config, error);
+}
+
+bool Device::adopt(
+    SDL_GPUDevice* device,
+    SDL_Window* window,
+    const DeviceConfig& config,
+    std::string& error)
+{
+    destroy();
+    if (!device || !window) {
+        // The claim needs both halves: a device with no window to present to is
+        // not a renderer, and a window with no device is create()'s own path.
+        error = "Could not adopt the host's GPU device: a window and a device are both required.";
+        return false;
+    }
+    device_ = device;
+    // Ownership stays with the host, so destroy() releases the swapchain claim
+    // and the ledger but never calls SDL_DestroyGPUDevice.
+    deviceOwned_ = false;
+    logInfo("GPU device adopted from host: %s", SDL_GetGPUDeviceDriver(device_));
+
+    return configure(window, config, error);
+}
+
+bool Device::configure(SDL_Window* window, const DeviceConfig& config, std::string& error)
+{
+    window_ = window;
 
     const SDL_GPUShaderFormat availableFormats = SDL_GetGPUShaderFormats(device_);
 #if defined(__APPLE__)
@@ -286,11 +316,14 @@ void Device::destroy()
         }
         logResourceLedger(device_);
         forgetResourceLedger(device_);
-        SDL_DestroyGPUDevice(device_);
+        if (deviceOwned_) {
+            SDL_DestroyGPUDevice(device_);
+        }
     }
     device_ = nullptr;
     window_ = nullptr;
     windowClaimed_ = false;
+    deviceOwned_ = false;
     shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
     swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
     supportsBc7_ = false;

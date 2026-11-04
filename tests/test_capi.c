@@ -1,15 +1,16 @@
 /* M7-00 S2 ABI unit test.
  *
- * This translation unit is C11, and <mr/mr.h> plus the import library are the
- * only parts of the project it can see -- that is the build-time half of the
- * "C clean" criterion: the public header needs no C++, no SDL include path and
- * no src/ header. Everything asserted here is device-free, because the CI
- * arms that run ctest have no GPU: not one call below opens a window.
+ * This translation unit is C11, and <mr/mr.h>, <mr/mr_interop.h> plus the import
+ * library are the only parts of the project it can see -- that is the build-time
+ * half of the "C clean" criterion: the public headers need no C++, no SDL include
+ * path and no src/ header. Everything asserted here is device-free, because the
+ * CI arms that run ctest have no GPU: not one call below opens a window.
  *
  * The header is pure ASCII on purpose (mr_build_options' /utf-8 does not reach
  * a target that links libmr PRIVATE), so this file keeps to ASCII too.
  */
 #include <mr/mr.h>
+#include <mr/mr_interop.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -35,15 +36,32 @@ _Static_assert(sizeof(MrDesc) >= 4, "MrDesc must carry its own size");
 _Static_assert(offsetof(MrDesc, model_path) >= 4, "the descriptor keeps size first");
 
 /* S4 exercised the size-first rule for real: shader_dir was appended, so the v0
- * span stayed 52 bytes and the library reads the tail only above it. Pinned as
- * numbers because a host written in another language re-declares this layout and
- * cannot see the C library's reasoning. */
+ * span stayed 52 bytes and the library reads the tail only above it. E6 appends a
+ * second generation the same way, so the rule now has three published spans and
+ * the middle one has to keep its own number. Pinned as numbers because a host
+ * written in another language re-declares this layout and cannot see the C
+ * library's reasoning. */
 _Static_assert(MR_DESC_V0_SIZE == 52u, "the v0 layout span is frozen at 52 bytes");
-_Static_assert(MR_DESC_LATEST_SIZE == 64u, "the tail field ends the layout at 64 bytes");
-_Static_assert(offsetof(MrDesc, shader_dir) == 56u, "shader_dir is the last field");
-_Static_assert(MR_DESC_V0_SIZE < MR_DESC_LATEST_SIZE, "S4 grew the layout");
+_Static_assert(MR_DESC_SHADER_DIR_SIZE == 64u, "the S4 layout span ends at 64 bytes");
+_Static_assert(MR_DESC_LATEST_SIZE == 72u, "the interop tail ends the layout at 72 bytes");
+_Static_assert(offsetof(MrDesc, shader_dir) == 56u, "shader_dir keeps its S4 offset");
+_Static_assert(offsetof(MrDesc, interop) == 64u, "interop is the last field");
+_Static_assert(MR_DESC_V0_SIZE < MR_DESC_SHADER_DIR_SIZE, "S4 grew the layout");
+_Static_assert(MR_DESC_SHADER_DIR_SIZE < MR_DESC_LATEST_SIZE, "E6 grew the layout again");
 _Static_assert(
     MR_DESC_LATEST_SIZE == (uint32_t)sizeof(MrDesc), "the published span is the whole struct");
+
+/* The interop descriptor is size-first for the same reason and in the same way:
+ * two pointers behind a uint32, with the padding the C layout of MrDesc already
+ * uses. Nothing here names an SDL type, which is what lets this test compile
+ * without the SDL include path the library itself needs. */
+_Static_assert(offsetof(MrInteropDesc, size) == 0, "MrInteropDesc.size must be first");
+_Static_assert(offsetof(MrInteropDesc, sdl_window) == 8u, "the window slot follows the padding");
+_Static_assert(offsetof(MrInteropDesc, sdl_gpu_device) == 16u, "device is the last field");
+_Static_assert(MR_INTEROP_V0_SIZE == 24u, "the interop v0 span is the whole struct");
+_Static_assert(
+    MR_INTEROP_V0_SIZE == (uint32_t)sizeof(MrInteropDesc),
+    "the first interop generation is complete");
 
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
@@ -81,7 +99,47 @@ static void testDescriptorInitialiser(void)
     CHECK(desc.scene_index == -1);
     CHECK(desc.hidden == 0u);
     CHECK(desc.shader_dir == 0);
+    CHECK(desc.interop == 0);
     CHECK(desc.size == MR_DESC_LATEST_SIZE);
+}
+
+/* The two interop refusals are verdicts about the descriptor, so they answer
+ * before the video subsystem is touched: a machine with no GPU can still check
+ * them. The handles themselves are never dereferenced on these paths -- the
+ * library only tests them against NULL -- which is why dummy storage is enough
+ * here and why the real handles are the interop host's job. */
+static void testInteropGuards(void)
+{
+    char text[128];
+    MrDesc desc = MR_DESC_INIT;
+    MrInteropDesc interop = MR_INTEROP_INIT;
+
+    /* A device with no window to present to: refused, and named for what is
+     * missing rather than for a generic bad argument. */
+    interop.size = MR_INTEROP_V0_SIZE;
+    interop.sdl_window = 0;
+    interop.sdl_gpu_device = (void*)&interop;
+    desc.interop = &interop;
+    CHECK(mr_create(&desc) == 0);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_create: an adopted GPU device needs the window it presents to.") == 0);
+
+    /* The tail declares less than the first interop layout: refused before the
+     * two handles are read, so a stale struct cannot be half-parsed. */
+    interop.sdl_window = 0;
+    interop.size = MR_INTEROP_V0_SIZE - 1u;
+    CHECK(mr_create(&desc) == 0);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_create: MrInteropDesc.size is below the v0 layout size.") == 0);
+
+    /* Both faults at once: the span is judged first, because reading a handle out
+     * of a struct that has not declared enough bytes for it is the worse bug.
+     * What a shorter MrDesc span means for the tail is the interop host's --span
+     * arm, which is the one allowed to open a window. */
+    interop.sdl_gpu_device = (void*)&interop;
+    CHECK(mr_create(&desc) == 0);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_create: MrInteropDesc.size is below the v0 layout size.") == 0);
 }
 
 /* Runs before any failing call, so the error slot is still empty. */
@@ -190,6 +248,7 @@ int main(void)
     testDescriptorInitialiser();
     testEmptyErrorIsAValidCopy();
     testCreateGuards();
+    testInteropGuards();
     testNullHandleIsRejected();
     testCaptureGuards();
     testErrorBufferContract();

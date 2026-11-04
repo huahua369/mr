@@ -27,6 +27,10 @@ public:
     Window& operator=(const Window&) = delete;
 
     bool create(const WindowConfig& config, std::string& error);
+    // Takes a window the host created (the libmr C ABI interop path). The host
+    // keeps ownership: destroy() releases the handle here but never destroys
+    // what it did not create. See include/mr/mr_interop.h.
+    void adopt(SDL_Window* window);
     void destroy();
 
     SDL_Window* handle() const { return window_; }
@@ -40,6 +44,7 @@ public:
 
 private:
     SDL_Window* window_ = nullptr;
+    bool owned_ = false;
 };
 
 }
