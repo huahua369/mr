@@ -41,6 +41,14 @@ public:
     Device& operator=(const Device&) = delete;
 
     bool create(SDL_Window* window, const DeviceConfig& config, std::string& error);
+    // Adopts a device the host created (the libmr C ABI interop path): claims
+    // the window for it and configures the swapchain exactly as create() does,
+    // but destroy() releases the claim without destroying what the host owns.
+    bool adopt(
+        SDL_GPUDevice* device,
+        SDL_Window* window,
+        const DeviceConfig& config,
+        std::string& error);
     void destroy();
 
     SDL_GPUDevice* handle() const { return device_; }
@@ -187,12 +195,17 @@ public:
         std::string& error) const;
 
 private:
+    // Everything from the shader format selection onwards: both create() and
+    // adopt() run it once a device pointer exists.
+    bool configure(SDL_Window* window, const DeviceConfig& config, std::string& error);
+
     SDL_GPUDevice* device_ = nullptr;
     SDL_Window* window_ = nullptr;
     SDL_GPUShaderFormat shaderFormat_ = SDL_GPU_SHADERFORMAT_INVALID;
     SDL_GPUTextureFormat swapchainFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
     bool supportsBc7_ = false;
     bool windowClaimed_ = false;
+    bool deviceOwned_ = false;
 };
 
 }

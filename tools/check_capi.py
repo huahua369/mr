@@ -230,8 +230,9 @@ def header_declarations(path):
 
 
 def public_headers(header_path):
-    """Every file a host can include: mr.h and the template that generates its
-    version header (the generated copy is a build artifact, not a source)."""
+    """Every file a host can include: mr.h, mr_interop.h, and the template that
+    generates mr.h's version header (the generated copy is a build artifact, not a
+    source)."""
     directory = Path(header_path).resolve().parent
     return [
         directory / name
@@ -319,11 +320,13 @@ def inspect(
         problems.append(f"header declaration(s) absent from the manifest: {' '.join(extra)}")
     if 'extern "C"' not in text:
         problems.append("public header has no extern \"C\" guard for C++ hosts")
-    for include in INCLUDE.findall(text):
-        if re.search(r"sdl", include, re.IGNORECASE):
-            stats["sdl"] += 1
-            problems.append(f"public header includes SDL: {include.strip()}")
 
+    # Every public header, not just the one named on the command line. The census
+    # above compares mr.h with the manifest, so a declaration that lands in a
+    # second public header would be exported without ever being registered --
+    # the one way this boundary can grow quietly. mr_interop.h is the second
+    # header today and it declares no function at all: it carries a struct and
+    # two spans, which is what keeps the denominator of the walk above honest.
     for header in public_headers(header_path):
         try:
             header.read_bytes().decode("ascii")
@@ -332,6 +335,18 @@ def inspect(
             problems.append(
                 f"{header.name} is not pure ASCII (warning C4819 for a host without /utf-8)"
             )
+        for include in INCLUDE.findall(header.read_text(encoding="utf-8", errors="replace")):
+            if re.search(r"sdl", include, re.IGNORECASE):
+                stats["sdl"] += 1
+                problems.append(f"{header.name} includes SDL: {include.strip()}")
+        if header.name != Path(header_path).name:
+            for name in HEADER_DECL.findall(
+                header.read_text(encoding="utf-8", errors="replace")
+            ):
+                problems.append(
+                    f"{name} is declared in {header.name}, so the manifest and mr.h "
+                    "no longer describe the same export set"
+                )
 
     if not dll_path:
         return stats, problems
@@ -518,6 +533,28 @@ def selftest():
 
         _, problems = inspect(manifest, header, expect_symbols=3)
         expect(not problems, "clean fixture must pass")
+
+        # The second public header, in mr_interop.h's shape. The census walks every
+        # file a host can include, so a function or an SDL include that lands there
+        # -- outside the register mr.h and the manifest agree on -- has to be named,
+        # or the export set could grow without a single count changing.
+        sibling = root / "mr_interop.h"
+        sibling.write_text("typedef struct MrX { unsigned s; } MrX;\n", encoding="utf-8")
+        _, problems = inspect(manifest, header, expect_symbols=3)
+        expect(not problems, "a second header with a struct and no include stays clean")
+        sibling.write_text(
+            "#include <SDL3/SDL.h>\nMR_API void mr_interop_thing(void);\n", encoding="utf-8"
+        )
+        _, problems = inspect(manifest, header, expect_symbols=3)
+        expect(
+            any("mr_interop_thing" in problem and "mr_interop.h" in problem for problem in problems),
+            "a function declared in a second public header must be named",
+        )
+        expect(
+            any("mr_interop.h includes SDL" in problem for problem in problems),
+            "an SDL include in a second public header must be named",
+        )
+        sibling.unlink()
 
         cmake = root / "CMakeLists.txt"
         cmake.write_text(

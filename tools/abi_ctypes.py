@@ -14,8 +14,8 @@ Five arms. The first two share a process, the way they did before E1:
      of its own struct, 56 bytes -- two more than the 52 byte v0 span the library
      gates on, because the v0 layout already had four bytes of tail padding. So
      the boundary pair pinned here is 51 refused with the frozen sentence and the
-     v0 object accepted. The accepted run hands over the eight bytes past its own
-     span poisoned: a library that read the new tail field would dereference
+     v0 object accepted. The accepted run hands over the sixteen bytes past its own
+     span poisoned: a library that read either appended tail field would dereference
      garbage and die here, rather than quietly work on a machine that happens to
      have shaders/ next to the interpreter.
   2. Full layout. The mirror carries shader_dir, so an FFI host whose executable
@@ -46,6 +46,15 @@ Five arms. The first two share a process, the way they did before E1:
      and nowhere else. The clip-less fixture keeps the string half on the request side
      of the ABI -- mr_get_animation_selection reports what was asked, so a name the
      scene never heard of is safe as long as the swap carries the cleared request.
+  6. The interop tail (--arm interop, M8-01 batch E6). MrDesc grew a second appended
+     field, so the span gate now has a middle value to sit at, and the struct behind
+     that field declares a span of its own. This arm pins the three mirrors and the
+     two refusals under the tail -- all of it device-free, because mr_create answers
+     about the descriptor before the video subsystem is touched -- and then hands a
+     64 byte descriptor with a poisoned interop slot, which is what an S4 host still
+     compiles to. Adopting real SDL handles is not an FFI arm at all: sample/interop/
+     host.c does it in the static form, the only form where a handle means the same
+     thing on both sides.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -72,15 +81,30 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 V0_REFUSAL = "mr_create: MrDesc.size is below the v0 layout size."
+INTEROP_SPAN_REFUSAL = "mr_create: MrInteropDesc.size is below the v0 layout size."
+INTEROP_WINDOW_REFUSAL = "mr_create: an adopted GPU device needs the window it presents to."
 
 # Measured from the header, restated here because a foreign host re-declares the
 # layout rather than inheriting it. The v0 struct's nine fields span 52 bytes,
 # but its sizeof is 56: the four padding bytes before the tail are part of the
 # v0 object, so a v0 host reports 56 and the library's gate sits at 52.
+#
+# Two generations have been appended since: S4's shader_dir ends the layout at
+# 64 and E6's interop pointer at 72. Each of the three mirrors below is a real
+# host of its own generation, which is why all three stay in the file: an arm
+# that only ever used the newest mirror would never exercise the rule that the
+# library reads no field past the span it was handed.
 MR_DESC_V0_SIZE = 52
 MR_DESC_V0_SIZEOF = 56
-MR_DESC_LATEST_SIZE = 64
+MR_DESC_SHADER_DIR_SIZE = 64
+MR_DESC_LATEST_SIZE = 72
 SHADER_DIR_OFFSET = 56
+INTEROP_OFFSET = 64
+
+# The interop tail's own size-first layout: a uint32, four bytes of padding, and
+# two void* that name no SDL type across the boundary. v0 is the whole struct
+# today; a later append gets its own span here, exactly as MrDesc's did.
+MR_INTEROP_V0_SIZE = 24
 
 # The ten fields of the current layout, in order. The v0 mirror stops before the
 # tail, so the two classes disagree by exactly the eight bytes S4 appended.
@@ -101,8 +125,23 @@ class MrDescV0(ctypes.Structure):
     _fields_ = _BASE_FIELDS
 
 
+class MrInteropDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("sdl_window", ctypes.c_void_p),
+        ("sdl_gpu_device", ctypes.c_void_p),
+    ]
+
+
 class MrDescFull(ctypes.Structure):
     _fields_ = _BASE_FIELDS + [("shader_dir", ctypes.c_char_p)]
+
+
+class MrDescInterop(ctypes.Structure):
+    _fields_ = _BASE_FIELDS + [
+        ("shader_dir", ctypes.c_char_p),
+        ("interop", ctypes.c_void_p),
+    ]
 
 
 # The nine tier A groups (M8-01 E1), re-declared rather than inherited, exactly
@@ -508,11 +547,11 @@ def run_v0_arm(lib, args, asset_root: bytes) -> int:
         print(f"abi_ctypes: {MR_DESC_V0_SIZE - 1} bytes refused with the frozen text: "
               f"{V0_REFUSAL}")
 
-    # The whole v0 object, with the eight bytes it never owned set to a pattern
-    # no pointer can be. If the library read the tail field it would dereference
-    # 0xDDDD... and take the process down; returning at all is the proof it did
-    # not, which is what "never reads fields an older struct could not have had"
-    # costs in practice.
+    # The whole v0 object, with the sixteen bytes behind it that it never owned
+    # set to a pattern no pointer can be. If the library read either appended
+    # field it would dereference 0xDDDD... and take the process down; returning
+    # at all is the proof it read neither, which is what "never reads fields an
+    # older struct could not have had" costs in practice.
     desc = MrDescV0()
     fill(desc, args, asset_root, None)
     block = ctypes.create_string_buffer(b"\xDD" * MR_DESC_LATEST_SIZE)
@@ -534,6 +573,96 @@ def run_v0_arm(lib, args, asset_root: bytes) -> int:
               f"never read; failed later: {message[:120]}")
     return failures
 
+
+def run_interop_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The interop tail's own span rule, and the refusals that sit under it.
+
+    Nothing here opens a window: mr_create answers about the tail before the
+    video subsystem is touched, so this contract is checkable on a machine with
+    no GPU at all. Handing over real SDL handles is the other host's job --
+    sample/interop/host.c, in the static form, because from here there is no SDL
+    runtime that could own a handle. That is the constraint mr_interop.h states,
+    and this arm is where the void* half of it is measured.
+    """
+    failures = 0
+
+    # The algebra, pinned before any call: three mirrors, two generations of
+    # appended tail, and the interop struct's own field order. A header edit that
+    # moves a field shows up here rather than as a refusal nobody can explain.
+    for label, got, want in (
+        ("MrDesc v0 sizeof", ctypes.sizeof(MrDescV0), MR_DESC_V0_SIZEOF),
+        ("MrDesc S4 sizeof", ctypes.sizeof(MrDescFull), MR_DESC_SHADER_DIR_SIZE),
+        ("MrDesc E6 sizeof", ctypes.sizeof(MrDescInterop), MR_DESC_LATEST_SIZE),
+        ("shader_dir offset", MrDescInterop.shader_dir.offset, SHADER_DIR_OFFSET),
+        ("interop offset", MrDescInterop.interop.offset, INTEROP_OFFSET),
+        ("interop mirror size", ctypes.sizeof(MrInteropDesc), MR_INTEROP_V0_SIZE),
+        # The window pointer sits eight bytes in, not four: the uint32 size keeps
+        # the alignment it has in C, so the padding is part of the layout a
+        # foreign host has to re-declare. The header's own offsetof asserts match.
+        ("sdl_window offset", MrInteropDesc.sdl_window.offset, 8),
+        ("sdl_gpu_device offset", MrInteropDesc.sdl_gpu_device.offset, 16),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+
+    def handle_of(value) -> int:
+        return ctypes.cast(ctypes.byref(value), ctypes.c_void_p).value
+
+    # Both refusals, one at a time, then together. The library only ever tests
+    # the two slots against NULL, so a pointer at this Python struct stands in
+    # for a handle it must not dereference on a path that refuses.
+    for size, window, device, want in (
+        (MR_INTEROP_V0_SIZE - 1, False, False, INTEROP_SPAN_REFUSAL),
+        (MR_INTEROP_V0_SIZE, False, True, INTEROP_WINDOW_REFUSAL),
+        (MR_INTEROP_V0_SIZE - 1, False, True, INTEROP_SPAN_REFUSAL),
+    ):
+        interop = MrInteropDesc()
+        interop.size = size
+        interop.sdl_window = handle_of(interop) if window else None
+        interop.sdl_gpu_device = handle_of(interop) if device else None
+        desc = MrDescInterop()
+        fill(desc, args, asset_root, shader_dir)
+        desc.interop = handle_of(interop)
+        renderer = lib.mr_create(ctypes.byref(desc))
+        message = last_error(lib)
+        if renderer is not None:
+            print(f"abi_ctypes: FAIL an interop tail that had to be refused "
+                  f"(size {size}, device without window={device}) created a renderer")
+            lib.mr_destroy(renderer)
+            failures += 1
+        elif message != want:
+            print(f"abi_ctypes: FAIL interop refusal text is {message!r}, wanted {want!r}")
+            failures += 1
+        else:
+            print(f"abi_ctypes: interop tail (size {size}, window={window}, "
+                  f"device={device}) refused with the frozen text")
+
+    # The other half of the span rule: an S4 host that declared 64 bytes with the
+    # 8 behind them poisoned. shader_dir is inside the declared span, so it is
+    # honoured and the convenience window/device path is taken; interop is
+    # outside it, so the poisoned quadword is never read. The same shape as the
+    # v0 arm, one generation later -- which is what a field append has to cost.
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir)
+    block = ctypes.create_string_buffer(b"\xDD" * MR_DESC_LATEST_SIZE)
+    ctypes.memmove(block, ctypes.byref(desc), MR_DESC_SHADER_DIR_SIZE)
+    tail = ctypes.cast(ctypes.addressof(block) + INTEROP_OFFSET, ctypes.POINTER(ctypes.c_uint64))
+    if tail.contents.value is None:
+        print("abi_ctypes: FAIL the poisoned interop slot read back as NULL")
+        failures += 1
+    renderer = lib.mr_create(ctypes.cast(block, ctypes.c_void_p))
+    if renderer:
+        # The renderer exists because the declared half of the descriptor was
+        # honoured, not because anything in the tail was read. This arm runs as
+        # its own process, so the release stays inside it.
+        lib.mr_destroy(renderer)
+        print("abi_ctypes: S4 span honoured, interop slot poisoned and never read")
+    else:
+        print(f"abi_ctypes: FAIL the S4 span with a poisoned tail was refused: "
+              f"{last_error(lib)[:120]}")
+        failures += 1
+    return failures
 
 
 def read_group(lib, handle, struct, entry: str):
@@ -1498,7 +1627,7 @@ def main() -> int:
     # out/m7-00-verify.sh compares.
     parser.add_argument(
         "--arm",
-        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c"),
+        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop"),
         default="both")
     args = parser.parse_args()
 
@@ -1527,6 +1656,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "read-only":
         failures += run_read_only_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "interop":
+        failures += run_interop_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

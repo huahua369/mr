@@ -1,4 +1,5 @@
 #include <mr/mr.h>
+#include <mr/mr_interop.h>
 
 #include "core/failure.h"
 #include "core/log.h"
@@ -223,6 +224,32 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
         return failCreate(nullptr, "mr_create: MrDesc.size is below the v0 layout size.");
     }
 
+    // The interop tail (M8-01 batch E6) is read only when the declared span
+    // reaches it, and the struct behind the pointer declares its own span in
+    // turn: a host built against an older mr.h never has this memory touched,
+    // and a host built against a future MrInteropDesc has only the fields it
+    // declared read. Both halves are required together, because the swapchain
+    // is claimed for a window on a device the host may not have created.
+    //
+    // Answering here rather than after SDL_Init is what makes the two refusals
+    // below testable on a machine with no GPU at all: they are verdicts about
+    // the descriptor, so nothing the video subsystem owns has to exist first.
+    void* hostWindow = nullptr;
+    void* hostDevice = nullptr;
+    if (desc->size >= MR_DESC_INTEROP_SIZE && desc->interop) {
+        const MrInteropDesc* interop = static_cast<const MrInteropDesc*>(desc->interop);
+        if (interop->size < MR_INTEROP_V0_SIZE) {
+            return failCreate(
+                nullptr, "mr_create: MrInteropDesc.size is below the v0 layout size.");
+        }
+        hostWindow = interop->sdl_window;
+        hostDevice = interop->sdl_gpu_device;
+        if (hostDevice && !hostWindow) {
+            return failCreate(
+                nullptr, "mr_create: an adopted GPU device needs the window it presents to.");
+        }
+    }
+
     Session* session = new (std::nothrow) Session();
     if (!session) {
         return failCreate(nullptr, "mr_create: could not allocate a session.");
@@ -245,13 +272,25 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
         windowConfig.hidden = desc->hidden != 0;
         windowConfig.title = "mr | libmr C ABI";
         std::string error;
-        if (!session->window.create(windowConfig, error)) {
+
+        if (hostWindow) {
+            session->window.adopt(static_cast<SDL_Window*>(hostWindow));
+        } else if (!session->window.create(windowConfig, error)) {
             return failCreate(session, "Window creation failed: " + error);
         }
 
         mr::gpu::DeviceConfig deviceConfig;
         deviceConfig.driver = desc->driver;
-        if (!session->device.create(session->window.handle(), deviceConfig, error)) {
+        if (hostDevice) {
+            if (!session->device.adopt(
+                    static_cast<SDL_GPUDevice*>(hostDevice),
+                    session->window.handle(),
+                    deviceConfig,
+                    error)) {
+                return failCreate(session, "GPU initialization failed: " + error, error.c_str());
+            }
+        } else if (!session->device.create(
+                       session->window.handle(), deviceConfig, error)) {
             return failCreate(session, "GPU initialization failed: " + error, error.c_str());
         }
 
@@ -266,9 +305,12 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
         // The tail field is read only when the host declared the layout that
         // carries it: a v0-shaped descriptor (MR_DESC_V0_SIZE bytes) has no
         // shader_dir slot at all, so dereferencing it would read memory the host
-        // never handed over.
-        const bool shaderDirGiven = desc->size >= MR_DESC_LATEST_SIZE && desc->shader_dir
-            && *desc->shader_dir;
+        // never handed over. E6 appends a slot after it, which is why the test is
+        // against shader_dir's own span and not against MR_DESC_LATEST_SIZE --
+        // with LATEST that check would have started refusing an S4 host's
+        // shader_dir the moment a third generation existed.
+        const bool shaderDirGiven =
+            desc->size >= MR_DESC_SHADER_DIR_SIZE && desc->shader_dir && *desc->shader_dir;
         config.shaderDir =
             shaderDirGiven ? desc->shader_dir : mr::joinPath(basePath, "shaders");
         config.assetRoot = assetRoot;
