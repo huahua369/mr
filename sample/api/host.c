@@ -18,7 +18,7 @@ static void usage(void)
         "                   [--width N] [--height N] [--msaa N] [--scene N]\n"
         "                   [--shader-dir PATH] [--capture FILE]\n"
         "                   [--hidden] [--tier-a] [--selftest]\n"
-        "                   [--read-only] [--reload] [--tier-b]\n",
+        "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n",
         stderr);
 }
 
@@ -831,6 +831,270 @@ static int tier_b(MrRenderer* renderer, const char* model, int32_t scene_index)
 #undef TIER_B_EXPECT
 #undef TIER_B_REFUSE
 
+/* mr_set_pipeline_params answers the same status code for three different gates, and
+ * a host cannot tell them apart without the text, so the refusals this arm counts
+ * also have to name the gate that answered. */
+static int refused_named(
+    const char* entry,
+    MrResult result,
+    const char* needle,
+    char* reason,
+    uint32_t reasonSize)
+{
+    reason[0] = '\0';
+    if (result != MR_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "mr_api_host: tier-c: %s did not refuse what it must refuse\n", entry);
+        return 0;
+    }
+    if (mr_get_last_error(reason, reasonSize) != MR_OK || reason[0] == '\0') {
+        fprintf(stderr, "mr_api_host: tier-c: %s refused without leaving a reason\n", entry);
+        return 0;
+    }
+    if (strstr(reason, needle) == NULL) {
+        fprintf(stderr,
+            "mr_api_host: tier-c: %s refused for \"%s\", not for \"%s\"\n",
+            entry,
+            reason,
+            needle);
+        return 0;
+    }
+    return 1;
+}
+
+#define TIER_C_EXPECT(condition, text) ARM_EXPECT("tier-c", condition, text)
+#define TIER_C_REFUSE(entry, call) ARM_REFUSE("tier-c", entry, call, refusals)
+#define TIER_C_REFUSE_NAMED(entry, call, needle)                  \
+    do {                                                          \
+        if (refused_named(entry, call, needle, reason,            \
+                (uint32_t)sizeof(reason))) {                      \
+            ++refusals;                                           \
+            printf("mr_api_host: tier-c: refused as asked: %s\n", reason); \
+        } else {                                                  \
+            ++failures;                                           \
+        }                                                         \
+    } while (0)
+
+/* The tier C arm (M8-00 batch E4). Group 15 decides which fragment stages and
+ * pipelines exist, so the library accepts a write only while a load window is open:
+ * after mr_load_model has queued a swap and before the tail that builds with the
+ * request has run. This arm visits both states of that window, and it reads the
+ * refusal text every time, because the status code cannot tell the window gate from
+ * the value gate or from the sample count.
+ *
+ * The four stage fields are requests, and the fifth reports the count the create path
+ * baked into the pipelines that outlive every load, so the restore goes through a
+ * second window and ends where the run started. The gate's pixel arm captures after
+ * this returns, and its bytes are the proof that the two tails built what was asked
+ * and then built it back again. */
+static int tier_c(MrRenderer* renderer, const char* model, int32_t scene_index)
+{
+    MrPipelineParams pipelines = MR_PIPELINE_PARAMS_INIT;
+    MrPipelineParams pipelinesBefore = MR_PIPELINE_PARAMS_INIT;
+    MrPipelineParams restored = MR_PIPELINE_PARAMS_INIT;
+    MrPipelineParams unwritten = MR_PIPELINE_PARAMS_INIT;
+    MrPipelineParams tinyPipelines = MR_PIPELINE_PARAMS_INIT;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    char reason[256];
+    uint32_t pending = 0u;
+    uint32_t live = 0u;
+    uint32_t wantAo = 0u;
+    uint32_t wantTier = 0u;
+    uint32_t wantForwardPlus = 0u;
+    uint32_t wantLights = 0u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    tinyPipelines.size = MR_PIPELINE_PARAMS_V0_SIZE - 4u;
+
+    if (mr_get_pipeline_params(renderer, &pipelines) != MR_OK) {
+        report("the first tier-c read of the pipeline requests");
+        return 1;
+    }
+    pipelinesBefore = pipelines;
+    live = pipelines.msaa;
+    /* All four flip, so the arm asks for the state the create path did not build
+     * whichever way the fixture was configured. The forward-plus request is a choice
+     * of three names, and AUTO is the one the create path uses, so the arm moves it
+     * to forced on and back. */
+    wantAo = pipelinesBefore.screen_ao ? 0u : 1u;
+    wantTier = pipelinesBefore.material_tier ? 0u : 1u;
+    wantForwardPlus = pipelinesBefore.forward_plus == (uint32_t)MR_FORWARD_PLUS_AUTO
+        ? (uint32_t)MR_FORWARD_PLUS_ON
+        : (uint32_t)MR_FORWARD_PLUS_AUTO;
+    wantLights = pipelinesBefore.gltf_lights ? 0u : 1u;
+    printf("mr_api_host: tier-c: create baked msaa %u and asked screen ao %u, material tier %u, "
+        "forward plus %u, gltf lights %u\n",
+        live,
+        pipelinesBefore.screen_ao,
+        pipelinesBefore.material_tier,
+        pipelinesBefore.forward_plus,
+        pipelinesBefore.gltf_lights);
+
+    /* The window the arm has to refuse inside is the one the create path closed, and
+     * whether the frames main() ran already carried the scene in is a property of the
+     * machine, not of the contract, so the arm waits for the answer rather than
+     * assuming it. */
+    if (!wait_for_scene(renderer, "tier-c", &waited)) {
+        return 1;
+    }
+
+    pipelines.screen_ao = wantAo;
+    pipelines.material_tier = wantTier;
+    pipelines.forward_plus = wantForwardPlus;
+    pipelines.gltf_lights = wantLights;
+    TIER_C_REFUSE_NAMED("mr_set_pipeline_params",
+        mr_set_pipeline_params(renderer, &pipelines),
+        "no load window is open.");
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &pipelines) == MR_OK,
+        "read after the shut-window refusal failed");
+    TIER_C_EXPECT(memcmp(&pipelines, &pipelinesBefore, sizeof(pipelines)) == 0,
+        "the write the shut window refused moved a request");
+
+    /* The tail is reached the way the tier B arm reaches it: ask for the path the
+     * renderer already holds, which queues a swap and puts no byte on the bus. The
+     * queue is the window, so the write goes in before the wait. */
+    if (mr_load_model(renderer, model, scene_index) != MR_OK) {
+        report("mr_load_model for the first tier-c window");
+        return 1;
+    }
+    if (mr_is_pending_load(renderer, &pending) != MR_OK || pending == 0u) {
+        fprintf(stderr, "mr_api_host: tier-c: the queued load did not open a window\n");
+        return 1;
+    }
+    /* The struct was read back after the refusal above, so it carries the create
+     * path's values again; the arm has to ask for the other four once more. */
+    pipelines.screen_ao = wantAo;
+    pipelines.material_tier = wantTier;
+    pipelines.forward_plus = wantForwardPlus;
+    pipelines.gltf_lights = wantLights;
+    TIER_C_EXPECT(mr_set_pipeline_params(renderer, &pipelines) == MR_OK,
+        "the open window refused what the shut window refused");
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &pipelines) == MR_OK,
+        "read inside the window failed");
+    TIER_C_EXPECT(pipelines.screen_ao == wantAo && pipelines.material_tier == wantTier
+            && pipelines.forward_plus == wantForwardPlus
+            && pipelines.gltf_lights == wantLights && pipelines.msaa == live,
+        "the write the open window took did not land in the requests");
+    printf("mr_api_host: tier-c: the window took screen ao %u -> %u, material tier %u -> %u, "
+        "forward plus %u -> %u, gltf lights %u -> %u\n",
+        pipelinesBefore.screen_ao,
+        wantAo,
+        pipelinesBefore.material_tier,
+        wantTier,
+        pipelinesBefore.forward_plus,
+        wantForwardPlus,
+        pipelinesBefore.gltf_lights,
+        wantLights);
+
+    /* Two more refusals, both inside the open window, so neither can be the window's:
+     * a fourth name for a three-name enum, and the struct a host that reached only
+     * for the _INIT macro hands over. Its msaa of 0 matches no count the support
+     * probe can choose, which is why that macro is not a way to ask for nothing. */
+    pipelines.screen_ao = pipelinesBefore.screen_ao;
+    pipelines.forward_plus = 3u;
+    TIER_C_REFUSE_NAMED("mr_set_pipeline_params",
+        mr_set_pipeline_params(renderer, &pipelines),
+        "forward_plus is not one of the three published modes.");
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &pipelines) == MR_OK,
+        "read after the value refusal failed");
+    TIER_C_EXPECT(pipelines.screen_ao == wantAo && pipelines.material_tier == wantTier
+            && pipelines.forward_plus == wantForwardPlus
+            && pipelines.gltf_lights == wantLights,
+        "the refused fourth mode moved a request the accepted write had stored");
+    TIER_C_REFUSE_NAMED("mr_set_pipeline_params",
+        mr_set_pipeline_params(renderer, &unwritten),
+        "msaa is baked into the pipelines built at create.");
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &pipelines) == MR_OK,
+        "read after the sample-count refusal failed");
+    TIER_C_EXPECT(pipelines.screen_ao == wantAo && pipelines.material_tier == wantTier
+            && pipelines.forward_plus == wantForwardPlus
+            && pipelines.gltf_lights == wantLights,
+        "the refused sample count half-applied the struct");
+
+    /* The tail builds with what the window stored, and the frame after it draws with
+     * what the tail built. The requests stay readable afterwards: consuming one does
+     * not clear it. */
+    if (!wait_for_scene(renderer, "tier-c", &waited)) {
+        return 1;
+    }
+    TIER_C_EXPECT(run_frames(renderer, 2, "tier-c"), "frames after the tier-c tail failed");
+    TIER_C_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "stats after the tier-c tail failed");
+    TIER_C_EXPECT(stats.draw_calls > 0u && stats.visible_primitives > 0u,
+        "the tail built stages for a scene that draws nothing");
+    printf("mr_api_host: tier-c: tail built in %d frame(s), draws %u, visible %u, batches %u\n",
+        waited,
+        stats.draw_calls,
+        stats.visible_primitives,
+        stats.batches);
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &pipelines) == MR_OK,
+        "read after the tier-c tail failed");
+    TIER_C_EXPECT(pipelines.screen_ao == wantAo && pipelines.material_tier == wantTier
+            && pipelines.forward_plus == wantForwardPlus
+            && pipelines.gltf_lights == wantLights,
+        "the tail cleared a request it consumed");
+
+    /* The tail has run, so the window is shut again and the restore the arm wants has
+     * to queue another load to get one. */
+    TIER_C_REFUSE_NAMED("mr_set_pipeline_params",
+        mr_set_pipeline_params(renderer, &pipelinesBefore),
+        "no load window is open.");
+    if (mr_load_model(renderer, model, scene_index) != MR_OK) {
+        report("mr_load_model for the tier-c restore window");
+        return 1;
+    }
+    if (mr_is_pending_load(renderer, &pending) != MR_OK || pending == 0u) {
+        fprintf(stderr, "mr_api_host: tier-c: the restore did not open a second window\n");
+        return 1;
+    }
+    TIER_C_EXPECT(mr_set_pipeline_params(renderer, &pipelinesBefore) == MR_OK,
+        "the restore window refused the requests the create path asked for");
+    if (!wait_for_scene(renderer, "tier-c", &waited)) {
+        return 1;
+    }
+    TIER_C_EXPECT(run_frames(renderer, 2, "tier-c"), "frames after the tier-c restore failed");
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &restored) == MR_OK,
+        "restored tier-c read failed");
+    TIER_C_EXPECT(memcmp(&restored, &pipelinesBefore, sizeof(restored)) == 0,
+        "the second tail did not restore every request");
+    printf("mr_api_host: tier-c: the second window restored msaa %u, screen ao %u, "
+        "material tier %u, forward plus %u, gltf lights %u, %d frame(s)\n",
+        restored.msaa,
+        restored.screen_ao,
+        restored.material_tier,
+        restored.forward_plus,
+        restored.gltf_lights,
+        waited);
+
+    /* The guards, none of which needs a window or a frame: a struct that declares
+     * less than the published span, a null struct on both directions and a null
+     * handle on both. The read at the end is the arm's own claim that the run leaves
+     * the renderer exactly as the create path handed it over. */
+    TIER_C_REFUSE("mr_set_pipeline_params", mr_set_pipeline_params(renderer, &tinyPipelines));
+    TIER_C_REFUSE("mr_set_pipeline_params", mr_set_pipeline_params(renderer, NULL));
+    TIER_C_REFUSE("mr_set_pipeline_params", mr_set_pipeline_params(NULL, &pipelines));
+    TIER_C_REFUSE("mr_get_pipeline_params", mr_get_pipeline_params(NULL, &pipelines));
+    TIER_C_REFUSE("mr_get_pipeline_params", mr_get_pipeline_params(renderer, NULL));
+    printf("mr_api_host: tier-c: the window, the value gates and the guards refused "
+        "%d call(s)\n",
+        refusals);
+    TIER_C_EXPECT(mr_get_pipeline_params(renderer, &pipelines) == MR_OK,
+        "the final tier-c read failed");
+    TIER_C_EXPECT(memcmp(&pipelines, &pipelinesBefore, sizeof(pipelines)) == 0,
+        "a refused call left a pipeline request moved");
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: tier-c: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: tier-c: PASS\n");
+    return 0;
+}
+
+#undef TIER_C_EXPECT
+#undef TIER_C_REFUSE
+#undef TIER_C_REFUSE_NAMED
+
 /* The read-only face (M8-01 batch E2): four queries and the counters. A refused
  * call must not have moved anything either, which the read-back after the
  * refusals proves. */
@@ -973,6 +1237,7 @@ int main(int argc, char** argv)
     int selftest_only = 0;
     int want_tier_a = 0;
     int want_tier_b = 0;
+    int want_tier_c = 0;
     int want_read_only = 0;
     int want_reload = 0;
     int number = 0;
@@ -996,6 +1261,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--tier-b") == 0) {
             want_tier_b = 1;
+            continue;
+        }
+        if (strcmp(argument, "--tier-c") == 0) {
+            want_tier_c = 1;
             continue;
         }
         if (strcmp(argument, "--read-only") == 0) {
@@ -1057,6 +1326,11 @@ int main(int argc, char** argv)
         fputs("mr_api_host: --tier-b needs --model PATH\n", stderr);
         return 1;
     }
+    /* The tier C arm opens and closes that path's window twice, so it needs it too. */
+    if (want_tier_c && !model) {
+        fputs("mr_api_host: --tier-c needs --model PATH\n", stderr);
+        return 1;
+    }
 
     desc.model_path = model;
     desc.driver = driver;
@@ -1095,6 +1369,11 @@ int main(int argc, char** argv)
     }
 
     if (want_tier_b && tier_b(renderer, model, desc.scene_index) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_tier_c && tier_c(renderer, model, desc.scene_index) != 0) {
         mr_destroy(renderer);
         return 1;
     }

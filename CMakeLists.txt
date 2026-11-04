@@ -442,7 +442,9 @@ set(MR_CAPI_SYMBOLS
   mr_set_overlay_params
   mr_get_overlay_params
   mr_set_light_tuning_params
-  mr_get_light_tuning_params)
+  mr_get_light_tuning_params
+  mr_set_pipeline_params
+  mr_get_pipeline_params)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")
