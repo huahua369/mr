@@ -297,6 +297,34 @@ _GROUPS_TIER_B = [
     ),
 ]
 
+# The one tier C group (M8-01 batch E4). Six four-byte fields, so the mirror is 24 bytes
+# and the header's _V0_SIZE -- the span up to and including gltf_lights -- is the same
+# number; a mirror that disagrees read the wrong layout.
+#
+# changes is empty where the other two tables name values, because nothing here is a
+# literal a scripting host may copy. Four of the fields ask for stages and pipelines the
+# create path did not build, so the value that discriminates is the opposite of the one
+# mr_get_pipeline_params just reported, and the fifth is not a request at all: it is the
+# count the support probe chose and the pipelines already bake. run_tier_c_arm derives
+# both, and the load window the setter demands is why no tier A round_trip shape fits.
+_GROUPS_TIER_C = [
+    (
+        "MrPipelineParams",
+        24,
+        [
+            ("size", ctypes.c_uint32),
+            ("msaa", ctypes.c_uint32),
+            ("screen_ao", ctypes.c_uint32),
+            ("material_tier", ctypes.c_uint32),
+            ("forward_plus", ctypes.c_uint32),
+            ("gltf_lights", ctypes.c_uint32),
+        ],
+        {},
+        "pipeline",
+        (),
+    ),
+]
+
 
 # The class name and the entry-point stem are written out rather than derived: a
 # scripting host that guessed "MrLoadTuningParams" into "loadtuning" would bind a
@@ -317,12 +345,13 @@ def _mirrors(entries):
     ]
 
 
-# Two lists because two arms read them, and the tier A tally line out/m8-01-verify.sh
+# Three lists because three arms read them, and the tier A tally line out/m8-01-verify.sh
 # pins counts its own list. _GROUP_TYPES is the union and exists for bind() alone: the
 # register census is the one place the batches have to agree.
 _GROUP_TYPES_TIER_A = _mirrors(_GROUPS)
 _GROUP_TYPES_TIER_B = _mirrors(_GROUPS_TIER_B)
-_GROUP_TYPES = _GROUP_TYPES_TIER_A + _GROUP_TYPES_TIER_B
+_GROUP_TYPES_TIER_C = _mirrors(_GROUPS_TIER_C)
+_GROUP_TYPES = _GROUP_TYPES_TIER_A + _GROUP_TYPES_TIER_B + _GROUP_TYPES_TIER_C
 
 # The span gate's own sentence, pinned the way the create arm pins its v0 text.
 GROUP_REFUSAL = "{entry}: struct size is below the v0 layout size."
@@ -1113,6 +1142,300 @@ def run_tier_b_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+# The tier C group (M8-01 batch E4). The three sentences are the whole reason a host
+# outside C can tell the gates of mr_set_pipeline_params apart: the entry answers with
+# one status code for all of them, and the mirror of the enum is what makes the fourth
+# name a refusal rather than a clamp.
+FORWARD_PLUS_AUTO = 0
+FORWARD_PLUS_ON = 1
+FORWARD_PLUS_OFF = 2
+WINDOW_REFUSAL = "mr_set_pipeline_params: no load window is open."
+MODE_REFUSAL = ("mr_set_pipeline_params: forward_plus is not one of the three "
+                "published modes.")
+MSAA_REFUSAL = ("mr_set_pipeline_params: msaa is baked into the pipelines built at "
+                "create.")
+
+# The four fields that are requests. msaa is not one of them, and size is the host's
+# own, so every comparison this arm makes is over these names.
+PIPELINE_REQUESTS = ("screen_ao", "material_tier", "forward_plus", "gltf_lights")
+
+
+def pipeline_write(lib, handle, entry, values):
+    """One write of the group, from a struct the arm fills whole.
+
+    Unlike round_trip, which changes the struct the getter returned, this builds the
+    struct from the values it was handed: the tier C arm has to be able to offer a
+    sample count of its own, including the zero the _INIT macro carries.
+    """
+    _name, span, struct, _changes, setter, _getter, _required = entry
+    value = struct()
+    value.size = span
+    for field, asked in values.items():
+        setattr(value, field, asked)
+    return getattr(lib, setter)(handle, ctypes.byref(value))
+
+
+def pipeline_state(lib, handle, entry):
+    """The four requests as the library reports them, or None with the reason printed."""
+    _name, _span, struct, _changes, _setter, getter, _required = entry
+    value = read_group(lib, handle, struct, getter)
+    if value is None:
+        return None
+    state = {field: getattr(value, field) for field in PIPELINE_REQUESTS}
+    state["msaa"] = value.msaa
+    return state
+
+
+def held_states(state, want, where: str):
+    """Did every request still say what the last accepted write asked for?"""
+    failures = 0
+    for field, asked in want.items():
+        if state.get(field) != asked:
+            print(f"abi_ctypes: FAIL {where} moved {field}: asked {asked}, read back "
+                  f"{state.get(field)}")
+            failures += 1
+    return failures
+
+
+def named_refusal(lib, handle, entry, values, want, where: str):
+    """A refusal, and the sentence that names which gate answered it.
+
+    mr_set_pipeline_params answers the same code for three gates, so the text is the
+    evidence; the read-back after it is what separates a refusal that stored nothing
+    from one that applied part of the struct on the way out.
+    """
+    failures = 0
+    result = pipeline_write(lib, handle, entry, values)
+    if result != MR_INVALID_ARGUMENT:
+        print(f"abi_ctypes: FAIL {where}: mr_set_pipeline_params returned {result}, the "
+              f"gate says {MR_INVALID_ARGUMENT}")
+        return 1, 0
+    refusal = last_error(lib)
+    if refusal != want:
+        print(f"abi_ctypes: FAIL the {where} refusal text changed: {refusal}")
+        return 1, 1
+    print(f"abi_ctypes: tier-c {where} refusal: {refusal}")
+    return failures, 1
+
+
+def tier_c_window(lib, handle, entry, model: bytes, want, where: str) -> int:
+    """Queue the load that opens the window, prove it is open, and write inside it.
+
+    The library publishes the queue as mr_is_pending_load, and a write the window does
+    not accept is the bug this arm is here to find: a request stored between two draws
+    would be read by a frame whose stages the last tail never built.
+    """
+    if lib.mr_load_model(handle, model, -1) != MR_OK:
+        print(f"abi_ctypes: FAIL mr_load_model: {last_error(lib)}")
+        return 1
+    if query_one(lib, "mr_is_pending_load", handle) != 1:
+        print(f"abi_ctypes: FAIL {where}: the queued load did not open a window")
+        return 1
+    result = pipeline_write(lib, handle, entry, want)
+    if result != MR_OK:
+        print(f"abi_ctypes: FAIL {where}: the open window returned {result}: "
+              f"{last_error(lib)}")
+        return 1
+    return 0
+
+
+def run_tier_c_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The one tier C group, its window and its two value gates (M8-01 batch E4).
+
+    The window is a property of the library's load tail, not of the language the host is
+    written in, so this arm walks the same states the C arm does: the shut window a scene
+    on screen presents, the open one a queued load presents, and the two values the gates
+    refuse inside either. The four requests flip from what the create path asked, because
+    that answer is the only baseline a mirror can compare against without a header, and
+    the second window restores them: out/m8-04-verify.sh captures the picture after this
+    returns and requires the bytes of a run that never touched the group.
+    """
+    failures = 0
+
+    for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES_TIER_C:
+        if ctypes.sizeof(struct) != span:
+            print(f"abi_ctypes: FAIL {name} mirrors to {ctypes.sizeof(struct)} byte(s), "
+                  f"not the header span {span}")
+            failures += 1
+    if failures:
+        return failures
+
+    entry = _GROUP_TYPES_TIER_C[0]
+    name, span, struct, _changes, setter, getter, _required = entry
+    model = asset_root + b"/assets/models/pbr_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+    refused = 0
+    try:
+        before = pipeline_state(lib, handle, entry)
+        if before is None:
+            return 1
+        live = before["msaa"]
+        # The flip of every request, and AUTO is the name the create path uses, so the
+        # forced mode is the change this arm carries into the tail.
+        want = {
+            "screen_ao": 0 if before["screen_ao"] else 1,
+            "material_tier": 0 if before["material_tier"] else 1,
+            "forward_plus": FORWARD_PLUS_ON if before["forward_plus"] == FORWARD_PLUS_AUTO
+            else FORWARD_PLUS_AUTO,
+            "gltf_lights": 0 if before["gltf_lights"] else 1,
+        }
+        want["msaa"] = live
+        shown = ", ".join(f"{field} {before[field]}" for field in ("msaa",) + PIPELINE_REQUESTS)
+        print(f"abi_ctypes: {name}: {shown}")
+
+        ok, _waited = wait_for_scene(lib, handle, "tier-c")
+        if not ok:
+            return 1
+        # The scene is on screen with nothing in flight, which is the state the frozen
+        # text calls "inside a frame": the write has to be refused, whole.
+        problems, count = named_refusal(lib, handle, entry, want, WINDOW_REFUSAL, "window")
+        failures += problems
+        refused += count
+        state = pipeline_state(lib, handle, entry)
+        if state is None:
+            failures += 1
+        else:
+            failures += held_states(state, before, "the refused window call")
+
+        failures += tier_c_window(lib, handle, entry, model, want, "first")
+        if failures:
+            return failures
+        state = pipeline_state(lib, handle, entry)
+        if state is None:
+            return 1
+        failures += held_states(state, want, "the write the open window took")
+
+        # Two refusals inside the same open window, so neither can be the window's. Each
+        # offers a request the accepted write did not ask for, and the read-back after it
+        # has to answer with what was accepted, not with what was refused.
+        mixed = dict(want)
+        mixed["screen_ao"] = before["screen_ao"]
+        mixed["forward_plus"] = 3
+        problems, count = named_refusal(lib, handle, entry, mixed, MODE_REFUSAL, "mode")
+        failures += problems
+        refused += count
+        state = pipeline_state(lib, handle, entry)
+        if state is None:
+            failures += 1
+        else:
+            failures += held_states(state, want, "the refused fourth mode")
+
+        # The struct a host that reached only for the _INIT macro hands over: msaa 0
+        # matches no count the support probe can choose, and its four zeros ask for the
+        # off side of three of the four requests.
+        initial = {"msaa": 0, "screen_ao": 0, "material_tier": 0, "forward_plus": 0,
+                   "gltf_lights": 0}
+        problems, count = named_refusal(lib, handle, entry, initial, MSAA_REFUSAL, "msaa")
+        failures += problems
+        refused += count
+        state = pipeline_state(lib, handle, entry)
+        if state is None:
+            failures += 1
+        else:
+            failures += held_states(state, want, "the refused sample count")
+
+        # The tail builds with what the window stored, and the frame after it draws with
+        # what the tail built.
+        ok, waited = wait_for_scene(lib, handle, "tier-c swap")
+        if not ok:
+            return 1
+        for index in range(TIER_FRAMES):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index} after the tier-c "
+                      f"swap: {last_error(lib)}")
+                return 1
+        ready = query_one(lib, "mr_is_scene_ready", handle)
+        failed = query_one(lib, "mr_load_failed", handle)
+        stats = stats_snapshot(lib, handle)
+        if stats is None:
+            return 1
+        if (ready, failed) != (1, 0):
+            print(f"abi_ctypes: FAIL the tier-c swap left ready {ready}, failed {failed}")
+            failures += 1
+        if stats.draw_calls == 0 or stats.visible_primitives == 0:
+            print("abi_ctypes: FAIL the tail built stages for a scene that draws nothing")
+            failures += 1
+        state = pipeline_state(lib, handle, entry)
+        if state is None:
+            failures += 1
+        else:
+            failures += held_states(state, want, "the tail that consumed the requests")
+        print(f"abi_ctypes: tier-c: swap adopted in {waited} frame(s), draws "
+              f"{stats.draw_calls}, visible {stats.visible_primitives}, batches "
+              f"{stats.batches}")
+
+        # The window is shut again, so the restore needs its own load -- and the run ends
+        # where the create path left it, which is what lets the gate's pixels match.
+        restore = dict(before)
+        problems, count = named_refusal(lib, handle, entry, restore, WINDOW_REFUSAL,
+                                        "restore window")
+        failures += problems
+        refused += count
+        failures += tier_c_window(lib, handle, entry, model, restore, "second")
+        if failures:
+            return failures
+        ok, waited = wait_for_scene(lib, handle, "tier-c restore")
+        if not ok:
+            return 1
+        for index in range(TIER_FRAMES):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index} after the tier-c "
+                      f"restore: {last_error(lib)}")
+                return 1
+        state = pipeline_state(lib, handle, entry)
+        if state is None:
+            failures += 1
+        else:
+            failures += held_states(state, before, "the second tail")
+        print(f"abi_ctypes: tier-c: the second window restored {len(PIPELINE_REQUESTS)} "
+              f"request field(s) at msaa {live}, {waited} frame(s)")
+
+        # The guards, none of which needs a window: a struct one short of the span, a
+        # null struct on both directions and a null handle on both.
+        tiny = struct()
+        tiny.size = span - 1
+        problems, count = count_refusals((
+            (setter, getattr(lib, setter)(handle, ctypes.byref(tiny))),
+            (setter, getattr(lib, setter)(handle, None)),
+            (setter, getattr(lib, setter)(None, ctypes.byref(struct()))),
+            (getter, getattr(lib, getter)(None, ctypes.byref(struct()))),
+            (getter, getattr(lib, getter)(handle, None)),
+        ))
+        failures += problems
+        refused += count
+        print(f"abi_ctypes: tier-c window, value and size-first guards refused {refused} "
+              "call(s)")
+
+        # The picture the gate compares is taken here, after the second tail restored
+        # every request: a byte that moved would mean a stage the create path never
+        # asked for was still being drawn.
+        if args.capture:
+            target = Path(args.capture)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            result = lib.mr_capture(handle, str(target).encode("utf-8"))
+            if result != MR_OK:
+                print(f"abi_ctypes: FAIL mr_capture -> {result}: {last_error(lib)}")
+                failures += 1
+            elif not target.is_file() or target.stat().st_size == 0:
+                print(f"abi_ctypes: FAIL {target} was not written")
+                failures += 1
+            else:
+                print(f"abi_ctypes: captured {target} ({target.stat().st_size} bytes)")
+    finally:
+        # Destroy on every path: the ledger line the gate greps comes out of here.
+        lib.mr_destroy(handle)
+    if not failures:
+        print(f"abi_ctypes: tier-c {name} window-gated write round-tripped through "
+              f"{len(PIPELINE_REQUESTS)} request field(s), two tails built and rebuilt "
+              "them")
+    return failures
+
+
 
 def run_full_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     failures = 0
@@ -1169,12 +1492,14 @@ def main() -> int:
     parser.add_argument("--msaa", type=int, default=0, help="0 keeps the library default")
     parser.add_argument("--frames", type=int, default=40)
     parser.add_argument("--capture", help="write a BMP from the full-layout run")
-    # both keeps its M7-00 meaning: the v0 pair plus the full layout. tier, tier-b and
-    # read-only are only ever asked for on their own, so a knob write, a query or a
-    # swap cannot add a renderer lifetime to the process whose destroy ledger and BMP
+    # both keeps its M7-00 meaning: the v0 pair plus the full layout. tier, tier-b,
+    # read-only and tier-c are only ever asked for on their own, so a knob write, a query
+    # or a swap cannot add a renderer lifetime to the process whose destroy ledger and BMP
     # out/m7-00-verify.sh compares.
     parser.add_argument(
-        "--arm", choices=("both", "v0", "full", "tier", "tier-b", "read-only"), default="both")
+        "--arm",
+        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c"),
+        default="both")
     args = parser.parse_args()
 
     lib = bind(Path(args.dll), Path(args.manifest))
@@ -1196,6 +1521,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "tier-b":
         failures += run_tier_b_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "tier-c":
+        failures += run_tier_c_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "read-only":
         failures += run_read_only_arm(

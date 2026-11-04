@@ -2967,6 +2967,57 @@ void Renderer::setLightScale(float scale)
         scale);
 }
 
+// The four tier-C requests of M8-00 batch E4. Each one is stored and reported
+// here, and the load tail is what turns it into stages and pipelines: the AO
+// twins and the prepass at ensureSceneShaders' screenAo block, the narrow
+// material stages behind the tier count of the opaque pipelines, the shading
+// family through prepareLights and the null-slot half of
+// ensureVariantPipelines. None of them releases anything, which is why the C
+// facade gates the write to a load window instead of letting a frame start
+// selecting stages that were never built.
+void Renderer::setScreenAoEnabled(bool enabled)
+{
+    if (config_.screenAo == enabled) {
+        return;
+    }
+    config_.screenAo = enabled;
+    logInfo("Knob: screen-space AO request %s (AO stages, prepass and targets on the next load tail)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setMaterialTierEnabled(bool enabled)
+{
+    if (config_.materialTier == enabled) {
+        return;
+    }
+    config_.materialTier = enabled;
+    logInfo("Knob: narrow material tiers request %s (two extra stages and their pipelines on the next load tail)",
+        enabled ? "on" : "off");
+}
+
+void Renderer::setForwardPlusMode(cluster::ForwardPlusMode mode)
+{
+    if (config_.forwardPlus == mode) {
+        return;
+    }
+    config_.forwardPlus = mode;
+    const char* name = mode == cluster::ForwardPlusMode::On
+        ? "forced on"
+        : (mode == cluster::ForwardPlusMode::Off ? "forced off" : "auto");
+    logInfo("Knob: forward-plus mode request %s (the stage family is chosen by the next load tail)",
+        name);
+}
+
+void Renderer::setGltfLightsEnabled(bool enabled)
+{
+    if (config_.gltfLights == enabled) {
+        return;
+    }
+    config_.gltfLights = enabled;
+    logInfo("Knob: imported lights request %s (the light bake and the family it picks land on the next load tail)",
+        enabled ? "on" : "off");
+}
+
 bool Renderer::rebuildStaleResources(std::string& error)
 {
     const int requestedShadowMapSize = std::clamp(config_.shadowMapSize, 256, 4096);

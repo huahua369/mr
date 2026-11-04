@@ -84,7 +84,12 @@ extern "C"
      * the frame, because they publish values that must not be post-processed.
      * MR_DEBUG_VIEW_AO is only meaningful when the scene was created with screen
      * space AO on: the switch that decides which fragment stages exist is a
-     * create-face knob, so asking for this view without it draws the lit frame. */
+     * create-face knob, so asking for this view without it draws the lit frame.
+     * (M8-01 E4 note: that switch is group 15's screen_ao and is writable in a
+     * load window from this batch on, so a host no longer has to recreate the
+     * renderer to reach this view. What stays true is the dependency: the AO
+     * fragment stages are what the view draws, they are created at a load tail,
+     * and a view asked for without them still draws the lit frame.) */
     typedef enum MrDebugView
     {
         MR_DEBUG_VIEW_NONE = 0,
@@ -94,6 +99,24 @@ extern "C"
         MR_DEBUG_VIEW_MATERIAL = 4,
         MR_DEBUG_VIEW_AO = 5
     } MrDebugView;
+
+    /* Mirrors mr::cluster::ForwardPlusMode (src/render/cluster.h). The numbers
+     * are the ABI and stay. AUTO follows the activation rule M6-01 froze: the
+     * clustered family once the scene has more non-key lights than the global
+     * slots and at least one finite-range point or spot candidate. ON forces
+     * that family, OFF keeps the pre-M6-01 loop, and a forced-on scene whose
+     * clustered pool ends up empty falls back to the loop by itself. Which
+     * family is live decides which fragment stages and pipelines exist at all,
+     * so this is a tier C knob: it is written through MrPipelineParams, lands at
+     * a load tail and is refused while the load window is closed. Stored as
+     * uint32_t there so the field width does not depend on how a given compiler
+     * sizes an enum. */
+    typedef enum MrForwardPlusMode
+    {
+        MR_FORWARD_PLUS_AUTO = 0,
+        MR_FORWARD_PLUS_ON = 1,
+        MR_FORWARD_PLUS_OFF = 2
+    } MrForwardPlusMode;
 
     /* Opaque renderer instance. Created by mr_create, released by mr_destroy. */
     typedef struct MrRenderer MrRenderer;
@@ -492,6 +515,52 @@ extern "C"
 #define MR_LIGHT_TUNING_PARAMS_INIT \
     { (uint32_t)sizeof(MrLightTuningParams), 0.0f }
 
+    /* ---------------------------------------------------------------------
+     * Tier C parameter groups (M8-01 batch E4).
+     *
+     * These carry the knobs that decide which fragment stages and pipelines
+     * exist, so they are the ones the header's variant-set promise is about:
+     * a write is accepted only while a load window is open, and it lands at the
+     * tail of that load. Two differences from the groups above matter:
+     *   - The window. After mr_create and before the first mr_begin_frame, or
+     *     after mr_load_model and before the frame that adopts it, is the only
+     *     time a write is stored. Outside it the call is refused whole -- there
+     *     is no such thing as a partially applied group.
+     *   - msaa is the one field reported rather than requested. The sample
+     *     count is baked into pipelines the library builds before the first
+     *     frame and releases only at mr_destroy, so a request that differs from
+     *     the live count would pair MSAA targets with single-sample pipelines.
+     *     The set therefore refuses a changed msaa and the get writes what is
+     *     built, while the other four fields of this struct keep the
+     *     request-then-land meaning. MR_PIPELINE_PARAMS_INIT is a placeholder
+     *     for a host that reads first: its msaa of 0 matches no live count, so
+     *     passing it unwritten is refused rather than silently accepted.
+     * Non-zero is on for every boolean, as in the groups above.
+     * ------------------------------------------------------------------- */
+
+    /* Group 15: the four knobs over the stage and pipeline set, plus the live
+     * sample count. screen_ao adds the AO twins of the scene, OIT and
+     * transmission stages, the two AO compute stages and the depth-normal
+     * prepass; material_tier adds the two narrow-material stages of the legacy
+     * family; forward_plus picks the shading family; gltf_lights takes the
+     * imported lights out of the bake, which is what decides the family under
+     * MR_FORWARD_PLUS_AUTO. */
+    typedef struct MrPipelineParams
+    {
+        uint32_t size;
+        uint32_t msaa;
+        uint32_t screen_ao;
+        uint32_t material_tier;
+        uint32_t forward_plus;
+        uint32_t gltf_lights;
+    } MrPipelineParams;
+
+/* Span of the layout first published: every field through gltf_lights. */
+#define MR_PIPELINE_PARAMS_V0_SIZE MR_FIELD_SPAN(MrPipelineParams, gltf_lights)
+
+#define MR_PIPELINE_PARAMS_INIT \
+    { (uint32_t)sizeof(MrPipelineParams), 0, 0, 0, 0, 0 }
+
     /* Creates a renderer with a library-owned convenience window and loads the
      * scene. The host owns the window and the event loop in the attached path,
      * which is not part of this spike. Returns NULL on failure, with the reason
@@ -690,6 +759,33 @@ extern "C"
     MR_API MrResult mr_get_light_tuning_params(
         MrRenderer* renderer,
         MrLightTuningParams* params);
+
+    /* ---------------------------------------------------------------------
+     * Tier C entry points (M8-01 batch E4).
+     *
+     * The guards of every entry above apply here too: a null handle, a null
+     * struct, a size below MR_PIPELINE_PARAMS_V0_SIZE and a forward_plus that is
+     * not one of the three published modes each return
+     * MR_ERR_INVALID_ARGUMENT with the reason on mr_get_last_error. This batch
+     * adds two gates of its own, and both refuse the whole struct:
+     *   - the load window. The set is accepted after mr_create and before the
+     *     first mr_begin_frame, or after mr_load_model and before the frame that
+     *     adopts it -- the only time the load tail can build what the request
+     *     asks for before anything draws with it. Closed window: refused.
+     *   - the sample count. A msaa that differs from the live count is refused
+     *     even in an open window, because the pipelines it is baked into outlive
+     *     every load. Writing the count that is already live is a no-op.
+     * A refusal stores nothing, so a host never has a request waiting for the
+     * next tail behind a failed call. The get is not gated: what the pipelines
+     * were built for is worth asking at any time, and it reports the four
+     * requests alongside the live msaa.
+     * ------------------------------------------------------------------- */
+
+    /* Group 15: the stage and pipeline set, landing at the next load tail. */
+    MR_API MrResult mr_set_pipeline_params(
+        MrRenderer* renderer,
+        const MrPipelineParams* params);
+    MR_API MrResult mr_get_pipeline_params(MrRenderer* renderer, MrPipelineParams* params);
 
 #if defined(__cplusplus)
 }

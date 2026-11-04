@@ -199,6 +199,16 @@ static_assert(
         static_cast<uint32_t>(mr::DebugView::Ao) == MR_DEBUG_VIEW_AO,
     "MrDebugView has drifted from mr::DebugView");
 
+// And for the shading family of the tier C group: the published numbers are what
+// a host writes into MrPipelineParams.forward_plus, the guard in that entry
+// refuses anything past the third one, and both hold only while the two orders
+// agree.
+static_assert(
+    static_cast<uint32_t>(mr::cluster::ForwardPlusMode::Auto) == MR_FORWARD_PLUS_AUTO &&
+        static_cast<uint32_t>(mr::cluster::ForwardPlusMode::On) == MR_FORWARD_PLUS_ON &&
+        static_cast<uint32_t>(mr::cluster::ForwardPlusMode::Off) == MR_FORWARD_PLUS_OFF,
+    "MrForwardPlusMode has drifted from mr::cluster::ForwardPlusMode");
+
 }
 
 extern "C" {
@@ -1037,6 +1047,85 @@ MR_API MrResult mr_get_light_tuning_params(MrRenderer* renderer, MrLightTuningPa
     }
     return applyKnob("mr_get_light_tuning_params", [&] {
         params->scale = session->renderer.lightScaleRequested();
+    });
+}
+
+// The tier C group of M8-01 batch E4. Two gates belong to this entry alone: the
+// load window, because these knobs decide which fragment stages and pipelines
+// exist and only the tail of a load builds them before a frame draws with them;
+// and the sample count, because the pipelines that bake it are created before
+// the first frame and released only by mr_destroy. Both refuse the whole struct,
+// so a rejected call never leaves a request waiting for some later tail.
+MR_API MrResult mr_set_pipeline_params(MrRenderer* renderer, const MrPipelineParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_pipeline_params",
+            renderer,
+            params,
+            MR_PIPELINE_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->forward_plus > MR_FORWARD_PLUS_OFF) {
+        // Refused rather than clamped, the way the debug view is: three names is
+        // the whole set, and a fourth value is a host that misread the enum.
+        remember("mr_set_pipeline_params: forward_plus is not one of the three published modes.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->renderer.sceneReady() && !session->renderer.pendingLoad()) {
+        // renderFrame pumps a pending swap before its target gate and before it
+        // records a command buffer, so a request stored while a load is on its
+        // way is consumed by that tail. With a scene displayed and nothing on its
+        // way the next draw would select stages that were never created -- which
+        // is the invariant the public header states as "never inside a frame".
+        remember("mr_set_pipeline_params: no load window is open.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->msaa != static_cast<uint32_t>(session->renderer.msaaSamples())) {
+        // The live count is what a host reads back, so this comparison is a
+        // no-op test rather than a clamp: only the count already baked is
+        // accepted, and a host that meant another one has to recreate the
+        // renderer. Half-applying it would pair MSAA targets with pipelines that
+        // declare a different sample count.
+        remember("mr_set_pipeline_params: msaa is baked into the pipelines built at create.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_pipeline_params", [&] {
+        session->renderer.setScreenAoEnabled(params->screen_ao != 0u);
+        session->renderer.setMaterialTierEnabled(params->material_tier != 0u);
+        session->renderer.setForwardPlusMode(
+            static_cast<mr::cluster::ForwardPlusMode>(params->forward_plus));
+        session->renderer.setGltfLightsEnabled(params->gltf_lights != 0u);
+    });
+}
+
+// Reporting, not requesting: the window gate above guards a write, and a host is
+// free to ask what the pipelines were built for and what the four stage knobs
+// currently request at any point in the run.
+MR_API MrResult mr_get_pipeline_params(MrRenderer* renderer, MrPipelineParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_pipeline_params",
+            renderer,
+            params,
+            MR_PIPELINE_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_pipeline_params", [&] {
+        const mr::Renderer& value = session->renderer;
+        // The one field of the group that reports the device object rather than
+        // the request; the other four answer with what was last written.
+        params->msaa = static_cast<uint32_t>(value.msaaSamples());
+        params->screen_ao = value.screenAoRequested() ? 1u : 0u;
+        params->material_tier = value.materialTierRequested() ? 1u : 0u;
+        params->forward_plus = static_cast<uint32_t>(value.forwardPlusRequested());
+        params->gltf_lights = value.gltfLightsRequested() ? 1u : 0u;
     });
 }
 

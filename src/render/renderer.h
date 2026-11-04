@@ -310,6 +310,29 @@ public:
     bool shadowFrustumDebugRequested() const { return config_.shadowFrustumDebug; }
     float lightScaleRequested() const { return config_.lightScale; }
 
+    // The requests behind group 15 of the libmr C ABI (M8-00 batch E4, tier C).
+    // All four decide which fragment stages and pipelines exist, and all four are
+    // read straight out of config_ -- at the load tail that builds them and in
+    // the frame path that draws with them -- so storing the request is all this
+    // side can do. The gating that keeps a write from landing between two draws
+    // is the facade's: it accepts these only while a load window is open, so the
+    // tail of that load builds what was asked before the first frame uses it.
+    // Nothing here releases a pipeline; see msaaSamples().
+    void setScreenAoEnabled(bool enabled);
+    void setMaterialTierEnabled(bool enabled);
+    void setForwardPlusMode(cluster::ForwardPlusMode mode);
+    void setGltfLightsEnabled(bool enabled);
+
+    // The read side of those four. msaaSamples(), further down with the other
+    // diagnostics, already reports the count the support probe chose in
+    // initialize and the pipelines bake; a different count would mean releasing
+    // objects that outlive every load, so the facade refuses it and treats the
+    // live one as a no-op.
+    bool screenAoRequested() const { return config_.screenAo; }
+    bool materialTierRequested() const { return config_.materialTier; }
+    cluster::ForwardPlusMode forwardPlusRequested() const { return config_.forwardPlus; }
+    bool gltfLightsRequested() const { return config_.gltfLights; }
+
     std::uint32_t lastDrawCalls() const { return lastDrawCalls_; }
     std::uint32_t lastShadowDrawCalls() const { return lastShadowDrawCalls_; }
     std::uint32_t lastInstances() const { return lastInstances_; }
