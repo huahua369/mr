@@ -58,6 +58,11 @@ struct Session
     mr::gpu::Device device;
     mr::Renderer renderer;
     bool videoOwned = false;
+    // True when the host handed in its window through MrDesc.interop (M8-01
+    // batch E7). The attached form owns its input and window geometry at the
+    // host: this flag gates the five input and notification entries and turns
+    // off the library's own event pump.
+    bool attached = false;
 };
 
 void releaseSession(Session& session)
@@ -210,6 +215,80 @@ static_assert(
         static_cast<uint32_t>(mr::cluster::ForwardPlusMode::Off) == MR_FORWARD_PLUS_OFF,
     "MrForwardPlusMode has drifted from mr::cluster::ForwardPlusMode");
 
+// The three published button numbers are what a host writes into
+// MrEvent.button, and the facade hands them to Camera::handleEvent through a
+// synthesized SDL event, so the agreement is compiled in rather than assumed.
+static_assert(
+    MR_MOUSE_LEFT == SDL_BUTTON_LEFT && MR_MOUSE_MIDDLE == SDL_BUTTON_MIDDLE &&
+        MR_MOUSE_RIGHT == SDL_BUTTON_RIGHT,
+    "MrMouseButton has drifted from SDL's button numbers");
+
+// The ten published keys are exactly the scancodes Camera::update reads, and
+// nothing else is consumed: Esc, the function keys and every UI shortcut belong
+// to the host (M8-01 batch E7). SDL_SCANCODE_UNKNOWN is the "not consumed" reply,
+// which keeps an unknown MrKey a successful no-op at the entry below.
+SDL_Scancode scancodeFor(uint32_t key)
+{
+    switch (key) {
+    case MR_KEY_W:
+        return SDL_SCANCODE_W;
+    case MR_KEY_A:
+        return SDL_SCANCODE_A;
+    case MR_KEY_S:
+        return SDL_SCANCODE_S;
+    case MR_KEY_D:
+        return SDL_SCANCODE_D;
+    case MR_KEY_Q:
+        return SDL_SCANCODE_Q;
+    case MR_KEY_E:
+        return SDL_SCANCODE_E;
+    case MR_KEY_LEFT_SHIFT:
+        return SDL_SCANCODE_LSHIFT;
+    case MR_KEY_RIGHT_SHIFT:
+        return SDL_SCANCODE_RSHIFT;
+    case MR_KEY_LEFT_CONTROL:
+        return SDL_SCANCODE_LCTRL;
+    case MR_KEY_RIGHT_CONTROL:
+        return SDL_SCANCODE_RCTRL;
+    default:
+        return SDL_SCANCODE_UNKNOWN;
+    }
+}
+
+// The six keys that move the fly camera. sample/app marks the viewpoint
+// adjusted on those alone, and the facade mirrors the decision so a scene swap
+// cannot re-frame a camera the host has flown.
+bool movementKey(uint32_t key)
+{
+    switch (key) {
+    case MR_KEY_W:
+    case MR_KEY_A:
+    case MR_KEY_S:
+    case MR_KEY_D:
+    case MR_KEY_Q:
+    case MR_KEY_E:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Zero means "not a button this library consumes"; Camera::handleEvent ignores
+// an event carrying it, which is the same no-op an unknown MrKey gets.
+uint8_t buttonFor(uint32_t button)
+{
+    switch (button) {
+    case MR_MOUSE_LEFT:
+        return SDL_BUTTON_LEFT;
+    case MR_MOUSE_MIDDLE:
+        return SDL_BUTTON_MIDDLE;
+    case MR_MOUSE_RIGHT:
+        return SDL_BUTTON_RIGHT;
+    default:
+        return 0;
+    }
+}
+
 }
 
 extern "C" {
@@ -328,6 +407,19 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
             return failCreate(session, "Renderer initialization failed: " + error, error.c_str());
         }
 
+        session->attached = hostWindow != nullptr;
+        if (session->attached) {
+            // The host owns the window from here on (M8-01 batch E7): the
+            // renderer is told the pixel size instead of asking SDL, and the
+            // camera reads the key state the event entries write. Both switches
+            // are one-way; the convenience form never touches them.
+            int pixelWidth = 0;
+            int pixelHeight = 0;
+            session->window.pixelSize(pixelWidth, pixelHeight);
+            session->renderer.setExternalWindowSize(pixelWidth, pixelHeight);
+            session->renderer.camera().setExternalInput(true);
+        }
+
         return reinterpret_cast<MrRenderer*>(session);
     } catch (const std::exception& exception) {
         return failCreate(session, std::string("mr_create: ") + exception.what());
@@ -348,9 +440,12 @@ MR_API MrResult mr_begin_frame(MrRenderer* handle, float dt_seconds)
     Session* session = reinterpret_cast<Session*>(handle);
     try {
         // The convenience window still has to move through SDL so a resize
-        // reaches the swapchain; handing events to the host is the attached
-        // path's job and is not part of this spike.
-        SDL_PumpEvents();
+        // reaches the swapchain. In the attached form (M8-01 batch E7) the host
+        // owns the event queue and reports through the notification entries, so
+        // pumping here would take its events out from under it.
+        if (!session->attached) {
+            SDL_PumpEvents();
+        }
 
         float delta = dt_seconds < 0.0f ? 0.0f : dt_seconds;
         if (delta > 0.1f) {
@@ -1169,6 +1264,184 @@ MR_API MrResult mr_get_pipeline_params(MrRenderer* renderer, MrPipelineParams* p
         params->forward_plus = static_cast<uint32_t>(value.forwardPlusRequested());
         params->gltf_lights = value.gltfLightsRequested() ? 1u : 0u;
     });
+}
+
+// The outbound half of the interop contract (M8-01 batch E7). The five input
+// and window entries below only mean anything when the host handed in its
+// window through MrDesc.interop: in the convenience form this library owns the
+// window, the input queue and the event loop, so a call there is a host that
+// misread the ownership split rather than one whose request can be honoured.
+// The two getters are the mirror image and work in both forms, returning
+// borrowed pointers the host must not destroy.
+MR_API MrResult mr_push_event(MrRenderer* renderer, const MrEvent* event)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_push_event", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!event) {
+        remember("mr_push_event: event is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (event->size < MR_EVENT_V0_SIZE) {
+        remember("mr_push_event: struct size is below the v0 layout size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->attached) {
+        remember("mr_push_event: only an attached renderer takes host events.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_push_event", [&] {
+        mr::Camera& camera = session->renderer.camera();
+        SDL_Window* window = session->window.handle();
+        switch (event->type) {
+        case MR_EVENT_KEY_DOWN:
+        case MR_EVENT_KEY_UP: {
+            const bool down = event->type == MR_EVENT_KEY_DOWN;
+            const SDL_Scancode scancode = scancodeFor(event->key);
+            if (scancode == SDL_SCANCODE_UNKNOWN) {
+                return;
+            }
+            camera.setExternalKey(scancode, down);
+            if (down && movementKey(event->key) && camera.mode() == mr::CameraMode::Fly) {
+                // sample/app's rule, kept here because fly movement never
+                // reaches Camera::handleEvent: a scene swap must not steal a
+                // pose the user has flown.
+                session->renderer.markCameraUserAdjusted();
+            }
+            break;
+        }
+        case MR_EVENT_MOUSE_DOWN:
+        case MR_EVENT_MOUSE_UP: {
+            const uint8_t button = buttonFor(event->button);
+            if (button == 0) {
+                return;
+            }
+            // The camera consumes the three mouse kinds through
+            // handleEvent, so the facade synthesizes the SDL shape instead of
+            // reimplementing capture, orbit and fly rules.
+            SDL_Event synthesized{};
+            synthesized.type = event->type == MR_EVENT_MOUSE_DOWN
+                ? SDL_EVENT_MOUSE_BUTTON_DOWN
+                : SDL_EVENT_MOUSE_BUTTON_UP;
+            synthesized.button.button = button;
+            synthesized.button.x = event->x;
+            synthesized.button.y = event->y;
+            camera.handleEvent(synthesized, window);
+            if (event->type == MR_EVENT_MOUSE_DOWN) {
+                session->renderer.markCameraUserAdjusted();
+            }
+            break;
+        }
+        case MR_EVENT_MOUSE_MOVE: {
+            SDL_Event synthesized{};
+            synthesized.type = SDL_EVENT_MOUSE_MOTION;
+            synthesized.motion.x = event->x;
+            synthesized.motion.y = event->y;
+            synthesized.motion.xrel = event->xrel;
+            synthesized.motion.yrel = event->yrel;
+            camera.handleEvent(synthesized, window);
+            break;
+        }
+        case MR_EVENT_MOUSE_WHEEL: {
+            SDL_Event synthesized{};
+            synthesized.type = SDL_EVENT_MOUSE_WHEEL;
+            synthesized.wheel.x = event->wheel_x;
+            synthesized.wheel.y = event->wheel_y;
+            camera.handleEvent(synthesized, window);
+            session->renderer.markCameraUserAdjusted();
+            break;
+        }
+        default:
+            // Unknown event kinds are successful no-ops, so a host may forward
+            // its whole stream and the library takes only what it consumes.
+            break;
+        }
+    });
+}
+
+MR_API MrResult mr_notify_resize(MrRenderer* renderer, uint32_t width, uint32_t height)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_notify_resize", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->attached) {
+        remember("mr_notify_resize: only an attached renderer takes a host window size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // A zero on either side is stored as given and skips frames the same way a
+    // minimized window does, because that is what a host reports for a window
+    // with no drawable area.
+    return applyKnob("mr_notify_resize", [&] {
+        session->renderer.setExternalWindowSize(
+            static_cast<int>(width), static_cast<int>(height));
+    });
+}
+
+MR_API MrResult mr_notify_focus(MrRenderer* renderer, uint32_t focused)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_notify_focus", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->attached) {
+        remember("mr_notify_focus: only an attached renderer takes host window notifications.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_notify_focus", [&] {
+        if (focused != 0u) {
+            mr::logInfo("Window focus gained");
+        } else {
+            // The same release sample/app performs on FOCUS_LOST: rotation,
+            // panning and relative-mouse capture all end with the focus.
+            mr::logInfo("Window focus lost");
+            session->renderer.camera().releaseMouse(session->window.handle());
+        }
+    });
+}
+
+MR_API MrResult mr_notify_minimize(MrRenderer* renderer, uint32_t minimized)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_notify_minimize", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->attached) {
+        remember("mr_notify_minimize: only an attached renderer takes host window notifications.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_notify_minimize", [&] {
+        session->renderer.setWindowMinimized(minimized != 0u);
+    });
+}
+
+MR_API MrResult mr_get_native_window(MrRenderer* renderer, void** out_window)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_get_native_window", renderer, out_window, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // Borrowed, never transferred: valid until mr_destroy and owned by this
+    // library in the convenience form and by the host in the attached form.
+    *out_window = session->window.handle();
+    return MR_OK;
+}
+
+MR_API MrResult mr_get_native_device(MrRenderer* renderer, void** out_device)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_get_native_device", renderer, out_device, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_device = session->device.handle();
+    return MR_OK;
 }
 
 }

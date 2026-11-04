@@ -833,7 +833,7 @@ bool Renderer::initialize(
 
         int width = 0;
         int height = 0;
-        SDL_GetWindowSizeInPixels(window_, &width, &height);
+        windowPixelSize(width, height);
         if (!ensureTargets(width, height, error)) {
             shutdown();
             return false;
@@ -887,7 +887,7 @@ bool Renderer::initialize(
 
     int initialWidth = 0;
     int initialHeight = 0;
-    SDL_GetWindowSizeInPixels(window_, &initialWidth, &initialHeight);
+    windowPixelSize(initialWidth, initialHeight);
     const float initialAspect =
         initialWidth > 0 && initialHeight > 0
         ? static_cast<float>(initialWidth) / static_cast<float>(initialHeight)
@@ -936,7 +936,7 @@ bool Renderer::initialize(
 
     int width = 0;
     int height = 0;
-    SDL_GetWindowSizeInPixels(window_, &width, &height);
+    windowPixelSize(width, height);
     if (!ensureTargets(width, height, error)) {
         shutdown();
         return false;
@@ -6470,7 +6470,7 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
 
     int width = 0;
     int height = 0;
-    SDL_GetWindowSizeInPixels(window_, &width, &height);
+    windowPixelSize(width, height);
     const float aspect =
         width > 0 && height > 0
         ? static_cast<float>(width) / static_cast<float>(height)
@@ -7727,7 +7727,7 @@ void Renderer::captureDebugFrustum()
 
     int width = 0;
     int height = 0;
-    SDL_GetWindowSizeInPixels(window_, &width, &height);
+    windowPixelSize(width, height);
     const float aspect =
         width > 0 && height > 0
         ? static_cast<float>(width) / static_cast<float>(height)
@@ -8999,9 +8999,14 @@ bool Renderer::renderFrame(std::string& error)
     // slot once it is complete. A minimized window still makes progress.
     pumpAsyncLoad();
 
+    if (windowMinimized_) {
+        lastFrameSkipped_ = true;
+        return true;
+    }
+
     int width = 0;
     int height = 0;
-    SDL_GetWindowSizeInPixels(window_, &width, &height);
+    windowPixelSize(width, height);
     if (width <= 0 || height <= 0) {
         lastFrameSkipped_ = true;
         return true;
@@ -9142,7 +9147,7 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
 {
     int width = 0;
     int height = 0;
-    SDL_GetWindowSizeInPixels(window_, &width, &height);
+    windowPixelSize(width, height);
     if (width <= 0 || height <= 0) {
         error = "Cannot capture a screenshot: the window has no drawable pixels.";
         return false;
@@ -9272,6 +9277,28 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
 
     logInfo("Screenshot saved: %s (%dx%d)", path.c_str(), width, height);
     return true;
+}
+
+void Renderer::setExternalWindowSize(int width, int height)
+{
+    externalWindowSize_ = true;
+    externalWidth_ = width;
+    externalHeight_ = height;
+}
+
+void Renderer::setWindowMinimized(bool minimized)
+{
+    windowMinimized_ = minimized;
+}
+
+void Renderer::windowPixelSize(int& width, int& height) const
+{
+    if (externalWindowSize_) {
+        width = externalWidth_;
+        height = externalHeight_;
+        return;
+    }
+    SDL_GetWindowSizeInPixels(window_, &width, &height);
 }
 
 void Renderer::buildDrawList(const glm::mat4& viewProjection)

@@ -217,7 +217,7 @@ void Camera::update(float deltaSeconds)
         return;
     }
 
-    const bool* keys = SDL_GetKeyboardState(nullptr);
+    const bool* keys = externalInput_ ? externalKeys_ : SDL_GetKeyboardState(nullptr);
     if (!keys) {
         return;
     }
@@ -290,6 +290,22 @@ void Camera::releaseMouse(SDL_Window* window)
     panning_ = false;
     if (mouseCaptured_) {
         setMouseCaptured(window, false);
+    }
+}
+
+void Camera::setExternalInput(bool enabled)
+{
+    externalInput_ = enabled;
+    for (bool& key : externalKeys_) {
+        key = false;
+    }
+}
+
+void Camera::setExternalKey(SDL_Scancode scancode, bool down)
+{
+    const int index = static_cast<int>(scancode);
+    if (index >= 0 && index < SDL_SCANCODE_COUNT) {
+        externalKeys_[index] = down;
     }
 }
 

@@ -444,7 +444,13 @@ set(MR_CAPI_SYMBOLS
   mr_set_light_tuning_params
   mr_get_light_tuning_params
   mr_set_pipeline_params
-  mr_get_pipeline_params)
+  mr_get_pipeline_params
+  mr_push_event
+  mr_notify_resize
+  mr_notify_focus
+  mr_notify_minimize
+  mr_get_native_window
+  mr_get_native_device)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

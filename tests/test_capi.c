@@ -63,6 +63,25 @@ _Static_assert(
     MR_INTEROP_V0_SIZE == (uint32_t)sizeof(MrInteropDesc),
     "the first interop generation is complete");
 
+/* The event POD of M8-01 batch E7. Flat and 40 bytes, no SDL type and no union:
+ * a host re-declares this layout in its own language, so every offset is pinned
+ * as a number. The span ends at the last field, which is what a host writes into
+ * MrEvent.size; the whole struct equals that span, so no byte is invisible. */
+_Static_assert(offsetof(MrEvent, size) == 0u, "MrEvent.size must be first");
+_Static_assert(offsetof(MrEvent, type) == 4u, "the event kind follows the size");
+_Static_assert(offsetof(MrEvent, key) == 8u, "key is the third word");
+_Static_assert(offsetof(MrEvent, button) == 12u, "button is the fourth word");
+_Static_assert(offsetof(MrEvent, x) == 16u, "the pointer pair starts at 16");
+_Static_assert(offsetof(MrEvent, y) == 20u, "y follows x");
+_Static_assert(offsetof(MrEvent, xrel) == 24u, "relative motion starts at 24");
+_Static_assert(offsetof(MrEvent, yrel) == 28u, "yrel follows xrel");
+_Static_assert(offsetof(MrEvent, wheel_x) == 32u, "the wheel pair starts at 32");
+_Static_assert(offsetof(MrEvent, wheel_y) == 36u, "wheel_y is the last field");
+_Static_assert(MR_EVENT_V0_SIZE == 40u, "the event v0 span is frozen at 40 bytes");
+_Static_assert(
+    MR_EVENT_V0_SIZE == (uint32_t)sizeof(MrEvent),
+    "the first event generation is complete");
+
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
 static void testVersionIsDerived(void)
@@ -101,6 +120,37 @@ static void testDescriptorInitialiser(void)
     CHECK(desc.shader_dir == 0);
     CHECK(desc.interop == 0);
     CHECK(desc.size == MR_DESC_LATEST_SIZE);
+}
+
+/* The event enumerators are what a host writes into MrEvent, so they are pinned
+ * by value for the same reason the MrResult ones are. Unknown values are the
+ * documented no-op, which is why the enums stop where the library stops. */
+static void testEventEnumValues(void)
+{
+    CHECK(MR_EVENT_NONE == 0);
+    CHECK(MR_EVENT_KEY_DOWN == 1);
+    CHECK(MR_EVENT_KEY_UP == 2);
+    CHECK(MR_EVENT_MOUSE_DOWN == 3);
+    CHECK(MR_EVENT_MOUSE_UP == 4);
+    CHECK(MR_EVENT_MOUSE_MOVE == 5);
+    CHECK(MR_EVENT_MOUSE_WHEEL == 6);
+
+    CHECK(MR_KEY_UNKNOWN == 0);
+    CHECK(MR_KEY_W == 1);
+    CHECK(MR_KEY_A == 2);
+    CHECK(MR_KEY_S == 3);
+    CHECK(MR_KEY_D == 4);
+    CHECK(MR_KEY_Q == 5);
+    CHECK(MR_KEY_E == 6);
+    CHECK(MR_KEY_LEFT_SHIFT == 7);
+    CHECK(MR_KEY_RIGHT_SHIFT == 8);
+    CHECK(MR_KEY_LEFT_CONTROL == 9);
+    CHECK(MR_KEY_RIGHT_CONTROL == 10);
+
+    CHECK(MR_MOUSE_UNKNOWN == 0);
+    CHECK(MR_MOUSE_LEFT == 1);
+    CHECK(MR_MOUSE_MIDDLE == 2);
+    CHECK(MR_MOUSE_RIGHT == 3);
 }
 
 /* The two interop refusals are verdicts about the descriptor, so they answer
@@ -195,6 +245,45 @@ static void testNullHandleIsRejected(void)
     mr_destroy(0);
 }
 
+/* The six entries of M8-01 batch E7 answer a null handle before reading any
+ * argument, so every one of them is reachable on this device-free machine. The
+ * wording is the whole ABI's `<entry>: renderer is null.` shape; the gates that
+ * cover the attached/convenience split need a real renderer and live in the
+ * interop host and the ctypes arm. */
+static void testNativeEntryNullHandles(void)
+{
+    char text[128];
+    MrEvent event = { 0 };
+    void* out = 0;
+
+    event.size = MR_EVENT_V0_SIZE;
+
+    CHECK(mr_push_event(0, &event) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_push_event: renderer is null.") == 0);
+
+    CHECK(mr_notify_resize(0, 1280u, 720u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_notify_resize: renderer is null.") == 0);
+
+    CHECK(mr_notify_focus(0, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_notify_focus: renderer is null.") == 0);
+
+    CHECK(mr_notify_minimize(0, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_notify_minimize: renderer is null.") == 0);
+
+    CHECK(mr_get_native_window(0, &out) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_get_native_window: renderer is null.") == 0);
+
+    CHECK(mr_get_native_device(0, &out) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_get_native_device: renderer is null.") == 0);
+    CHECK(out == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -246,10 +335,12 @@ int main(void)
     testVersionIsDerived();
     testResultValues();
     testDescriptorInitialiser();
+    testEventEnumValues();
     testEmptyErrorIsAValidCopy();
     testCreateGuards();
     testInteropGuards();
     testNullHandleIsRejected();
+    testNativeEntryNullHandles();
     testCaptureGuards();
     testErrorBufferContract();
 

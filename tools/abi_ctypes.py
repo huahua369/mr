@@ -55,6 +55,11 @@ Five arms. The first two share a process, the way they did before E1:
      compiles to. Adopting real SDL handles is not an FFI arm at all: sample/interop/
      host.c does it in the static form, the only form where a handle means the same
      thing on both sides.
+  7. The outbound half (--arm events, M8-01 batch E7). The MrEvent mirror with its
+     ten offsets, the two borrowed-handle getters and the four input entries'
+     convenience refusals, all on a convenience renderer. What a pushed event does
+     to the camera needs real SDL handles on both sides, so that half lives in
+     sample/interop/host.c --events; this arm pins the split and the frozen texts.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -419,6 +424,29 @@ class MrSceneStats(ctypes.Structure):
     _fields_ = _SCENE_STATS_FIELDS
 
 
+# The event POD of M8-01 batch E7, re-declared the way the descriptors are: flat,
+# four uint32 words and six floats, 40 bytes. Nothing is padded, so the span ended
+# by wheel_y equals the struct; the offsets are asserted by --arm events before
+# any call, which is how an FFI host notices a moved field without compiling.
+MR_EVENT_V0_SIZE = 40
+_EVENT_FIELDS = [
+    ("size", ctypes.c_uint32),
+    ("type", ctypes.c_uint32),
+    ("key", ctypes.c_uint32),
+    ("button", ctypes.c_uint32),
+    ("x", ctypes.c_float),
+    ("y", ctypes.c_float),
+    ("xrel", ctypes.c_float),
+    ("yrel", ctypes.c_float),
+    ("wheel_x", ctypes.c_float),
+    ("wheel_y", ctypes.c_float),
+]
+
+
+class MrEvent(ctypes.Structure):
+    _fields_ = _EVENT_FIELDS
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -459,6 +487,18 @@ _PLAIN_FUNCTIONS = {
     "mr_select_animation": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p]),
     "mr_get_animation_selection": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p,
                                                      ctypes.c_uint32]),
+    # Batch E7: the event push, the three window notifications and the two
+    # borrowed-handle getters. The six restate their own widths because an
+    # untyped c_void_p would let a wrong argument width pass the census.
+    "mr_push_event": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(MrEvent)]),
+    "mr_notify_resize": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                           ctypes.c_uint32]),
+    "mr_notify_focus": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_notify_minimize": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_get_native_window": (ctypes.c_uint32, [ctypes.c_void_p,
+                                               ctypes.POINTER(ctypes.c_void_p)]),
+    "mr_get_native_device": (ctypes.c_uint32, [ctypes.c_void_p,
+                                               ctypes.POINTER(ctypes.c_void_p)]),
 }
 
 
@@ -662,6 +702,123 @@ def run_interop_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         print(f"abi_ctypes: FAIL the S4 span with a poisoned tail was refused: "
               f"{last_error(lib)[:120]}")
         failures += 1
+    return failures
+
+
+def run_events_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The outbound half of the interop contract (M8-01 batch E7).
+
+    The event POD, both borrowed-handle getters and the four input entries'
+    refusals are all checkable from a convenience renderer. The attached half --
+    where a pushed key actually moves the camera, a resize changes the readable
+    size and a minimize skips a frame -- needs real SDL handles on both sides of
+    one runtime, so sample/interop/host.c measures it. What this arm pins is the
+    split itself: the getters answer in both forms, the four input entries refuse
+    with their frozen sentences even on a fully live renderer, and the two
+    argument guards sit ahead of the attached gate (a host that misreads the
+    event layout hears about the layout, not about ownership).
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrEvent sizeof", ctypes.sizeof(MrEvent), MR_EVENT_V0_SIZE),
+        ("size offset", MrEvent.size.offset, 0),
+        ("type offset", MrEvent.type.offset, 4),
+        ("key offset", MrEvent.key.offset, 8),
+        ("button offset", MrEvent.button.offset, 12),
+        ("x offset", MrEvent.x.offset, 16),
+        ("y offset", MrEvent.y.offset, 20),
+        ("xrel offset", MrEvent.xrel.offset, 24),
+        ("yrel offset", MrEvent.yrel.offset, 28),
+        ("wheel_x offset", MrEvent.wheel_x.offset, 32),
+        ("wheel_y offset", MrEvent.wheel_y.offset, 36),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+
+    desc = MrDescInterop()
+    fill(desc, args, asset_root, shader_dir)
+    renderer = lib.mr_create(ctypes.byref(desc))
+    if not renderer:
+        print(f"abi_ctypes: FAIL the convenience renderer did not start: "
+              f"{last_error(lib)[:120]}")
+        return failures + 1
+
+    def expect(entry: str, call, want: int, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != want or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {want} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    window = ctypes.c_void_p()
+    device = ctypes.c_void_p()
+    if lib.mr_get_native_window(renderer, ctypes.byref(window)) != MR_OK \
+            or not window.value:
+        print("abi_ctypes: FAIL the convenience window handle came back null")
+        failures += 1
+    else:
+        print("abi_ctypes: convenience window handle borrowed, non-null")
+    if lib.mr_get_native_device(renderer, ctypes.byref(device)) != MR_OK \
+            or not device.value:
+        print("abi_ctypes: FAIL the convenience device handle came back null")
+        failures += 1
+    else:
+        print("abi_ctypes: convenience device handle borrowed, non-null")
+
+    failures += expect(
+        "mr_get_native_window null out",
+        lambda: lib.mr_get_native_window(renderer, None),
+        MR_INVALID_ARGUMENT, "mr_get_native_window: out is null.")
+    failures += expect(
+        "mr_get_native_device null out",
+        lambda: lib.mr_get_native_device(renderer, None),
+        MR_INVALID_ARGUMENT, "mr_get_native_device: out is null.")
+
+    event = MrEvent()
+    event.size = MR_EVENT_V0_SIZE
+    event.type = 1  # MR_EVENT_KEY_DOWN
+    event.key = 1   # MR_KEY_W
+    short = MrEvent()
+    short.size = MR_EVENT_V0_SIZE - 1
+    short.type = 1
+
+    failures += expect(
+        "mr_push_event null event",
+        lambda: lib.mr_push_event(renderer, None),
+        MR_INVALID_ARGUMENT, "mr_push_event: event is null.")
+    failures += expect(
+        "mr_push_event short span",
+        lambda: lib.mr_push_event(renderer, ctypes.byref(short)),
+        MR_INVALID_ARGUMENT, "mr_push_event: struct size is below the v0 layout size.")
+    failures += expect(
+        "mr_push_event",
+        lambda: lib.mr_push_event(renderer, ctypes.byref(event)),
+        MR_INVALID_ARGUMENT, "mr_push_event: only an attached renderer takes host events.")
+    failures += expect(
+        "mr_notify_resize",
+        lambda: lib.mr_notify_resize(renderer, 640, 360),
+        MR_INVALID_ARGUMENT,
+        "mr_notify_resize: only an attached renderer takes a host window size.")
+    failures += expect(
+        "mr_notify_focus",
+        lambda: lib.mr_notify_focus(renderer, 1),
+        MR_INVALID_ARGUMENT,
+        "mr_notify_focus: only an attached renderer takes host window notifications.")
+    failures += expect(
+        "mr_notify_minimize",
+        lambda: lib.mr_notify_minimize(renderer, 1),
+        MR_INVALID_ARGUMENT,
+        "mr_notify_minimize: only an attached renderer takes host window notifications.")
+
+    lib.mr_destroy(renderer)
+    if not failures:
+        print("abi_ctypes: events: layout pinned, getters borrowed, four input "
+              "entries refused")
     return failures
 
 
@@ -1627,7 +1784,7 @@ def main() -> int:
     # out/m7-00-verify.sh compares.
     parser.add_argument(
         "--arm",
-        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop"),
+        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events"),
         default="both")
     args = parser.parse_args()
 
@@ -1659,6 +1816,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "interop":
         failures += run_interop_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "events":
+        failures += run_events_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:
