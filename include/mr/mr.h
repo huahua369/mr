@@ -812,6 +812,115 @@ extern "C"
         const MrPipelineParams* params);
     MR_API MrResult mr_get_pipeline_params(MrRenderer* renderer, MrPipelineParams* params);
 
+    /* ---------------------------------------------------------------------
+     * Host window surface (M8-01 batch E7).
+     *
+     * The attached form makes the host the owner of the window, the event loop
+     * and the input device: mr_create takes the handles through MrDesc.interop
+     * (include/mr/mr_interop.h), the host feeds input and window geometry here,
+     * and the two getters hand the borrowed handles back. None of this applies
+     * to the convenience form -- a renderer created without MrDesc.interop owns
+     * its window and pumps its own events, so the five input and notification
+     * entries refuse there rather than mixing two event sources. The getters
+     * work in both forms.
+     *
+     * An event is pushed synchronously: the key state or the camera change is
+     * live when the call returns, and no queue is kept. Unknown event types and
+     * unknown key values are a successful no-op, so a host may forward its
+     * whole stream. Repeated key-down events are not de-duplicated; the library
+     * stores a state bit, and two downs equal one.
+     * ------------------------------------------------------------------- */
+
+    typedef enum MrEventType
+    {
+        MR_EVENT_NONE = 0,
+        MR_EVENT_KEY_DOWN = 1,
+        MR_EVENT_KEY_UP = 2,
+        MR_EVENT_MOUSE_DOWN = 3,
+        MR_EVENT_MOUSE_UP = 4,
+        MR_EVENT_MOUSE_MOVE = 5,
+        MR_EVENT_MOUSE_WHEEL = 6
+    } MrEventType;
+
+    /* The keys the camera reads, and nothing else: Escape, function keys and
+     * every UI shortcut belong to the host, which already sees them in its own
+     * event loop. Values are frozen; a later batch appends to the end. */
+    typedef enum MrKey
+    {
+        MR_KEY_UNKNOWN = 0,
+        MR_KEY_W = 1,
+        MR_KEY_A = 2,
+        MR_KEY_S = 3,
+        MR_KEY_D = 4,
+        MR_KEY_Q = 5,
+        MR_KEY_E = 6,
+        MR_KEY_LEFT_SHIFT = 7,
+        MR_KEY_RIGHT_SHIFT = 8,
+        MR_KEY_LEFT_CONTROL = 9,
+        MR_KEY_RIGHT_CONTROL = 10
+    } MrKey;
+
+    typedef enum MrMouseButton
+    {
+        MR_MOUSE_UNKNOWN = 0,
+        MR_MOUSE_LEFT = 1,
+        MR_MOUSE_MIDDLE = 2,
+        MR_MOUSE_RIGHT = 3
+    } MrMouseButton;
+
+    /* A flat event, no pointers: a foreign host re-declares this layout, and a
+     * pointer would drag an allocator across the boundary. x and y are absolute
+     * pixels; xrel and yrel are the relative motion a fly-mode camera uses;
+     * wheel_x and wheel_y are SDL's notch counts (positive is right and away
+     * from the user). Fields a type does not use are ignored. */
+    typedef struct MrEvent
+    {
+        uint32_t size;
+        uint32_t type;
+        uint32_t key;
+        uint32_t button;
+        float x;
+        float y;
+        float xrel;
+        float yrel;
+        float wheel_x;
+        float wheel_y;
+    } MrEvent;
+
+/* Span of the layout first published: every field through wheel_y. */
+#define MR_EVENT_V0_SIZE MR_FIELD_SPAN(MrEvent, wheel_y)
+
+    /* Feeds one host event into the renderer. Attached form only; refused in
+     * the convenience form, whose window and event loop belong to the library. */
+    MR_API MrResult mr_push_event(MrRenderer* renderer, const MrEvent* event);
+
+    /* Reports the host window's drawable size in pixels, the number
+     * SDL_GetWindowSizeInPixels would return. Attached form only: the library
+     * reads the convenience window itself. Width or height zero behaves like a
+     * minimized window -- frames are skipped until both are positive again. */
+    MR_API MrResult mr_notify_resize(MrRenderer* renderer, uint32_t width, uint32_t height);
+
+    /* Non-zero when the host window gained focus, zero when it lost it. A lost
+     * focus releases the camera's mouse capture, the same thing the sample app
+     * does on its own FOCUS_LOST event. Attached form only. */
+    MR_API MrResult mr_notify_focus(MrRenderer* renderer, uint32_t focused);
+
+    /* Non-zero while the host window is minimized: frames advance the
+     * background load but draw nothing until it is zero again. Attached form
+     * only. */
+    MR_API MrResult mr_notify_minimize(MrRenderer* renderer, uint32_t minimized);
+
+    /* Hands back the SDL_Window* the renderer presents to, as void*: the host's
+     * own handle in the attached form, the library's in the convenience form.
+     * Borrowed, never owned by the host; valid until mr_destroy. The header
+     * stays free of SDL types on purpose -- include/mr/mr_interop.h states the
+     * one-runtime rule that makes a handle meaningful on both sides. */
+    MR_API MrResult mr_get_native_window(MrRenderer* renderer, void** out_window);
+
+    /* The SDL_GPUDevice* half of the pair above, with the same ownership and
+     * lifetime rules. */
+    MR_API MrResult mr_get_native_device(MrRenderer* renderer, void** out_device);
+
 #if defined(__cplusplus)
 }
 #endif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_scancode.h>
 
 #include <glm/glm.hpp>
 
@@ -47,6 +48,11 @@ public:
 
     void handleEvent(const SDL_Event& event, SDL_Window* window);
     void update(float deltaSeconds);
+    // Attached-form input (M8-01 batch E7): the host owns the input device, so
+    // the facade writes the key state here instead of SDL's global array. Off
+    // by default, which keeps the convenience form reading SDL.
+    void setExternalInput(bool enabled);
+    void setExternalKey(SDL_Scancode scancode, bool down);
     void setOrbitView(float yawDegrees, float pitchDegrees, float zoom);
     void setMode(CameraMode mode, SDL_Window* window);
     void toggleMode(SDL_Window* window);
@@ -88,6 +94,9 @@ private:
     bool mouseCaptured_ = false;
     float lastMouseX_ = 0.0f;
     float lastMouseY_ = 0.0f;
+
+    bool externalInput_ = false;
+    bool externalKeys_[SDL_SCANCODE_COUNT] = {};
 };
 
 }

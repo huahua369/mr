@@ -21,7 +21,7 @@
 #include <string.h>
 
 #define INTEROP_USAGE \
-    "usage: mr_interop_host --window | --device | --refuse | --span\n" \
+    "usage: mr_interop_host --window | --device | --refuse | --span | --events\n" \
     "                     [--model PATH] [--frames N] [--capture PATH]\n" \
     "                     [--driver NAME] [--shader-dir PATH]\n"
 
@@ -128,6 +128,370 @@ static SDL_GPUDevice* createHostDevice(const char* driver, char* reason, size_t 
     return device;
 }
 
+/* The width and height fields of a BMP file header, which is what a capture is
+ * stored as. The events arm compares this against the size the host reported
+ * through mr_notify_resize rather than guessing from the file listing. */
+static int readBmpSize(const char* path, int* width, int* height)
+{
+    unsigned char header[26];
+    FILE* file = fopen(path, "rb");
+    size_t got;
+
+    if (!file) {
+        return 0;
+    }
+    got = fread(header, 1, sizeof(header), file);
+    fclose(file);
+    if (got != sizeof(header) || header[0] != 'B' || header[1] != 'M') {
+        return 0;
+    }
+    *width = (int)((unsigned)header[18] | ((unsigned)header[19] << 8) |
+        ((unsigned)header[20] << 16) | ((unsigned)header[21] << 24));
+    *height = (int)((unsigned)header[22] | ((unsigned)header[23] << 8) |
+        ((unsigned)header[24] << 16) | ((unsigned)header[25] << 24));
+    return 1;
+}
+
+/* Byte comparison, because a pushed event has to show up in the picture and not
+ * merely in a return code. Both files were written by this process. */
+static int filesDiffer(const char* first, const char* second)
+{
+    unsigned char leftBytes[4096];
+    unsigned char rightBytes[4096];
+    FILE* left = fopen(first, "rb");
+    FILE* right = fopen(second, "rb");
+    int differ = 0;
+
+    if (!left || !right) {
+        if (left) {
+            fclose(left);
+        }
+        if (right) {
+            fclose(right);
+        }
+        return 0;
+    }
+    for (;;) {
+        const size_t leftCount = fread(leftBytes, 1, sizeof(leftBytes), left);
+        const size_t rightCount = fread(rightBytes, 1, sizeof(rightBytes), right);
+        if (leftCount != rightCount || memcmp(leftBytes, rightBytes, leftCount) != 0) {
+            differ = 1;
+            break;
+        }
+        if (leftCount == 0) {
+            break;
+        }
+    }
+    fclose(left);
+    fclose(right);
+    return differ;
+}
+
+/* The `<capture>-key.bmp` / `<capture>-mouse.bmp` siblings, derived next to the
+ * path the gate handed over so one --capture names the whole set. */
+static void derivePath(const char* base, const char* suffix, char* out, size_t capacity)
+{
+    const char* dot = strrchr(base, '.');
+    if (dot) {
+        snprintf(out, capacity, "%.*s-%s%s", (int)(dot - base), base, suffix, dot);
+    } else {
+        snprintf(out, capacity, "%s-%s", base, suffix);
+    }
+}
+
+/* The input entries' refusals, text included: a host switches on the string, so
+ * comparing only the code would hide a wording change the ABI froze. */
+static int expectAbiRefusal(const char* stage, MrResult result, const char* want)
+{
+    char text[256];
+    if (result != MR_ERR_INVALID_ARGUMENT) {
+        printf("mr_interop_host: events: %s answered %d, wanted %d\n",
+            stage, (int)result, (int)MR_ERR_INVALID_ARGUMENT);
+        return 1;
+    }
+    if (mr_get_last_error(text, (uint32_t)sizeof(text)) != MR_OK || strcmp(text, want) != 0) {
+        printf("mr_interop_host: events: %s refusal text is \"%s\", wanted \"%s\"\n",
+            stage, text, want);
+        return 1;
+    }
+    printf("mr_interop_host: events: %s refused with the frozen text\n", stage);
+    return 0;
+}
+
+/* The outbound arm (M8-01 batch E7). This is the only host in the tree that
+ * owns both halves of one SDL runtime, so this is where the six entries do
+ * something a scripting host cannot fake: the getters hand back the very window
+ * pointer the host passed in, a notification alone changes the size the library
+ * renders at, a minimized frame reports itself skipped while the loader keeps
+ * its budget, and a pushed key and a pushed drag each change the next capture. */
+static int runEventsArm(MrDesc* desc, SDL_Window* window, const char* capture)
+{
+    MrRenderer* renderer = NULL;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    MrCameraParams camera = MR_CAMERA_PARAMS_INIT;
+    MrEvent event;
+    char keyPath[512];
+    char mousePath[512];
+    void* nativeWindow = NULL;
+    void* nativeDevice = NULL;
+    int width = 0;
+    int height = 0;
+    int failures = 0;
+    int frame = 0;
+    int index = 0;
+    int ready = 0;
+
+    renderer = mr_create(desc);
+    if (!renderer) {
+        report("events: mr_create failed");
+        return 1;
+    }
+
+    for (frame = 0; frame < 600 && !ready; ++frame) {
+        uint32_t isReady = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("events: mr_begin_frame failed while waiting for the scene");
+            mr_destroy(renderer);
+            return 1;
+        }
+        if (mr_is_scene_ready(renderer, &isReady) == MR_OK && isReady) {
+            ready = 1;
+        }
+    }
+    if (!ready) {
+        printf("mr_interop_host: events: the scene never became ready\n");
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    /* Borrowed in both directions: the window is the host's own pointer, and the
+     * device is the library's because this arm adopts only the window. */
+    if (mr_get_native_window(renderer, &nativeWindow) != MR_OK ||
+        nativeWindow != (void*)window) {
+        printf("mr_interop_host: events: mr_get_native_window did not return the "
+            "host window\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: events: native window is the host's own pointer\n");
+    }
+    if (mr_get_native_device(renderer, &nativeDevice) != MR_OK || !nativeDevice) {
+        printf("mr_interop_host: events: mr_get_native_device returned null\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: events: native device borrowed, non-null\n");
+    }
+
+    /* From the first notification on, the host owns the drawable size. 640x360
+     * is not the window's own 1280x720, so a capture at that size can only come
+     * from the renderer reading what it was told. */
+    if (mr_notify_resize(renderer, 640u, 360u) != MR_OK) {
+        report("events: mr_notify_resize failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    for (frame = 0; frame < 3; ++frame) {
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("events: mr_begin_frame failed after the resize");
+            mr_destroy(renderer);
+            return failures + 1;
+        }
+    }
+    if (mr_capture(renderer, capture) != MR_OK) {
+        report("events: mr_capture failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!readBmpSize(capture, &width, &height) || width != 640 || height != 360) {
+        printf("mr_interop_host: events: the capture is %dx%d, wanted 640x360\n",
+            width, height);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: events: captured at the host-reported 640x360\n");
+    }
+
+    /* Minimized frames advance the loader and draw nothing; the counter is the
+     * only place that says so without reading pixels. The restored frame is only
+     * asserted to return MR_OK, because the hidden Vulkan swapchain reports no
+     * texture and a frame skipped for that reason is not this notification. */
+    if (mr_notify_minimize(renderer, 1u) != MR_OK) {
+        report("events: mr_notify_minimize(1) failed");
+        failures += 1;
+    }
+    if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+        report("events: mr_begin_frame failed while minimized");
+        failures += 1;
+    }
+    if (mr_scene_stats(renderer, &stats) != MR_OK || stats.frame_skipped != 1u) {
+        printf("mr_interop_host: events: the minimized frame reported "
+            "frame_skipped=%u\n", (unsigned)stats.frame_skipped);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: events: the minimized frame reported frame_skipped=1\n");
+    }
+    if (mr_notify_minimize(renderer, 0u) != MR_OK) {
+        report("events: mr_notify_minimize(0) failed");
+        failures += 1;
+    }
+    if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+        report("events: mr_begin_frame failed after the restore");
+        failures += 1;
+    }
+
+    /* A key only moves the camera in fly mode, so the arm asks for fly first. */
+    camera.mode = MR_CAMERA_FLY;
+    if (mr_set_camera_params(renderer, &camera) != MR_OK) {
+        report("events: mr_set_camera_params failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    for (frame = 0; frame < 2; ++frame) {
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("events: mr_begin_frame failed after the mode change");
+            mr_destroy(renderer);
+            return failures + 1;
+        }
+    }
+    memset(&event, 0, sizeof(event));
+    event.size = MR_EVENT_V0_SIZE;
+    event.type = MR_EVENT_KEY_DOWN;
+    event.key = MR_KEY_W;
+    if (mr_push_event(renderer, &event) != MR_OK) {
+        report("events: mr_push_event(KEY_DOWN W) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    for (index = 0; index < 12; ++index) {
+        if (mr_begin_frame(renderer, 1.0f / 30.0f) != MR_OK) {
+            report("events: mr_begin_frame failed while flying forward");
+            mr_destroy(renderer);
+            return failures + 1;
+        }
+    }
+    event.type = MR_EVENT_KEY_UP;
+    if (mr_push_event(renderer, &event) != MR_OK) {
+        report("events: mr_push_event(KEY_UP W) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+        report("events: mr_begin_frame failed after the key-up");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    derivePath(capture, "key", keyPath, sizeof(keyPath));
+    if (mr_capture(renderer, keyPath) != MR_OK) {
+        report("events: mr_capture(key) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!filesDiffer(capture, keyPath)) {
+        printf("mr_interop_host: events: the pushed W did not change the frame\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: events: the pushed W moved the fly camera\n");
+    }
+
+    /* Back to orbit, where a left-button drag turns the view through the ordinary
+     * handleEvent path -- no mouse capture, which a hidden window may refuse. */
+    camera.mode = MR_CAMERA_ORBIT;
+    if (mr_set_camera_params(renderer, &camera) != MR_OK) {
+        report("events: mr_set_camera_params(orbit) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+        report("events: mr_begin_frame failed after returning to orbit");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    memset(&event, 0, sizeof(event));
+    event.size = MR_EVENT_V0_SIZE;
+    event.type = MR_EVENT_MOUSE_DOWN;
+    event.button = MR_MOUSE_LEFT;
+    event.x = 320.0f;
+    event.y = 180.0f;
+    if (mr_push_event(renderer, &event) != MR_OK) {
+        report("events: mr_push_event(MOUSE_DOWN) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    event.type = MR_EVENT_MOUSE_MOVE;
+    event.x = 420.0f;
+    event.xrel = 100.0f;
+    if (mr_push_event(renderer, &event) != MR_OK) {
+        report("events: mr_push_event(MOUSE_MOVE) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    event.type = MR_EVENT_MOUSE_UP;
+    if (mr_push_event(renderer, &event) != MR_OK) {
+        report("events: mr_push_event(MOUSE_UP) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+        report("events: mr_begin_frame failed after the drag");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    derivePath(capture, "mouse", mousePath, sizeof(mousePath));
+    if (mr_capture(renderer, mousePath) != MR_OK) {
+        report("events: mr_capture(mouse) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!filesDiffer(keyPath, mousePath)) {
+        printf("mr_interop_host: events: the pushed drag did not change the frame\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: events: the pushed drag turned the orbit camera\n");
+    }
+
+    /* mr_destroy releases the swapchain claim and nothing else, so the host's own
+     * window is still alive for the convenience half below. */
+    mr_destroy(renderer);
+    renderer = NULL;
+
+    /* The same four input entries against a renderer the library owns: the other
+     * side of the split, checked with the window this host already has. */
+    {
+        MrDesc convenience = *desc;
+        MrRenderer* plain;
+        convenience.interop = NULL;
+        plain = mr_create(&convenience);
+        if (!plain) {
+            report("events: convenience mr_create failed");
+            failures += 1;
+        } else {
+            memset(&event, 0, sizeof(event));
+            event.size = MR_EVENT_V0_SIZE;
+            event.type = MR_EVENT_KEY_DOWN;
+            event.key = MR_KEY_W;
+            failures += expectAbiRefusal(
+                "mr_push_event",
+                mr_push_event(plain, &event),
+                "mr_push_event: only an attached renderer takes host events.");
+            failures += expectAbiRefusal(
+                "mr_notify_resize",
+                mr_notify_resize(plain, 640u, 360u),
+                "mr_notify_resize: only an attached renderer takes a host window size.");
+            failures += expectAbiRefusal(
+                "mr_notify_focus",
+                mr_notify_focus(plain, 0u),
+                "mr_notify_focus: only an attached renderer takes host window "
+                "notifications.");
+            failures += expectAbiRefusal(
+                "mr_notify_minimize",
+                mr_notify_minimize(plain, 1u),
+                "mr_notify_minimize: only an attached renderer takes host window "
+                "notifications.");
+            mr_destroy(plain);
+        }
+    }
+
+    return failures;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -154,6 +518,8 @@ int main(int argc, char** argv)
             arm = 3;
         } else if (strcmp(argument, "--span") == 0) {
             arm = 4;
+        } else if (strcmp(argument, "--events") == 0) {
+            arm = 5;
         } else if (strcmp(argument, "--model") == 0 && value) {
             desc.model_path = value;
             ++index;
@@ -213,6 +579,39 @@ int main(int argc, char** argv)
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         printf("mr_interop_host: SDL_InitSubSystem failed: %s\n", SDL_GetError());
         return 1;
+    }
+
+    if (arm == 5) {
+        /* The events arm needs a window but not a device of its own: adopting the
+         * window alone is the form a host that shares the GPU device with the
+         * library uses, and the getters are checked against what it passed in. */
+        if (!capture) {
+            fputs("mr_interop_host: --events needs --capture PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        window = SDL_CreateWindow(
+            "mr_interop_host | host-owned events",
+            1280,
+            720,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+        if (!window) {
+            printf("mr_interop_host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        interop.sdl_window = window;
+        interop.sdl_gpu_device = NULL;
+        desc.interop = &interop;
+        printf("mr_interop_host: events: declare MrDesc %u of %u, interop %u of %u\n",
+            (unsigned)desc.size,
+            (unsigned)sizeof(MrDesc),
+            (unsigned)interop.size,
+            (unsigned)sizeof(MrInteropDesc));
+        failures = runEventsArm(&desc, window, capture);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        printf("mr_interop_host: events: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
     }
 
     if (arm == 4) {

@@ -187,6 +187,15 @@ public:
     bool waitForLastFrame(std::string& error);
     bool captureScreenshot(const std::string& path, std::string& error);
 
+    // Attached-form window geometry and state (M8-01 batch E7). The convenience
+    // form reads the window it owns through SDL every time it needs the size;
+    // the attached form is told instead, because the host owns the window.
+    // Calling setExternalWindowSize switches this renderer to the host's size
+    // for the rest of its life.
+    void setExternalWindowSize(int width, int height);
+    void setWindowMinimized(bool minimized);
+    bool windowMinimized() const { return windowMinimized_; }
+
     // Queues a background decode of another model. The result is uploaded in
     // budget-sized chunks and adopted whole by a later frame; a newer request
     // replaces one still in the upload slot. False means the loader is gone.
@@ -1104,6 +1113,9 @@ private:
     void logRegistryStats();
     std::size_t releaseSceneCpuCopies();
     void logSceneSummary(double importMs);
+    // The one place that answers "how big is the drawable": SDL in the
+    // convenience form, the host's last notification in the attached form.
+    void windowPixelSize(int& width, int& height) const;
     bool ensureTargets(int width, int height, std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
     bool waitForFence(gpu::Fence& fence, std::string& error);
@@ -1242,6 +1254,12 @@ private:
 
     gpu::Device* device_ = nullptr;
     SDL_Window* window_ = nullptr;
+    // False in the convenience form, where SDL is the only source of the
+    // window size. Set once by setExternalWindowSize in the attached form.
+    bool externalWindowSize_ = false;
+    int externalWidth_ = 0;
+    int externalHeight_ = 0;
+    bool windowMinimized_ = false;
     RendererConfig config_;
     asset::Scene scene_;
     Camera camera_;
