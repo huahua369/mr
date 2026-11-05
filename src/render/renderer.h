@@ -165,6 +165,19 @@ struct RendererConfig
     std::string injectFailure;
 };
 
+// A node's local transform as the runtime entity writes see it (M7-03). The
+// rotation is a quaternion, not Euler angles, because that is what the glTF
+// node stores and what composeTrs multiplies; hasMatrix is read-only and says
+// whether the node's authored form was a matrix, in which case the TRS fields
+// below are the importer's defaults until the host writes them.
+struct EntityTransform
+{
+    glm::vec3 translation{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 scale{1.0f};
+    bool hasMatrix = false;
+};
+
 class Renderer
 {
 public:
@@ -224,6 +237,15 @@ public:
     // written that field or the next scene silently restores the original one.
     void setCameraMode(CameraMode mode);
     const asset::Scene& scene() const { return scene_; }
+    // Runtime entity surface (M7-03). An entity is an index into the scene's node
+    // table, which is what entityCount reports; the table is an upper bound
+    // because a node that is not part of the scene is not addressable and both
+    // the read and the write return false for it. The write stores a local TRS
+    // and marks the scene dirty; the read reports that stored baseline -- what a
+    // write would write -- not the pose the current frame draws.
+    std::size_t entityCount() const { return scene_.nodes.size(); }
+    bool entityTransform(std::size_t entity, EntityTransform& out) const;
+    bool setEntityTransform(std::size_t entity, const EntityTransform& transform);
     const std::string& modelName() const { return modelName_; }
 
     void setExposure(float exposure) { exposure_ = exposure; }
@@ -992,7 +1014,18 @@ private:
     void updateShadowMatrix(bool logDetails = false);
     bool initializeAnimation(std::string& error);
     void applyAnimationTime(float time);
-    void refreshSelectedLights();
+    // The pose -> draw-state half both evaluators share: primitive world and
+    // normal matrices, bounds, skin palettes, morph weights, light transforms
+    // and the selected-light uniforms. The clip path lets refreshSelectedLights
+    // refit the shadow map when the key light turns (the pre-M7-03 behaviour);
+    // the dirty-entity path passes false and refits once itself, so a frame in
+    // which a write also turned the key light still fits the shadow map once.
+    void applyPoseDerivedState(bool refitShadow);
+    void refreshSelectedLights(bool refitShadow = true);
+    // Consumes entityTransformsDirty_ once, at the top of renderContent: pose,
+    // derived state, scene bounds, and at most one shadow refit. Writes only set
+    // the flag, and a skipped frame leaves it set for the next frame that draws.
+    void flushEntityTransforms();
     bool createFullscreenPipeline(
         SDL_GPUShader* vertexShader,
         SDL_GPUShader* fragmentShader,
@@ -1588,6 +1621,10 @@ private:
     bool animationLoop_ = true;
     asset::AnimationPose animationPose_;
     std::vector<std::int8_t> primitiveWindingSigns_;
+    // Set by a successful setEntityTransform and consumed once by
+    // flushEntityTransforms. Cleared again at the load tail, so a write never
+    // outlives the scene it addressed.
+    bool entityTransformsDirty_ = false;
     bool windingChangeWarned_ = false;
     bool singularNormalWarned_ = false;
     bool collapsedLightWarned_ = false;

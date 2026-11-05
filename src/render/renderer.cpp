@@ -2390,7 +2390,11 @@ void Renderer::applyAnimationTime(float time)
     const asset::Animation& animation =
         scene_.animations[static_cast<std::size_t>(animationIndex_)];
     asset::evaluateAnimationPose(scene_, animation, time, animationPose_);
+    applyPoseDerivedState(true);
+}
 
+void Renderer::applyPoseDerivedState(bool refitShadow)
+{
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         asset::Primitive& primitive = scene_.primitives[index];
         if (skinningEnabled_ && primitive.skin >= 0) {
@@ -2470,10 +2474,10 @@ void Renderer::applyAnimationTime(float time)
         light.direction = -axis / axisLength;
     }
 
-    refreshSelectedLights();
+    refreshSelectedLights(refitShadow);
 }
 
-void Renderer::refreshSelectedLights()
+void Renderer::refreshSelectedLights(bool refitShadow)
 {
     if (!config_.gltfLights) {
         return;
@@ -2486,7 +2490,7 @@ void Renderer::refreshSelectedLights()
             const glm::vec3 normalized = direction / std::sqrt(lengthSquared);
             if (glm::dot(normalized, keyLightDirection_) < 1.0f - 1.0e-6f) {
                 keyLightDirection_ = normalized;
-                if (shadowsEnabled_) {
+                if (refitShadow && shadowsEnabled_) {
                     updateShadowMatrix(false);
                 }
             }
@@ -2508,6 +2512,97 @@ void Renderer::refreshSelectedLights()
         target.colorIntensity = glm::vec4(source.color, source.intensity * lightScale_);
         target.cone = glm::vec4(source.innerConeCos, source.outerConeCos, 0.0f, 0.0f);
     }
+}
+
+void Renderer::flushEntityTransforms()
+{
+    if (!entityTransformsDirty_) {
+        return;
+    }
+    entityTransformsDirty_ = false;
+    if (scene_.nodes.empty()) {
+        return;
+    }
+
+    // Scenes without a clip never filled this table at the load tail (the
+    // animless path returns before the animated fill), so the first write seeds
+    // it from the loaded pose -- before the new pose is applied, otherwise the
+    // sign after the write would become the baseline it is compared against.
+    if (primitiveWindingSigns_.size() != scene_.primitives.size()) {
+        primitiveWindingSigns_.resize(scene_.primitives.size());
+        for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+            const asset::Primitive& primitive = scene_.primitives[index];
+            if (skinningEnabled_ && primitive.skin >= 0) {
+                primitiveWindingSigns_[index] = 1;
+                continue;
+            }
+            const float determinant =
+                glm::determinant(glm::mat3(primitive.worldTransform));
+            primitiveWindingSigns_[index] = determinant < 0.0f
+                ? static_cast<std::int8_t>(-1)
+                : static_cast<std::int8_t>(determinant > 0.0f ? 1 : 0);
+        }
+    }
+
+    if (animationIndex_ >= 0) {
+        // Paused playback still evaluates: the write changes the baseline under
+        // the clip, and the current time is the pose the frame would have drawn.
+        const asset::Animation& animation =
+            scene_.animations[static_cast<std::size_t>(animationIndex_)];
+        asset::evaluateAnimationPose(scene_, animation, animationTime_, animationPose_);
+    } else {
+        asset::evaluateScenePose(scene_, animationPose_);
+    }
+    applyPoseDerivedState(false);
+
+    if (animationIndex_ >= 0) {
+        // A clip can move any joint, and its framed box was already a union over
+        // the whole clip; grow that box with this pose rather than shrink it to
+        // one frame, so a pose sampled later cannot fall outside it.
+        for (const asset::Primitive& primitive : scene_.primitives) {
+            scene_.boundsMin = glm::min(scene_.boundsMin, primitive.boundsMin);
+            scene_.boundsMax = glm::max(scene_.boundsMax, primitive.boundsMax);
+        }
+    } else {
+        recomputeSceneBounds();
+    }
+
+    // Unconditional: the fit is CPU-side, and a scene moved while shadows were
+    // off must not be fitted into the old box once they are switched back on.
+    updateShadowMatrix(false);
+}
+
+bool Renderer::entityTransform(std::size_t entity, EntityTransform& out) const
+{
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        return false;
+    }
+    const asset::SceneNode& node = scene_.nodes[entity];
+    out.translation = node.translation;
+    out.rotation = node.rotation;
+    out.scale = node.scale;
+    out.hasMatrix = node.hasMatrix;
+    return true;
+}
+
+bool Renderer::setEntityTransform(std::size_t entity, const EntityTransform& transform)
+{
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        return false;
+    }
+    const float rotationLengthSquared = glm::dot(transform.rotation, transform.rotation);
+    if (!std::isfinite(rotationLengthSquared) || rotationLengthSquared <= 1.0e-12f) {
+        return false;
+    }
+    asset::SceneNode& node = scene_.nodes[entity];
+    node.translation = transform.translation;
+    node.rotation = transform.rotation / std::sqrt(rotationLengthSquared);
+    node.scale = transform.scale;
+    // The matrix form was one way to author the same local TRS; once a host
+    // writes the TRS, that is the only authority left.
+    node.hasMatrix = false;
+    entityTransformsDirty_ = true;
+    return true;
 }
 
 void Renderer::setAnimationPaused(bool paused)
@@ -6424,6 +6519,10 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
         ? scene_.path
         : scene_.path.substr(separator + 1);
 
+    // A write aimed at the scene being replaced dies with it; a pending flush
+    // must not land on the incoming pose.
+    entityTransformsDirty_ = false;
+
     materialBindings_.clear();
     // The scratch streams are sized from the derived counts of the incoming scene,
     // so they are rebuilt here. Dropping these handles in place is safe because
@@ -9563,6 +9662,10 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     lastDrawCalls_ = 0;
     lastInstances_ = 0;
     lastBatches_ = 0;
+
+    // Runtime entity writes are CPU-side and fold into the pose here, once per
+    // frame drawn; a minimized or skipped frame leaves the flag pending.
+    flushEntityTransforms();
 
     // Frames before the first swap have nothing to bind: no vertex or index
     // buffer exists yet, so the pass carries the sky and the tonemap only.

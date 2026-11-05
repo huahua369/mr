@@ -921,6 +921,74 @@ extern "C"
      * lifetime rules. */
     MR_API MrResult mr_get_native_device(MrRenderer* renderer, void** out_device);
 
+    /* ---------------------------------------------------------------------
+     * Runtime entity transforms (M7-03).
+     *
+     * An entity is the index of a glTF node in the loaded scene's node table,
+     * zero based; mr_entity_count reports that table's size. The table is an
+     * upper bound rather than an enumeration: a node the selected glTF scene
+     * does not reach keeps its slot but is not addressable, and both the read
+     * and the write refuse it.
+     *
+     * A transform is a local translation, rotation and scale -- the parent
+     * chain is recomposed, so children follow. The rotation is a quaternion in
+     * x, y, z, w order and is normalized by the write. A node imported in
+     * matrix form reports has_matrix 1 with the TRS the importer left: a
+     * successful write stores the TRS and clears the flag, after which the TRS
+     * is the only authority for that node.
+     *
+     * The write changes the baseline an animation clip is layered on, not the
+     * pose a draw uses: properties the active clip drives keep following the
+     * clip, everything else follows the write. The next frame that draws folds
+     * the write into the scene pose at most once, including the scene bounds
+     * and the shadow fit; a minimized or skipped frame leaves it pending, and a
+     * model swap drops it together with the scene it was aimed at.
+     *
+     * mr_entity_get_transform reports the stored baseline -- what a write would
+     * write -- not the animated pose.
+     * ------------------------------------------------------------------- */
+
+    typedef struct MrEntityTransform
+    {
+        uint32_t size;
+        /* Non-zero when the node was authored as a matrix. Cleared by a
+         * successful write; ignored on input. */
+        uint32_t has_matrix;
+        float translation[3];
+        float rotation[4];
+        float scale[3];
+    } MrEntityTransform;
+
+/* Span of the layout first published: every field through scale. */
+#define MR_ENTITY_TRANSFORM_V0_SIZE MR_FIELD_SPAN(MrEntityTransform, scale)
+
+/* The identity transform. Unlike the other _INIT macros this one is a valid
+ * argument rather than a placeholder: a zero quaternion is refused, so an
+ * all-zero initializer could not be written back. */
+#define MR_ENTITY_TRANSFORM_INIT \
+    { (uint32_t)sizeof(MrEntityTransform), 0, { 0.0f, 0.0f, 0.0f }, \
+      { 0.0f, 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f } }
+
+    /* Reports the size of the loaded scene's node table. Zero is a valid
+     * answer: it means no scene is displayed. The count is the entity upper
+     * bound, not an enumeration -- see the block comment above. */
+    MR_API MrResult mr_entity_count(MrRenderer* renderer, uint32_t* out_count);
+
+    /* Reads one entity's stored local transform. Refuses an index at or past
+     * the count and a node the selected scene does not reach. */
+    MR_API MrResult mr_entity_get_transform(
+        MrRenderer* renderer,
+        uint32_t entity,
+        MrEntityTransform* out_transform);
+
+    /* Stores one entity's local transform. Refuses a non-finite component and
+     * a rotation whose length is zero. The change is folded into the next
+     * frame that draws; see the block comment above. */
+    MR_API MrResult mr_entity_set_transform(
+        MrRenderer* renderer,
+        uint32_t entity,
+        const MrEntityTransform* transform);
+
 #if defined(__cplusplus)
 }
 #endif

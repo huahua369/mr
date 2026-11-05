@@ -450,7 +450,10 @@ set(MR_CAPI_SYMBOLS
   mr_notify_focus
   mr_notify_minimize
   mr_get_native_window
-  mr_get_native_device)
+  mr_get_native_device
+  mr_entity_count
+  mr_entity_get_transform
+  mr_entity_set_transform)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

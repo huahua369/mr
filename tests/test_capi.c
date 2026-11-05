@@ -82,6 +82,20 @@ _Static_assert(
     MR_EVENT_V0_SIZE == (uint32_t)sizeof(MrEvent),
     "the first event generation is complete");
 
+/* The runtime entity POD of M7-03. One compound assertion rather than seven:
+ * the whole layout is one frozen record, and a host that re-declares it in
+ * another language pins the same numbers -- 48 bytes, translation at 8,
+ * rotation in glTF's x, y, z, w order at 20, scale last at 36. */
+_Static_assert(
+    sizeof(MrEntityTransform) == 48u &&
+        offsetof(MrEntityTransform, size) == 0u &&
+        offsetof(MrEntityTransform, has_matrix) == 4u &&
+        offsetof(MrEntityTransform, translation) == 8u &&
+        offsetof(MrEntityTransform, rotation) == 20u &&
+        offsetof(MrEntityTransform, scale) == 36u &&
+        MR_ENTITY_TRANSFORM_V0_SIZE == 48u,
+    "MrEntityTransform is the frozen 48-byte v0 layout");
+
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
 static void testVersionIsDerived(void)
@@ -151,6 +165,27 @@ static void testEventEnumValues(void)
     CHECK(MR_MOUSE_LEFT == 1);
     CHECK(MR_MOUSE_MIDDLE == 2);
     CHECK(MR_MOUSE_RIGHT == 3);
+}
+
+/* MR_ENTITY_TRANSFORM_INIT is the identity transform, not the zero-filled
+ * placeholder the parameter groups publish: a zero quaternion is refused, so an
+ * all-zero initialiser would be the one _INIT macro a host could not pass back. */
+static void testEntityTransformInitialiser(void)
+{
+    MrEntityTransform transform = MR_ENTITY_TRANSFORM_INIT;
+
+    CHECK(transform.size == (uint32_t)sizeof(MrEntityTransform));
+    CHECK(transform.has_matrix == 0u);
+    CHECK(transform.translation[0] == 0.0f);
+    CHECK(transform.translation[1] == 0.0f);
+    CHECK(transform.translation[2] == 0.0f);
+    CHECK(transform.rotation[0] == 0.0f);
+    CHECK(transform.rotation[1] == 0.0f);
+    CHECK(transform.rotation[2] == 0.0f);
+    CHECK(transform.rotation[3] == 1.0f);
+    CHECK(transform.scale[0] == 1.0f);
+    CHECK(transform.scale[1] == 1.0f);
+    CHECK(transform.scale[2] == 1.0f);
 }
 
 /* The two interop refusals are verdicts about the descriptor, so they answer
@@ -284,6 +319,30 @@ static void testNativeEntryNullHandles(void)
     CHECK(out == 0);
 }
 
+/* The three runtime entity entries (M7-03) also answer a null handle before
+ * reading any argument, so all three are reachable here. Their null output and
+ * null transform arms, the short spans and the four addressing and numeric
+ * gates need a live renderer and live in the API host and the ctypes arm. */
+static void testEntityEntryNullHandles(void)
+{
+    char text[128];
+    MrEntityTransform transform = MR_ENTITY_TRANSFORM_INIT;
+    uint32_t count = 7u;
+
+    CHECK(mr_entity_count(0, &count) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_count: renderer is null.") == 0);
+    CHECK(count == 7u);
+
+    CHECK(mr_entity_get_transform(0, 0u, &transform) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_get_transform: renderer is null.") == 0);
+
+    CHECK(mr_entity_set_transform(0, 0u, &transform) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_set_transform: renderer is null.") == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -336,11 +395,13 @@ int main(void)
     testResultValues();
     testDescriptorInitialiser();
     testEventEnumValues();
+    testEntityTransformInitialiser();
     testEmptyErrorIsAValidCopy();
     testCreateGuards();
     testInteropGuards();
     testNullHandleIsRejected();
     testNativeEntryNullHandles();
+    testEntityEntryNullHandles();
     testCaptureGuards();
     testErrorBufferContract();
 
