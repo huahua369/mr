@@ -60,6 +60,11 @@ Five arms. The first two share a process, the way they did before E1:
      convenience refusals, all on a convenience renderer. What a pushed event does
      to the camera needs real SDL handles on both sides, so that half lives in
      sample/interop/host.c --events; this arm pins the split and the frozen texts.
+  8. The runtime entity face (--arm entities, M7-03). The MrEntityTransform mirror
+     with its five offsets, a write that lifts minimal_cube out of the camera cull
+     while the shadow fit follows it, the restore, and the ten refusals -- each
+     answered with the frozen sentence and followed by a byte comparison of the
+     stored baseline, because a refused write must not half-land.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -77,6 +82,7 @@ Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pi
                         or:    python tools/abi_ctypes.py --arm tier
                         or:    python tools/abi_ctypes.py --arm tier-b
                         or:    python tools/abi_ctypes.py --arm read-only
+                        or:    python tools/abi_ctypes.py --arm entities
 """
 
 import argparse
@@ -447,6 +453,24 @@ class MrEvent(ctypes.Structure):
     _fields_ = _EVENT_FIELDS
 
 
+# The runtime entity POD of M7-03, re-declared the way every other layout is:
+# two uint32 words then three float vectors, 48 bytes with no padding. The
+# offsets the --arm entities run asserts before a renderer exists are the same
+# numbers a host written in another language has to reproduce.
+MR_ENTITY_TRANSFORM_V0_SIZE = 48
+_ENTITY_TRANSFORM_FIELDS = [
+    ("size", ctypes.c_uint32),
+    ("has_matrix", ctypes.c_uint32),
+    ("translation", ctypes.c_float * 3),
+    ("rotation", ctypes.c_float * 4),
+    ("scale", ctypes.c_float * 3),
+]
+
+
+class MrEntityTransform(ctypes.Structure):
+    _fields_ = _ENTITY_TRANSFORM_FIELDS
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -499,6 +523,14 @@ _PLAIN_FUNCTIONS = {
                                                ctypes.POINTER(ctypes.c_void_p)]),
     "mr_get_native_device": (ctypes.c_uint32, [ctypes.c_void_p,
                                                ctypes.POINTER(ctypes.c_void_p)]),
+    # M7-03: the runtime entity face. The count reports into one host-owned
+    # integer; the read and the write share the 48-byte struct above.
+    "mr_entity_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                          ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_entity_get_transform": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                  ctypes.POINTER(MrEntityTransform)]),
+    "mr_entity_set_transform": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                  ctypes.POINTER(MrEntityTransform)]),
 }
 
 
@@ -819,6 +851,211 @@ def run_events_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     if not failures:
         print("abi_ctypes: events: layout pinned, getters borrowed, four input "
               "entries refused")
+    return failures
+
+
+def run_entities_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The runtime entity face (M7-03), one renderer lifetime.
+
+    minimal_cube.glb is one TRS node and no clip: lifting it 100 units leaves
+    the main camera's cull, and the shadow fit has to follow the moved bounds or
+    its caster count would be zero. The restore proves the write is reversible.
+    The ten refusals are each answered with the frozen sentence, and the stored
+    baseline is compared byte for byte before and after them, because a refused
+    write is not allowed to half-land or set the pending-flush flag.
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrEntityTransform sizeof", ctypes.sizeof(MrEntityTransform),
+         MR_ENTITY_TRANSFORM_V0_SIZE),
+        ("size offset", MrEntityTransform.size.offset, 0),
+        ("has_matrix offset", MrEntityTransform.has_matrix.offset, 4),
+        ("translation offset", MrEntityTransform.translation.offset, 8),
+        ("rotation offset", MrEntityTransform.rotation.offset, 20),
+        ("scale offset", MrEntityTransform.scale.offset, 36),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "entities")
+        if not ok:
+            return failures + 1
+
+        count = ctypes.c_uint32(0)
+        if lib.mr_entity_count(handle, ctypes.byref(count)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_entity_count: {last_error(lib)}")
+            return failures + 1
+        if count.value != 1:
+            print(f"abi_ctypes: FAIL minimal_cube reports {count.value} entities, not 1")
+            return failures + 1
+
+        original = MrEntityTransform()
+        original.size = ctypes.sizeof(original)
+        if lib.mr_entity_get_transform(handle, 0, ctypes.byref(original)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_entity_get_transform: {last_error(lib)}")
+            return failures + 1
+
+        if not frames(TIER_FRAMES):
+            return failures + 1
+        baseline = stats_snapshot(lib, handle)
+        if baseline is None:
+            return failures + 1
+        baseline_visible = baseline.visible_primitives
+        if baseline_visible == 0:
+            print("abi_ctypes: FAIL the baseline frame drew no primitive")
+            return failures + 1
+
+        moved = MrEntityTransform.from_buffer_copy(original)
+        moved.translation[1] += 100.0
+        if lib.mr_entity_set_transform(handle, 0, ctypes.byref(moved)) != MR_OK:
+            print(f"abi_ctypes: FAIL the move write: {last_error(lib)}")
+            return failures + 1
+        readback = MrEntityTransform()
+        readback.size = ctypes.sizeof(readback)
+        if lib.mr_entity_get_transform(handle, 0, ctypes.byref(readback)) != MR_OK:
+            print(f"abi_ctypes: FAIL the move read-back: {last_error(lib)}")
+            return failures + 1
+        if abs(readback.translation[1] - moved.translation[1]) > 1e-5:
+            print("abi_ctypes: FAIL the write did not reach the stored baseline")
+            failures += 1
+
+        if not frames(TIER_FRAMES):
+            return failures + 1
+        moved_stats = stats_snapshot(lib, handle)
+        if moved_stats is None:
+            return failures + 1
+        if moved_stats.visible_primitives != 0:
+            print(f"abi_ctypes: FAIL the moved scene kept {moved_stats.visible_primitives} "
+                  f"visible primitive(s)")
+            failures += 1
+        if moved_stats.shadow_casters == 0:
+            print("abi_ctypes: FAIL the shadow fit did not follow the move")
+            failures += 1
+
+        if lib.mr_entity_set_transform(handle, 0, ctypes.byref(original)) != MR_OK:
+            print(f"abi_ctypes: FAIL the restore write: {last_error(lib)}")
+            return failures + 1
+        if not frames(TIER_FRAMES):
+            return failures + 1
+        restored = stats_snapshot(lib, handle)
+        if restored is None:
+            return failures + 1
+        if restored.visible_primitives != baseline_visible:
+            print(f"abi_ctypes: FAIL the restored scene shows "
+                  f"{restored.visible_primitives} primitive(s), not {baseline_visible}")
+            failures += 1
+        if restored.shadow_casters == 0:
+            print("abi_ctypes: FAIL the restored shadow fit lost its casters")
+            failures += 1
+        print(f"abi_ctypes: entities: count {count.value}, visible {baseline_visible} -> "
+              f"{moved_stats.visible_primitives} -> {restored.visible_primitives}, "
+              f"shadow casters {moved_stats.shadow_casters} -> {restored.shadow_casters}")
+
+        before = MrEntityTransform()
+        before.size = ctypes.sizeof(before)
+        if lib.mr_entity_get_transform(handle, 0, ctypes.byref(before)) != MR_OK:
+            print(f"abi_ctypes: FAIL the pre-refusal read: {last_error(lib)}")
+            return failures + 1
+        before_bytes = ctypes.string_at(ctypes.byref(before), ctypes.sizeof(before))
+
+        tiny = MrEntityTransform()
+        tiny.size = MR_ENTITY_TRANSFORM_V0_SIZE - 4
+        zero_rotation = MrEntityTransform()
+        zero_rotation.size = ctypes.sizeof(zero_rotation)
+        non_finite = MrEntityTransform.from_buffer_copy(original)
+        non_finite.translation[0] = float("inf")
+
+        # The count and the read share the handle guard; the two null-output
+        # arms below sit on a live renderer and are the ones the C host cannot
+        # run device-free.
+        failures += refuse(
+            "mr_entity_count null handle",
+            lambda: lib.mr_entity_count(None, ctypes.byref(count)),
+            "mr_entity_count: renderer is null.")
+        failures += refuse(
+            "mr_entity_count null out",
+            lambda: lib.mr_entity_count(handle, None),
+            "mr_entity_count: out is null.")
+        failures += refuse(
+            "mr_entity_get_transform null out",
+            lambda: lib.mr_entity_get_transform(handle, 0, None),
+            "mr_entity_get_transform: params is null.")
+        failures += refuse(
+            "mr_entity_set_transform null transform",
+            lambda: lib.mr_entity_set_transform(handle, 0, None),
+            "mr_entity_set_transform: params is null.")
+        failures += refuse(
+            "mr_entity_get_transform short span",
+            lambda: lib.mr_entity_get_transform(handle, 0, ctypes.byref(tiny)),
+            "mr_entity_get_transform: struct size is below the v0 layout size.")
+        failures += refuse(
+            "mr_entity_set_transform short span",
+            lambda: lib.mr_entity_set_transform(handle, 0, ctypes.byref(tiny)),
+            "mr_entity_set_transform: struct size is below the v0 layout size.")
+        failures += refuse(
+            "mr_entity_get_transform past the table",
+            lambda: lib.mr_entity_get_transform(handle, count.value, ctypes.byref(before)),
+            "mr_entity_get_transform: entity is at or past the node table size.")
+        failures += refuse(
+            "mr_entity_set_transform past the table",
+            lambda: lib.mr_entity_set_transform(handle, count.value, ctypes.byref(moved)),
+            "mr_entity_set_transform: entity is at or past the node table size.")
+        failures += refuse(
+            "mr_entity_set_transform zero quaternion",
+            lambda: lib.mr_entity_set_transform(handle, 0, ctypes.byref(zero_rotation)),
+            "mr_entity_set_transform: rotation has zero length.")
+        failures += refuse(
+            "mr_entity_set_transform non-finite component",
+            lambda: lib.mr_entity_set_transform(handle, 0, ctypes.byref(non_finite)),
+            "mr_entity_set_transform: transform has a non-finite component.")
+
+        after = MrEntityTransform()
+        after.size = ctypes.sizeof(after)
+        if lib.mr_entity_get_transform(handle, 0, ctypes.byref(after)) != MR_OK:
+            print(f"abi_ctypes: FAIL the post-refusal read: {last_error(lib)}")
+            return failures + 1
+        after_bytes = ctypes.string_at(ctypes.byref(after), ctypes.sizeof(after))
+        if after_bytes != before_bytes:
+            print("abi_ctypes: FAIL a refused write moved the stored baseline")
+            failures += 1
+        print("abi_ctypes: entities: guards refused 10 call(s)")
+        if not failures:
+            print("abi_ctypes: entities: layout pinned, move folded into the shadow "
+                  "fit, restore returned")
+    finally:
+        # Destroy on every path: the ledger line the gate greps comes out of here.
+        lib.mr_destroy(handle)
     return failures
 
 
@@ -1784,7 +2021,8 @@ def main() -> int:
     # out/m7-00-verify.sh compares.
     parser.add_argument(
         "--arm",
-        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events"),
+        choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
+                 "entities"),
         default="both")
     args = parser.parse_args()
 
@@ -1819,6 +2057,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "events":
         failures += run_events_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "entities":
+        failures += run_entities_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

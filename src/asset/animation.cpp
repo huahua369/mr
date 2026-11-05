@@ -231,11 +231,12 @@ void sampleAnimationWeightsChannel(const AnimationChannel& channel, float time, 
     }
 }
 
-void evaluateAnimationPose(
-    const Scene& scene,
-    const Animation& animation,
-    float time,
-    AnimationPose& pose)
+namespace {
+
+// The baseline half of a pose: the node table's own TRS, or the matrix an
+// authored node carries. Both evaluators start here, so a scene evaluated
+// without a clip and one evaluated under a clip share the same defaults.
+void initializePose(const Scene& scene, AnimationPose& pose)
 {
     const std::size_t nodeCount = scene.nodes.size();
     pose.translations.resize(nodeCount);
@@ -254,6 +255,50 @@ void evaluateAnimationPose(
             ? node.localMatrix
             : composeTrs(node.translation, node.rotation, node.scale);
     }
+}
+
+// Parents before children, which is what Scene::nodeOrder guarantees.
+void composeWorldPose(const Scene& scene, AnimationPose& pose)
+{
+    const std::size_t nodeCount = scene.nodes.size();
+    for (const int nodeIndex : scene.nodeOrder) {
+        if (nodeIndex < 0) {
+            continue;
+        }
+        const std::size_t index = static_cast<std::size_t>(nodeIndex);
+        if (index >= nodeCount) {
+            continue;
+        }
+        const SceneNode& node = scene.nodes[index];
+        if (!node.hasMatrix) {
+            pose.local[index] = composeTrs(
+                pose.translations[index],
+                pose.rotations[index],
+                pose.scales[index]);
+        }
+        const int parent = node.parent;
+        pose.world[index] = parent >= 0 && static_cast<std::size_t>(parent) < nodeCount
+            ? pose.world[static_cast<std::size_t>(parent)] * pose.local[index]
+            : pose.local[index];
+    }
+}
+
+}
+
+void evaluateScenePose(const Scene& scene, AnimationPose& pose)
+{
+    initializePose(scene, pose);
+    composeWorldPose(scene, pose);
+}
+
+void evaluateAnimationPose(
+    const Scene& scene,
+    const Animation& animation,
+    float time,
+    AnimationPose& pose)
+{
+    initializePose(scene, pose);
+    const std::size_t nodeCount = scene.nodes.size();
 
     for (const AnimationChannel& channel : animation.channels) {
         if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= nodeCount) {
@@ -289,26 +334,7 @@ void evaluateAnimationPose(
         }
     }
 
-    for (const int nodeIndex : scene.nodeOrder) {
-        if (nodeIndex < 0) {
-            continue;
-        }
-        const std::size_t index = static_cast<std::size_t>(nodeIndex);
-        if (index >= nodeCount) {
-            continue;
-        }
-        const SceneNode& node = scene.nodes[index];
-        if (!node.hasMatrix) {
-            pose.local[index] = composeTrs(
-                pose.translations[index],
-                pose.rotations[index],
-                pose.scales[index]);
-        }
-        const int parent = node.parent;
-        pose.world[index] = parent >= 0 && static_cast<std::size_t>(parent) < nodeCount
-            ? pose.world[static_cast<std::size_t>(parent)] * pose.local[index]
-            : pose.local[index];
-    }
+    composeWorldPose(scene, pose);
 }
 
 }

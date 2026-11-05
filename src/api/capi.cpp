@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -1441,6 +1442,135 @@ MR_API MrResult mr_get_native_device(MrRenderer* renderer, void** out_device)
         return MR_ERR_INVALID_ARGUMENT;
     }
     *out_device = session->device.handle();
+    return MR_OK;
+}
+
+// The runtime entity surface (M7-03). Unlike the parameter groups above, a
+// write here is a frame-path change and needs no load window: the next drawn
+// frame folds it into the pose. The three entries share one addressing rule --
+// the count is the node table's size, and a slot the selected scene does not
+// reach is refused by both the read and the write -- so the range gate below
+// is checked before the renderer is asked, which is what tells "past the table"
+// apart from "in the table, not in the scene".
+MR_API MrResult mr_entity_count(MrRenderer* renderer, uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_entity_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_entity_count", [&] {
+        *out_count = static_cast<uint32_t>(session->renderer.entityCount());
+    });
+}
+
+MR_API MrResult mr_entity_get_transform(
+    MrRenderer* renderer,
+    uint32_t entity,
+    MrEntityTransform* out_transform)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_entity_get_transform",
+            renderer,
+            out_transform,
+            MR_ENTITY_TRANSFORM_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (entity >= session->renderer.entityCount()) {
+        remember("mr_entity_get_transform: entity is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::EntityTransform transform;
+    if (!session->renderer.entityTransform(entity, transform)) {
+        remember("mr_entity_get_transform: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_entity_get_transform", [&] {
+        out_transform->has_matrix = transform.hasMatrix ? 1u : 0u;
+        out_transform->translation[0] = transform.translation.x;
+        out_transform->translation[1] = transform.translation.y;
+        out_transform->translation[2] = transform.translation.z;
+        // glm::quat's storage order is w, x, y, z; the published order is x, y,
+        // z, w, the one glTF uses.
+        out_transform->rotation[0] = transform.rotation.x;
+        out_transform->rotation[1] = transform.rotation.y;
+        out_transform->rotation[2] = transform.rotation.z;
+        out_transform->rotation[3] = transform.rotation.w;
+        out_transform->scale[0] = transform.scale.x;
+        out_transform->scale[1] = transform.scale.y;
+        out_transform->scale[2] = transform.scale.z;
+    });
+}
+
+MR_API MrResult mr_entity_set_transform(
+    MrRenderer* renderer,
+    uint32_t entity,
+    const MrEntityTransform* transform)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_entity_set_transform",
+            renderer,
+            transform,
+            MR_ENTITY_TRANSFORM_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (entity >= session->renderer.entityCount()) {
+        remember("mr_entity_set_transform: entity is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // A refused write stores nothing and leaves no pending flush: the checks
+    // run before the renderer is touched, so the read-back a host does after a
+    // refusal is the value that was there before the call.
+    const float rotationLengthSquared =
+        transform->rotation[0] * transform->rotation[0] +
+        transform->rotation[1] * transform->rotation[1] +
+        transform->rotation[2] * transform->rotation[2] +
+        transform->rotation[3] * transform->rotation[3];
+    if (!std::isfinite(rotationLengthSquared) || rotationLengthSquared <= 1.0e-12f) {
+        remember("mr_entity_set_transform: rotation has zero length.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(transform->translation[index]) ||
+            !std::isfinite(transform->scale[index])) {
+            remember("mr_entity_set_transform: transform has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (int index = 0; index < 4; ++index) {
+        if (!std::isfinite(transform->rotation[index])) {
+            remember("mr_entity_set_transform: transform has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    mr::EntityTransform value;
+    value.translation = glm::vec3(
+        transform->translation[0],
+        transform->translation[1],
+        transform->translation[2]);
+    value.rotation = glm::quat(
+        transform->rotation[3],
+        transform->rotation[0],
+        transform->rotation[1],
+        transform->rotation[2]);
+    value.scale = glm::vec3(
+        transform->scale[0],
+        transform->scale[1],
+        transform->scale[2]);
+    if (!session->renderer.setEntityTransform(entity, value)) {
+        remember("mr_entity_set_transform: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
     return MR_OK;
 }
 

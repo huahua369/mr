@@ -7,6 +7,7 @@
  */
 #include <mr/mr.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,8 @@ static void usage(void)
         "                   [--width N] [--height N] [--msaa N] [--scene N]\n"
         "                   [--shader-dir PATH] [--capture FILE]\n"
         "                   [--hidden] [--tier-a] [--selftest]\n"
-        "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n",
+        "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
+        "                   [--entities]\n",
         stderr);
 }
 
@@ -1226,6 +1228,147 @@ static int reload_model(MrRenderer* renderer, const char* model, int32_t scene_i
 #undef READ_ONLY_EXPECT
 #undef READ_ONLY_REFUSE
 
+#define ENTITIES_EXPECT(condition, text) ARM_EXPECT("entities", condition, text)
+#define ENTITIES_REFUSE(entry, call) ARM_REFUSE("entities", entry, call, refusals)
+
+/* The runtime entity arm (M7-03). minimal_cube.glb is one TRS node and no clip,
+ * so entity 0 is the whole drawable scene: lifting it 100 units takes it out of
+ * the main camera's cull, and the shadow fit has to follow the new bounds or
+ * its caster count would fall to zero. The restore proves the write is not a
+ * one-way door. The captures around this arm compare three pictures: the moved
+ * state, the restored state the main flow captures, and the CLI's own frame.
+ *
+ * The ten refusals are counted. A refused write must also leave every stored
+ * field alone, which is why the read before them and the read after them are
+ * compared whole: nothing here is allowed to half-land. */
+static int entities(MrRenderer* renderer, const char* capture)
+{
+    MrEntityTransform original = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform moved = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform readback = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform before = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform after = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform tiny = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform zeroRotation = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform nonFinite = MR_ENTITY_TRANSFORM_INIT;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    char movedCapture[512];
+    uint32_t count = 0u;
+    uint32_t baselineVisible = 0u;
+    uint32_t movedVisible = 0u;
+    int failures = 0;
+    int refusals = 0;
+
+    if (mr_entity_count(renderer, &count) != MR_OK) {
+        report("mr_entity_count");
+        return 1;
+    }
+    if (count == 0u) {
+        fputs("mr_api_host: entities: the loaded scene has no entities\n", stderr);
+        return 1;
+    }
+    ENTITIES_EXPECT(count == 1u, "minimal_cube should hold exactly one node");
+
+    ENTITIES_EXPECT(mr_entity_get_transform(renderer, 0u, &original) == MR_OK,
+        "the baseline read failed");
+
+    if (!run_frames(renderer, 2, "entities")) {
+        return 1;
+    }
+    ENTITIES_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the baseline stats failed");
+    baselineVisible = stats.visible_primitives;
+    ENTITIES_EXPECT(baselineVisible > 0u, "the baseline frame drew no primitive");
+
+    moved = original;
+    moved.translation[1] += 100.0f;
+    ENTITIES_EXPECT(mr_entity_set_transform(renderer, 0u, &moved) == MR_OK,
+        "the move write was refused");
+    /* The read reports the stored baseline, so the write is visible before any
+     * frame draws it. */
+    ENTITIES_EXPECT(mr_entity_get_transform(renderer, 0u, &readback) == MR_OK,
+        "the move read-back failed");
+    ENTITIES_EXPECT(same_float(readback.translation[1], moved.translation[1]),
+        "the write did not reach the stored baseline");
+
+    if (!run_frames(renderer, 2, "entities")) {
+        return 1;
+    }
+    ENTITIES_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the moved stats failed");
+    movedVisible = stats.visible_primitives;
+    ENTITIES_EXPECT(movedVisible == 0u, "the moved scene stayed inside the camera cull");
+    /* Refit evidence: the shadow frustum is rebuilt from the moved bounds, so
+     * the lifted cube is still a caster. A stale fit would report zero here. */
+    ENTITIES_EXPECT(stats.shadow_casters > 0u, "the shadow fit did not follow the move");
+    printf("mr_api_host: entities: moved visible %u, shadow casters %u\n",
+        movedVisible, stats.shadow_casters);
+
+    if (capture) {
+        snprintf(movedCapture, sizeof(movedCapture), "%s.entities.bmp", capture);
+        if (mr_capture(renderer, movedCapture) != MR_OK) {
+            report("mr_capture (entities)");
+            return 1;
+        }
+        printf("mr_api_host: entities: captured %s\n", movedCapture);
+    }
+
+    ENTITIES_EXPECT(mr_entity_set_transform(renderer, 0u, &original) == MR_OK,
+        "the restore write was refused");
+    if (!run_frames(renderer, 2, "entities")) {
+        return 1;
+    }
+    ENTITIES_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the restored stats failed");
+    ENTITIES_EXPECT(stats.visible_primitives == baselineVisible,
+        "the restored scene did not come back into the cull");
+    ENTITIES_EXPECT(stats.shadow_casters > 0u, "the restored shadow fit lost its casters");
+    printf("mr_api_host: entities: count %u, visible %u -> %u -> %u, shadow casters %u\n",
+        count, baselineVisible, movedVisible, stats.visible_primitives, stats.shadow_casters);
+
+    ENTITIES_EXPECT(mr_entity_get_transform(renderer, 0u, &before) == MR_OK,
+        "the pre-refusal read failed");
+    ENTITIES_REFUSE("mr_entity_count", mr_entity_count(NULL, &count));
+    ENTITIES_REFUSE("mr_entity_count", mr_entity_count(renderer, NULL));
+    ENTITIES_REFUSE("mr_entity_get_transform",
+        mr_entity_get_transform(renderer, 0u, NULL));
+    ENTITIES_REFUSE("mr_entity_set_transform",
+        mr_entity_set_transform(renderer, 0u, NULL));
+
+    tiny.size = MR_ENTITY_TRANSFORM_V0_SIZE - 4u;
+    ENTITIES_REFUSE("mr_entity_get_transform short span",
+        mr_entity_get_transform(renderer, 0u, &tiny));
+    ENTITIES_REFUSE("mr_entity_set_transform short span",
+        mr_entity_set_transform(renderer, 0u, &tiny));
+
+    ENTITIES_REFUSE("mr_entity_get_transform past the table",
+        mr_entity_get_transform(renderer, count, &before));
+    ENTITIES_REFUSE("mr_entity_set_transform past the table",
+        mr_entity_set_transform(renderer, count, &moved));
+
+    zeroRotation.rotation[3] = 0.0f;
+    ENTITIES_REFUSE("mr_entity_set_transform zero quaternion",
+        mr_entity_set_transform(renderer, 0u, &zeroRotation));
+
+    nonFinite = original;
+    nonFinite.translation[0] = INFINITY;
+    ENTITIES_REFUSE("mr_entity_set_transform non-finite component",
+        mr_entity_set_transform(renderer, 0u, &nonFinite));
+
+    ENTITIES_EXPECT(mr_entity_get_transform(renderer, 0u, &after) == MR_OK,
+        "the post-refusal read failed");
+    ENTITIES_EXPECT(memcmp(&before, &after, sizeof(before)) == 0,
+        "a refused write moved the stored baseline");
+    printf("mr_api_host: entities: guards refused %d call(s)\n", refusals);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: entities: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: entities: PASS\n");
+    return 0;
+}
+
+#undef ENTITIES_EXPECT
+#undef ENTITIES_REFUSE
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -1240,6 +1383,7 @@ int main(int argc, char** argv)
     int want_tier_c = 0;
     int want_read_only = 0;
     int want_reload = 0;
+    int want_entities = 0;
     int number = 0;
     int index;
     int frame;
@@ -1273,6 +1417,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--reload") == 0) {
             want_reload = 1;
+            continue;
+        }
+        if (strcmp(argument, "--entities") == 0) {
+            want_entities = 1;
             continue;
         }
         if (!value) {
@@ -1384,6 +1532,11 @@ int main(int argc, char** argv)
     }
 
     if (want_reload && reload_model(renderer, model, desc.scene_index) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_entities && entities(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

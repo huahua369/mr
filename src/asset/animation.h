@@ -83,6 +83,12 @@ glm::vec4 sampleAnimationChannel(const AnimationChannel& channel, float time);
 // caller can apply the shared normalization policy once.
 void sampleAnimationWeightsChannel(const AnimationChannel& channel, float time, float* out);
 
+// A pose with no clip applied: every node at the TRS or matrix the Scene holds,
+// composed in nodeOrder. The runtime entity writes (M7-03) land here, so a scene
+// with no animation still needs the same world matrices and morph defaults the
+// clip evaluator would have produced.
+void evaluateScenePose(const Scene& scene, AnimationPose& pose);
+
 void evaluateAnimationPose(
     const Scene& scene,
     const Animation& animation,
