@@ -96,6 +96,67 @@ _Static_assert(
         MR_ENTITY_TRANSFORM_V0_SIZE == 48u,
     "MrEntityTransform is the frozen 48-byte v0 layout");
 
+/* The editor-backend layouts of M11-01 batch E1. Three size-first records, all
+ * four-byte aligned, so each span is exactly its sizeof; a host re-declares them
+ * in its own language and pins the same numbers. The two inputs are what a host
+ * writes (the descriptor and the view), the third is what the library borrows. */
+_Static_assert(
+    sizeof(MrViewportDesc) == 12u &&
+        offsetof(MrViewportDesc, size) == 0u &&
+        offsetof(MrViewportDesc, width) == 4u &&
+        offsetof(MrViewportDesc, height) == 8u &&
+        MR_VIEWPORT_DESC_V0_SIZE == 12u,
+    "MrViewportDesc is the frozen 12-byte v0 layout");
+_Static_assert(
+    sizeof(MrViewParams) == 60u &&
+        offsetof(MrViewParams, size) == 0u &&
+        offsetof(MrViewParams, projection) == 4u &&
+        offsetof(MrViewParams, fov_y_radians) == 8u &&
+        offsetof(MrViewParams, near_plane) == 12u &&
+        offsetof(MrViewParams, far_plane) == 16u &&
+        offsetof(MrViewParams, ortho_height) == 20u &&
+        offsetof(MrViewParams, position) == 24u &&
+        offsetof(MrViewParams, target) == 36u &&
+        offsetof(MrViewParams, up) == 48u &&
+        MR_VIEW_PARAMS_V0_SIZE == 60u,
+    "MrViewParams is the frozen 60-byte v0 layout");
+_Static_assert(
+    sizeof(MrViewportTexture) == 24u &&
+        offsetof(MrViewportTexture, size) == 0u &&
+        offsetof(MrViewportTexture, format) == 4u &&
+        offsetof(MrViewportTexture, width) == 8u &&
+        offsetof(MrViewportTexture, height) == 12u &&
+        offsetof(MrViewportTexture, texture) == 16u &&
+        MR_VIEWPORT_TEXTURE_V0_SIZE == 24u,
+    "MrViewportTexture is the frozen 24-byte v0 layout");
+
+/* The writable factor record of M11-03 batch E3. MrMaterialInfo's factor
+ * fields with the four header words removed: 4 + 42 floats = 172 bytes, all
+ * four-byte aligned, so the span is the whole struct. */
+_Static_assert(
+    sizeof(MrMaterialParams) == 172u &&
+        offsetof(MrMaterialParams, size) == 0u &&
+        offsetof(MrMaterialParams, base_color_factor) == 4u &&
+        offsetof(MrMaterialParams, emissive_factor) == 20u &&
+        offsetof(MrMaterialParams, specular_color_factor) == 64u &&
+        offsetof(MrMaterialParams, attenuation_color) == 140u &&
+        offsetof(MrMaterialParams, dispersion) == 168u &&
+        MR_MATERIAL_PARAMS_V0_SIZE == 172u,
+    "MrMaterialParams is the frozen 172-byte v0 layout");
+
+/* The three published enum orders. A host writes these numbers into its own
+ * structures and switches on the ones the library writes back, so the order
+ * inside each enum is part of the ABI and not an implementation detail. */
+_Static_assert(
+    MR_PRESENT_LIBRARY == 0 && MR_PRESENT_HOST == 1,
+    "MrPresentMode keeps MR_PRESENT_LIBRARY as the default at 0");
+_Static_assert(
+    MR_PROJECTION_PERSPECTIVE == 0 && MR_PROJECTION_ORTHOGRAPHIC == 1,
+    "MrProjection keeps perspective at 0");
+_Static_assert(
+    MR_VIEWPORT_FORMAT_RGBA8_UNORM == 0 && MR_VIEWPORT_FORMAT_D32_FLOAT == 1,
+    "MrViewportFormat names the two lent targets in a frozen order");
+
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
 static void testVersionIsDerived(void)
@@ -117,6 +178,9 @@ static void testResultValues(void)
     CHECK(MR_ERR_DEVICE_LOST == 3);
     CHECK(MR_ERR_ASSET == 4);
     CHECK(MR_ERR_INTERNAL == 5);
+    /* M11-01 E1 appended the state refusal: "this path does not exist in this
+     * state or build", which is not an argument error. */
+    CHECK(MR_ERR_UNAVAILABLE == 6);
 }
 
 static void testDescriptorInitialiser(void)
@@ -343,6 +407,64 @@ static void testEntityEntryNullHandles(void)
     CHECK(strcmp(text, "mr_entity_set_transform: renderer is null.") == 0);
 }
 
+/* The ten entries of M11-01 batch E1 answer a null handle before any argument,
+ * so the whole batch is reachable here. Their null desc, span, output and
+ * viewport arms, the present-mode ordering gates and the byte-identity arm need
+ * a live renderer and live in the interop host and the ctypes arm. */
+static void testViewportEntryNullHandles(void)
+{
+    char text[128];
+    MrViewportDesc desc = MR_VIEWPORT_DESC_INIT;
+    MrViewParams view = MR_VIEW_PARAMS_INIT;
+    MrViewportTexture texture = MR_VIEWPORT_TEXTURE_INIT;
+    MrPresentMode mode = (MrPresentMode)7;
+    MrViewport* viewport = 0;
+
+    CHECK(mr_set_present_mode(0, MR_PRESENT_HOST) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_set_present_mode: renderer is null.") == 0);
+
+    CHECK(mr_get_present_mode(0, &mode) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_get_present_mode: renderer is null.") == 0);
+    CHECK((uint32_t)mode == 7u);
+
+    CHECK(mr_viewport_create(0, &desc, &viewport) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_create: renderer is null.") == 0);
+    CHECK(viewport == 0);
+
+    CHECK(mr_viewport_destroy(0, viewport) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_destroy: renderer is null.") == 0);
+
+    CHECK(mr_viewport_resize(0, viewport, 640u, 360u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_resize: renderer is null.") == 0);
+
+    CHECK(mr_viewport_set_view(0, viewport, &view) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_set_view: renderer is null.") == 0);
+
+    CHECK(mr_viewport_render(0, viewport) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_render: renderer is null.") == 0);
+
+    CHECK(mr_viewport_get_color_texture(0, viewport, &texture) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_get_color_texture: renderer is null.") == 0);
+    CHECK(texture.texture == 0);
+
+    CHECK(mr_viewport_get_depth_texture(0, viewport, &texture) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_get_depth_texture: renderer is null.") == 0);
+    CHECK(texture.texture == 0);
+
+    CHECK(mr_viewport_wait(0, viewport) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_viewport_wait: renderer is null.") == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -402,6 +524,7 @@ int main(void)
     testNullHandleIsRejected();
     testNativeEntryNullHandles();
     testEntityEntryNullHandles();
+    testViewportEntryNullHandles();
     testCaptureGuards();
     testErrorBufferContract();
 

@@ -8,7 +8,7 @@ needs no new dependency and no C compiler: it mirrors MrDesc, the knob groups an
 counter struct itself and passes size = ctypes.sizeof(mirror), which is exactly the
 situation every FFI binding is in -- the layout is re-declared, not inherited.
 
-Five arms. The first two share a process, the way they did before E1:
+Ten arms. The first two share a process, the way they did before E1:
 
   1. v0 shape. A host compiled against the header before shader_dir passes sizeof
      of its own struct, 56 bytes -- two more than the 52 byte v0 span the library
@@ -65,6 +65,20 @@ Five arms. The first two share a process, the way they did before E1:
      while the shadow fit follows it, the restore, and the ten refusals -- each
      answered with the frozen sentence and followed by a byte comparison of the
      stored baseline, because a refused write must not half-land.
+  9. The editor-backend face (--arm viewport, M11-01 batch E1). The three mirrors
+     (MrViewportDesc, MrViewParams, MrViewportTexture), the default present mode,
+     and the refusals a convenience renderer earns: HOST presenting, every viewport
+     entry outside HOST mode, and the argument guards in front of that gate. The
+     part that needs a host-owned window and GPU device -- rendering, the lent
+     targets, the byte-for-byte match with mr_capture -- lives in sample/interop/
+     host.c --viewport for the same reason the event push does.
+ 10. The scene-introspection face (--arm introspect, M11-02 batch E2). The three
+     mirrors (MrNodeInfo, MrPrimitiveInfo, MrMaterialInfo) with every offset
+     pinned, the world generation, the counts, the fixture's ten names and nine
+     material flags / parsed texture masks, a node TRS compared field for field
+     with mr_entity_get_transform, and the twenty-eight refusals. The static
+     showcase fixture makes the pose the frame draws the stored baseline, so the
+     two read paths have to agree exactly.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -83,6 +97,8 @@ Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pi
                         or:    python tools/abi_ctypes.py --arm tier-b
                         or:    python tools/abi_ctypes.py --arm read-only
                         or:    python tools/abi_ctypes.py --arm entities
+                        or:    python tools/abi_ctypes.py --arm viewport
+                        or:    python tools/abi_ctypes.py --arm introspect
 """
 
 import argparse
@@ -471,6 +487,180 @@ class MrEntityTransform(ctypes.Structure):
     _fields_ = _ENTITY_TRANSFORM_FIELDS
 
 
+# The editor-backend layouts of M11-01 batch E1, re-declared the way every other
+# struct is. The two inputs are size-first and the output is too; the spans are the
+# header's _V0_SIZE values restated as numbers. --arm viewport asserts every offset
+# before any renderer exists.
+MR_VIEWPORT_DESC_V0_SIZE = 12
+MR_VIEW_PARAMS_V0_SIZE = 60
+MR_VIEWPORT_TEXTURE_V0_SIZE = 24
+
+# The two published enum orders, because a foreign host writes numbers: the mode
+# the host can choose, the projection MrViewParams carries, and the format each
+# borrowed target reports.
+MR_PRESENT_LIBRARY = 0
+MR_PRESENT_HOST = 1
+MR_PROJECTION_PERSPECTIVE = 0
+MR_PROJECTION_ORTHOGRAPHIC = 1
+MR_VIEWPORT_FORMAT_RGBA8_UNORM = 0
+MR_VIEWPORT_FORMAT_D32_FLOAT = 1
+
+
+class MrViewportDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+    ]
+
+
+class MrViewParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("projection", ctypes.c_uint32),
+        ("fov_y_radians", ctypes.c_float),
+        ("near_plane", ctypes.c_float),
+        ("far_plane", ctypes.c_float),
+        ("ortho_height", ctypes.c_float),
+        ("position", ctypes.c_float * 3),
+        ("target", ctypes.c_float * 3),
+        ("up", ctypes.c_float * 3),
+    ]
+
+
+class MrViewportTexture(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("format", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("texture", ctypes.c_void_p),
+    ]
+
+
+# The scene-introspection layouts of M11-02 batch E2, re-declared the way every
+# other struct is. MrNodeInfo and MrMaterialInfo have no padding, so the span and
+# sizeof agree; MrPrimitiveInfo carries a 64-bit id that forces 8-byte alignment,
+# so its published span ends at 60 while sizeof rounds to 64 -- the tail four
+# bytes are never read or written, and the span constant is what a foreign host
+# declares in the size field.
+MR_NODE_INFO_V0_SIZE = 152
+MR_PRIMITIVE_INFO_V0_SIZE = 60
+MR_MATERIAL_INFO_V0_SIZE = 184
+MR_MATERIAL_PARAMS_V0_SIZE = 172
+MR_ENTITY_ID_NONE = (1 << 64) - 1
+
+# MrMaterialInfo.alpha_mode restates the internal AlphaMode order.
+MR_ALPHA_MODE_OPAQUE = 0
+MR_ALPHA_MODE_MASK = 1
+MR_ALPHA_MODE_BLEND = 2
+
+
+class MrNodeInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("id", ctypes.c_uint64),
+        ("parent", ctypes.c_uint64),
+        ("translation", ctypes.c_float * 3),
+        ("rotation", ctypes.c_float * 4),
+        ("scale", ctypes.c_float * 3),
+        ("world_matrix", ctypes.c_float * 16),
+        ("world_aabb_min", ctypes.c_float * 3),
+        ("world_aabb_max", ctypes.c_float * 3),
+    ]
+
+
+class MrPrimitiveInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("node_id", ctypes.c_uint64),
+        ("node_index", ctypes.c_uint32),
+        ("material", ctypes.c_uint32),
+        ("first_index", ctypes.c_uint32),
+        ("index_count", ctypes.c_uint32),
+        ("vertex_count", ctypes.c_uint32),
+        ("world_aabb_min", ctypes.c_float * 3),
+        ("world_aabb_max", ctypes.c_float * 3),
+    ]
+
+
+class MrMaterialInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("alpha_mode", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("texture_mask", ctypes.c_uint32),
+        ("base_color_factor", ctypes.c_float * 4),
+        ("emissive_factor", ctypes.c_float * 3),
+        ("emissive_strength", ctypes.c_float),
+        ("metallic_factor", ctypes.c_float),
+        ("roughness_factor", ctypes.c_float),
+        ("alpha_cutoff", ctypes.c_float),
+        ("normal_scale", ctypes.c_float),
+        ("occlusion_strength", ctypes.c_float),
+        ("ior", ctypes.c_float),
+        ("specular_factor", ctypes.c_float),
+        ("specular_color_factor", ctypes.c_float * 3),
+        ("clearcoat_factor", ctypes.c_float),
+        ("clearcoat_roughness_factor", ctypes.c_float),
+        ("clearcoat_normal_scale", ctypes.c_float),
+        ("sheen_color_factor", ctypes.c_float * 3),
+        ("sheen_roughness_factor", ctypes.c_float),
+        ("anisotropy_strength", ctypes.c_float),
+        ("anisotropy_rotation", ctypes.c_float),
+        ("iridescence_factor", ctypes.c_float),
+        ("iridescence_ior", ctypes.c_float),
+        ("iridescence_thickness_minimum", ctypes.c_float),
+        ("iridescence_thickness_maximum", ctypes.c_float),
+        ("transmission_factor", ctypes.c_float),
+        ("thickness_factor", ctypes.c_float),
+        ("attenuation_distance", ctypes.c_float),
+        ("attenuation_color", ctypes.c_float * 3),
+        ("diffuse_transmission_factor", ctypes.c_float),
+        ("diffuse_transmission_color_factor", ctypes.c_float * 3),
+        ("dispersion", ctypes.c_float),
+    ]
+
+
+# The writable factor record of M11-03 batch E3: MrMaterialInfo's factors with
+# the four header words removed, so every offset is the info layout's minus 16.
+class MrMaterialParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("base_color_factor", ctypes.c_float * 4),
+        ("emissive_factor", ctypes.c_float * 3),
+        ("emissive_strength", ctypes.c_float),
+        ("metallic_factor", ctypes.c_float),
+        ("roughness_factor", ctypes.c_float),
+        ("alpha_cutoff", ctypes.c_float),
+        ("normal_scale", ctypes.c_float),
+        ("occlusion_strength", ctypes.c_float),
+        ("ior", ctypes.c_float),
+        ("specular_factor", ctypes.c_float),
+        ("specular_color_factor", ctypes.c_float * 3),
+        ("clearcoat_factor", ctypes.c_float),
+        ("clearcoat_roughness_factor", ctypes.c_float),
+        ("clearcoat_normal_scale", ctypes.c_float),
+        ("sheen_color_factor", ctypes.c_float * 3),
+        ("sheen_roughness_factor", ctypes.c_float),
+        ("anisotropy_strength", ctypes.c_float),
+        ("anisotropy_rotation", ctypes.c_float),
+        ("iridescence_factor", ctypes.c_float),
+        ("iridescence_ior", ctypes.c_float),
+        ("iridescence_thickness_minimum", ctypes.c_float),
+        ("iridescence_thickness_maximum", ctypes.c_float),
+        ("transmission_factor", ctypes.c_float),
+        ("thickness_factor", ctypes.c_float),
+        ("attenuation_distance", ctypes.c_float),
+        ("attenuation_color", ctypes.c_float * 3),
+        ("diffuse_transmission_factor", ctypes.c_float),
+        ("diffuse_transmission_color_factor", ctypes.c_float * 3),
+        ("dispersion", ctypes.c_float),
+    ]
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -480,6 +670,10 @@ STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 MR_OK = 0
 MR_INVALID_ARGUMENT = 1
 MR_OUT_OF_MEMORY = 2
+# "The path does not exist in this state or build" (M11-01 E1): the convenience
+# form asking to present to a host, a mode switch after the first frame, and any
+# viewport call outside HOST mode all answer this rather than an argument error.
+MR_UNAVAILABLE = 6
 
 # Frames between a write and the read-back, not args.frames: see run_tier_arm.
 TIER_FRAMES = 2
@@ -531,6 +725,56 @@ _PLAIN_FUNCTIONS = {
                                                   ctypes.POINTER(MrEntityTransform)]),
     "mr_entity_set_transform": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                                   ctypes.POINTER(MrEntityTransform)]),
+    # M11-01 E1: the editor-backend face. The three descriptor entries take a
+    # struct pointer, the two getters report one, and the opaque viewport handle
+    # crosses as void* exactly like MrRenderer does.
+    "mr_set_present_mode": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_get_present_mode": (ctypes.c_uint32, [ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_viewport_create": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrViewportDesc),
+                                             ctypes.POINTER(ctypes.c_void_p)]),
+    "mr_viewport_destroy": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_void_p]),
+    "mr_viewport_resize": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_void_p,
+                                             ctypes.c_uint32, ctypes.c_uint32]),
+    "mr_viewport_set_view": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_void_p,
+                                               ctypes.POINTER(MrViewParams)]),
+    "mr_viewport_render": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_void_p]),
+    "mr_viewport_get_color_texture": (
+        ctypes.c_uint32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(MrViewportTexture)]),
+    "mr_viewport_get_depth_texture": (
+        ctypes.c_uint32,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(MrViewportTexture)]),
+    "mr_viewport_wait": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_void_p]),
+    # M11-02 E2: the scene-introspection face. The three counts and the world
+    # generation report into host-owned integers; the two info entries take the
+    # PODs above; the two name entries follow the mr_get_last_error convention,
+    # so the buffer crosses as char* and the capacity as uint32.
+    "mr_world_generation": (ctypes.c_uint32, [ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint64)]),
+    "mr_scene_node_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_scene_node_info": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                             ctypes.POINTER(MrNodeInfo)]),
+    "mr_scene_node_name": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                             ctypes.c_char_p, ctypes.c_uint32]),
+    "mr_scene_primitive_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                   ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_scene_primitive_info": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                  ctypes.POINTER(MrPrimitiveInfo)]),
+    "mr_material_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                            ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_material_info": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                           ctypes.POINTER(MrMaterialInfo)]),
+    "mr_material_name": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                           ctypes.c_char_p, ctypes.c_uint32]),
+    # M11-03 E3: the writable factor record. The getter writes the record and
+    # the setter reads it back; both take the same 172-byte struct pointer.
+    "mr_material_get_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                 ctypes.POINTER(MrMaterialParams)]),
+    "mr_material_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                 ctypes.POINTER(MrMaterialParams)]),
 }
 
 
@@ -854,6 +1098,154 @@ def run_events_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_viewport_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The editor-backend face (M11-01 batch E1).
+
+    A convenience renderer is the whole of this face an FFI host can reach: HOST
+    presenting needs the host's own window and device, and those live in
+    sample/interop/host.c --viewport, the one place both sides share one SDL
+    runtime. What this arm pins is the published layout (three mirrors), the
+    default mode, and every refusal a host sees when it asks for the path without
+    the handles: HOST from the convenience form, each viewport entry outside HOST
+    mode, and the argument guards that sit in front of the state gate.
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrViewportDesc sizeof", ctypes.sizeof(MrViewportDesc),
+         MR_VIEWPORT_DESC_V0_SIZE),
+        ("MrViewParams sizeof", ctypes.sizeof(MrViewParams), MR_VIEW_PARAMS_V0_SIZE),
+        ("MrViewportTexture sizeof", ctypes.sizeof(MrViewportTexture),
+         MR_VIEWPORT_TEXTURE_V0_SIZE),
+        ("MrViewportDesc width offset", MrViewportDesc.width.offset, 4),
+        ("MrViewportDesc height offset", MrViewportDesc.height.offset, 8),
+        ("MrViewParams projection offset", MrViewParams.projection.offset, 4),
+        ("MrViewParams fov offset", MrViewParams.fov_y_radians.offset, 8),
+        ("MrViewParams near offset", MrViewParams.near_plane.offset, 12),
+        ("MrViewParams far offset", MrViewParams.far_plane.offset, 16),
+        ("MrViewParams ortho_height offset", MrViewParams.ortho_height.offset, 20),
+        ("MrViewParams position offset", MrViewParams.position.offset, 24),
+        ("MrViewParams target offset", MrViewParams.target.offset, 36),
+        ("MrViewParams up offset", MrViewParams.up.offset, 48),
+        ("MrViewportTexture format offset", MrViewportTexture.format.offset, 4),
+        ("MrViewportTexture width offset", MrViewportTexture.width.offset, 8),
+        ("MrViewportTexture height offset", MrViewportTexture.height.offset, 12),
+        ("MrViewportTexture texture offset", MrViewportTexture.texture.offset, 16),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+
+    desc = MrDescInterop()
+    fill(desc, args, asset_root, shader_dir)
+    renderer = lib.mr_create(ctypes.byref(desc))
+    if not renderer:
+        print(f"abi_ctypes: FAIL the convenience renderer did not start: "
+              f"{last_error(lib)[:120]}")
+        return failures + 1
+
+    def expect(entry: str, call, want: int, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != want or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {want} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    mode = ctypes.c_uint32(7)
+    if lib.mr_get_present_mode(renderer, ctypes.byref(mode)) != MR_OK \
+            or mode.value != MR_PRESENT_LIBRARY:
+        print(f"abi_ctypes: FAIL the default present mode is {mode.value}, "
+              f"wanted {MR_PRESENT_LIBRARY}")
+        failures += 1
+    else:
+        print("abi_ctypes: default present mode is MR_PRESENT_LIBRARY")
+
+    viewport = ctypes.c_void_p()
+    viewport_desc = MrViewportDesc()
+    viewport_desc.size = ctypes.sizeof(MrViewportDesc)
+    short_desc = MrViewportDesc()
+    short_desc.size = MR_VIEWPORT_DESC_V0_SIZE - 1
+    view = MrViewParams()
+    view.size = ctypes.sizeof(MrViewParams)
+    view.projection = MR_PROJECTION_ORTHOGRAPHIC
+    texture = MrViewportTexture()
+    texture.size = ctypes.sizeof(MrViewportTexture)
+
+    failures += expect(
+        "mr_set_present_mode value range",
+        lambda: lib.mr_set_present_mode(renderer, 7),
+        MR_INVALID_ARGUMENT,
+        "mr_set_present_mode: mode is not a MrPresentMode value.")
+    failures += expect(
+        "mr_set_present_mode convenience HOST",
+        lambda: lib.mr_set_present_mode(renderer, MR_PRESENT_HOST),
+        MR_UNAVAILABLE,
+        "mr_set_present_mode: MR_PRESENT_HOST requires the attached form.")
+    failures += expect(
+        "mr_viewport_create null desc",
+        lambda: lib.mr_viewport_create(renderer, None, ctypes.byref(viewport)),
+        MR_INVALID_ARGUMENT, "mr_viewport_create: params is null.")
+    failures += expect(
+        "mr_viewport_create short span",
+        lambda: lib.mr_viewport_create(renderer, ctypes.byref(short_desc),
+                                       ctypes.byref(viewport)),
+        MR_INVALID_ARGUMENT,
+        "mr_viewport_create: struct size is below the v0 layout size.")
+    failures += expect(
+        "mr_viewport_create null out",
+        lambda: lib.mr_viewport_create(renderer, ctypes.byref(viewport_desc), None),
+        MR_INVALID_ARGUMENT, "mr_viewport_create: out_viewport is null.")
+    failures += expect(
+        "mr_viewport_create outside HOST",
+        lambda: lib.mr_viewport_create(renderer, ctypes.byref(viewport_desc),
+                                       ctypes.byref(viewport)),
+        MR_UNAVAILABLE, "mr_viewport_create: HOST present mode is not active.")
+    failures += expect(
+        "mr_viewport_destroy null handle",
+        lambda: lib.mr_viewport_destroy(renderer, None),
+        MR_INVALID_ARGUMENT, "mr_viewport_destroy: viewport is null.")
+    failures += expect(
+        "mr_viewport_destroy foreign handle",
+        lambda: lib.mr_viewport_destroy(renderer, ctypes.c_void_p(1)),
+        MR_INVALID_ARGUMENT,
+        "mr_viewport_destroy: viewport does not belong to this renderer.")
+    failures += expect(
+        "mr_viewport_resize null handle",
+        lambda: lib.mr_viewport_resize(renderer, None, 640, 360),
+        MR_INVALID_ARGUMENT, "mr_viewport_resize: viewport is null.")
+    failures += expect(
+        "mr_viewport_set_view null params",
+        lambda: lib.mr_viewport_set_view(renderer, None, None),
+        MR_INVALID_ARGUMENT, "mr_viewport_set_view: params is null.")
+    failures += expect(
+        "mr_viewport_render null handle",
+        lambda: lib.mr_viewport_render(renderer, None),
+        MR_INVALID_ARGUMENT, "mr_viewport_render: viewport is null.")
+    failures += expect(
+        "mr_viewport_get_color_texture null handle",
+        lambda: lib.mr_viewport_get_color_texture(renderer, None, ctypes.byref(texture)),
+        MR_INVALID_ARGUMENT,
+        "mr_viewport_get_color_texture: viewport is null.")
+    failures += expect(
+        "mr_viewport_get_depth_texture null handle",
+        lambda: lib.mr_viewport_get_depth_texture(renderer, None, ctypes.byref(texture)),
+        MR_INVALID_ARGUMENT,
+        "mr_viewport_get_depth_texture: viewport is null.")
+    failures += expect(
+        "mr_viewport_wait null handle",
+        lambda: lib.mr_viewport_wait(renderer, None),
+        MR_INVALID_ARGUMENT, "mr_viewport_wait: viewport is null.")
+
+    lib.mr_destroy(renderer)
+    if not failures:
+        print("abi_ctypes: viewport: layout pinned, default mode LIBRARY, "
+              "fourteen refusals frozen")
+    return failures
+
+
 def run_entities_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The runtime entity face (M7-03), one renderer lifetime.
 
@@ -1055,6 +1447,594 @@ def run_entities_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
                   "fit, restore returned")
     finally:
         # Destroy on every path: the ledger line the gate greps comes out of here.
+        lib.mr_destroy(handle)
+    return failures
+
+
+def run_introspect_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The scene-introspection face (M11-02 E2), one renderer lifetime.
+
+    material_layers_showcase.glb is ten TRS-only root nodes, nine meshes one per
+    node, and nine materials whose extension flags and parsed TextureRefs are
+    pinned here from the file itself. The static scene makes the pose the frame
+    draws coincide with the stored baseline, so every node's published TRS has
+    to equal mr_entity_get_transform of the same index field for field. The
+    light node carries no geometry and reports the zero-size box at its origin.
+    The twenty-eight refusals each answer with the frozen sentence.
+    """
+    failures = 0
+
+    def expect(condition, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL introspect: {text}")
+            failures += 1
+
+    for label, got, want in (
+        ("MrNodeInfo sizeof", ctypes.sizeof(MrNodeInfo), MR_NODE_INFO_V0_SIZE),
+        ("MrNodeInfo.size offset", MrNodeInfo.size.offset, 0),
+        ("MrNodeInfo.flags offset", MrNodeInfo.flags.offset, 4),
+        ("MrNodeInfo.id offset", MrNodeInfo.id.offset, 8),
+        ("MrNodeInfo.parent offset", MrNodeInfo.parent.offset, 16),
+        ("MrNodeInfo.translation offset", MrNodeInfo.translation.offset, 24),
+        ("MrNodeInfo.rotation offset", MrNodeInfo.rotation.offset, 36),
+        ("MrNodeInfo.scale offset", MrNodeInfo.scale.offset, 52),
+        ("MrNodeInfo.world_matrix offset", MrNodeInfo.world_matrix.offset, 64),
+        ("MrNodeInfo.world_aabb_min offset", MrNodeInfo.world_aabb_min.offset, 128),
+        ("MrNodeInfo.world_aabb_max offset", MrNodeInfo.world_aabb_max.offset, 140),
+        # The 64-bit id forces 8-byte alignment, so the published span ends at
+        # 60 while sizeof rounds up to 64 -- the tail is never read or written.
+        ("MrPrimitiveInfo sizeof", ctypes.sizeof(MrPrimitiveInfo), 64),
+        ("MrPrimitiveInfo.size offset", MrPrimitiveInfo.size.offset, 0),
+        ("MrPrimitiveInfo.flags offset", MrPrimitiveInfo.flags.offset, 4),
+        ("MrPrimitiveInfo.node_id offset", MrPrimitiveInfo.node_id.offset, 8),
+        ("MrPrimitiveInfo.node_index offset", MrPrimitiveInfo.node_index.offset, 16),
+        ("MrPrimitiveInfo.material offset", MrPrimitiveInfo.material.offset, 20),
+        ("MrPrimitiveInfo.first_index offset", MrPrimitiveInfo.first_index.offset, 24),
+        ("MrPrimitiveInfo.index_count offset", MrPrimitiveInfo.index_count.offset, 28),
+        ("MrPrimitiveInfo.vertex_count offset", MrPrimitiveInfo.vertex_count.offset, 32),
+        ("MrPrimitiveInfo.world_aabb_min offset", MrPrimitiveInfo.world_aabb_min.offset, 36),
+        ("MrPrimitiveInfo.world_aabb_max offset", MrPrimitiveInfo.world_aabb_max.offset, 48),
+        ("MrMaterialInfo sizeof", ctypes.sizeof(MrMaterialInfo), MR_MATERIAL_INFO_V0_SIZE),
+        ("MrMaterialInfo.size offset", MrMaterialInfo.size.offset, 0),
+        ("MrMaterialInfo.alpha_mode offset", MrMaterialInfo.alpha_mode.offset, 4),
+        ("MrMaterialInfo.flags offset", MrMaterialInfo.flags.offset, 8),
+        ("MrMaterialInfo.texture_mask offset", MrMaterialInfo.texture_mask.offset, 12),
+        ("MrMaterialInfo.base_color_factor offset",
+         MrMaterialInfo.base_color_factor.offset, 16),
+        ("MrMaterialInfo.emissive_factor offset",
+         MrMaterialInfo.emissive_factor.offset, 32),
+        ("MrMaterialInfo.specular_color_factor offset",
+         MrMaterialInfo.specular_color_factor.offset, 76),
+        ("MrMaterialInfo.sheen_color_factor offset",
+         MrMaterialInfo.sheen_color_factor.offset, 100),
+        ("MrMaterialInfo.attenuation_color offset",
+         MrMaterialInfo.attenuation_color.offset, 152),
+        ("MrMaterialInfo.dispersion offset", MrMaterialInfo.dispersion.offset, 180),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    node_names = (
+        "Ground node", "Plain node", "Clearcoat gloss node",
+        "Clearcoat rough node", "Sheen node", "Anisotropy node",
+        "Iridescence node", "Coated fabric node", "Full layered node", "Sun node",
+    )
+    material_names = (
+        "Ground", "Plain", "Clearcoat gloss", "Clearcoat rough", "Sheen",
+        "Anisotropy", "Iridescence", "Coated fabric", "Full layered",
+    )
+    material_flags = (0x00, 0x00, 0x10, 0x10, 0x20, 0x40, 0x80, 0x30, 0xF0)
+    material_masks = (0x0000, 0x0000, 0x0000, 0x0200, 0x0400,
+                      0x1000, 0x4000, 0x0480, 0x5200)
+
+    model = asset_root + b"/assets/models/material_layers_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    def name_of(entry, index: int) -> str:
+        buffer = ctypes.create_string_buffer(128)
+        result = entry(handle, index, buffer, ctypes.sizeof(buffer))
+        if result != MR_OK:
+            print(f"abi_ctypes: FAIL a name read answered {result}: {last_error(lib)}")
+            return ""
+        return buffer.value.decode("utf-8", errors="replace")
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "introspect")
+        if not ok:
+            return failures + 1
+        if not frames(TIER_FRAMES):
+            return failures + 1
+
+        generation = ctypes.c_uint64(0)
+        if lib.mr_world_generation(handle, ctypes.byref(generation)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_generation: {last_error(lib)}")
+            return failures + 1
+        expect(generation.value == 1,
+               f"the first successful load reported generation {generation.value}")
+
+        nodes = ctypes.c_uint32(0)
+        primitives = ctypes.c_uint32(0)
+        materials = ctypes.c_uint32(0)
+        for entry, out in ((lib.mr_scene_node_count, nodes),
+                           (lib.mr_scene_primitive_count, primitives),
+                           (lib.mr_material_count, materials)):
+            if entry(handle, ctypes.byref(out)) != MR_OK:
+                print(f"abi_ctypes: FAIL a count entry: {last_error(lib)}")
+                return failures + 1
+        expect(nodes.value == 10, f"the fixture reports {nodes.value} nodes, not 10")
+        expect(primitives.value == 9,
+               f"the fixture reports {primitives.value} primitives, not 9")
+        expect(materials.value == 9,
+               f"the fixture reports {materials.value} materials, not 9")
+        if failures:
+            return failures
+
+        for index in range(nodes.value):
+            info = MrNodeInfo()
+            info.size = ctypes.sizeof(info)
+            if lib.mr_scene_node_info(handle, index, ctypes.byref(info)) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_scene_node_info({index}): {last_error(lib)}")
+                failures += 1
+                continue
+            expect(info.size == ctypes.sizeof(info),
+                   f"node {index} wrote the host's size field")
+            expect(info.id == index, f"node {index} id is {info.id}")
+            expect(info.parent == MR_ENTITY_ID_NONE,
+                   f"node {index} parent is {info.parent}, not the absent id")
+            expect(info.flags == 1, f"node {index} flags are 0x{info.flags:x}")
+            transform = MrEntityTransform()
+            transform.size = ctypes.sizeof(transform)
+            if lib.mr_entity_get_transform(handle, index,
+                                           ctypes.byref(transform)) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_entity_get_transform({index}): "
+                      f"{last_error(lib)}")
+                failures += 1
+                continue
+            for field in ("translation", "rotation", "scale"):
+                source = getattr(info, field)
+                target = getattr(transform, field)
+                for slot in range(len(source)):
+                    if abs(source[slot] - target[slot]) > 1e-5:
+                        expect(False,
+                               f"node {index} {field}[{slot}] differs from "
+                               f"mr_entity_get_transform")
+            length = sum(value * value for value in info.rotation)
+            expect(abs(length - 1.0) < 1e-3,
+                   f"node {index} rotation has length squared {length}")
+            for slot in range(3):
+                expect(abs(info.world_matrix[12 + slot] - info.translation[slot]) < 1e-5,
+                       f"node {index} world matrix column 4 differs from its translation")
+            expect(name_of(lib.mr_scene_node_name, index) == node_names[index],
+                   f"node {index} name is not the fixture's")
+            if index == 9:
+                expect(info.world_aabb_min[0] == info.world_aabb_max[0] and
+                       info.world_aabb_min[1] == info.world_aabb_max[1] and
+                       info.world_aabb_min[2] == info.world_aabb_max[2] and
+                       abs(info.world_aabb_min[0] - info.world_matrix[12]) < 1e-5 and
+                       abs(info.world_aabb_min[1] - info.world_matrix[13]) < 1e-5 and
+                       abs(info.world_aabb_min[2] - info.world_matrix[14]) < 1e-5,
+                       "the light node's empty subtree box is not the node origin")
+
+        short_name = ctypes.create_string_buffer(8)
+        got = lib.mr_scene_node_name(handle, 0, short_name, ctypes.sizeof(short_name))
+        expect(got == MR_OUT_OF_MEMORY,
+               f"a short node-name buffer answered {got}, not {MR_OUT_OF_MEMORY}")
+        expect(short_name.value == b"Ground ",
+               f"the truncated node name is {short_name.value!r}")
+
+        for index in range(primitives.value):
+            primitive = MrPrimitiveInfo()
+            primitive.size = ctypes.sizeof(primitive)
+            if lib.mr_scene_primitive_info(handle, index,
+                                           ctypes.byref(primitive)) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_scene_primitive_info({index}): "
+                      f"{last_error(lib)}")
+                failures += 1
+                continue
+            expect(primitive.size == ctypes.sizeof(primitive),
+                   f"primitive {index} wrote the host's size field")
+            expect(primitive.flags == 0,
+                   f"primitive {index} flags are 0x{primitive.flags:x}, not a static mesh")
+            expect(primitive.node_index == index,
+                   f"primitive {index} belongs to node {primitive.node_index}")
+            expect(primitive.node_id == index,
+                   f"primitive {index} id is {primitive.node_id}")
+            expect(primitive.material == index,
+                   f"primitive {index} names material {primitive.material}")
+            expect(primitive.index_count > 0 and primitive.vertex_count > 0,
+                   f"primitive {index} is empty")
+            for slot in range(3):
+                expect(primitive.world_aabb_min[slot] <= primitive.world_aabb_max[slot],
+                       f"primitive {index} has an inverted box")
+
+        for index in range(materials.value):
+            material = MrMaterialInfo()
+            material.size = ctypes.sizeof(material)
+            if lib.mr_material_info(handle, index,
+                                    ctypes.byref(material)) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_material_info({index}): {last_error(lib)}")
+                failures += 1
+                continue
+            expect(material.size == ctypes.sizeof(material),
+                   f"material {index} wrote the host's size field")
+            expect(material.alpha_mode <= MR_ALPHA_MODE_BLEND,
+                   f"material {index} alpha mode is {material.alpha_mode}")
+            expect(material.flags == material_flags[index],
+                   f"material {index} flags are 0x{material.flags:x}, "
+                   f"not 0x{material_flags[index]:x}")
+            expect(material.texture_mask == material_masks[index],
+                   f"material {index} mask is 0x{material.texture_mask:x}, "
+                   f"not 0x{material_masks[index]:x}")
+            expect(material.attenuation_distance == float("inf"),
+                   f"material {index} attenuation distance is not the default")
+            expect(name_of(lib.mr_material_name, index) == material_names[index],
+                   f"material {index} name is not the fixture's")
+
+        short_name = ctypes.create_string_buffer(10)
+        got = lib.mr_material_name(handle, 3, short_name, ctypes.sizeof(short_name))
+        expect(got == MR_OUT_OF_MEMORY,
+               f"a short material-name buffer answered {got}, not {MR_OUT_OF_MEMORY}")
+        expect(short_name.value == b"Clearcoat",
+               f"the truncated material name is {short_name.value!r}")
+
+        stats = stats_snapshot(lib, handle)
+        if stats is None:
+            return failures + 1
+        expect(0 < stats.visible_primitives <= primitives.value,
+               f"the last frame reported {stats.visible_primitives} visible "
+               f"primitive(s) for a nine-primitive scene")
+        print(f"abi_ctypes: introspect: generation {generation.value} | "
+              f"{nodes.value} node(s), {primitives.value} primitive(s), "
+              f"{materials.value} material(s) | visible {stats.visible_primitives}")
+
+        count = ctypes.c_uint32(0)
+        tiny_node = MrNodeInfo()
+        tiny_node.size = MR_NODE_INFO_V0_SIZE - 4
+        tiny_primitive = MrPrimitiveInfo()
+        tiny_primitive.size = MR_PRIMITIVE_INFO_V0_SIZE - 4
+        tiny_material = MrMaterialInfo()
+        tiny_material.size = MR_MATERIAL_INFO_V0_SIZE - 4
+        node = MrNodeInfo()
+        node.size = ctypes.sizeof(node)
+        primitive = MrPrimitiveInfo()
+        primitive.size = ctypes.sizeof(primitive)
+        material = MrMaterialInfo()
+        material.size = ctypes.sizeof(material)
+        buffer = ctypes.create_string_buffer(128)
+
+        refusal_arms = (
+            ("mr_world_generation null handle",
+             lambda: lib.mr_world_generation(None, ctypes.byref(generation)),
+             "mr_world_generation: renderer is null."),
+            ("mr_world_generation null out",
+             lambda: lib.mr_world_generation(handle, None),
+             "mr_world_generation: out is null."),
+            ("mr_scene_node_count null handle",
+             lambda: lib.mr_scene_node_count(None, ctypes.byref(count)),
+             "mr_scene_node_count: renderer is null."),
+            ("mr_scene_node_count null out",
+             lambda: lib.mr_scene_node_count(handle, None),
+             "mr_scene_node_count: out is null."),
+            ("mr_scene_node_info null handle",
+             lambda: lib.mr_scene_node_info(None, 0, ctypes.byref(node)),
+             "mr_scene_node_info: renderer is null."),
+            ("mr_scene_node_info null out",
+             lambda: lib.mr_scene_node_info(handle, 0, None),
+             "mr_scene_node_info: params is null."),
+            ("mr_scene_node_info short span",
+             lambda: lib.mr_scene_node_info(handle, 0, ctypes.byref(tiny_node)),
+             "mr_scene_node_info: struct size is below the v0 layout size."),
+            ("mr_scene_node_info past the table",
+             lambda: lib.mr_scene_node_info(handle, nodes.value, ctypes.byref(node)),
+             "mr_scene_node_info: node is at or past the node table size."),
+            ("mr_scene_node_name null handle",
+             lambda: lib.mr_scene_node_name(None, 0, buffer, ctypes.sizeof(buffer)),
+             "mr_scene_node_name: renderer is null."),
+            ("mr_scene_node_name null out",
+             lambda: lib.mr_scene_node_name(handle, 0, None, ctypes.sizeof(buffer)),
+             "mr_scene_node_name: out is null."),
+            ("mr_scene_node_name zero capacity",
+             lambda: lib.mr_scene_node_name(handle, 0, buffer, 0),
+             "mr_scene_node_name: out is null."),
+            ("mr_scene_node_name past the table",
+             lambda: lib.mr_scene_node_name(handle, nodes.value, buffer,
+                                            ctypes.sizeof(buffer)),
+             "mr_scene_node_name: node is at or past the node table size."),
+            ("mr_scene_primitive_count null handle",
+             lambda: lib.mr_scene_primitive_count(None, ctypes.byref(count)),
+             "mr_scene_primitive_count: renderer is null."),
+            ("mr_scene_primitive_count null out",
+             lambda: lib.mr_scene_primitive_count(handle, None),
+             "mr_scene_primitive_count: out is null."),
+            ("mr_scene_primitive_info null handle",
+             lambda: lib.mr_scene_primitive_info(None, 0, ctypes.byref(primitive)),
+             "mr_scene_primitive_info: renderer is null."),
+            ("mr_scene_primitive_info null out",
+             lambda: lib.mr_scene_primitive_info(handle, 0, None),
+             "mr_scene_primitive_info: params is null."),
+            ("mr_scene_primitive_info short span",
+             lambda: lib.mr_scene_primitive_info(handle, 0, ctypes.byref(tiny_primitive)),
+             "mr_scene_primitive_info: struct size is below the v0 layout size."),
+            ("mr_scene_primitive_info past the table",
+             lambda: lib.mr_scene_primitive_info(handle, primitives.value,
+                                                 ctypes.byref(primitive)),
+             "mr_scene_primitive_info: primitive is at or past the primitive table size."),
+            ("mr_material_count null handle",
+             lambda: lib.mr_material_count(None, ctypes.byref(count)),
+             "mr_material_count: renderer is null."),
+            ("mr_material_count null out",
+             lambda: lib.mr_material_count(handle, None),
+             "mr_material_count: out is null."),
+            ("mr_material_info null handle",
+             lambda: lib.mr_material_info(None, 0, ctypes.byref(material)),
+             "mr_material_info: renderer is null."),
+            ("mr_material_info null out",
+             lambda: lib.mr_material_info(handle, 0, None),
+             "mr_material_info: params is null."),
+            ("mr_material_info short span",
+             lambda: lib.mr_material_info(handle, 0, ctypes.byref(tiny_material)),
+             "mr_material_info: struct size is below the v0 layout size."),
+            ("mr_material_info past the table",
+             lambda: lib.mr_material_info(handle, materials.value,
+                                          ctypes.byref(material)),
+             "mr_material_info: material is at or past the material table size."),
+            ("mr_material_name null handle",
+             lambda: lib.mr_material_name(None, 0, buffer, ctypes.sizeof(buffer)),
+             "mr_material_name: renderer is null."),
+            ("mr_material_name null out",
+             lambda: lib.mr_material_name(handle, 0, None, ctypes.sizeof(buffer)),
+             "mr_material_name: out is null."),
+            ("mr_material_name zero capacity",
+             lambda: lib.mr_material_name(handle, 0, buffer, 0),
+             "mr_material_name: out is null."),
+            ("mr_material_name past the table",
+             lambda: lib.mr_material_name(handle, materials.value, buffer,
+                                          ctypes.sizeof(buffer)),
+             "mr_material_name: material is at or past the material table size."),
+        )
+        refused_count = 0
+        for entry, call, text_want in refusal_arms:
+            refused_count += refuse(entry, call, text_want)
+        failures += refused_count
+        print(f"abi_ctypes: introspect: guards refused {len(refusal_arms) - refused_count} "
+              f"call(s)")
+
+        # A refused call must not have moved anything either: the two reads after
+        # the refusal block carry the same bytes as the reads before it.
+        again_generation = ctypes.c_uint64(0)
+        again_nodes = ctypes.c_uint32(0)
+        lib.mr_world_generation(handle, ctypes.byref(again_generation))
+        lib.mr_scene_node_count(handle, ctypes.byref(again_nodes))
+        expect(again_generation.value == generation.value,
+               "a refused call moved the world generation")
+        expect(again_nodes.value == nodes.value,
+               "a refused call moved the node count")
+        if not failures:
+            print("abi_ctypes: introspect: layout pinned, names and masks round-tripped, "
+                  "counters consistent")
+    finally:
+        lib.mr_destroy(handle)
+    return failures
+
+
+def run_material_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The material-factor face (M11-03 E3), one renderer lifetime.
+
+    minimal_cube.glb carries one material -- "Orange", baseColorFactor
+    (0.9, 0.35, 0.08, 1). The arm reads it, paints it, requires the read-back
+    to equal the written record byte for byte, checks that the flags, alpha
+    mode and texture mask did not move, restores the original record and
+    requires the same equality again. The eight refusals each answer with the
+    frozen sentence, and the read after them proves none of them landed.
+    """
+    failures = 0
+
+    def expect(condition, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL material: {text}")
+            failures += 1
+
+    for label, got, want in (
+        ("MrMaterialParams sizeof", ctypes.sizeof(MrMaterialParams),
+         MR_MATERIAL_PARAMS_V0_SIZE),
+        ("MrMaterialParams.size offset", MrMaterialParams.size.offset, 0),
+        ("MrMaterialParams.base_color_factor offset",
+         MrMaterialParams.base_color_factor.offset, 4),
+        ("MrMaterialParams.emissive_factor offset",
+         MrMaterialParams.emissive_factor.offset, 20),
+        ("MrMaterialParams.specular_color_factor offset",
+         MrMaterialParams.specular_color_factor.offset, 64),
+        ("MrMaterialParams.attenuation_color offset",
+         MrMaterialParams.attenuation_color.offset, 140),
+        ("MrMaterialParams.dispersion offset", MrMaterialParams.dispersion.offset, 168),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    def raw(value) -> bytes:
+        return ctypes.string_at(ctypes.addressof(value), ctypes.sizeof(value))
+
+    def read(entry: str):
+        value = MrMaterialParams()
+        value.size = ctypes.sizeof(value)
+        if getattr(lib, entry)(handle, 0, ctypes.byref(value)) != MR_OK:
+            print(f"abi_ctypes: FAIL {entry}: {last_error(lib)}")
+            return None
+        return value
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "material")
+        if not ok:
+            return 1
+        print(f"abi_ctypes: material: scene ready after {waited} frame(s)")
+        count = ctypes.c_uint32(0)
+        if lib.mr_material_count(handle, ctypes.byref(count)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_material_count: {last_error(lib)}")
+            return 1
+        expect(count.value == 1, f"the fixture table has {count.value} materials")
+        if count.value == 0:
+            return 1
+
+        baseline = read("mr_material_get_params")
+        if baseline is None:
+            return 1
+        info_before = MrMaterialInfo()
+        info_before.size = ctypes.sizeof(info_before)
+        if lib.mr_material_info(handle, 0, ctypes.byref(info_before)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_material_info: {last_error(lib)}")
+            return 1
+        expect(abs(baseline.base_color_factor[0] - 0.9) < 1e-5 and
+               abs(baseline.base_color_factor[1] - 0.35) < 1e-5 and
+               abs(baseline.base_color_factor[2] - 0.08) < 1e-5 and
+               abs(baseline.base_color_factor[3] - 1.0) < 1e-5,
+               "the baseline base color is not the fixture's")
+        print("abi_ctypes: material: count 1, base color "
+              "(0.900000, 0.350000, 0.080000, 1.000000)")
+
+        if not frames(2):
+            return 1
+        painted = MrMaterialParams()
+        ctypes.memmove(ctypes.addressof(painted), ctypes.addressof(baseline),
+                       ctypes.sizeof(painted))
+        painted.base_color_factor[0] = 0.05
+        painted.base_color_factor[1] = 0.20
+        painted.base_color_factor[2] = 0.90
+        painted.base_color_factor[3] = 1.0
+        expect(lib.mr_material_set_params(handle, 0, ctypes.byref(painted)) == MR_OK,
+               f"the paint write failed: {last_error(lib)}")
+        back = read("mr_material_get_params")
+        if back is None:
+            return 1
+        expect(raw(back) == raw(painted),
+               "the paint read-back does not match the written record")
+        info_after = MrMaterialInfo()
+        info_after.size = ctypes.sizeof(info_after)
+        expect(lib.mr_material_info(handle, 0, ctypes.byref(info_after)) == MR_OK,
+               f"the painted info read failed: {last_error(lib)}")
+        expect(info_after.flags == info_before.flags and
+               info_after.alpha_mode == info_before.alpha_mode and
+               info_after.texture_mask == info_before.texture_mask,
+               "a factor write moved the flags, alpha mode or texture mask")
+        if not frames(2):
+            return 1
+
+        expect(lib.mr_material_set_params(handle, 0, ctypes.byref(baseline)) == MR_OK,
+               f"the restore write failed: {last_error(lib)}")
+        restored = read("mr_material_get_params")
+        if restored is None:
+            return 1
+        expect(raw(restored) == raw(baseline),
+               "the restore read-back does not match the original record")
+        if not frames(2):
+            return 1
+        if not failures:
+            print("abi_ctypes: material: painted then restored, readback equal on "
+                  "42 factors")
+
+        before = read("mr_material_get_params")
+        if before is None:
+            return 1
+        tiny = MrMaterialParams()
+        tiny.size = MR_MATERIAL_PARAMS_V0_SIZE - 4
+        refusal_arms = (
+            ("mr_material_get_params null handle",
+             lambda: lib.mr_material_get_params(None, 0, ctypes.byref(before)),
+             "mr_material_get_params: renderer is null."),
+            ("mr_material_get_params null out",
+             lambda: lib.mr_material_get_params(handle, 0, None),
+             "mr_material_get_params: params is null."),
+            ("mr_material_set_params null handle",
+             lambda: lib.mr_material_set_params(None, 0, ctypes.byref(baseline)),
+             "mr_material_set_params: renderer is null."),
+            ("mr_material_set_params null params",
+             lambda: lib.mr_material_set_params(handle, 0, None),
+             "mr_material_set_params: params is null."),
+            ("mr_material_get_params short span",
+             lambda: lib.mr_material_get_params(handle, 0, ctypes.byref(tiny)),
+             "mr_material_get_params: struct size is below the v0 layout size."),
+            ("mr_material_set_params short span",
+             lambda: lib.mr_material_set_params(handle, 0, ctypes.byref(tiny)),
+             "mr_material_set_params: struct size is below the v0 layout size."),
+            ("mr_material_get_params past the table",
+             lambda: lib.mr_material_get_params(handle, count.value,
+                                                ctypes.byref(before)),
+             "mr_material_get_params: material is at or past the material table size."),
+            ("mr_material_set_params past the table",
+             lambda: lib.mr_material_set_params(handle, count.value,
+                                                ctypes.byref(painted)),
+             "mr_material_set_params: material is at or past the material table size."),
+        )
+        refused_count = 0
+        for entry, call, text_want in refusal_arms:
+            refused_count += refuse(entry, call, text_want)
+        failures += refused_count
+        print(f"abi_ctypes: material: guards refused "
+              f"{len(refusal_arms) - refused_count} call(s)")
+
+        after = read("mr_material_get_params")
+        if after is None:
+            return 1
+        expect(raw(after) == raw(before), "a refused call moved the stored factors")
+        if not failures:
+            print("abi_ctypes: material: layout pinned, factors round-tripped both ways")
+    finally:
         lib.mr_destroy(handle)
     return failures
 
@@ -2022,7 +3002,7 @@ def main() -> int:
     parser.add_argument(
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
-                 "entities"),
+                 "entities", "viewport", "introspect", "material"),
         default="both")
     args = parser.parse_args()
 
@@ -2060,6 +3040,15 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "entities":
         failures += run_entities_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "viewport":
+        failures += run_viewport_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "introspect":
+        failures += run_introspect_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "material":
+        failures += run_material_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

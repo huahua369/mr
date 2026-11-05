@@ -952,6 +952,7 @@ bool Renderer::initialize(
     retireAfterSwap(displayedId_);
 
     sceneReady_ = true;
+    ++worldGeneration_;
     logSceneSummary(loadMs);
     logRegistrySwap(key, false, metadataCopyMs);
     logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
@@ -1271,6 +1272,9 @@ void Renderer::shutdown()
     }
 
     retiredTargets_.clear();
+    // The viewports' colour/depth pairs are released here, after the idle wait
+    // above, so the device ledger reaches zero with the frame targets.
+    viewports_.clear();
     for (FrameResources& frame : frames_) {
         frame.hdrColor.reset();
         frame.sceneColorCopy.reset();
@@ -1437,6 +1441,7 @@ void Renderer::shutdown()
     morphDrawCount_ = 0;
     morphTargetTotal_ = 0;
     scene_ = {};
+    worldGeneration_ = 0;
     modelName_.clear();
     config_ = {};
     exposure_ = 1.0f;
@@ -2582,6 +2587,70 @@ bool Renderer::entityTransform(std::size_t entity, EntityTransform& out) const
     out.rotation = node.rotation;
     out.scale = node.scale;
     out.hasMatrix = node.hasMatrix;
+    return true;
+}
+
+bool Renderer::nodeSnapshot(std::size_t node, NodeSnapshot& out) const
+{
+    if (node >= scene_.nodes.size()) {
+        return false;
+    }
+
+    const std::size_t nodeCount = scene_.nodes.size();
+    const asset::SceneNode& entry = scene_.nodes[node];
+    // The animated fill sizes every array together; resetPoseToBind fills only
+    // `world` on a scene without a clip, so all five must agree before the pose
+    // table can answer for the node's own TRS.
+    const bool posed = animationPose_.translations.size() == nodeCount &&
+        animationPose_.rotations.size() == nodeCount &&
+        animationPose_.scales.size() == nodeCount &&
+        animationPose_.world.size() == nodeCount;
+    if (posed) {
+        out.translation = animationPose_.translations[node];
+        out.rotation = animationPose_.rotations[node];
+        out.scale = animationPose_.scales[node];
+        out.world = animationPose_.world[node];
+    } else {
+        out.translation = entry.translation;
+        out.rotation = entry.rotation;
+        out.scale = entry.scale;
+        out.world = entry.worldTransform;
+    }
+
+    // The world box is the union over the node's subtree. Primitive bounds are
+    // already in world space (applyPoseDerivedState refreshes them with the
+    // pose), so the parent links alone decide which node the box belongs to.
+    bool hasBounds = false;
+    for (const asset::Primitive& primitive : scene_.primitives) {
+        if (primitive.node < 0) {
+            continue;
+        }
+        std::size_t owner = static_cast<std::size_t>(primitive.node);
+        std::size_t guard = 0;
+        while (owner != node && owner < nodeCount && guard++ <= nodeCount) {
+            const int parent = scene_.nodes[owner].parent;
+            if (parent < 0) {
+                owner = nodeCount;
+                break;
+            }
+            owner = static_cast<std::size_t>(parent);
+        }
+        if (owner != node) {
+            continue;
+        }
+        if (!hasBounds) {
+            out.boundsMin = primitive.boundsMin;
+            out.boundsMax = primitive.boundsMax;
+            hasBounds = true;
+        } else {
+            out.boundsMin = glm::min(out.boundsMin, primitive.boundsMin);
+            out.boundsMax = glm::max(out.boundsMax, primitive.boundsMax);
+        }
+    }
+    if (!hasBounds) {
+        out.boundsMin = glm::vec3(out.world[3]);
+        out.boundsMax = out.boundsMin;
+    }
     return true;
 }
 
@@ -6609,6 +6678,7 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
 
     sceneReady_ = true;
     loadFailed_ = false;
+    ++worldGeneration_;
     logSceneSummary(report.decodeMs);
 
     const std::size_t releasedBytes = releaseSceneCpuCopies();
@@ -8108,7 +8178,9 @@ bool Renderer::waitForAllFences(std::string& error)
             return false;
         }
     }
-    return true;
+    // HOST mode never arms a slot fence, so without this line a load tail or a
+    // capture could replace objects a submitted viewport frame still reads.
+    return waitForFence(hostFence_, error);
 }
 
 void Renderer::retireTargets(
@@ -8125,6 +8197,11 @@ void Renderer::retireTargets(
         if (frame.fence) {
             ++pendingFences;
         }
+    }
+    // A HOST submit arms no slot fence, so the host fence is the only thing
+    // standing between a retired target and a command buffer that names it.
+    if (hostFence_) {
+        ++pendingFences;
     }
 
     if (pendingFences == 0) {
@@ -9400,7 +9477,328 @@ void Renderer::windowPixelSize(int& width, int& height) const
     SDL_GetWindowSizeInPixels(window_, &width, &height);
 }
 
-void Renderer::buildDrawList(const glm::mat4& viewProjection)
+bool Renderer::beginHostFrame(std::string& error)
+{
+    (void)error;
+    lastDrawCalls_ = 0;
+    lastShadowDrawCalls_ = 0;
+    lastInstances_ = 0;
+    lastShadowInstances_ = 0;
+    lastBatches_ = 0;
+    lastCulledPrimitives_ = 0;
+    lastVisiblePrimitives_ = 0;
+    lastFrameSkipped_ = false;
+    lastLodCulledPrimitives_ = 0;
+    lastTrianglesDrawn_ = 0;
+    lastTrianglesAtLod0_ = 0;
+    lodChoiceLevels_.fill(0u);
+    lastRecordMs_ = 0.0;
+
+    // The frame boundary still exists in HOST mode: finished decodes are
+    // collected and the upload budget is spent. Everything swapchain-shaped
+    // belongs to renderViewport, which acquires neither.
+    pumpAsyncLoad();
+    return true;
+}
+
+Viewport* Renderer::createViewport(int width, int height, std::string& error)
+{
+    if (presentMode_ != PresentMode::Host) {
+        error = "A viewport requires host present mode.";
+        return nullptr;
+    }
+    if (viewports_.size() >= kMaxViewportCount) {
+        error = "At most four viewports may exist at once.";
+        return nullptr;
+    }
+    if (width == 0 || height == 0) {
+        windowPixelSize(width, height);
+    }
+    if (width <= 0 || height <= 0) {
+        error = "Viewport width and height must be positive.";
+        return nullptr;
+    }
+
+    auto viewport = std::make_unique<Viewport>();
+    viewport->width = width;
+    viewport->height = height;
+    if (!ensureViewportTargets(*viewport, error)) {
+        return nullptr;
+    }
+    Viewport* handle = viewport.get();
+    viewports_.push_back(std::move(viewport));
+    return handle;
+}
+
+bool Renderer::ownsViewport(const Viewport* viewport) const
+{
+    for (const std::unique_ptr<Viewport>& owned : viewports_) {
+        if (owned.get() == viewport) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Renderer::destroyViewport(Viewport* viewport, std::string& error)
+{
+    if (!ownsViewport(viewport)) {
+        error = "Viewport does not belong to this renderer.";
+        return false;
+    }
+    // The two textures may be named by the last submit; wait it out before the
+    // unique_ptr releases them.
+    if (!waitForHostFence(error)) {
+        return false;
+    }
+    std::erase_if(
+        viewports_,
+        [viewport](const std::unique_ptr<Viewport>& owned) {
+            return owned.get() == viewport;
+        });
+    return true;
+}
+
+bool Renderer::resizeViewport(Viewport& viewport, int width, int height)
+{
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    // Recorded only: ensureViewportTargets rebuilds the pair on the next
+    // renderViewport, after that call has waited out the previous submit.
+    viewport.width = width;
+    viewport.height = height;
+    return true;
+}
+
+bool Renderer::setViewportView(
+    Viewport& viewport,
+    const ViewportView& view,
+    std::string& error)
+{
+    if (view.projection > 1) {
+        error = "View projection must be perspective (0) or orthographic (1).";
+        return false;
+    }
+    const auto finite3 = [](const glm::vec3& value) {
+        return std::isfinite(value.x) && std::isfinite(value.y) &&
+            std::isfinite(value.z);
+    };
+    if (!finite3(view.position) || !finite3(view.target) || !finite3(view.up) ||
+        !std::isfinite(view.fovY) || !std::isfinite(view.nearPlane) ||
+        !std::isfinite(view.farPlane) || !std::isfinite(view.orthoHeight)) {
+        error = "View parameters must be finite.";
+        return false;
+    }
+    const glm::vec3 backward = view.target - view.position;
+    const float distance = glm::length(backward);
+    if (distance < 1.0e-6f) {
+        error = "View position and target must differ.";
+        return false;
+    }
+    const float upLength = glm::length(view.up);
+    if (upLength < 1.0e-6f) {
+        error = "View up vector must be non-zero.";
+        return false;
+    }
+    if (std::abs(glm::dot(backward / distance, view.up / upLength)) > 1.0f - 1.0e-6f) {
+        error = "View up vector must not be parallel to the view direction.";
+        return false;
+    }
+    if (!(view.nearPlane < view.farPlane)) {
+        error = "View near plane must be smaller than the far plane.";
+        return false;
+    }
+    if (view.projection == 0) {
+        if (!(view.fovY > 0.0f) || view.fovY >= 3.14159265358979323846f) {
+            error = "Perspective field of view must be in (0, pi).";
+            return false;
+        }
+        if (!(view.nearPlane > 0.0f)) {
+            error = "Perspective near plane must be positive.";
+            return false;
+        }
+    } else if (!(view.orthoHeight > 0.0f)) {
+        error = "Orthographic height must be positive.";
+        return false;
+    }
+
+    viewport.view = view;
+    viewport.view.enabled = true;
+    return true;
+}
+
+bool Renderer::renderViewport(Viewport& viewport, std::string& error)
+{
+    if (presentMode_ != PresentMode::Host) {
+        error = "Viewport rendering requires host present mode.";
+        return false;
+    }
+    // Serialised through one fence: a second viewport render may reuse the
+    // shared frame targets only after the previous submit released them.
+    if (!waitForHostFence(error)) {
+        return false;
+    }
+    // The intermediate targets are sized by the viewport; the library path's
+    // own targets are rebuilt when the window size returns in Library mode.
+    if (!ensureTargets(viewport.width, viewport.height, error) ||
+        !ensureViewportTargets(viewport, error)) {
+        return false;
+    }
+
+    FrameView view{};
+    const bool hasView = viewport.view.enabled;
+    if (hasView) {
+        const glm::vec3 up = glm::normalize(viewport.view.up);
+        view.view = glm::lookAtRH(viewport.view.position, viewport.view.target, up);
+        const float aspect =
+            static_cast<float>(viewport.targetWidth) /
+            static_cast<float>(viewport.targetHeight);
+        if (viewport.view.projection == 1) {
+            const float halfHeight = viewport.view.orthoHeight * 0.5f;
+            const float halfWidth = halfHeight * aspect;
+            view.projection = glm::orthoRH_ZO(
+                -halfWidth,
+                halfWidth,
+                -halfHeight,
+                halfHeight,
+                viewport.view.nearPlane,
+                viewport.view.farPlane);
+        } else {
+            view.projection = glm::perspectiveRH_ZO(
+                viewport.view.fovY,
+                aspect,
+                viewport.view.nearPlane,
+                viewport.view.farPlane);
+        }
+        view.position = viewport.view.position;
+        view.radius = glm::length(viewport.view.target - viewport.view.position);
+    }
+
+    const auto recordStart = std::chrono::steady_clock::now();
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
+    if (!command) {
+        error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
+        return false;
+    }
+
+    FrameResources& frame = frames_[0];
+    renderContent(command, frame, hasView ? &view : nullptr, viewport.depth.get());
+    if (config_.shadowMapDebug && shadowMap_) {
+        renderShadowMapDebug(
+            command,
+            viewport.color.get(),
+            shadowMapDebugScreenshotPipeline_.get(),
+            static_cast<float>(viewport.targetWidth) /
+                static_cast<float>(viewport.targetHeight),
+            true);
+    } else {
+        if (bloomEnabled_) {
+            renderBloom(command, frame.hdrColor.get(), frame);
+        }
+        // Identical to captureScreenshot's chain: the host has to be able to
+        // compare a no-view viewport against mr_capture byte for byte.
+        const bool fxaaPass = fxaaEnabled_ && frame.ldrColor;
+        renderTonemap(
+            command,
+            frame.hdrColor.get(),
+            fxaaPass ? frame.ldrColor.get() : viewport.color.get(),
+            tonemapScreenshotPipeline_.get(),
+            true,
+            frame);
+        if (fxaaPass) {
+            renderFxaa(
+                command,
+                frame.ldrColor.get(),
+                viewport.color.get(),
+                fxaaScreenshotPipeline_.get(),
+                false);
+        }
+    }
+
+    SDL_GPUFence* rawFence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (!rawFence) {
+        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence failed: ") +
+            SDL_GetError();
+        return false;
+    }
+    lastRecordMs_ = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - recordStart).count();
+    hostFence_ = gpu::Fence(device_->handle(), rawFence);
+    return true;
+}
+
+bool Renderer::waitViewport(std::string& error)
+{
+    return waitForHostFence(error);
+}
+
+bool Renderer::waitForHostFence(std::string& error)
+{
+    return waitForFence(hostFence_, error);
+}
+
+bool Renderer::ensureViewportTargets(Viewport& viewport, std::string& error)
+{
+    if (viewport.width <= 0 || viewport.height <= 0) {
+        return true;
+    }
+    if (viewport.color && viewport.depth &&
+        viewport.targetWidth == viewport.width &&
+        viewport.targetHeight == viewport.height) {
+        return true;
+    }
+
+    std::vector<gpu::Texture> oldTargets;
+    if (viewport.color) {
+        oldTargets.push_back(std::move(viewport.color));
+    }
+    if (viewport.depth) {
+        oldTargets.push_back(std::move(viewport.depth));
+    }
+    viewport.targetWidth = 0;
+    viewport.targetHeight = 0;
+    retireTargets(std::move(oldTargets));
+
+    const Uint32 width = static_cast<Uint32>(viewport.width);
+    const Uint32 height = static_cast<Uint32>(viewport.height);
+    // Same formats the screenshot path already targets: the colour is the
+    // final single-sample LDR target, the depth is what the scene pass tests
+    // against while under MSAA.
+    viewport.color = createTexture(
+        *device_,
+        kScreenshotFormat,
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        width,
+        height,
+        1,
+        SDL_GPU_SAMPLECOUNT_1,
+        "viewport-color",
+        error);
+    if (!viewport.color) {
+        return false;
+    }
+    viewport.depth = createTexture(
+        *device_,
+        kDepthFormat,
+        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+        width,
+        height,
+        1,
+        sampleCount_,
+        "viewport-depth",
+        error);
+    if (!viewport.depth) {
+        return false;
+    }
+    viewport.targetWidth = viewport.width;
+    viewport.targetHeight = viewport.height;
+    return true;
+}
+
+void Renderer::buildDrawList(
+    const glm::mat4& viewProjection,
+    const glm::vec3* cameraPositionOverride)
 {
     opaqueDraws_.clear();
     transparentDraws_.clear();
@@ -9416,7 +9814,8 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
     frustum.fromViewProjection(viewProjection);
     Frustum lightFrustum;
     lightFrustum.fromViewProjection(shadowViewProjection_);
-    const glm::vec3 cameraPosition = camera_.position();
+    const glm::vec3 cameraPosition =
+        cameraPositionOverride ? *cameraPositionOverride : camera_.position();
     updateLodChoices(cameraPosition);
 
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
@@ -9459,9 +9858,14 @@ void Renderer::buildDrawList(const glm::mat4& viewProjection)
             lodChoiceLevels_[primitive.lodLevel] += 1;
         }
 
+        // transmissionNeeded_ is the load-window decision that created the
+        // transmission pipelines. A runtime material write (M11-03 E3) can
+        // flip the predicate below without creating any, so both gates must
+        // agree or the bucket would draw through a null pipeline.
         if (primitive.alphaMode == asset::AlphaMode::Blend) {
             transparentDraws_.push_back(item);
-        } else if (transmissionEnabled_ && primitive.material >= 0 &&
+        } else if (transmissionEnabled_ && transmissionNeeded_ &&
+            primitive.material >= 0 &&
             static_cast<std::size_t>(primitive.material) < scene_.materials.size() &&
             (materialTransmissive(
                  scene_.materials[static_cast<std::size_t>(primitive.material)]) ||
@@ -9652,12 +10056,20 @@ void Renderer::bindVariantStorage(
     }
 }
 
-void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& frame)
+void Renderer::renderContent(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const FrameView* viewOverride,
+    SDL_GPUTexture* depthOverride)
 {
     oitFrameRecorded_ = false;
     if (targetWidth_ <= 0 || targetHeight_ <= 0 || !frame.hdrColor || !frame.depth) {
         return;
     }
+    // A viewport renders against its own depth target so the pair it lends the
+    // host is the depth the frame actually tested against. Every library path
+    // leaves the override null and keeps the slot's texture.
+    SDL_GPUTexture* sceneDepth = depthOverride ? depthOverride : frame.depth.get();
 
     lastDrawCalls_ = 0;
     lastInstances_ = 0;
@@ -9677,15 +10089,19 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
 
     const float aspect =
         static_cast<float>(targetWidth_) / static_cast<float>(targetHeight_);
-    const glm::mat4 view = camera_.viewMatrix();
-    const glm::mat4 projection = camera_.projectionMatrix(aspect);
+    const glm::mat4 view = viewOverride ? viewOverride->view : camera_.viewMatrix();
+    const glm::mat4 projection =
+        viewOverride ? viewOverride->projection : camera_.projectionMatrix(aspect);
     const glm::mat4 viewProjection = projection * view;
+    const glm::vec3 cameraPosition =
+        viewOverride ? viewOverride->position : camera_.position();
+    const float cameraRadius = viewOverride ? viewOverride->radius : camera_.radius();
 
     shader::SceneFrameVS frameVS{};
     shader::SceneFramePS framePS{};
     if (hasScene) {
         const auto drawListStart = std::chrono::steady_clock::now();
-        buildDrawList(viewProjection);
+        buildDrawList(viewProjection, viewOverride ? &cameraPosition : nullptr);
         buildDebugOverlay();
         const bool uploaded =
             uploadInstanceData(command, frame) &&
@@ -9737,7 +10153,7 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         }
 
         frameVS.viewProjection = viewProjection;
-        framePS.cameraPosition = glm::vec4(camera_.position(), 0.0f);
+        framePS.cameraPosition = glm::vec4(cameraPosition, 0.0f);
         framePS.lightDirectionIntensity =
             glm::vec4(keyLightDirection_, keyLightIntensity_);
         framePS.lightColor = glm::vec4(keyLightColor_, 0.0f);
@@ -9766,8 +10182,8 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         const glm::vec3 sceneCenter = (scene_.boundsMin + scene_.boundsMax) * 0.5f;
         framePS.oitParams = glm::vec4(
             oit::depthRange(
-                glm::length(camera_.position() - sceneCenter),
-                camera_.radius()),
+                glm::length(cameraPosition - sceneCenter),
+                cameraRadius),
             0.0f,
             0.0f,
             0.0f);
@@ -9802,7 +10218,7 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
     }
 
     SDL_GPUDepthStencilTargetInfo depthTarget{};
-    depthTarget.texture = frame.depth.get();
+    depthTarget.texture = sceneDepth;
     depthTarget.clear_depth = 1.0f;
     depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     // The accumulation and transmission passes read the opaque depth buffer, so
@@ -9911,14 +10327,14 @@ void Renderer::renderContent(SDL_GPUCommandBuffer* command, FrameResources& fram
         blit.cycle = false;
         SDL_BlitGPUTexture(command, &blit);
 
-        renderTransmissionPass(command, frame, frameVS, framePS);
+        renderTransmissionPass(command, frame, frameVS, framePS, sceneDepth);
         recordPassTiming(PassTimingTransmission, elapsedMilliseconds(transmissionStart));
     }
 
     if (hasScene && oitEnabled_ && !transparentBatches_.empty()) {
         oitFrameRecorded_ = true;
         const auto oitStart = std::chrono::steady_clock::now();
-        renderOitPass(command, frame, frameVS, framePS);
+        renderOitPass(command, frame, frameVS, framePS, sceneDepth);
         recordPassTiming(PassTimingOit, elapsedMilliseconds(oitStart));
     }
 }
@@ -10084,7 +10500,8 @@ void Renderer::renderOitPass(
     SDL_GPUCommandBuffer* command,
     FrameResources& frame,
     const shader::SceneFrameVS& frameVS,
-    const shader::SceneFramePS& framePS)
+    const shader::SceneFramePS& framePS,
+    SDL_GPUTexture* depthTexture)
 {
     SDL_GPUColorTargetInfo accumTarget{};
     accumTarget.texture =
@@ -10113,7 +10530,7 @@ void Renderer::renderOitPass(
     SDL_GPUColorTargetInfo colorTargets[2] = { accumTarget, weightsTarget };
 
     SDL_GPUDepthStencilTargetInfo depthTarget{};
-    depthTarget.texture = frame.depth.get();
+    depthTarget.texture = depthTexture;
     depthTarget.load_op = SDL_GPU_LOADOP_LOAD;
     depthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
     depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
@@ -10134,9 +10551,10 @@ void Renderer::renderTransmissionPass(
     SDL_GPUCommandBuffer* command,
     FrameResources& frame,
     const shader::SceneFrameVS& frameVS,
-    const shader::SceneFramePS& framePS)
+    const shader::SceneFramePS& framePS,
+    SDL_GPUTexture* depthTexture)
 {
-    if (transmissionBatches_.empty() || !frame.sceneColorCopy || !frame.depth) {
+    if (transmissionBatches_.empty() || !frame.sceneColorCopy || !depthTexture) {
         return;
     }
 
@@ -10154,7 +10572,7 @@ void Renderer::renderTransmissionPass(
     }
 
     SDL_GPUDepthStencilTargetInfo depthTarget{};
-    depthTarget.texture = frame.depth.get();
+    depthTarget.texture = depthTexture;
     depthTarget.load_op = SDL_GPU_LOADOP_LOAD;
     // Depth writes stay on: the per-pixel front-most transmissive layer wins
     // through LESS, which is why the bucket never batches and sorts near->far.

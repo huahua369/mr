@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -64,6 +65,9 @@ struct Session
     // host: this flag gates the five input and notification entries and turns
     // off the library's own event pump.
     bool attached = false;
+    // Set by the first mr_begin_frame that returned MR_OK (M11-01 E1). The
+    // present mode may only change on the near side of that line.
+    bool frameBegun = false;
 };
 
 void releaseSession(Session& session)
@@ -205,6 +209,26 @@ static_assert(
         static_cast<uint32_t>(mr::DebugView::Material) == MR_DEBUG_VIEW_MATERIAL &&
         static_cast<uint32_t>(mr::DebugView::Ao) == MR_DEBUG_VIEW_AO,
     "MrDebugView has drifted from mr::DebugView");
+
+// The present-mode pair is the ABI too (M11-01 E1): mr_set_present_mode
+// publishes one of these two numbers and mr_get_present_mode writes one back.
+static_assert(
+    static_cast<uint32_t>(mr::PresentMode::Library) == MR_PRESENT_LIBRARY &&
+        static_cast<uint32_t>(mr::PresentMode::Host) == MR_PRESENT_HOST,
+    "MrPresentMode has drifted from mr::PresentMode");
+
+// The three viewport layouts are published sizes, not incidental padding: the
+// ABI probe writes each byte, so a member added without re-pinning shows up
+// here before it shows up in a host.
+static_assert(sizeof(MrViewportDesc) == 12, "MrViewportDesc drifted from 12 B");
+static_assert(sizeof(MrViewParams) == 60, "MrViewParams drifted from 60 B");
+static_assert(sizeof(MrViewportTexture) == 24, "MrViewportTexture drifted from 24 B");
+static_assert(
+    offsetof(MrViewParams, up) == 48,
+    "MrViewParams.up drifted from offset 48");
+static_assert(
+    offsetof(MrViewportTexture, texture) == 16,
+    "MrViewportTexture.texture drifted from offset 16");
 
 // And for the shading family of the tier C group: the published numbers are what
 // a host writes into MrPipelineParams.forward_plus, the guard in that entry
@@ -456,7 +480,14 @@ MR_API MrResult mr_begin_frame(MrRenderer* handle, float dt_seconds)
         session->renderer.advanceAnimation(delta);
 
         std::string error;
-        if (!session->renderer.renderFrame(error)) {
+        // HOST mode (M11-01 E1) keeps the swapchain out of this entry: the
+        // frame boundary still advances the clock and the loader, and each
+        // mr_viewport_render draws the picture instead.
+        const bool host = session->renderer.presentMode() == mr::PresentMode::Host;
+        const bool begun = host
+            ? session->renderer.beginHostFrame(error)
+            : session->renderer.renderFrame(error);
+        if (!begun) {
             remember("Frame failed: " + error);
             mr::logError("%s", g_lastError.c_str());
             logFailureVerdict(error);
@@ -467,6 +498,7 @@ MR_API MrResult mr_begin_frame(MrRenderer* handle, float dt_seconds)
             mr::logError("%s", g_lastError.c_str());
             return MR_ERR_ASSET;
         }
+        session->frameBegun = true;
         return MR_OK;
     } catch (const std::exception& exception) {
         remember(std::string("mr_begin_frame: ") + exception.what());
@@ -1571,6 +1603,895 @@ MR_API MrResult mr_entity_set_transform(
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INVALID_ARGUMENT;
     }
+    return MR_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Scene-editor backend, batch E1 (M11-01). Three refusals read MR_ERR_UNAVAILABLE
+// rather than MR_ERR_INVALID_ARGUMENT because they describe a path the current
+// state does not have: a HOST request from the convenience form, a mode switch
+// after the first successful frame, and any viewport call made outside HOST
+// mode (or the fifth create). What remains are ordinary argument failures.
+// ---------------------------------------------------------------------------
+
+bool requireHostMode(const char* entry, Session* session)
+{
+    if (session->renderer.presentMode() != mr::PresentMode::Host) {
+        remember(std::string(entry) + ": HOST present mode is not active.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    return true;
+}
+
+// The handle came back from mr_viewport_create, so anything the renderer does
+// not own is a host bug rather than UB we have to survive: refusing it keeps
+// the error defined even though the contract calls it undefined behaviour.
+bool requireOwnedViewport(const char* entry, Session* session, MrViewport* viewport)
+{
+    if (!viewport) {
+        remember(std::string(entry) + ": viewport is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    if (!session->renderer.ownsViewport(
+            reinterpret_cast<const mr::Viewport*>(viewport))) {
+        remember(std::string(entry) + ": viewport does not belong to this renderer.");
+        mr::logError("%s", g_lastError.c_str());
+        return false;
+    }
+    return true;
+}
+
+MR_API MrResult mr_set_present_mode(MrRenderer* renderer, MrPresentMode mode)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_set_present_mode", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (mode != MR_PRESENT_LIBRARY && mode != MR_PRESENT_HOST) {
+        remember("mr_set_present_mode: mode is not a MrPresentMode value.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->frameBegun) {
+        remember("mr_set_present_mode: the present mode is fixed after the first successful frame.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    // The convenience form owns a window whose swapchain has no consumer once
+    // presenting moves to the host, and its create path has no host device to
+    // draw into.
+    if (mode == MR_PRESENT_HOST && !session->attached) {
+        remember("mr_set_present_mode: MR_PRESENT_HOST requires the attached form.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    return applyKnob("mr_set_present_mode", [&] {
+        session->renderer.setPresentMode(
+            mode == MR_PRESENT_HOST ? mr::PresentMode::Host
+                                    : mr::PresentMode::Library);
+    });
+}
+
+MR_API MrResult mr_get_present_mode(MrRenderer* renderer, MrPresentMode* out_mode)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_get_present_mode", renderer, out_mode, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_present_mode", [&] {
+        *out_mode = session->renderer.presentMode() == mr::PresentMode::Host
+            ? MR_PRESENT_HOST
+            : MR_PRESENT_LIBRARY;
+    });
+}
+
+MR_API MrResult mr_viewport_create(
+    MrRenderer* renderer,
+    const MrViewportDesc* desc,
+    MrViewport** out_viewport)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_viewport_create",
+            renderer,
+            desc,
+            MR_VIEWPORT_DESC_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_viewport) {
+        remember("mr_viewport_create: out_viewport is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireHostMode("mr_viewport_create", session)) {
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (session->renderer.viewportCount() >= mr::Renderer::kMaxViewportCount) {
+        remember("mr_viewport_create: at most four viewports exist at once.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (desc->width > static_cast<uint32_t>(INT_MAX) ||
+        desc->height > static_cast<uint32_t>(INT_MAX)) {
+        remember("mr_viewport_create: width or height does not fit an int.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        std::string error;
+        mr::Viewport* viewport = session->renderer.createViewport(
+            static_cast<int>(desc->width),
+            static_cast<int>(desc->height),
+            error);
+        if (!viewport) {
+            remember("mr_viewport_create: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            return resultForFailure(error);
+        }
+        *out_viewport = reinterpret_cast<MrViewport*>(viewport);
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_viewport_create: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_viewport_create: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+MR_API MrResult mr_viewport_destroy(MrRenderer* renderer, MrViewport* viewport)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_viewport_destroy", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_destroy", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        std::string error;
+        if (!session->renderer.destroyViewport(
+                reinterpret_cast<mr::Viewport*>(viewport), error)) {
+            remember("mr_viewport_destroy: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            return resultForFailure(error);
+        }
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_viewport_destroy: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_viewport_destroy: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+MR_API MrResult mr_viewport_resize(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    uint32_t width,
+    uint32_t height)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_viewport_resize", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_resize", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (width == 0 || height == 0 ||
+        width > static_cast<uint32_t>(INT_MAX) ||
+        height > static_cast<uint32_t>(INT_MAX)) {
+        remember("mr_viewport_resize: width and height must be non-zero.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.resizeViewport(
+            *reinterpret_cast<mr::Viewport*>(viewport),
+            static_cast<int>(width),
+            static_cast<int>(height))) {
+        remember("mr_viewport_resize: the size was refused.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_viewport_set_view(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    const MrViewParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_viewport_set_view",
+            renderer,
+            params,
+            MR_VIEW_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_set_view", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::ViewportView view;
+    view.projection = params->projection;
+    view.fovY = params->fov_y_radians;
+    view.nearPlane = params->near_plane;
+    view.farPlane = params->far_plane;
+    view.orthoHeight = params->ortho_height;
+    view.position = glm::vec3(
+        params->position[0], params->position[1], params->position[2]);
+    view.target = glm::vec3(
+        params->target[0], params->target[1], params->target[2]);
+    view.up = glm::vec3(params->up[0], params->up[1], params->up[2]);
+    try {
+        std::string error;
+        if (!session->renderer.setViewportView(
+                *reinterpret_cast<mr::Viewport*>(viewport), view, error)) {
+            remember("mr_viewport_set_view: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_viewport_set_view: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_viewport_set_view: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+MR_API MrResult mr_viewport_render(MrRenderer* renderer, MrViewport* viewport)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_viewport_render", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_render", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireHostMode("mr_viewport_render", session)) {
+        return MR_ERR_UNAVAILABLE;
+    }
+    try {
+        std::string error;
+        if (!session->renderer.renderViewport(
+                *reinterpret_cast<mr::Viewport*>(viewport), error)) {
+            remember("Viewport frame failed: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            logFailureVerdict(error);
+            return resultForFailure(error);
+        }
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_viewport_render: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_viewport_render: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+MR_API MrResult mr_viewport_get_color_texture(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    MrViewportTexture* out_texture)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_viewport_get_color_texture",
+            renderer,
+            out_texture,
+            MR_VIEWPORT_TEXTURE_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_get_color_texture", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::Viewport& owned = *reinterpret_cast<const mr::Viewport*>(viewport);
+    if (!owned.color || owned.targetWidth <= 0 || owned.targetHeight <= 0) {
+        remember("mr_viewport_get_color_texture: the viewport has no colour target.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    return applyKnob("mr_viewport_get_color_texture", [&] {
+        out_texture->format = MR_VIEWPORT_FORMAT_RGBA8_UNORM;
+        out_texture->width = static_cast<uint32_t>(owned.targetWidth);
+        out_texture->height = static_cast<uint32_t>(owned.targetHeight);
+        out_texture->texture = owned.color.get();
+    });
+}
+
+MR_API MrResult mr_viewport_get_depth_texture(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    MrViewportTexture* out_texture)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_viewport_get_depth_texture",
+            renderer,
+            out_texture,
+            MR_VIEWPORT_TEXTURE_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_get_depth_texture", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::Viewport& owned = *reinterpret_cast<const mr::Viewport*>(viewport);
+    if (!owned.depth || owned.targetWidth <= 0 || owned.targetHeight <= 0) {
+        remember("mr_viewport_get_depth_texture: the viewport has no depth target.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    return applyKnob("mr_viewport_get_depth_texture", [&] {
+        out_texture->format = MR_VIEWPORT_FORMAT_D32_FLOAT;
+        out_texture->width = static_cast<uint32_t>(owned.targetWidth);
+        out_texture->height = static_cast<uint32_t>(owned.targetHeight);
+        out_texture->texture = owned.depth.get();
+    });
+}
+
+MR_API MrResult mr_viewport_wait(MrRenderer* renderer, MrViewport* viewport)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_viewport_wait", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!requireOwnedViewport("mr_viewport_wait", session, viewport)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        std::string error;
+        if (!session->renderer.waitViewport(error)) {
+            remember("mr_viewport_wait: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            logFailureVerdict(error);
+            return resultForFailure(error);
+        }
+        return MR_OK;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_viewport_wait: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_viewport_wait: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene-editor backend, batch E2 (M11-02). Read-only views of the installed
+// scene: identity, names, and the material data the importer parsed. Nothing
+// here writes renderer state, so no entry is a knob and none prints the
+// `Knob:` line the write families emit.
+// ---------------------------------------------------------------------------
+
+// The published spans are the frozen layout; a field added to any of the three
+// has to go past its anchor with a new span name rather than grow the v0 one.
+// MrPrimitiveInfo's v0 span is 60 bytes and the struct itself 64: the 64-bit
+// id forces an 8-byte alignment, so four bytes of tail padding follow the last
+// published field. That padding is never read or written, and beginGroup accepts
+// a host that declares the 60-byte span alone.
+static_assert(
+    sizeof(MrNodeInfo) == 152 && MR_NODE_INFO_V0_SIZE == 152,
+    "MrNodeInfo has drifted from its frozen layout");
+static_assert(
+    MR_PRIMITIVE_INFO_V0_SIZE == 60 && sizeof(MrPrimitiveInfo) == 64,
+    "MrPrimitiveInfo has drifted from its frozen layout");
+static_assert(
+    sizeof(MrMaterialInfo) == 184 && MR_MATERIAL_INFO_V0_SIZE == 184,
+    "MrMaterialInfo has drifted from its frozen layout");
+static_assert(
+    static_cast<uint32_t>(mr::asset::AlphaMode::Opaque) == 0 &&
+        static_cast<uint32_t>(mr::asset::AlphaMode::Mask) == 1 &&
+        static_cast<uint32_t>(mr::asset::AlphaMode::Blend) == 2,
+    "MrMaterialInfo.alpha_mode has drifted from mr::asset::AlphaMode");
+
+// The v1 identity: source code in the high half, node index in the low half.
+// A single installed source keeps the high half zero, so this is the node
+// index in every scene the library can install today.
+MrEntityId entityIdOf(std::size_t node)
+{
+    return static_cast<MrEntityId>(node);
+}
+
+// The name rule is mr_get_last_error's: a short buffer keeps the bytes that
+// fit (capacity - 1) plus a terminator and reports the truncation instead of
+// overrunning. A successful copy, like that entry, does not forget the last
+// error text.
+MrResult copyName(
+    const char* entry,
+    const std::string& text,
+    char* out,
+    uint32_t capacity)
+{
+    if (!out || capacity == 0) {
+        remember(std::string(entry) + ": out is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const std::size_t textBytes = text.size();
+    if (textBytes + 1 > static_cast<std::size_t>(capacity)) {
+        const std::size_t copyBytes = capacity - 1;
+        std::memcpy(out, text.data(), copyBytes);
+        out[copyBytes] = '\0';
+        return MR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out, text.c_str(), textBytes + 1);
+    return MR_OK;
+}
+
+MR_API MrResult mr_world_generation(MrRenderer* renderer, uint64_t* out_generation)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_world_generation", renderer, out_generation, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_world_generation", [&] {
+        *out_generation = session->renderer.worldGeneration();
+    });
+}
+
+MR_API MrResult mr_scene_node_count(MrRenderer* renderer, uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_scene_node_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_scene_node_count", [&] {
+        *out_count = static_cast<uint32_t>(session->renderer.entityCount());
+    });
+}
+
+MR_API MrResult mr_scene_node_info(
+    MrRenderer* renderer,
+    uint32_t node,
+    MrNodeInfo* out_info)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_scene_node_info",
+            renderer,
+            out_info,
+            MR_NODE_INFO_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (node >= session->renderer.entityCount()) {
+        remember("mr_scene_node_info: node is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::NodeSnapshot snapshot;
+    if (!session->renderer.nodeSnapshot(node, snapshot)) {
+        remember("mr_scene_node_info: node is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::asset::SceneNode& entry = session->renderer.scene().nodes[node];
+    const std::int64_t parent = entry.parent;
+    return applyKnob("mr_scene_node_info", [&] {
+        out_info->flags = (entry.inScene ? 1u : 0u) | (entry.hasMatrix ? 2u : 0u);
+        out_info->id = entityIdOf(node);
+        out_info->parent = parent < 0
+            ? MR_ENTITY_ID_NONE
+            : entityIdOf(static_cast<std::size_t>(parent));
+        out_info->translation[0] = snapshot.translation.x;
+        out_info->translation[1] = snapshot.translation.y;
+        out_info->translation[2] = snapshot.translation.z;
+        // glm::quat's storage order is w, x, y, z; the published order is x, y,
+        // z, w, the one glTF uses.
+        out_info->rotation[0] = snapshot.rotation.x;
+        out_info->rotation[1] = snapshot.rotation.y;
+        out_info->rotation[2] = snapshot.rotation.z;
+        out_info->rotation[3] = snapshot.rotation.w;
+        out_info->scale[0] = snapshot.scale.x;
+        out_info->scale[1] = snapshot.scale.y;
+        out_info->scale[2] = snapshot.scale.z;
+        // glm::mat4 stores columns contiguously, which is the published order.
+        const float* matrix = &snapshot.world[0][0];
+        for (int index = 0; index < 16; ++index) {
+            out_info->world_matrix[index] = matrix[index];
+        }
+        out_info->world_aabb_min[0] = snapshot.boundsMin.x;
+        out_info->world_aabb_min[1] = snapshot.boundsMin.y;
+        out_info->world_aabb_min[2] = snapshot.boundsMin.z;
+        out_info->world_aabb_max[0] = snapshot.boundsMax.x;
+        out_info->world_aabb_max[1] = snapshot.boundsMax.y;
+        out_info->world_aabb_max[2] = snapshot.boundsMax.z;
+    });
+}
+
+MR_API MrResult mr_scene_node_name(
+    MrRenderer* renderer,
+    uint32_t node,
+    char* out,
+    uint32_t capacity)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_scene_node_name", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (node >= session->renderer.entityCount()) {
+        remember("mr_scene_node_name: node is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return copyName(
+        "mr_scene_node_name",
+        session->renderer.scene().nodes[node].name,
+        out,
+        capacity);
+}
+
+MR_API MrResult mr_scene_primitive_count(MrRenderer* renderer, uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_scene_primitive_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_scene_primitive_count", [&] {
+        *out_count = static_cast<uint32_t>(session->renderer.scene().primitives.size());
+    });
+}
+
+MR_API MrResult mr_scene_primitive_info(
+    MrRenderer* renderer,
+    uint32_t primitive,
+    MrPrimitiveInfo* out_info)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_scene_primitive_info",
+            renderer,
+            out_info,
+            MR_PRIMITIVE_INFO_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (primitive >= session->renderer.scene().primitives.size()) {
+        remember("mr_scene_primitive_info: primitive is at or past the primitive table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::asset::Primitive& entry =
+        session->renderer.scene().primitives[primitive];
+    const int node = entry.node;
+    return applyKnob("mr_scene_primitive_info", [&] {
+        out_info->flags = (entry.skin >= 0 ? 1u : 0u) | (entry.morph >= 0 ? 2u : 0u);
+        out_info->node_id =
+            node < 0 ? MR_ENTITY_ID_NONE : entityIdOf(static_cast<std::size_t>(node));
+        out_info->node_index = node < 0 ? UINT32_MAX : static_cast<uint32_t>(node);
+        out_info->material = entry.material;
+        out_info->first_index = entry.firstIndex;
+        out_info->index_count = entry.indexCount;
+        out_info->vertex_count = entry.vertexCount;
+        out_info->world_aabb_min[0] = entry.boundsMin.x;
+        out_info->world_aabb_min[1] = entry.boundsMin.y;
+        out_info->world_aabb_min[2] = entry.boundsMin.z;
+        out_info->world_aabb_max[0] = entry.boundsMax.x;
+        out_info->world_aabb_max[1] = entry.boundsMax.y;
+        out_info->world_aabb_max[2] = entry.boundsMax.z;
+    });
+}
+
+MR_API MrResult mr_material_count(MrRenderer* renderer, uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_material_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_material_count", [&] {
+        *out_count = static_cast<uint32_t>(session->renderer.scene().materials.size());
+    });
+}
+
+MR_API MrResult mr_material_info(
+    MrRenderer* renderer,
+    uint32_t material,
+    MrMaterialInfo* out_info)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_material_info",
+            renderer,
+            out_info,
+            MR_MATERIAL_INFO_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (material >= session->renderer.scene().materials.size()) {
+        remember("mr_material_info: material is at or past the material table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::asset::Material& entry = session->renderer.scene().materials[material];
+    return applyKnob("mr_material_info", [&] {
+        out_info->alpha_mode = static_cast<uint32_t>(entry.alphaMode);
+        out_info->flags = (entry.doubleSided ? 1u << 0 : 0u) |
+            (entry.unlit ? 1u << 1 : 0u) |
+            (entry.hasIor ? 1u << 2 : 0u) |
+            (entry.hasSpecular ? 1u << 3 : 0u) |
+            (entry.hasClearcoat ? 1u << 4 : 0u) |
+            (entry.hasSheen ? 1u << 5 : 0u) |
+            (entry.hasAnisotropy ? 1u << 6 : 0u) |
+            (entry.hasIridescence ? 1u << 7 : 0u) |
+            (entry.hasTransmission ? 1u << 8 : 0u) |
+            (entry.hasVolume ? 1u << 9 : 0u) |
+            (entry.hasDiffuseTransmission ? 1u << 10 : 0u) |
+            (entry.hasDispersion ? 1u << 11 : 0u);
+        // The parsed-result mask, one bit per TextureRef in declaration order.
+        // A set bit says the glTF named an image, not that the renderer binds
+        // it: four maps have no sampler slot and three fall back to factors.
+        uint32_t mask = 0;
+        const mr::asset::TextureRef* refs[19] = {
+            &entry.baseColorTexture,
+            &entry.metallicRoughnessTexture,
+            &entry.normalTexture,
+            &entry.occlusionTexture,
+            &entry.emissiveTexture,
+            &entry.specularTexture,
+            &entry.specularColorTexture,
+            &entry.clearcoatTexture,
+            &entry.clearcoatRoughnessTexture,
+            &entry.clearcoatNormalTexture,
+            &entry.sheenColorTexture,
+            &entry.sheenRoughnessTexture,
+            &entry.anisotropyTexture,
+            &entry.iridescenceTexture,
+            &entry.iridescenceThicknessTexture,
+            &entry.transmissionTexture,
+            &entry.thicknessTexture,
+            &entry.diffuseTransmissionTexture,
+            &entry.diffuseTransmissionColorTexture,
+        };
+        for (uint32_t bit = 0; bit < 19; ++bit) {
+            if (*refs[bit]) {
+                mask |= 1u << bit;
+            }
+        }
+        out_info->texture_mask = mask;
+        out_info->base_color_factor[0] = entry.baseColorFactor.x;
+        out_info->base_color_factor[1] = entry.baseColorFactor.y;
+        out_info->base_color_factor[2] = entry.baseColorFactor.z;
+        out_info->base_color_factor[3] = entry.baseColorFactor.w;
+        out_info->emissive_factor[0] = entry.emissiveFactor.x;
+        out_info->emissive_factor[1] = entry.emissiveFactor.y;
+        out_info->emissive_factor[2] = entry.emissiveFactor.z;
+        out_info->emissive_strength = entry.emissiveStrength;
+        out_info->metallic_factor = entry.metallicFactor;
+        out_info->roughness_factor = entry.roughnessFactor;
+        out_info->alpha_cutoff = entry.alphaCutoff;
+        out_info->normal_scale = entry.normalScale;
+        out_info->occlusion_strength = entry.occlusionStrength;
+        out_info->ior = entry.ior;
+        out_info->specular_factor = entry.specularFactor;
+        out_info->specular_color_factor[0] = entry.specularColorFactor.x;
+        out_info->specular_color_factor[1] = entry.specularColorFactor.y;
+        out_info->specular_color_factor[2] = entry.specularColorFactor.z;
+        out_info->clearcoat_factor = entry.clearcoatFactor;
+        out_info->clearcoat_roughness_factor = entry.clearcoatRoughnessFactor;
+        out_info->clearcoat_normal_scale = entry.clearcoatNormalScale;
+        out_info->sheen_color_factor[0] = entry.sheenColorFactor.x;
+        out_info->sheen_color_factor[1] = entry.sheenColorFactor.y;
+        out_info->sheen_color_factor[2] = entry.sheenColorFactor.z;
+        out_info->sheen_roughness_factor = entry.sheenRoughnessFactor;
+        out_info->anisotropy_strength = entry.anisotropyStrength;
+        out_info->anisotropy_rotation = entry.anisotropyRotation;
+        out_info->iridescence_factor = entry.iridescenceFactor;
+        out_info->iridescence_ior = entry.iridescenceIor;
+        out_info->iridescence_thickness_minimum = entry.iridescenceThicknessMinimum;
+        out_info->iridescence_thickness_maximum = entry.iridescenceThicknessMaximum;
+        out_info->transmission_factor = entry.transmissionFactor;
+        out_info->thickness_factor = entry.thicknessFactor;
+        out_info->attenuation_distance = entry.attenuationDistance;
+        out_info->attenuation_color[0] = entry.attenuationColor.x;
+        out_info->attenuation_color[1] = entry.attenuationColor.y;
+        out_info->attenuation_color[2] = entry.attenuationColor.z;
+        out_info->diffuse_transmission_factor = entry.diffuseTransmissionFactor;
+        out_info->diffuse_transmission_color_factor[0] = entry.diffuseTransmissionColorFactor.x;
+        out_info->diffuse_transmission_color_factor[1] = entry.diffuseTransmissionColorFactor.y;
+        out_info->diffuse_transmission_color_factor[2] = entry.diffuseTransmissionColorFactor.z;
+        out_info->dispersion = entry.dispersion;
+    });
+}
+
+MR_API MrResult mr_material_name(
+    MrRenderer* renderer,
+    uint32_t material,
+    char* out,
+    uint32_t capacity)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_material_name", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (material >= session->renderer.scene().materials.size()) {
+        remember("mr_material_name: material is at or past the material table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return copyName(
+        "mr_material_name",
+        session->renderer.scene().materials[material].name,
+        out,
+        capacity);
+}
+
+// ---------------------------------------------------------------------------
+// Scene-editor backend, batch E3 (M11-03). The writable half of a material:
+// factors only. A write stores into the installed scene and leaves the next
+// draw to consume it, so nothing here creates a pipeline, a variant or a GPU
+// object, and nothing survives a reload. The getter is a knob-channel read in
+// the shape of mr_material_info; the setter stores and returns.
+// ---------------------------------------------------------------------------
+
+static_assert(
+    sizeof(MrMaterialParams) == 172 && MR_MATERIAL_PARAMS_V0_SIZE == 172,
+    "MrMaterialParams has drifted from its frozen layout");
+
+// The getter packs and the setter stores the same field list, so one pair of
+// helpers keeps the two directions from drifting apart. size is the host's
+// declaration and beginGroup already read it; neither helper touches it.
+void packMaterialParams(const mr::asset::Material& entry, MrMaterialParams& out)
+{
+    out.base_color_factor[0] = entry.baseColorFactor.x;
+    out.base_color_factor[1] = entry.baseColorFactor.y;
+    out.base_color_factor[2] = entry.baseColorFactor.z;
+    out.base_color_factor[3] = entry.baseColorFactor.w;
+    out.emissive_factor[0] = entry.emissiveFactor.x;
+    out.emissive_factor[1] = entry.emissiveFactor.y;
+    out.emissive_factor[2] = entry.emissiveFactor.z;
+    out.emissive_strength = entry.emissiveStrength;
+    out.metallic_factor = entry.metallicFactor;
+    out.roughness_factor = entry.roughnessFactor;
+    out.alpha_cutoff = entry.alphaCutoff;
+    out.normal_scale = entry.normalScale;
+    out.occlusion_strength = entry.occlusionStrength;
+    out.ior = entry.ior;
+    out.specular_factor = entry.specularFactor;
+    out.specular_color_factor[0] = entry.specularColorFactor.x;
+    out.specular_color_factor[1] = entry.specularColorFactor.y;
+    out.specular_color_factor[2] = entry.specularColorFactor.z;
+    out.clearcoat_factor = entry.clearcoatFactor;
+    out.clearcoat_roughness_factor = entry.clearcoatRoughnessFactor;
+    out.clearcoat_normal_scale = entry.clearcoatNormalScale;
+    out.sheen_color_factor[0] = entry.sheenColorFactor.x;
+    out.sheen_color_factor[1] = entry.sheenColorFactor.y;
+    out.sheen_color_factor[2] = entry.sheenColorFactor.z;
+    out.sheen_roughness_factor = entry.sheenRoughnessFactor;
+    out.anisotropy_strength = entry.anisotropyStrength;
+    out.anisotropy_rotation = entry.anisotropyRotation;
+    out.iridescence_factor = entry.iridescenceFactor;
+    out.iridescence_ior = entry.iridescenceIor;
+    out.iridescence_thickness_minimum = entry.iridescenceThicknessMinimum;
+    out.iridescence_thickness_maximum = entry.iridescenceThicknessMaximum;
+    out.transmission_factor = entry.transmissionFactor;
+    out.thickness_factor = entry.thicknessFactor;
+    out.attenuation_distance = entry.attenuationDistance;
+    out.attenuation_color[0] = entry.attenuationColor.x;
+    out.attenuation_color[1] = entry.attenuationColor.y;
+    out.attenuation_color[2] = entry.attenuationColor.z;
+    out.diffuse_transmission_factor = entry.diffuseTransmissionFactor;
+    out.diffuse_transmission_color_factor[0] = entry.diffuseTransmissionColorFactor.x;
+    out.diffuse_transmission_color_factor[1] = entry.diffuseTransmissionColorFactor.y;
+    out.diffuse_transmission_color_factor[2] = entry.diffuseTransmissionColorFactor.z;
+    out.dispersion = entry.dispersion;
+}
+
+void storeMaterialParams(const MrMaterialParams& params, mr::asset::Material& entry)
+{
+    entry.baseColorFactor = glm::vec4(
+        params.base_color_factor[0],
+        params.base_color_factor[1],
+        params.base_color_factor[2],
+        params.base_color_factor[3]);
+    entry.emissiveFactor = glm::vec3(
+        params.emissive_factor[0], params.emissive_factor[1], params.emissive_factor[2]);
+    entry.emissiveStrength = params.emissive_strength;
+    entry.metallicFactor = params.metallic_factor;
+    entry.roughnessFactor = params.roughness_factor;
+    entry.alphaCutoff = params.alpha_cutoff;
+    entry.normalScale = params.normal_scale;
+    entry.occlusionStrength = params.occlusion_strength;
+    entry.ior = params.ior;
+    entry.specularFactor = params.specular_factor;
+    entry.specularColorFactor = glm::vec3(
+        params.specular_color_factor[0],
+        params.specular_color_factor[1],
+        params.specular_color_factor[2]);
+    entry.clearcoatFactor = params.clearcoat_factor;
+    entry.clearcoatRoughnessFactor = params.clearcoat_roughness_factor;
+    entry.clearcoatNormalScale = params.clearcoat_normal_scale;
+    entry.sheenColorFactor = glm::vec3(
+        params.sheen_color_factor[0],
+        params.sheen_color_factor[1],
+        params.sheen_color_factor[2]);
+    entry.sheenRoughnessFactor = params.sheen_roughness_factor;
+    entry.anisotropyStrength = params.anisotropy_strength;
+    entry.anisotropyRotation = params.anisotropy_rotation;
+    entry.iridescenceFactor = params.iridescence_factor;
+    entry.iridescenceIor = params.iridescence_ior;
+    entry.iridescenceThicknessMinimum = params.iridescence_thickness_minimum;
+    entry.iridescenceThicknessMaximum = params.iridescence_thickness_maximum;
+    entry.transmissionFactor = params.transmission_factor;
+    entry.thicknessFactor = params.thickness_factor;
+    entry.attenuationDistance = params.attenuation_distance;
+    entry.attenuationColor = glm::vec3(
+        params.attenuation_color[0],
+        params.attenuation_color[1],
+        params.attenuation_color[2]);
+    entry.diffuseTransmissionFactor = params.diffuse_transmission_factor;
+    entry.diffuseTransmissionColorFactor = glm::vec3(
+        params.diffuse_transmission_color_factor[0],
+        params.diffuse_transmission_color_factor[1],
+        params.diffuse_transmission_color_factor[2]);
+    entry.dispersion = params.dispersion;
+}
+
+MR_API MrResult mr_material_get_params(
+    MrRenderer* renderer,
+    uint32_t material,
+    MrMaterialParams* out_params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_material_get_params",
+            renderer,
+            out_params,
+            MR_MATERIAL_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (material >= session->renderer.scene().materials.size()) {
+        remember("mr_material_get_params: material is at or past the material table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::asset::Material& entry = session->renderer.scene().materials[material];
+    return applyKnob("mr_material_get_params", [&] { packMaterialParams(entry, *out_params); });
+}
+
+MR_API MrResult mr_material_set_params(
+    MrRenderer* renderer,
+    uint32_t material,
+    const MrMaterialParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_material_set_params",
+            renderer,
+            params,
+            MR_MATERIAL_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::asset::Material* entry = session->renderer.materialForWrite(material);
+    if (entry == nullptr) {
+        remember("mr_material_set_params: material is at or past the material table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // A refused write stores nothing: every check above runs before this line,
+    // so the read-back after a refusal is the value that was there before.
+    storeMaterialParams(*params, *entry);
     return MR_OK;
 }
 

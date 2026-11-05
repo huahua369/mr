@@ -68,7 +68,11 @@ extern "C"
         MR_ERR_OUT_OF_MEMORY = 2,
         MR_ERR_DEVICE_LOST = 3,
         MR_ERR_ASSET = 4,
-        MR_ERR_INTERNAL = 5
+        MR_ERR_INTERNAL = 5,
+        /* The entry exists but the current state or build has no such path:
+         * a viewport outside HOST present mode, for instance. Not a malformed
+         * argument. Added with batch M11-01 E1. */
+        MR_ERR_UNAVAILABLE = 6
     } MrResult;
 
     /* Mirrors mr::CameraMode (src/render/camera.h). The numbers are the ABI and
@@ -988,6 +992,438 @@ extern "C"
         MrRenderer* renderer,
         uint32_t entity,
         const MrEntityTransform* transform);
+
+    /* ---------------------------------------------------------------------
+     * Scene-editor backend, batch E1 (M11-01): present mode, offscreen
+     * viewports and orthographic views.
+     *
+     * A host that adopted its own SDL_GPUDevice (MrDesc.interop, M8-01 batch
+     * E7) can ask the library to stop presenting to the window and draw into
+     * viewport textures instead. The switch is made once, before the first
+     * successful mr_begin_frame: from then on that entry advances animation
+     * and background loading only, and every picture comes from
+     * mr_viewport_render. The default, MR_PRESENT_LIBRARY, is the behaviour
+     * every earlier header described and stays byte-for-byte unchanged.
+     *
+     * A viewport owns one single-sample RGBA8 colour target and one D32
+     * depth target: MrDesc.msaa still decides the sample count the internal
+     * passes run at, and the colour target is what the tonemap chain resolves
+     * into. A viewport without mr_viewport_set_view follows the library
+     * camera, which is what lets its output match mr_capture.
+     * ------------------------------------------------------------------- */
+
+    typedef enum MrPresentMode
+    {
+        MR_PRESENT_LIBRARY = 0,
+        MR_PRESENT_HOST = 1
+    } MrPresentMode;
+
+    typedef enum MrProjection
+    {
+        MR_PROJECTION_PERSPECTIVE = 0,
+        MR_PROJECTION_ORTHOGRAPHIC = 1
+    } MrProjection;
+
+    typedef enum MrViewportFormat
+    {
+        MR_VIEWPORT_FORMAT_RGBA8_UNORM = 0,
+        MR_VIEWPORT_FORMAT_D32_FLOAT = 1
+    } MrViewportFormat;
+
+    /* Opaque viewport handle. Created by mr_viewport_create, reclaimed by
+     * mr_viewport_destroy or mr_destroy. */
+    typedef struct MrViewport MrViewport;
+
+    typedef struct MrViewportDesc
+    {
+        uint32_t size;
+        /* Pixel size of the two targets. Zero in either dimension picks the
+         * renderer's window pixel size at create time. */
+        uint32_t width;
+        uint32_t height;
+    } MrViewportDesc;
+
+/* Span of the layout first published: every field through height. */
+#define MR_VIEWPORT_DESC_V0_SIZE MR_FIELD_SPAN(MrViewportDesc, height)
+
+#define MR_VIEWPORT_DESC_INIT \
+    { (uint32_t)sizeof(MrViewportDesc), 0, 0 }
+
+    /* The view a viewport renders with. projection is a MrProjection value.
+     * Perspective frames fov_y_radians; orthographic frames ortho_height world
+     * units of height and ignores fov_y_radians. A degenerate view -- zero
+     * planes, a non-positive fov or ortho_height, up parallel to the view
+     * direction, or a non-finite component -- is refused. */
+    typedef struct MrViewParams
+    {
+        uint32_t size;
+        uint32_t projection;
+        float fov_y_radians;
+        float near_plane;
+        float far_plane;
+        float ortho_height;
+        float position[3];
+        float target[3];
+        float up[3];
+    } MrViewParams;
+
+/* Span of the layout first published: every field through up. */
+#define MR_VIEW_PARAMS_V0_SIZE MR_FIELD_SPAN(MrViewParams, up)
+
+#define MR_VIEW_PARAMS_INIT \
+    { (uint32_t)sizeof(MrViewParams), 0, 0.0f, 0.0f, 0.0f, 0.0f, \
+      { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
+
+    /* Borrowed handle to a viewport target. texture is the SDL_GPUTexture* the
+     * library created; the host must not release it. The pointer stays valid
+     * until mr_viewport_resize, mr_viewport_destroy or mr_destroy. */
+    typedef struct MrViewportTexture
+    {
+        uint32_t size;
+        uint32_t format;
+        uint32_t width;
+        uint32_t height;
+        void* texture;
+    } MrViewportTexture;
+
+/* Span of the layout first published: every field through texture. */
+#define MR_VIEWPORT_TEXTURE_V0_SIZE MR_FIELD_SPAN(MrViewportTexture, texture)
+
+#define MR_VIEWPORT_TEXTURE_INIT \
+    { (uint32_t)sizeof(MrViewportTexture), 0, 0, 0, 0 }
+
+    /* Chooses who presents. MR_PRESENT_HOST requires the attached form and
+     * must be set before the first successful mr_begin_frame; a later switch,
+     * and the convenience form asking for MR_PRESENT_HOST, return
+     * MR_ERR_UNAVAILABLE. */
+    MR_API MrResult mr_set_present_mode(MrRenderer* renderer, MrPresentMode mode);
+
+    /* Reports the active mode; MR_PRESENT_LIBRARY until a host sets one. */
+    MR_API MrResult mr_get_present_mode(MrRenderer* renderer, MrPresentMode* out_mode);
+
+    /* Creates an offscreen viewport. HOST mode only; at most four exist at
+     * once, and the fifth create returns MR_ERR_UNAVAILABLE. The handle is
+     * owned by the renderer and reclaimed by mr_viewport_destroy or
+     * mr_destroy. */
+    MR_API MrResult mr_viewport_create(
+        MrRenderer* renderer,
+        const MrViewportDesc* desc,
+        MrViewport** out_viewport);
+
+    /* Releases the viewport and its two targets. Repeating it, or using the
+     * handle afterwards, is undefined behaviour and the host's responsibility. */
+    MR_API MrResult mr_viewport_destroy(MrRenderer* renderer, MrViewport* viewport);
+
+    /* Resizes the targets; zero in either dimension is refused. Both targets
+     * are recreated before the next mr_viewport_render. */
+    MR_API MrResult mr_viewport_resize(
+        MrRenderer* renderer,
+        MrViewport* viewport,
+        uint32_t width,
+        uint32_t height);
+
+    /* Sets the view the viewport renders with. Until this succeeds the
+     * viewport follows the library camera. */
+    MR_API MrResult mr_viewport_set_view(
+        MrRenderer* renderer,
+        MrViewport* viewport,
+        const MrViewParams* params);
+
+    /* Draws one frame of the loaded scene into the viewport. HOST mode only;
+     * never acquires or presents the swapchain. Each viewport may be rendered
+     * once per host frame, and several viewports may share a frame. */
+    MR_API MrResult mr_viewport_render(MrRenderer* renderer, MrViewport* viewport);
+
+    /* Borrows the viewport colour target: MR_VIEWPORT_FORMAT_RGBA8_UNORM. */
+    MR_API MrResult mr_viewport_get_color_texture(
+        MrRenderer* renderer,
+        MrViewport* viewport,
+        MrViewportTexture* out_texture);
+
+    /* Borrows the viewport depth target: MR_VIEWPORT_FORMAT_D32_FLOAT. The
+     * texture is not guaranteed to carry the SAMPLER usage. */
+    MR_API MrResult mr_viewport_get_depth_texture(
+        MrRenderer* renderer,
+        MrViewport* viewport,
+        MrViewportTexture* out_texture);
+
+    /* Waits until the viewport's last submitted render completed on the GPU,
+     * which is the precondition for reading either target back. */
+    MR_API MrResult mr_viewport_wait(MrRenderer* renderer, MrViewport* viewport);
+
+    /* ---------------------------------------------------------------------
+     * Scene-editor backend, batch E2 (M11-02): scene introspection, names and
+     * material names.
+     *
+     * Read-only views of the loaded scene. Every count is the size of the
+     * renderer's internal table and an upper bound rather than an enumeration,
+     * the same rule mr_entity_count states: a node the selected glTF scene
+     * does not reach keeps its slot and reports in_scene = 0.
+     *
+     * Identity is a 64-bit MrEntityId. v1 packs the source code into the high
+     * 32 bits and the node index into the low 32 (a single source keeps the
+     * high half zero). An id does not survive a load: mr_world_generation
+     * increments on every successful load, and a host compares generations
+     * before trusting an id it kept. MR_ENTITY_ID_NONE is the id of nothing --
+     * the absent parent, the primitive that names no node.
+     * ------------------------------------------------------------------- */
+
+    typedef uint64_t MrEntityId;
+
+/* The absent parent / absent node. */
+#define MR_ENTITY_ID_NONE UINT64_MAX
+
+    /* One entry per glTF node. translation / rotation / scale and world_matrix
+     * are the pose the current frame draws: a clip drives the channels it has,
+     * everything else follows the stored baseline mr_entity_get_transform
+     * reports, so a static scene reads the same numbers from both entries.
+     * rotation is x, y, z, w and world_matrix is column-major.
+     *
+     * flags: bit0 in_scene, bit1 has_matrix; every other bit is zero.
+     *
+     * The world AABB unions this node's primitives and every descendant's, the
+     * box a scene tree would frame when the node is selected. A node whose
+     * subtree carries no geometry reports a zero-size box at the node origin
+     * (world_matrix[3]). */
+    typedef struct MrNodeInfo
+    {
+        uint32_t size;
+        uint32_t flags;
+        MrEntityId id;
+        MrEntityId parent;
+        float translation[3];
+        float rotation[4];
+        float scale[3];
+        float world_matrix[16];
+        float world_aabb_min[3];
+        float world_aabb_max[3];
+    } MrNodeInfo;
+
+/* Span of the layout first published: every field through world_aabb_max. */
+#define MR_NODE_INFO_V0_SIZE MR_FIELD_SPAN(MrNodeInfo, world_aabb_max)
+
+#define MR_NODE_INFO_INIT                                                        \
+    { (uint32_t)sizeof(MrNodeInfo), 0, MR_ENTITY_ID_NONE, MR_ENTITY_ID_NONE,     \
+      { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f },    \
+      { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,  \
+        0.0f, 0.0f, 0.0f, 0.0f },                                                \
+      { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
+
+    /* One entry per drawable primitive. material is the effective material
+     * index after KHR_materials_variants was resolved at load. node_index is
+     * the owning SceneNode slot and UINT32_MAX when the primitive names none;
+     * node_id carries the same statement in id form (MR_ENTITY_ID_NONE).
+     *
+     * flags: bit0 skinned, bit1 morphed; every other bit is zero.
+     *
+     * world_aabb is the box the last pose pass produced, which for a skinned
+     * primitive is rebuilt from the joint palette. */
+    typedef struct MrPrimitiveInfo
+    {
+        uint32_t size;
+        uint32_t flags;
+        MrEntityId node_id;
+        uint32_t node_index;
+        uint32_t material;
+        uint32_t first_index;
+        uint32_t index_count;
+        uint32_t vertex_count;
+        float world_aabb_min[3];
+        float world_aabb_max[3];
+    } MrPrimitiveInfo;
+
+/* Span of the layout first published: every field through world_aabb_max. */
+#define MR_PRIMITIVE_INFO_V0_SIZE MR_FIELD_SPAN(MrPrimitiveInfo, world_aabb_max)
+
+#define MR_PRIMITIVE_INFO_INIT                                                   \
+    { (uint32_t)sizeof(MrPrimitiveInfo), 0, MR_ENTITY_ID_NONE, UINT32_MAX, 0,    \
+      0, 0, 0, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
+
+    /* One entry per material. alpha_mode publishes the internal AlphaMode
+     * numbers: 0 opaque, 1 mask, 2 blend.
+     *
+     * flags: bit0 double_sided, bit1 unlit, bit2 has_ior, bit3 has_specular,
+     * bit4 has_clearcoat, bit5 has_sheen, bit6 has_anisotropy, bit7
+     * has_iridescence, bit8 has_transmission, bit9 has_volume, bit10
+     * has_diffuse_transmission, bit11 has_dispersion; every other bit is zero.
+     *
+     * texture_mask reports what the importer parsed, one bit per TextureRef in
+     * Material declaration order: 0 baseColor, 1 metallicRoughness, 2 normal,
+     * 3 occlusion, 4 emissive, 5 specular, 6 specularColor, 7 clearcoat, 8
+     * clearcoatRoughness, 9 clearcoatNormal, 10 sheenColor, 11 sheenRoughness,
+     * 12 anisotropy, 13 iridescence, 14 iridescenceThickness, 15 transmission,
+     * 16 thickness, 17 diffuseTransmission, 18 diffuseTransmissionColor. It is
+     * not the bound-slot set: four of these maps have no sampler slot and three
+     * fall back to their extension factor (M6-04).
+     *
+     * emissive_factor is the effective product the shader consumes, glTF
+     * emissiveFactor times emissive_strength, exactly as the importer stores
+     * it. attenuation_distance is +infinity when the volume specification
+     * default applies. */
+    typedef struct MrMaterialInfo
+    {
+        uint32_t size;
+        uint32_t alpha_mode;
+        uint32_t flags;
+        uint32_t texture_mask;
+        float base_color_factor[4];
+        float emissive_factor[3];
+        float emissive_strength;
+        float metallic_factor;
+        float roughness_factor;
+        float alpha_cutoff;
+        float normal_scale;
+        float occlusion_strength;
+        float ior;
+        float specular_factor;
+        float specular_color_factor[3];
+        float clearcoat_factor;
+        float clearcoat_roughness_factor;
+        float clearcoat_normal_scale;
+        float sheen_color_factor[3];
+        float sheen_roughness_factor;
+        float anisotropy_strength;
+        float anisotropy_rotation;
+        float iridescence_factor;
+        float iridescence_ior;
+        float iridescence_thickness_minimum;
+        float iridescence_thickness_maximum;
+        float transmission_factor;
+        float thickness_factor;
+        float attenuation_distance;
+        float attenuation_color[3];
+        float diffuse_transmission_factor;
+        float diffuse_transmission_color_factor[3];
+        float dispersion;
+    } MrMaterialInfo;
+
+/* Span of the layout first published: every field through dispersion. */
+#define MR_MATERIAL_INFO_V0_SIZE MR_FIELD_SPAN(MrMaterialInfo, dispersion)
+
+#define MR_MATERIAL_INFO_INIT { (uint32_t)sizeof(MrMaterialInfo) }
+
+    /* The writable half of one material: the factors mr_material_info reports,
+     * in the same order. alpha_mode, flags and the texture references are
+     * absent because changing them would change the pipeline key, the shader
+     * variant or the sampler set, which the load owns; only factors move at
+     * runtime. emissive_factor is the effective product the shader consumes,
+     * and attenuation_distance is +infinity when the volume specification
+     * default applies, exactly as MrMaterialInfo states them;
+     * emissive_strength is carried for symmetry only, because the product in
+     * emissive_factor is what the shader reads. */
+    typedef struct MrMaterialParams
+    {
+        uint32_t size;
+        float base_color_factor[4];
+        float emissive_factor[3];
+        float emissive_strength;
+        float metallic_factor;
+        float roughness_factor;
+        float alpha_cutoff;
+        float normal_scale;
+        float occlusion_strength;
+        float ior;
+        float specular_factor;
+        float specular_color_factor[3];
+        float clearcoat_factor;
+        float clearcoat_roughness_factor;
+        float clearcoat_normal_scale;
+        float sheen_color_factor[3];
+        float sheen_roughness_factor;
+        float anisotropy_strength;
+        float anisotropy_rotation;
+        float iridescence_factor;
+        float iridescence_ior;
+        float iridescence_thickness_minimum;
+        float iridescence_thickness_maximum;
+        float transmission_factor;
+        float thickness_factor;
+        float attenuation_distance;
+        float attenuation_color[3];
+        float diffuse_transmission_factor;
+        float diffuse_transmission_color_factor[3];
+        float dispersion;
+    } MrMaterialParams;
+
+/* Span of the layout first published: every field through dispersion. */
+#define MR_MATERIAL_PARAMS_V0_SIZE MR_FIELD_SPAN(MrMaterialParams, dispersion)
+
+#define MR_MATERIAL_PARAMS_INIT { (uint32_t)sizeof(MrMaterialParams) }
+
+    /* Reports the load generation. Zero means no scene has been installed
+     * yet; every successful load, including a swap to another model,
+     * increments it by one. */
+    MR_API MrResult mr_world_generation(MrRenderer* renderer, uint64_t* out_generation);
+
+    /* Reports the node table size, including nodes the selected scene does not
+     * reach. */
+    MR_API MrResult mr_scene_node_count(MrRenderer* renderer, uint32_t* out_count);
+
+    /* Reads one node's pose, world matrix and world AABB. Any index inside the
+     * table is readable; in_scene in flags tells whether the node belongs to
+     * the selected scene. */
+    MR_API MrResult mr_scene_node_info(
+        MrRenderer* renderer,
+        uint32_t node,
+        MrNodeInfo* out_info);
+
+    /* Copies one node's name. The text is NUL-terminated; a buffer too small
+     * for the whole name receives the truncated text and MR_ERR_OUT_OF_MEMORY,
+     * the way mr_get_last_error reports truncation. An unnamed node writes an
+     * empty string. */
+    MR_API MrResult mr_scene_node_name(
+        MrRenderer* renderer,
+        uint32_t node,
+        char* out,
+        uint32_t capacity);
+
+    /* Reports the primitive table size. */
+    MR_API MrResult mr_scene_primitive_count(MrRenderer* renderer, uint32_t* out_count);
+
+    /* Reads one primitive's owner, material range and world AABB. */
+    MR_API MrResult mr_scene_primitive_info(
+        MrRenderer* renderer,
+        uint32_t primitive,
+        MrPrimitiveInfo* out_info);
+
+    /* Reports the material table size. */
+    MR_API MrResult mr_material_count(MrRenderer* renderer, uint32_t* out_count);
+
+    /* Reads one material's factors, flags and parsed texture mask. */
+    MR_API MrResult mr_material_info(
+        MrRenderer* renderer,
+        uint32_t material,
+        MrMaterialInfo* out_info);
+
+    /* Copies one material's name with the same truncation contract
+     * mr_scene_node_name states. A material the file did not name writes an
+     * empty string. */
+    MR_API MrResult mr_material_name(
+        MrRenderer* renderer,
+        uint32_t material,
+        char* out,
+        uint32_t capacity);
+
+    /* Reads one material's writable factors. The values are the factor fields
+     * mr_material_info reports; the flags, alpha mode and texture mask stay
+     * with that entry. */
+    MR_API MrResult mr_material_get_params(
+        MrRenderer* renderer,
+        uint32_t material,
+        MrMaterialParams* out_params);
+
+    /* Replaces one material's factors. Every factor is written, so changing
+     * one is a read-modify-write of the record mr_material_get_params
+     * returns. Values are stored as written -- no clamping, no range
+     * rejection -- and the next draw reads them; a write does not survive a
+     * reload. A write also cannot create the transmission pass, which the
+     * load decides: a material the load did not route there keeps drawing
+     * opaque until the next load even when the written transmission factor
+     * is positive. */
+    MR_API MrResult mr_material_set_params(
+        MrRenderer* renderer,
+        uint32_t material,
+        const MrMaterialParams* params);
 
 #if defined(__cplusplus)
 }
