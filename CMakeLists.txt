@@ -453,7 +453,28 @@ set(MR_CAPI_SYMBOLS
   mr_get_native_device
   mr_entity_count
   mr_entity_get_transform
-  mr_entity_set_transform)
+  mr_entity_set_transform
+  mr_set_present_mode
+  mr_get_present_mode
+  mr_viewport_create
+  mr_viewport_destroy
+  mr_viewport_resize
+  mr_viewport_set_view
+  mr_viewport_render
+  mr_viewport_get_color_texture
+  mr_viewport_get_depth_texture
+  mr_viewport_wait
+  mr_world_generation
+  mr_scene_node_count
+  mr_scene_node_info
+  mr_scene_node_name
+  mr_scene_primitive_count
+  mr_scene_primitive_info
+  mr_material_count
+  mr_material_info
+  mr_material_name
+  mr_material_get_params
+  mr_material_set_params)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

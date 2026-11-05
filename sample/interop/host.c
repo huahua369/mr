@@ -21,7 +21,7 @@
 #include <string.h>
 
 #define INTEROP_USAGE \
-    "usage: mr_interop_host --window | --device | --refuse | --span | --events\n" \
+    "usage: mr_interop_host --window | --device | --refuse | --span | --events | --viewport\n" \
     "                     [--model PATH] [--frames N] [--capture PATH]\n" \
     "                     [--driver NAME] [--shader-dir PATH]\n"
 
@@ -216,6 +216,198 @@ static int expectAbiRefusal(const char* stage, MrResult result, const char* want
     }
     printf("mr_interop_host: events: %s refused with the frozen text\n", stage);
     return 0;
+}
+
+/* A create the state does not allow answers MR_ERR_UNAVAILABLE, not an argument
+ * error, so the events helper above cannot be reused: the code and the frozen
+ * text are both part of the contract. */
+static int expectViewportRefusal(
+    MrRenderer* renderer,
+    uint32_t width,
+    uint32_t height,
+    const char* want)
+{
+    MrViewportDesc desc = MR_VIEWPORT_DESC_INIT;
+    MrViewport* viewport = NULL;
+    char text[256];
+    MrResult result;
+
+    desc.width = width;
+    desc.height = height;
+    result = mr_viewport_create(renderer, &desc, &viewport);
+    if (result != MR_ERR_UNAVAILABLE || viewport) {
+        printf("mr_interop_host: viewport: mr_viewport_create answered %d, wanted %d\n",
+            (int)result, (int)MR_ERR_UNAVAILABLE);
+        return 1;
+    }
+    if (mr_get_last_error(text, (uint32_t)sizeof(text)) != MR_OK || strcmp(text, want) != 0) {
+        printf("mr_interop_host: viewport: create refusal text is \"%s\", wanted \"%s\"\n",
+            text, want);
+        return 1;
+    }
+    printf("mr_interop_host: viewport: refused as expected: %s\n", text);
+    return 0;
+}
+
+/* Reads one lent viewport target back to a BMP. The library lends the texture
+ * and nothing else: the copy pass, the wait and the map below are the host's
+ * own work on the device it adopted, which is what makes the comparison with
+ * mr_capture meaningful rather than two reads of the same library side effect. */
+static int saveTextureBmp(
+    SDL_GPUDevice* device,
+    SDL_GPUTexture* texture,
+    int width,
+    int height,
+    const char* path,
+    size_t* nonzeroBytes)
+{
+    SDL_GPUTransferBufferCreateInfo transferInfo;
+    SDL_GPUTransferBuffer* transfer = NULL;
+    SDL_GPUCommandBuffer* command = NULL;
+    SDL_GPUTextureRegion source;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_GPUFence* fence = NULL;
+    void* mapped = NULL;
+    SDL_Surface* surface = NULL;
+    size_t byteCount;
+    size_t index;
+    int saved = 0;
+
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
+    byteCount = (size_t)width * (size_t)height * 4u;
+    memset(&transferInfo, 0, sizeof(transferInfo));
+    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    transferInfo.size = (Uint32)byteCount;
+    transfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
+    if (!transfer) {
+        printf("mr_interop_host: viewport: SDL_CreateGPUTransferBuffer failed: %s\n",
+            SDL_GetError());
+        goto done;
+    }
+    command = SDL_AcquireGPUCommandBuffer(device);
+    if (!command) {
+        printf("mr_interop_host: viewport: SDL_AcquireGPUCommandBuffer failed: %s\n",
+            SDL_GetError());
+        goto done;
+    }
+    {
+        SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+        if (!copyPass) {
+            printf("mr_interop_host: viewport: SDL_BeginGPUCopyPass failed: %s\n",
+                SDL_GetError());
+            goto done;
+        }
+        memset(&source, 0, sizeof(source));
+        source.texture = texture;
+        source.w = (Uint32)width;
+        source.h = (Uint32)height;
+        source.d = 1;
+        memset(&destination, 0, sizeof(destination));
+        destination.transfer_buffer = transfer;
+        destination.pixels_per_row = (Uint32)width;
+        destination.rows_per_layer = (Uint32)height;
+        SDL_DownloadFromGPUTexture(copyPass, &source, &destination);
+        SDL_EndGPUCopyPass(copyPass);
+    }
+    fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    command = NULL;
+    if (!fence) {
+        printf("mr_interop_host: viewport: the submit failed: %s\n", SDL_GetError());
+        goto done;
+    }
+    if (!SDL_WaitForGPUFences(device, true, &fence, 1)) {
+        printf("mr_interop_host: viewport: SDL_WaitForGPUFences failed: %s\n", SDL_GetError());
+        goto done;
+    }
+    SDL_ReleaseGPUFence(device, fence);
+    fence = NULL;
+    mapped = SDL_MapGPUTransferBuffer(device, transfer, false);    if (!mapped) {
+        printf("mr_interop_host: viewport: SDL_MapGPUTransferBuffer failed: %s\n",
+            SDL_GetError());
+        goto done;
+    }
+    if (nonzeroBytes) {
+        const unsigned char* bytes = (const unsigned char*)mapped;
+        size_t nonzero = 0;
+        for (index = 0; index < byteCount; ++index) {
+            if (bytes[index] != 0) {
+                ++nonzero;
+            }
+        }
+        *nonzeroBytes = nonzero;
+    }
+    surface = SDL_CreateSurfaceFrom(
+        width, height, SDL_PIXELFORMAT_RGBA32, mapped, width * 4);
+    if (!surface) {
+        printf("mr_interop_host: viewport: SDL_CreateSurfaceFrom failed: %s\n",
+            SDL_GetError());
+        goto done;
+    }
+    if (!SDL_SaveBMP(surface, path)) {
+        printf("mr_interop_host: viewport: SDL_SaveBMP failed: %s\n", SDL_GetError());
+        goto done;
+    }
+    saved = 1;
+done:
+    if (surface) {
+        SDL_DestroySurface(surface);
+    }
+    if (mapped) {
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+    }
+    if (fence) {
+        SDL_ReleaseGPUFence(device, fence);
+    }
+    if (command) {
+        SDL_CancelGPUCommandBuffer(command);
+    }
+    if (transfer) {
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+    }
+    return saved;
+}
+
+/* The two ortho captures share a pose and differ only in projection, so the
+ * differing byte count is a coverage statement rather than a mere inequality. */
+static long countDifferingBytes(const char* first, const char* second)
+{
+    unsigned char leftBytes[4096];
+    unsigned char rightBytes[4096];
+    FILE* left = fopen(first, "rb");
+    FILE* right = fopen(second, "rb");
+    long differing = 0;
+
+    if (!left || !right) {
+        if (left) {
+            fclose(left);
+        }
+        if (right) {
+            fclose(right);
+        }
+        return -1;
+    }
+    for (;;) {
+        const size_t leftCount = fread(leftBytes, 1, sizeof(leftBytes), left);
+        const size_t rightCount = fread(rightBytes, 1, sizeof(rightBytes), right);
+        size_t index;
+        if (leftCount != rightCount) {
+            differing = -1;
+            break;
+        }
+        for (index = 0; index < leftCount; ++index) {
+            if (leftBytes[index] != rightBytes[index]) {
+                ++differing;
+            }
+        }
+        if (leftCount == 0) {
+            break;
+        }
+    }
+    fclose(left);
+    fclose(right);
+    return differing;
 }
 
 /* The outbound arm (M8-01 batch E7). This is the only host in the tree that
@@ -492,6 +684,353 @@ static int runEventsArm(MrDesc* desc, SDL_Window* window, const char* capture)
     return failures;
 }
 
+/* The editor-backend arm (M11-01 batch E1). The library owns no window of its
+ * own here: presenting moves to the host, the scene is drawn into a lent
+ * offscreen target, and this host reads that target back itself. The two hard
+ * numbers are the byte-for-byte match between an unparameterised viewport and
+ * mr_capture of the same frame, and the orthographic view differing from the
+ * perspective one at a shared pose while repeating identically. */
+static int runViewportArm(
+    MrDesc* desc,
+    SDL_Window* window,
+    SDL_GPUDevice* device,
+    const char* capture)
+{
+    MrRenderer* renderer = NULL;
+    MrViewport* viewport = NULL;
+    MrViewport* extra[4] = { NULL, NULL, NULL, NULL };
+    MrViewportDesc viewportDesc = MR_VIEWPORT_DESC_INIT;
+    MrViewportTexture color = MR_VIEWPORT_TEXTURE_INIT;
+    MrViewportTexture depth = MR_VIEWPORT_TEXTURE_INIT;
+    MrViewParams view = MR_VIEW_PARAMS_INIT;
+    MrPresentMode mode = (MrPresentMode)7;
+    char viewportPath[512];
+    char orthoFirst[512];
+    char orthoSecond[512];
+    char perspectivePath[512];
+    char resizedPath[512];
+    char text[256];
+    int windowWidth = 0;
+    int windowHeight = 0;
+    int failure = 0;
+    int failures = 0;
+    int frame = 0;
+    int index = 0;
+    int ready = 0;
+    size_t nonzero = 0;
+
+    renderer = mr_create(desc);
+    if (!renderer) {
+        report("viewport: mr_create failed");
+        return 1;
+    }
+
+    /* The default, and the refusal a library-mode viewport call earns: the
+     * host switches presenting only when it asks to. */
+    if (mr_get_present_mode(renderer, &mode) != MR_OK || mode != MR_PRESENT_LIBRARY) {
+        printf("mr_interop_host: viewport: the present mode is %d, wanted MR_PRESENT_LIBRARY\n",
+            (int)mode);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: present mode is MR_PRESENT_LIBRARY by default\n");
+    }
+    failures += expectViewportRefusal(
+        renderer, 0u, 0u,
+        "mr_viewport_create: HOST present mode is not active.");
+
+    if (mr_set_present_mode(renderer, MR_PRESENT_HOST) != MR_OK) {
+        report("viewport: mr_set_present_mode(MR_PRESENT_HOST) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_get_present_mode(renderer, &mode) != MR_OK || mode != MR_PRESENT_HOST) {
+        printf("mr_interop_host: viewport: the mode read back as %d after the set\n", (int)mode);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: present mode is MR_PRESENT_HOST after the set\n");
+    }
+
+    /* HOST frames advance the loader and the clock without a swapchain. */
+    for (frame = 0; frame < 600 && !ready; ++frame) {
+        uint32_t isReady = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("viewport: mr_begin_frame failed while waiting for the scene");
+            mr_destroy(renderer);
+            return failures + 1;
+        }
+        if (mr_is_scene_ready(renderer, &isReady) == MR_OK && isReady) {
+            ready = 1;
+        }
+    }
+    if (!ready) {
+        printf("mr_interop_host: viewport: the scene never became ready\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+
+    /* The mode is fixed on the far side of the first successful frame. */
+    text[0] = '\0';
+    failure = mr_set_present_mode(renderer, MR_PRESENT_LIBRARY) != MR_ERR_UNAVAILABLE
+        || mr_get_last_error(text, (uint32_t)sizeof(text)) != MR_OK
+        || strcmp(text,
+               "mr_set_present_mode: the present mode is fixed after the first "
+               "successful frame.") != 0;
+    if (failure) {
+        printf("mr_interop_host: viewport: the post-frame mode switch said \"%s\"\n", text);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: the present mode is fixed after the first "
+            "successful frame\n");
+    }
+
+    /* A zero-sized viewport takes the window's pixel size, and the pair it lends
+     * the host is sized in those same pixels. */
+    if (mr_viewport_create(renderer, &viewportDesc, &viewport) != MR_OK || !viewport) {
+        report("viewport: mr_viewport_create failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!SDL_GetWindowSizeInPixels(window, &windowWidth, &windowHeight)) {
+        printf("mr_interop_host: viewport: SDL_GetWindowSizeInPixels failed: %s\n",
+            SDL_GetError());
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    failure = 0;
+    if (mr_viewport_get_color_texture(renderer, viewport, &color) != MR_OK) {
+        report("viewport: mr_viewport_get_color_texture failed");
+        failure = 1;
+    } else if (color.format != MR_VIEWPORT_FORMAT_RGBA8_UNORM ||
+        color.width != (uint32_t)windowWidth || color.height != (uint32_t)windowHeight ||
+        !color.texture) {
+        printf("mr_interop_host: viewport: the colour target is %ux%u format %u, "
+            "wanted %dx%d RGBA8\n",
+            (unsigned)color.width, (unsigned)color.height, (unsigned)color.format,
+            windowWidth, windowHeight);
+        failure = 1;
+    } else {
+        printf("mr_interop_host: viewport: colour target is %dx%d RGBA8_UNORM\n",
+            windowWidth, windowHeight);
+    }
+    if (mr_viewport_get_depth_texture(renderer, viewport, &depth) != MR_OK) {
+        report("viewport: mr_viewport_get_depth_texture failed");
+        failure = 1;
+    } else if (depth.format != MR_VIEWPORT_FORMAT_D32_FLOAT ||
+        depth.width != color.width || depth.height != color.height || !depth.texture) {
+        printf("mr_interop_host: viewport: the depth target is %ux%u format %u\n",
+            (unsigned)depth.width, (unsigned)depth.height, (unsigned)depth.format);
+        failure = 1;
+    } else {
+        printf("mr_interop_host: viewport: depth target is %dx%d D32_FLOAT\n",
+            (int)depth.width, (int)depth.height);
+    }
+    failures += failure;
+
+    /* One viewport frame, then the host's own readback: the wait is what makes
+     * the read defined, and a non-zero count proves the wait actually gated. */
+    if (mr_viewport_render(renderer, viewport) != MR_OK) {
+        report("viewport: mr_viewport_render failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_viewport_wait(renderer, viewport) != MR_OK) {
+        report("viewport: mr_viewport_wait failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    derivePath(capture, "viewport", viewportPath, sizeof(viewportPath));
+    if (!saveTextureBmp(device, (SDL_GPUTexture*)color.texture,
+            windowWidth, windowHeight, viewportPath, &nonzero)) {
+        failures += 1;
+    } else if (nonzero == 0) {
+        printf("mr_interop_host: viewport: the readback is all zero\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: host readback after mr_viewport_wait is "
+            "non-zero\n");
+    }
+
+    /* The unparameterised viewport follows the library camera, so the capture of
+     * the same frame is the same picture by the same code path. */
+    if (mr_capture(renderer, capture) != MR_OK) {
+        report("viewport: mr_capture failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (nonzero == 0 || filesDiffer(capture, viewportPath)) {
+        printf("mr_interop_host: viewport: the viewport BMP and mr_capture differ\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: the viewport BMP matches mr_capture byte for "
+            "byte\n");
+    }
+
+    /* Orthographic: same pose twice, then the perspective projection of the same
+     * pose. The first pair must be identical and the second must differ. */
+    memset(&view, 0, sizeof(view));
+    view.size = MR_VIEW_PARAMS_V0_SIZE;
+    view.projection = MR_PROJECTION_ORTHOGRAPHIC;
+    view.fov_y_radians = 1.0471976f;
+    view.near_plane = 0.05f;
+    view.far_plane = 100.0f;
+    view.ortho_height = 2.0f;
+    view.position[0] = 0.0f;
+    view.position[1] = 1.5f;
+    view.position[2] = 4.0f;
+    view.target[0] = 0.0f;
+    view.target[1] = 0.0f;
+    view.target[2] = 0.0f;
+    view.up[0] = 0.0f;
+    view.up[1] = 1.0f;
+    view.up[2] = 0.0f;
+    if (mr_viewport_set_view(renderer, viewport, &view) != MR_OK) {
+        report("viewport: mr_viewport_set_view(orthographic) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    derivePath(capture, "ortho", orthoFirst, sizeof(orthoFirst));
+    derivePath(capture, "ortho-repeat", orthoSecond, sizeof(orthoSecond));
+    derivePath(capture, "perspective", perspectivePath, sizeof(perspectivePath));
+    for (index = 0; index < 2; ++index) {
+        if (mr_viewport_render(renderer, viewport) != MR_OK ||
+            mr_viewport_wait(renderer, viewport) != MR_OK) {
+            report("viewport: the orthographic render failed");
+            mr_destroy(renderer);
+            return failures + 1;
+        }
+        if (!saveTextureBmp(device, (SDL_GPUTexture*)color.texture,
+                windowWidth, windowHeight, index == 0 ? orthoFirst : orthoSecond, NULL)) {
+            failures += 1;
+        }
+    }
+    if (filesDiffer(orthoFirst, orthoSecond)) {
+        printf("mr_interop_host: viewport: two orthographic renders differ\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: two orthographic renders are identical\n");
+    }
+    view.projection = MR_PROJECTION_PERSPECTIVE;
+    if (mr_viewport_set_view(renderer, viewport, &view) != MR_OK) {
+        report("viewport: mr_viewport_set_view(perspective) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_viewport_render(renderer, viewport) != MR_OK ||
+        mr_viewport_wait(renderer, viewport) != MR_OK) {
+        report("viewport: the perspective render failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!saveTextureBmp(device, (SDL_GPUTexture*)color.texture,
+            windowWidth, windowHeight, perspectivePath, NULL)) {
+        failures += 1;
+    }
+    {
+        const long differing = countDifferingBytes(orthoFirst, perspectivePath);
+        if (differing <= 0) {
+            printf("mr_interop_host: viewport: the orthographic and perspective views "
+                "do not differ\n");
+            failures += 1;
+        } else {
+            printf("mr_interop_host: viewport: orthographic and perspective coverage "
+                "differ by %ld bytes\n", differing);
+        }
+    }
+
+    /* The resize is visible through the lent texture only after the next render,
+     * which is the contract the header states. */
+    if (mr_viewport_resize(renderer, viewport, 640u, 360u) != MR_OK) {
+        report("viewport: mr_viewport_resize failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_viewport_render(renderer, viewport) != MR_OK ||
+        mr_viewport_wait(renderer, viewport) != MR_OK ||
+        mr_viewport_get_color_texture(renderer, viewport, &color) != MR_OK) {
+        report("viewport: the resized render failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    derivePath(capture, "resized", resizedPath, sizeof(resizedPath));
+    if (color.width != 640u || color.height != 360u ||
+        !saveTextureBmp(device, (SDL_GPUTexture*)color.texture, 640, 360, resizedPath, NULL) ||
+        !readBmpSize(resizedPath, &windowWidth, &windowHeight) ||
+        windowWidth != 640 || windowHeight != 360) {
+        printf("mr_interop_host: viewport: the resized target is %ux%u, wanted 640x360\n",
+            (unsigned)color.width, (unsigned)color.height);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: viewport: resize to 640x360 is honoured\n");
+    }
+
+    if (mr_viewport_destroy(renderer, viewport) != MR_OK) {
+        report("viewport: mr_viewport_destroy failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    viewport = NULL;
+
+    /* Four are the cap; the fifth create is a state refusal, not an argument one.
+     * The small targets keep the arm cheap and prove sizes are per viewport. */
+    for (index = 0; index < 4; ++index) {
+        MrViewportDesc small = MR_VIEWPORT_DESC_INIT;
+        small.width = 64u;
+        small.height = 64u;
+        if (mr_viewport_create(renderer, &small, &extra[index]) != MR_OK) {
+            report("viewport: creating one of the four viewports failed");
+            failures += 1;
+            break;
+        }
+    }
+    failures += expectViewportRefusal(
+        renderer, 64u, 64u,
+        "mr_viewport_create: at most four viewports exist at once.");
+    for (index = 0; index < 4; ++index) {
+        if (extra[index]) {
+            if (mr_viewport_destroy(renderer, extra[index]) != MR_OK) {
+                report("viewport: destroying one of the four viewports failed");
+                failures += 1;
+            }
+            extra[index] = NULL;
+        }
+    }
+
+    /* The convenience form owns its window's swapchain, so presenting to the
+     * host has no consumer there and the switch is refused. */
+    memset(text, 0, sizeof(text));
+    {
+        MrDesc convenience = *desc;
+        MrRenderer* plain = NULL;
+        convenience.interop = NULL;
+        convenience.hidden = 1;
+        plain = mr_create(&convenience);
+        if (!plain) {
+            report("viewport: convenience mr_create failed");
+            failures += 1;
+        } else {
+            failure = mr_set_present_mode(plain, MR_PRESENT_HOST) != MR_ERR_UNAVAILABLE
+                || mr_get_last_error(text, (uint32_t)sizeof(text)) != MR_OK
+                || strcmp(text,
+                       "mr_set_present_mode: MR_PRESENT_HOST requires the attached "
+                       "form.") != 0;
+            if (failure) {
+                printf("mr_interop_host: viewport: the convenience form said \"%s\"\n",
+                    text);
+                failures += 1;
+            } else {
+                printf("mr_interop_host: viewport: the convenience form refused HOST "
+                    "with the frozen text\n");
+            }
+            mr_destroy(plain);
+        }
+    }
+
+    /* The ledger line on shutdown is the gate's evidence that every viewport
+     * target was retired; this host only has to give the renderer back. */
+    mr_destroy(renderer);
+    return failures;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -520,6 +1059,8 @@ int main(int argc, char** argv)
             arm = 4;
         } else if (strcmp(argument, "--events") == 0) {
             arm = 5;
+        } else if (strcmp(argument, "--viewport") == 0) {
+            arm = 6;
         } else if (strcmp(argument, "--model") == 0 && value) {
             desc.model_path = value;
             ++index;
@@ -611,6 +1152,51 @@ int main(int argc, char** argv)
         SDL_DestroyWindow(window);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         printf("mr_interop_host: events: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
+
+    if (arm == 6) {
+        /* The viewport arm adopts both halves: HOST presenting exists only for
+         * the attached form, and reading the lent target back is the host's own
+         * copy pass on the device it created. */
+        if (!capture) {
+            fputs("mr_interop_host: --viewport needs --capture PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        window = SDL_CreateWindow(
+            "mr_interop_host | host-owned viewports",
+            1280,
+            720,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+        if (!window) {
+            printf("mr_interop_host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        {
+            char reason[256];
+            reason[0] = '\0';
+            device = createHostDevice(driver, reason, sizeof(reason));
+            if (!device) {
+                printf("mr_interop_host: the host device the header promises failed: %s\n",
+                    reason);
+                SDL_DestroyWindow(window);
+                return 1;
+            }
+        }
+        interop.sdl_window = window;
+        interop.sdl_gpu_device = device;
+        desc.interop = &interop;
+        printf("mr_interop_host: viewport: declare MrDesc %u of %u, interop %u of %u\n",
+            (unsigned)desc.size,
+            (unsigned)sizeof(MrDesc),
+            (unsigned)interop.size,
+            (unsigned)sizeof(MrInteropDesc));
+        failures = runViewportArm(&desc, window, device, capture);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        printf("mr_interop_host: viewport: %s\n", failures == 0 ? "PASS" : "FAIL");
         return failures == 0 ? 0 : 1;
     }
 

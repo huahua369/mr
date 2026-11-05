@@ -20,7 +20,7 @@ static void usage(void)
         "                   [--shader-dir PATH] [--capture FILE]\n"
         "                   [--hidden] [--tier-a] [--selftest]\n"
         "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
-        "                   [--entities]\n",
+        "                   [--entities] [--introspect] [--material]\n",
         stderr);
 }
 
@@ -1369,6 +1369,507 @@ static int entities(MrRenderer* renderer, const char* capture)
 #undef ENTITIES_EXPECT
 #undef ENTITIES_REFUSE
 
+#define INTROSPECT_EXPECT(condition, text) ARM_EXPECT("introspect", condition, text)
+#define INTROSPECT_REFUSE(entry, call) ARM_REFUSE("introspect", entry, call, refusals)
+
+/* The fixture this arm is written against: nine drawable nodes and one light,
+ * nine materials, no clip, and eight images that only the extension texture
+ * entries name. The rows below are the fixture's own table, read from the GLB:
+ * the extension each material declares decides the flag word, and the maps its
+ * entries name decide the parsed mask, one bit per TextureRef in declaration
+ * order (0 baseColor, 7 clearcoat, 9 clearcoatNormal, 10 sheenColor, 12
+ * anisotropy, 14 iridescenceThickness). */
+static const char* const introspectNodeNames[10] = {
+    "Ground node",
+    "Plain node",
+    "Clearcoat gloss node",
+    "Clearcoat rough node",
+    "Sheen node",
+    "Anisotropy node",
+    "Iridescence node",
+    "Coated fabric node",
+    "Full layered node",
+    "Sun node"
+};
+
+static const char* const introspectMaterialNames[9] = {
+    "Ground",
+    "Plain",
+    "Clearcoat gloss",
+    "Clearcoat rough",
+    "Sheen",
+    "Anisotropy",
+    "Iridescence",
+    "Coated fabric",
+    "Full layered"
+};
+
+static const uint32_t introspectMaterialFlags[9] = {
+    0x00u, 0x00u, 0x10u, 0x10u, 0x20u, 0x40u, 0x80u, 0x30u, 0xf0u
+};
+
+static const uint32_t introspectMaterialMasks[9] = {
+    0x0000u, 0x0000u, 0x0000u, 0x0200u, 0x0400u,
+    0x1000u, 0x4000u, 0x0480u, 0x5200u
+};
+
+/* The scene-introspection arm (M11-02 E2). The fixture is static, so the pose
+ * the frame draws and the stored baseline coincide: every node's published TRS
+ * has to equal mr_entity_get_transform of the same index field for field. The
+ * light node carries no geometry, so its subtree box is the contract's
+ * zero-size box at the node origin. */
+static int introspect(MrRenderer* renderer)
+{
+    MrNodeInfo info = MR_NODE_INFO_INIT;
+    MrNodeInfo shortInfo = MR_NODE_INFO_INIT;
+    MrPrimitiveInfo primitive = MR_PRIMITIVE_INFO_INIT;
+    MrPrimitiveInfo shortPrimitive = MR_PRIMITIVE_INFO_INIT;
+    MrMaterialInfo material = MR_MATERIAL_INFO_INIT;
+    MrMaterialInfo shortMaterial = MR_MATERIAL_INFO_INIT;
+    MrEntityTransform transform = MR_ENTITY_TRANSFORM_INIT;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    uint64_t generation = 0u;
+    uint32_t nodes = 0u;
+    uint32_t entities = 0u;
+    uint32_t primitives = 0u;
+    uint32_t materials = 0u;
+    uint32_t nodePrimitives[10];
+    char name[128];
+    char shortName[8];
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    uint32_t index;
+
+    memset(nodePrimitives, 0, sizeof(nodePrimitives));
+
+    INTROSPECT_EXPECT(wait_for_scene(renderer, "introspect", &waited),
+        "the scene never arrived");
+    if (!run_frames(renderer, 1, "introspect")) {
+        return 1;
+    }
+
+    INTROSPECT_EXPECT(mr_world_generation(renderer, &generation) == MR_OK,
+        "mr_world_generation failed");
+    INTROSPECT_EXPECT(generation == 1u, "the first successful load is not generation 1");
+    INTROSPECT_EXPECT(mr_scene_node_count(renderer, &nodes) == MR_OK,
+        "mr_scene_node_count failed");
+    INTROSPECT_EXPECT(mr_entity_count(renderer, &entities) == MR_OK,
+        "mr_entity_count failed");
+    INTROSPECT_EXPECT(nodes == entities, "the node count and mr_entity_count disagree");
+    INTROSPECT_EXPECT(nodes == 10u, "material_layers_showcase should hold ten nodes");
+    INTROSPECT_EXPECT(mr_scene_primitive_count(renderer, &primitives) == MR_OK,
+        "mr_scene_primitive_count failed");
+    INTROSPECT_EXPECT(primitives == 9u, "material_layers_showcase should hold nine primitives");
+    INTROSPECT_EXPECT(mr_material_count(renderer, &materials) == MR_OK,
+        "mr_material_count failed");
+    INTROSPECT_EXPECT(materials == 9u, "material_layers_showcase should hold nine materials");
+
+    for (index = 0; index < nodes; ++index) {
+        if (mr_scene_node_info(renderer, index, &info) != MR_OK) {
+            fprintf(stderr, "mr_api_host: introspect: node %u info failed\n", index);
+            ++failures;
+            continue;
+        }
+        if (info.size != (uint32_t)sizeof(MrNodeInfo)) {
+            fprintf(stderr, "mr_api_host: introspect: node %u wrote the host's size field\n", index);
+            ++failures;
+        }
+        if (info.id != (MrEntityId)index || info.parent != MR_ENTITY_ID_NONE) {
+            fprintf(stderr, "mr_api_host: introspect: node %u identity is not its own root slot\n",
+                index);
+            ++failures;
+        }
+        /* The fixture authors TRS on every node and puts all ten in the scene. */
+        if (info.flags != 1u) {
+            fprintf(stderr, "mr_api_host: introspect: node %u flags 0x%x, wanted in_scene only\n",
+                index, info.flags);
+            ++failures;
+        }
+        if (mr_entity_get_transform(renderer, index, &transform) != MR_OK) {
+            fprintf(stderr, "mr_api_host: introspect: node %u entity read failed\n", index);
+            ++failures;
+            continue;
+        }
+        if (!same_float(info.translation[0], transform.translation[0]) ||
+            !same_float(info.translation[1], transform.translation[1]) ||
+            !same_float(info.translation[2], transform.translation[2]) ||
+            !same_float(info.rotation[0], transform.rotation[0]) ||
+            !same_float(info.rotation[1], transform.rotation[1]) ||
+            !same_float(info.rotation[2], transform.rotation[2]) ||
+            !same_float(info.rotation[3], transform.rotation[3]) ||
+            !same_float(info.scale[0], transform.scale[0]) ||
+            !same_float(info.scale[1], transform.scale[1]) ||
+            !same_float(info.scale[2], transform.scale[2])) {
+            fprintf(stderr,
+                "mr_api_host: introspect: node %u TRS differs from mr_entity_get_transform\n",
+                index);
+            ++failures;
+        }
+        {
+            const float rotationLength = info.rotation[0] * info.rotation[0] +
+                info.rotation[1] * info.rotation[1] +
+                info.rotation[2] * info.rotation[2] +
+                info.rotation[3] * info.rotation[3];
+            if (fabsf(rotationLength - 1.0f) > 1.0e-3f) {
+                fprintf(stderr, "mr_api_host: introspect: node %u rotation is not a unit quaternion\n",
+                    index);
+                ++failures;
+            }
+        }
+        /* Every fixture node is a root, so its world matrix is its local TRS and
+         * the published translation lands in the matrix's fourth column. */
+        if (!same_float(info.world_matrix[12], info.translation[0]) ||
+            !same_float(info.world_matrix[13], info.translation[1]) ||
+            !same_float(info.world_matrix[14], info.translation[2])) {
+            fprintf(stderr, "mr_api_host: introspect: node %u world matrix disagrees with its TRS\n",
+                index);
+            ++failures;
+        }
+        if (mr_scene_node_name(renderer, index, name, (uint32_t)sizeof(name)) != MR_OK) {
+            fprintf(stderr, "mr_api_host: introspect: node %u name read failed\n", index);
+            ++failures;
+        } else if (strcmp(name, introspectNodeNames[index]) != 0) {
+            fprintf(stderr, "mr_api_host: introspect: node %u name \"%s\", wanted \"%s\"\n",
+                index, name, introspectNodeNames[index]);
+            ++failures;
+        }
+        if (index == 9u) {
+            /* The light node draws nothing, so its box is the zero-size box at
+             * the node origin: the world translation, here the origin itself. */
+            if (!same_float(info.world_aabb_min[0], info.world_matrix[12]) ||
+                !same_float(info.world_aabb_min[1], info.world_matrix[13]) ||
+                !same_float(info.world_aabb_min[2], info.world_matrix[14]) ||
+                memcmp(info.world_aabb_min, info.world_aabb_max,
+                    sizeof(info.world_aabb_min)) != 0) {
+                fprintf(stderr, "mr_api_host: introspect: the empty subtree box is not the node origin\n");
+                ++failures;
+            }
+        }
+    }
+
+    /* "Ground node" is twelve bytes with its terminator; eight bytes of storage
+     * keep seven characters plus the terminator and report the truncation. */
+    INTROSPECT_EXPECT(mr_scene_node_name(renderer, 0u, shortName, (uint32_t)sizeof(shortName))
+            == MR_ERR_OUT_OF_MEMORY,
+        "a short name buffer did not report the truncation");
+    INTROSPECT_EXPECT(strcmp(shortName, "Ground ") == 0, "the truncated name is not the prefix");
+
+    for (index = 0; index < primitives; ++index) {
+        if (mr_scene_primitive_info(renderer, index, &primitive) != MR_OK) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u info failed\n", index);
+            ++failures;
+            continue;
+        }
+        if (primitive.size != (uint32_t)sizeof(MrPrimitiveInfo)) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u wrote the host's size field\n",
+                index);
+            ++failures;
+        }
+        if ((primitive.flags & ~3u) != 0u) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u flags 0x%x out of range\n",
+                index, primitive.flags);
+            ++failures;
+        }
+        if (primitive.node_index >= nodes || primitive.material >= materials) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u references past the tables\n",
+                index);
+            ++failures;
+            continue;
+        }
+        if (primitive.node_id != (MrEntityId)primitive.node_index) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u id and index disagree\n", index);
+            ++failures;
+        }
+        if (primitive.index_count == 0u || primitive.vertex_count == 0u) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u is empty\n", index);
+            ++failures;
+        }
+        if (primitive.world_aabb_min[0] > primitive.world_aabb_max[0] ||
+            primitive.world_aabb_min[1] > primitive.world_aabb_max[1] ||
+            primitive.world_aabb_min[2] > primitive.world_aabb_max[2]) {
+            fprintf(stderr, "mr_api_host: introspect: primitive %u has an inverted box\n", index);
+            ++failures;
+        }
+        ++nodePrimitives[primitive.node_index];
+    }
+    for (index = 0; index < nodes; ++index) {
+        /* Nine meshes on nodes 0..8; the light node owns none. */
+        const uint32_t expected = index < 9u ? 1u : 0u;
+        if (nodePrimitives[index] != expected) {
+            fprintf(stderr, "mr_api_host: introspect: node %u owns %u primitive(s), wanted %u\n",
+                index, nodePrimitives[index], expected);
+            ++failures;
+        }
+    }
+
+    for (index = 0; index < materials; ++index) {
+        if (mr_material_info(renderer, index, &material) != MR_OK) {
+            fprintf(stderr, "mr_api_host: introspect: material %u info failed\n", index);
+            ++failures;
+            continue;
+        }
+        if (material.size != (uint32_t)sizeof(MrMaterialInfo)) {
+            fprintf(stderr, "mr_api_host: introspect: material %u wrote the host's size field\n",
+                index);
+            ++failures;
+        }
+        if (material.alpha_mode > 2u) {
+            fprintf(stderr, "mr_api_host: introspect: material %u alpha mode %u out of range\n",
+                index, material.alpha_mode);
+            ++failures;
+        }
+        if ((material.flags & ~0x0fffu) != 0u) {
+            fprintf(stderr, "mr_api_host: introspect: material %u flags 0x%x out of range\n",
+                index, material.flags);
+            ++failures;
+        }
+        if ((material.texture_mask & ~0x7ffffu) != 0u) {
+            fprintf(stderr, "mr_api_host: introspect: material %u mask 0x%x out of range\n",
+                index, material.texture_mask);
+            ++failures;
+        }
+        if (material.flags != introspectMaterialFlags[index]) {
+            fprintf(stderr, "mr_api_host: introspect: material %u flags 0x%x, wanted 0x%x\n",
+                index, material.flags, introspectMaterialFlags[index]);
+            ++failures;
+        }
+        if (material.texture_mask != introspectMaterialMasks[index]) {
+            fprintf(stderr, "mr_api_host: introspect: material %u mask 0x%x, wanted 0x%x\n",
+                index, material.texture_mask, introspectMaterialMasks[index]);
+            ++failures;
+        }
+        /* No fixture material declares a volume, so the specification default
+         * (+infinity, no attenuation) is what the struct has to report. */
+        if (!isinf(material.attenuation_distance) || material.attenuation_distance < 0.0f) {
+            fprintf(stderr, "mr_api_host: introspect: material %u attenuation is not the default\n",
+                index);
+            ++failures;
+        }
+        if (mr_material_name(renderer, index, name, (uint32_t)sizeof(name)) != MR_OK) {
+            fprintf(stderr, "mr_api_host: introspect: material %u name read failed\n", index);
+            ++failures;
+        } else if (strcmp(name, introspectMaterialNames[index]) != 0) {
+            fprintf(stderr, "mr_api_host: introspect: material %u name \"%s\", wanted \"%s\"\n",
+                index, name, introspectMaterialNames[index]);
+            ++failures;
+        }
+    }
+
+    /* "Clearcoat rough" is sixteen bytes with its terminator; ten keep nine. */
+    INTROSPECT_EXPECT(mr_material_name(renderer, 3u, shortName, 10u) == MR_ERR_OUT_OF_MEMORY,
+        "a short material-name buffer did not report the truncation");
+    INTROSPECT_EXPECT(strcmp(shortName, "Clearcoat") == 0, "the truncated material name is not the prefix");
+
+    INTROSPECT_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "mr_scene_stats failed");
+    INTROSPECT_EXPECT(stats.visible_primitives > 0u && stats.visible_primitives <= primitives,
+        "the drawn primitives do not fit the primitive table");
+    printf("mr_api_host: introspect: generation %llu | %u node(s), %u primitive(s), %u material(s) | "
+        "visible %u\n",
+        (unsigned long long)generation, nodes, primitives, materials, stats.visible_primitives);
+
+    /* The guards. A refusal leaves neither the tables nor the last error empty,
+     * and every entry has one. */
+    shortInfo.size = MR_NODE_INFO_V0_SIZE - 4u;
+    shortPrimitive.size = MR_PRIMITIVE_INFO_V0_SIZE - 4u;
+    shortMaterial.size = MR_MATERIAL_INFO_V0_SIZE - 4u;
+
+    INTROSPECT_REFUSE("mr_world_generation", mr_world_generation(NULL, &generation));
+    INTROSPECT_REFUSE("mr_world_generation", mr_world_generation(renderer, NULL));
+    INTROSPECT_REFUSE("mr_scene_node_count", mr_scene_node_count(NULL, &nodes));
+    INTROSPECT_REFUSE("mr_scene_node_count", mr_scene_node_count(renderer, NULL));
+    INTROSPECT_REFUSE("mr_scene_node_info", mr_scene_node_info(NULL, 0u, &info));
+    INTROSPECT_REFUSE("mr_scene_node_info", mr_scene_node_info(renderer, 0u, NULL));
+    INTROSPECT_REFUSE("mr_scene_node_info short span", mr_scene_node_info(renderer, 0u, &shortInfo));
+    INTROSPECT_REFUSE("mr_scene_node_info past the table",
+        mr_scene_node_info(renderer, nodes, &info));
+    INTROSPECT_REFUSE("mr_scene_node_name", mr_scene_node_name(NULL, 0u, name, (uint32_t)sizeof(name)));
+    INTROSPECT_REFUSE("mr_scene_node_name", mr_scene_node_name(renderer, 0u, NULL, (uint32_t)sizeof(name)));
+    INTROSPECT_REFUSE("mr_scene_node_name", mr_scene_node_name(renderer, 0u, name, 0u));
+    INTROSPECT_REFUSE("mr_scene_node_name past the table",
+        mr_scene_node_name(renderer, nodes, name, (uint32_t)sizeof(name)));
+    INTROSPECT_REFUSE("mr_scene_primitive_count", mr_scene_primitive_count(NULL, &primitives));
+    INTROSPECT_REFUSE("mr_scene_primitive_count", mr_scene_primitive_count(renderer, NULL));
+    INTROSPECT_REFUSE("mr_scene_primitive_info", mr_scene_primitive_info(NULL, 0u, &primitive));
+    INTROSPECT_REFUSE("mr_scene_primitive_info", mr_scene_primitive_info(renderer, 0u, NULL));
+    INTROSPECT_REFUSE("mr_scene_primitive_info short span",
+        mr_scene_primitive_info(renderer, 0u, &shortPrimitive));
+    INTROSPECT_REFUSE("mr_scene_primitive_info past the table",
+        mr_scene_primitive_info(renderer, primitives, &primitive));
+    INTROSPECT_REFUSE("mr_material_count", mr_material_count(NULL, &materials));
+    INTROSPECT_REFUSE("mr_material_count", mr_material_count(renderer, NULL));
+    INTROSPECT_REFUSE("mr_material_info", mr_material_info(NULL, 0u, &material));
+    INTROSPECT_REFUSE("mr_material_info", mr_material_info(renderer, 0u, NULL));
+    INTROSPECT_REFUSE("mr_material_info short span",
+        mr_material_info(renderer, 0u, &shortMaterial));
+    INTROSPECT_REFUSE("mr_material_info past the table",
+        mr_material_info(renderer, materials, &material));
+    INTROSPECT_REFUSE("mr_material_name", mr_material_name(NULL, 0u, name, (uint32_t)sizeof(name)));
+    INTROSPECT_REFUSE("mr_material_name", mr_material_name(renderer, 0u, NULL, (uint32_t)sizeof(name)));
+    INTROSPECT_REFUSE("mr_material_name", mr_material_name(renderer, 0u, name, 0u));
+    INTROSPECT_REFUSE("mr_material_name past the table",
+        mr_material_name(renderer, materials, name, (uint32_t)sizeof(name)));
+    printf("mr_api_host: introspect: guards refused %d call(s)\n", refusals);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: introspect: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: introspect: PASS\n");
+    return 0;
+}
+
+#undef INTROSPECT_EXPECT
+#undef INTROSPECT_REFUSE
+
+#define MATERIAL_EXPECT(condition, text) ARM_EXPECT("material", condition, text)
+#define MATERIAL_REFUSE(entry, call) ARM_REFUSE("material", entry, call, refusals)
+
+/* The material-factor arm (M11-03 E3). minimal_cube.glb carries one material --
+ * "Orange", baseColorFactor (0.9, 0.35, 0.08, 1) -- so index 0 is the whole
+ * table and the painted frame has one obvious knob. The getter's record is
+ * painted and read back field for field, then restored exactly; the main flow
+ * captures the restored frame afterwards, and the gate compares it to the CLI's
+ * own picture of the same scene. A write must not touch the flags, alpha mode
+ * or texture mask, which live in mr_material_info and are load-owned.
+ *
+ * The eight refusals are counted. A refused write must leave the stored record
+ * alone, which is why the read before them and the read after them are compared
+ * whole. */
+static int material(MrRenderer* renderer, const char* capture)
+{
+    MrMaterialParams original = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialParams painted = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialParams readback = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialParams before = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialParams after = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialParams tiny = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialInfo infoBefore = MR_MATERIAL_INFO_INIT;
+    MrMaterialInfo infoAfter = MR_MATERIAL_INFO_INIT;
+    char plainCapture[512];
+    char paintedCapture[512];
+    uint32_t count = 0u;
+    int failures = 0;
+    int refusals = 0;
+
+    if (mr_material_count(renderer, &count) != MR_OK) {
+        report("mr_material_count");
+        return 1;
+    }
+    MATERIAL_EXPECT(count == 1u, "minimal_cube should hold exactly one material");
+    if (count == 0u) {
+        fputs("mr_api_host: material: the loaded scene has no materials\n", stderr);
+        return 1;
+    }
+
+    MATERIAL_EXPECT(mr_material_get_params(renderer, 0u, &original) == MR_OK,
+        "the baseline read failed");
+    MATERIAL_EXPECT(mr_material_info(renderer, 0u, &infoBefore) == MR_OK,
+        "the baseline info read failed");
+    MATERIAL_EXPECT(same_float(original.base_color_factor[0], 0.9f) &&
+            same_float(original.base_color_factor[1], 0.35f) &&
+            same_float(original.base_color_factor[2], 0.08f) &&
+            same_float(original.base_color_factor[3], 1.0f),
+        "the baseline base color is not the fixture's");
+    printf("mr_api_host: material: count %u, base color (%.6f, %.6f, %.6f, %.6f)\n",
+        count,
+        original.base_color_factor[0],
+        original.base_color_factor[1],
+        original.base_color_factor[2],
+        original.base_color_factor[3]);
+
+    if (!run_frames(renderer, 2, "material")) {
+        return 1;
+    }
+    if (capture) {
+        snprintf(plainCapture, sizeof(plainCapture), "%s.material.bmp", capture);
+        if (mr_capture(renderer, plainCapture) != MR_OK) {
+            report("mr_capture (material plain)");
+            return 1;
+        }
+        printf("mr_api_host: material: captured %s\n", plainCapture);
+    }
+
+    painted = original;
+    painted.base_color_factor[0] = 0.05f;
+    painted.base_color_factor[1] = 0.20f;
+    painted.base_color_factor[2] = 0.90f;
+    painted.base_color_factor[3] = 1.0f;
+    MATERIAL_EXPECT(mr_material_set_params(renderer, 0u, &painted) == MR_OK,
+        "the paint write was refused");
+    MATERIAL_EXPECT(mr_material_get_params(renderer, 0u, &readback) == MR_OK,
+        "the paint read-back failed");
+    MATERIAL_EXPECT(memcmp(&readback, &painted, sizeof(painted)) == 0,
+        "the paint read-back does not match the written record field for field");
+    MATERIAL_EXPECT(mr_material_info(renderer, 0u, &infoAfter) == MR_OK,
+        "the painted info read failed");
+    MATERIAL_EXPECT(infoAfter.flags == infoBefore.flags &&
+            infoAfter.alpha_mode == infoBefore.alpha_mode &&
+            infoAfter.texture_mask == infoBefore.texture_mask,
+        "a factor write moved the flags, alpha mode or texture mask");
+
+    if (!run_frames(renderer, 2, "material")) {
+        return 1;
+    }
+    if (capture) {
+        snprintf(paintedCapture, sizeof(paintedCapture), "%s.material.painted.bmp", capture);
+        if (mr_capture(renderer, paintedCapture) != MR_OK) {
+            report("mr_capture (material painted)");
+            return 1;
+        }
+        printf("mr_api_host: material: captured %s\n", paintedCapture);
+    }
+
+    MATERIAL_EXPECT(mr_material_set_params(renderer, 0u, &original) == MR_OK,
+        "the restore write was refused");
+    MATERIAL_EXPECT(mr_material_get_params(renderer, 0u, &readback) == MR_OK,
+        "the restore read-back failed");
+    MATERIAL_EXPECT(memcmp(&readback, &original, sizeof(original)) == 0,
+        "the restore read-back does not match the original record");
+    if (!run_frames(renderer, 2, "material")) {
+        return 1;
+    }
+    printf("mr_api_host: material: painted then restored, readback equal on 42 factors\n");
+
+    MATERIAL_EXPECT(mr_material_get_params(renderer, 0u, &before) == MR_OK,
+        "the pre-refusal read failed");
+    MATERIAL_REFUSE("mr_material_get_params null renderer",
+        mr_material_get_params(NULL, 0u, &before));
+    MATERIAL_REFUSE("mr_material_get_params null out",
+        mr_material_get_params(renderer, 0u, NULL));
+    MATERIAL_REFUSE("mr_material_set_params null renderer",
+        mr_material_set_params(NULL, 0u, &original));
+    MATERIAL_REFUSE("mr_material_set_params null params",
+        mr_material_set_params(renderer, 0u, NULL));
+
+    tiny.size = MR_MATERIAL_PARAMS_V0_SIZE - 4u;
+    MATERIAL_REFUSE("mr_material_get_params short span",
+        mr_material_get_params(renderer, 0u, &tiny));
+    MATERIAL_REFUSE("mr_material_set_params short span",
+        mr_material_set_params(renderer, 0u, &tiny));
+
+    MATERIAL_REFUSE("mr_material_get_params past the table",
+        mr_material_get_params(renderer, count, &before));
+    MATERIAL_REFUSE("mr_material_set_params past the table",
+        mr_material_set_params(renderer, count, &painted));
+
+    MATERIAL_EXPECT(mr_material_get_params(renderer, 0u, &after) == MR_OK,
+        "the post-refusal read failed");
+    MATERIAL_EXPECT(memcmp(&before, &after, sizeof(before)) == 0,
+        "a refused write moved the stored factors");
+    printf("mr_api_host: material: guards refused %d call(s)\n", refusals);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: material: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: material: PASS\n");
+    return 0;
+}
+
+#undef MATERIAL_EXPECT
+#undef MATERIAL_REFUSE
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -1384,6 +1885,8 @@ int main(int argc, char** argv)
     int want_read_only = 0;
     int want_reload = 0;
     int want_entities = 0;
+    int want_introspect = 0;
+    int want_material = 0;
     int number = 0;
     int index;
     int frame;
@@ -1421,6 +1924,14 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--entities") == 0) {
             want_entities = 1;
+            continue;
+        }
+        if (strcmp(argument, "--introspect") == 0) {
+            want_introspect = 1;
+            continue;
+        }
+        if (strcmp(argument, "--material") == 0) {
+            want_material = 1;
             continue;
         }
         if (!value) {
@@ -1537,6 +2048,16 @@ int main(int argc, char** argv)
     }
 
     if (want_entities && entities(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_introspect && introspect(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_material && material(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

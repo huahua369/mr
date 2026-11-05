@@ -109,6 +109,10 @@ struct SceneNode
 
 struct Material
 {
+    // The glTF `materials[i].name`, empty when the asset declares none. Kept as
+    // the importer read it; the fallback material for primitives that name no
+    // material stays nameless.
+    std::string name;
     glm::vec4 baseColorFactor{ 1.0f };
     glm::vec3 emissiveFactor{ 0.0f };
     float emissiveStrength = 1.0f;

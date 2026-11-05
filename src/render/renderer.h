@@ -178,6 +178,61 @@ struct EntityTransform
     bool hasMatrix = false;
 };
 
+// The per-node view behind mr_scene_node_info (M11-02 E2). The TRS and world
+// matrix are the pose the frame draws -- the animation pose once a clip has
+// evaluated one, the node's own TRS on a scene that never filled the pose
+// table. The box is the world-space union over the node's subtree, read from
+// the pose-derived primitive bounds, and is a zero-size box at the node origin
+// when no primitive in the subtree carries geometry.
+struct NodeSnapshot
+{
+    glm::vec3 translation{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 scale{1.0f};
+    glm::mat4 world{1.0f};
+    glm::vec3 boundsMin{0.0f};
+    glm::vec3 boundsMax{0.0f};
+};
+
+// Who acquires and presents the swapchain (M11-01 E1). Library is every
+// earlier frame path; Host moves the picture into viewport textures and leaves
+// mr_begin_frame to animation and background loading only.
+enum class PresentMode
+{
+    Library,
+    Host
+};
+
+// The view a viewport renders with, in the renderer's own terms. The facade
+// validates and copies the published MrViewParams into this.
+struct ViewportView
+{
+    bool enabled = false;
+    std::uint32_t projection = 0; // 0 perspective, 1 orthographic
+    float fovY = 0.0f;
+    float nearPlane = 0.0f;
+    float farPlane = 0.0f;
+    float orthoHeight = 0.0f;
+    glm::vec3 position{0.0f};
+    glm::vec3 target{0.0f};
+    glm::vec3 up{0.0f, 1.0f, 0.0f};
+};
+
+// One offscreen viewport (M11-01 E1). The renderer owns the object and its two
+// targets; a host only ever holds the pointer the facade publishes as
+// MrViewport*. width/height are the requested size, target* what the pair was
+// actually created at, so a resize lands on the next render.
+struct Viewport
+{
+    gpu::Texture color;
+    gpu::Texture depth;
+    int width = 0;
+    int height = 0;
+    int targetWidth = 0;
+    int targetHeight = 0;
+    ViewportView view;
+};
+
 class Renderer
 {
 public:
@@ -199,6 +254,29 @@ public:
     bool renderFrame(std::string& error);
     bool waitForLastFrame(std::string& error);
     bool captureScreenshot(const std::string& path, std::string& error);
+
+    // Present mode and offscreen viewports (M11-01 E1). Host mode keeps the
+    // swapchain out of the frame entirely: beginHostFrame advances animation and
+    // background loading, and each renderViewport records one frame of the
+    // loaded scene into that viewport's colour target. The default path above
+    // is untouched, which is what keeps every historical pixel arm identical.
+    static constexpr std::size_t kMaxViewportCount = 4;
+
+    void setPresentMode(PresentMode mode) { presentMode_ = mode; }
+    PresentMode presentMode() const { return presentMode_; }
+    std::size_t viewportCount() const { return viewports_.size(); }
+    bool beginHostFrame(std::string& error);
+    // width/height of zero pick the window pixel size, as the published
+    // MrViewportDesc says. Returns nullptr with an error on failure.
+    Viewport* createViewport(int width, int height, std::string& error);
+    bool ownsViewport(const Viewport* viewport) const;
+    // Both wait out the last host submit first, so the targets cannot be
+    // released under a command buffer that still names them.
+    bool destroyViewport(Viewport* viewport, std::string& error);
+    bool resizeViewport(Viewport& viewport, int width, int height);
+    bool setViewportView(Viewport& viewport, const ViewportView& view, std::string& error);
+    bool renderViewport(Viewport& viewport, std::string& error);
+    bool waitViewport(std::string& error);
 
     // Attached-form window geometry and state (M8-01 batch E7). The convenience
     // form reads the window it owns through SDL every time it needs the size;
@@ -237,6 +315,13 @@ public:
     // written that field or the next scene silently restores the original one.
     void setCameraMode(CameraMode mode);
     const asset::Scene& scene() const { return scene_; }
+    // Material factor write (M11-03 E3). The facade replaces factors only, so
+    // this exposes the stored record and leaves the bounds decision with the
+    // caller; null means the index is outside the table.
+    asset::Material* materialForWrite(std::size_t material)
+    {
+        return material < scene_.materials.size() ? &scene_.materials[material] : nullptr;
+    }
     // Runtime entity surface (M7-03). An entity is an index into the scene's node
     // table, which is what entityCount reports; the table is an upper bound
     // because a node that is not part of the scene is not addressable and both
@@ -246,6 +331,12 @@ public:
     std::size_t entityCount() const { return scene_.nodes.size(); }
     bool entityTransform(std::size_t entity, EntityTransform& out) const;
     bool setEntityTransform(std::size_t entity, const EntityTransform& transform);
+    // Scene introspection (M11-02 E2). The snapshot accepts every slot of the
+    // node table, in or out of the selected glTF scene, because the count is an
+    // upper bound and the caller is told which slots are not drawn.
+    bool nodeSnapshot(std::size_t node, NodeSnapshot& out) const;
+    // Successful installs since construction; 0 while no scene is installed.
+    std::uint64_t worldGeneration() const { return worldGeneration_; }
     const std::string& modelName() const { return modelName_; }
 
     void setExposure(float exposure) { exposure_ = exposure; }
@@ -858,6 +949,17 @@ private:
         gpu::Texture ldrColor;
     };
 
+    // The view and depth one renderContent call runs against. A viewport with
+    // an explicit view supplies its own; every other caller leaves it null and
+    // the frame path keeps reading the library camera and the slot's depth.
+    struct FrameView
+    {
+        glm::mat4 view{1.0f};
+        glm::mat4 projection{1.0f};
+        glm::vec3 position{0.0f};
+        float radius = 1.0f;
+    };
+
     // One retirement group is everything a swap gave up: the textures and the
     // geometry buffers it may no longer name. Both wait out the fences of the
     // frames that were in flight at that moment, which is what lets a registry
@@ -1151,7 +1253,15 @@ private:
     void windowPixelSize(int& width, int& height) const;
     bool ensureTargets(int width, int height, std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
+    // Recreates the viewport's colour/depth pair when the requested size moved.
+    // The caller has already waited the host fence on every path that could
+    // still name the old pair.
+    bool ensureViewportTargets(Viewport& viewport, std::string& error);
     bool waitForFence(gpu::Fence& fence, std::string& error);
+    // The fence of the last HOST submit. All host work is serialised through
+    // it, which is what lets the frame-slot buffers be reused with one frame
+    // in flight instead of two.
+    bool waitForHostFence(std::string& error);
     bool waitForAllFences(std::string& error);
     // Fault injection for the stability gate: replaces the message of an
     // existing detection point with synthetic text of the same shape, once per
@@ -1204,9 +1314,18 @@ private:
         VertexVariant variant,
         std::uint8_t& boundVariant) const;
 
-    void buildDrawList(const glm::mat4& viewProjection);
+    // cameraPosition is null for every library frame, which keeps the LOD
+    // choice on camera_ exactly as it was; a viewport passes its own eye so
+    // chain selection follows the view it is rendering.
+    void buildDrawList(
+        const glm::mat4& viewProjection,
+        const glm::vec3* cameraPosition = nullptr);
     bool uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
-    void renderContent(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    void renderContent(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const FrameView* view = nullptr,
+        SDL_GPUTexture* depthOverride = nullptr);
     // True only while the frame's accumulation targets hold this frame's
     // transparency; they are per-slot and only cleared by the pass that fills
     // them, so a frame that skips the pass must not resolve the old content.
@@ -1215,14 +1334,16 @@ private:
         SDL_GPUCommandBuffer* command,
         FrameResources& frame,
         const shader::SceneFrameVS& frameVS,
-        const shader::SceneFramePS& framePS);
+        const shader::SceneFramePS& framePS,
+        SDL_GPUTexture* depthTexture);
     // Refracts the copied pre-transmission colour through every transmissive
     // surface and replaces those pixels. Runs between the main pass and OIT.
     void renderTransmissionPass(
         SDL_GPUCommandBuffer* command,
         FrameResources& frame,
         const shader::SceneFrameVS& frameVS,
-        const shader::SceneFramePS& framePS);
+        const shader::SceneFramePS& framePS,
+        SDL_GPUTexture* depthTexture);
     void drawTransmissionBatches(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
@@ -1314,6 +1435,9 @@ private:
     std::unique_ptr<asset::AssetLoader> loader_;
     std::unique_ptr<PendingScene> pending_;
     bool sceneReady_ = false;
+    // The load generation behind mr_world_generation: incremented once per
+    // successful install, back to 0 when shutdown drops the scene.
+    std::uint64_t worldGeneration_ = 0;
     bool loadFailed_ = false;
     bool cameraUserAdjusted_ = false;
 
@@ -1634,6 +1758,13 @@ private:
     std::size_t frameSlot_ = 0;
     std::vector<RetiredTargets> retiredTargets_;
     gpu::Texture screenshotTarget_;
+
+    // M11-01 E1 host presentation. No frame slot fence is ever armed in this
+    // mode, so the single hostFence_ is what orders every submitted viewport
+    // frame; the retire queue counts it like a slot fence.
+    PresentMode presentMode_ = PresentMode::Library;
+    std::vector<std::unique_ptr<Viewport>> viewports_;
+    gpu::Fence hostFence_;
 
     int targetWidth_ = 0;
     int targetHeight_ = 0;

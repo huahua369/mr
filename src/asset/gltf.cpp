@@ -1830,6 +1830,7 @@ bool convertMaterial(
         error = "material '" + source.name + "' has malformed factors.";
         return false;
     }
+    material.name = source.name;
 
     material.baseColorFactor = glm::vec4(
         static_cast<float>(source.pbrMetallicRoughness.baseColorFactor[0]),
