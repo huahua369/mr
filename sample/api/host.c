@@ -21,7 +21,8 @@ static void usage(void)
         "                   [--hidden] [--tier-a] [--selftest]\n"
         "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
         "                   [--entities] [--introspect] [--material]\n"
-        "                   [--pick] [--retain] [--declare BYTES]\n",
+        "                   [--pick] [--retain] [--declare BYTES]\n"
+        "                   [--lines]\n",
         stderr);
 }
 
@@ -2188,6 +2189,237 @@ static int pick(MrRenderer* renderer, uint32_t declared, int retained, const cha
 #undef PICK_REFUSE
 #undef PICK_REFUSE_AS
 
+#define LINES_EXPECT(condition, text) ARM_EXPECT("lines", condition, text)
+#define LINES_REFUSE(entry, call) ARM_REFUSE("lines", entry, call, refusals)
+
+/* The ceiling and the null array both answer MR_ERR_INVALID_ARGUMENT, so only
+ * the reason text says which refusal actually answered -- and the order between
+ * them is part of the contract this arm is checking. */
+static int lines_refused(
+    const char* entry,
+    MrResult result,
+    const char* needle,
+    char* reason,
+    uint32_t reasonSize)
+{
+    reason[0] = '\0';
+    if (result != MR_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "mr_api_host: lines: %s answered %d, not an argument error\n",
+            entry, result);
+        return 0;
+    }
+    if (mr_get_last_error(reason, reasonSize) != MR_OK || reason[0] == '\0') {
+        fprintf(stderr, "mr_api_host: lines: %s refused without leaving a reason\n", entry);
+        return 0;
+    }
+    if (strstr(reason, needle) == NULL) {
+        fprintf(stderr,
+            "mr_api_host: lines: %s refused for \"%s\", not for \"%s\"\n",
+            entry,
+            reason,
+            needle);
+        return 0;
+    }
+    return 1;
+}
+
+#define LINES_REFUSE_AS(entry, call, needle)                     \
+    do {                                                         \
+        if (lines_refused(entry, call, needle, reason,           \
+                (uint32_t)sizeof(reason))) {                     \
+            ++refusals;                                          \
+        } else {                                                 \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+/* One endpoint, written field by field: the struct is two float4s and a
+ * compound literal would hide which component carries what. */
+static void lineVertex(
+    MrLineVertex* vertex,
+    float x,
+    float y,
+    float z,
+    float red,
+    float green,
+    float blue)
+{
+    vertex->position[0] = x;
+    vertex->position[1] = y;
+    vertex->position[2] = z;
+    vertex->position[3] = 1.0f;
+    vertex->color[0] = red;
+    vertex->color[1] = green;
+    vertex->color[2] = blue;
+    vertex->color[3] = 1.0f;
+}
+
+/* The host line-list arm (M11-05 E5). The shape is what an editor draws: a box
+ * around the fixture and one line through its middle, in world units. The line
+ * crosses the face the camera sees, so the only way it can appear whole over the
+ * cube is the overlay pipeline ignoring depth -- which is the published promise.
+ *
+ * The colours are above 1.0 on purpose: the values reach the HDR target ahead of
+ * tone mapping, which is what the published record says a host may write. */
+static int lines(MrRenderer* renderer, const char* capture)
+{
+    MrLineVertex gizmo[11];
+    MrLineVertex* overCap;
+    char reason[256];
+    char linesPath[512];
+    char oddPath[512];
+    char clearPath[512];
+    char plainPath[512];
+    int failures = 0;
+    int refusals = 0;
+    uint32_t index = 0u;
+
+    /* A square in the XY plane, four lines, then the one through the middle.
+     * The sizes come from the framing the library picks for this fixture: the
+     * camera sits 2.78 units out at 60 degrees, which puts about 1.4 world units
+     * between the centre and the top of the frame, so +/- 1.2 is the largest
+     * square that stays whole on screen and +/- 1.9 the longest X line that does.
+     * Both clear the cube's +/- 0.75, which is what makes the square read as a
+     * selection box and the long line read as crossing in front of the face. */
+    lineVertex(&gizmo[0], -1.2f, -1.2f, 0.0f, 2.0f, 0.0f, 0.0f);
+    lineVertex(&gizmo[1], 1.2f, -1.2f, 0.0f, 2.0f, 0.0f, 0.0f);
+    lineVertex(&gizmo[2], 1.2f, -1.2f, 0.0f, 2.0f, 1.0f, 0.0f);
+    lineVertex(&gizmo[3], 1.2f, 1.2f, 0.0f, 2.0f, 1.0f, 0.0f);
+    lineVertex(&gizmo[4], 1.2f, 1.2f, 0.0f, 0.0f, 2.0f, 1.0f);
+    lineVertex(&gizmo[5], -1.2f, 1.2f, 0.0f, 0.0f, 2.0f, 1.0f);
+    lineVertex(&gizmo[6], -1.2f, 1.2f, 0.0f, 0.0f, 2.0f, 1.0f);
+    lineVertex(&gizmo[7], -1.2f, -1.2f, 0.0f, 0.0f, 2.0f, 1.0f);
+    lineVertex(&gizmo[8], -1.9f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+    lineVertex(&gizmo[9], 1.9f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+    /* The dangling endpoint of the odd leg below: it must change nothing. */
+    lineVertex(&gizmo[10], 0.0f, -3.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    LINES_REFUSE("mr_overlay_set_lines", mr_overlay_set_lines(NULL, gizmo, 10u));
+    LINES_REFUSE("mr_overlay_clear", mr_overlay_clear(NULL));
+    LINES_REFUSE_AS("mr_overlay_set_lines null array",
+        mr_overlay_set_lines(renderer, NULL, 2u),
+        "vertices is null");
+
+    /* One past the ceiling, refused on the count alone -- once with a real array
+     * and once without, which is how the arm shows the ceiling answers before the
+     * null-array check does. */
+    LINES_REFUSE_AS("mr_overlay_set_lines over ceiling",
+        mr_overlay_set_lines(renderer, gizmo, MR_OVERLAY_MAX_VERTICES + 1u),
+        "MR_OVERLAY_MAX_VERTICES");
+    LINES_REFUSE_AS("mr_overlay_set_lines over ceiling, null array",
+        mr_overlay_set_lines(renderer, NULL, MR_OVERLAY_MAX_VERTICES + 1u),
+        "MR_OVERLAY_MAX_VERTICES");
+
+    /* The ceiling itself is the last count that is not refused. The array is the
+     * host's own 32 MiB, and no frame runs between this and the clear below, so
+     * the library copies the list and gives it back without ever uploading: the
+     * leg pins the boundary, not the bandwidth. */
+    overCap = (MrLineVertex*)malloc(sizeof(MrLineVertex) * MR_OVERLAY_MAX_VERTICES);
+    if (!overCap) {
+        fputs("mr_api_host: lines: the ceiling array could not be allocated\n", stderr);
+        ++failures;
+    } else {
+        for (index = 0; index < MR_OVERLAY_MAX_VERTICES; ++index) {
+            overCap[index] = gizmo[index % 10];
+        }
+        if (mr_overlay_set_lines(renderer, overCap, MR_OVERLAY_MAX_VERTICES) != MR_OK) {
+            report("mr_overlay_set_lines at the ceiling");
+            ++failures;
+        }
+        if (mr_overlay_clear(renderer) != MR_OK) {
+            report("mr_overlay_clear after the ceiling");
+            ++failures;
+        }
+        free(overCap);
+    }
+
+    /* A clear with no list is an OK, not a refusal, and a null array with zero
+     * count is the documented form of the same thing. */
+    if (mr_overlay_clear(renderer) != MR_OK) {
+        report("mr_overlay_clear on an empty list");
+        ++failures;
+    }
+    if (mr_overlay_set_lines(renderer, NULL, 0u) != MR_OK) {
+        report("mr_overlay_set_lines with null and zero");
+        ++failures;
+    }
+
+    if (!capture) {
+        printf("mr_api_host: lines: no --capture, the draw legs were skipped\n");
+        printf("mr_api_host: lines: guards refused %d call(s)\n", refusals);
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: lines: FAIL (%d problem(s))\n", failures);
+            return 1;
+        }
+        printf("mr_api_host: lines: PASS\n");
+        return 0;
+    }
+
+    snprintf(plainPath, sizeof(plainPath), "%s.lines-plain.bmp", capture);
+    snprintf(linesPath, sizeof(linesPath), "%s.lines.bmp", capture);
+    snprintf(oddPath, sizeof(oddPath), "%s.lines-odd.bmp", capture);
+    snprintf(clearPath, sizeof(clearPath), "%s.lines-clear.bmp", capture);
+
+    /* Four states, one frame apart, so the four pictures are the same camera:
+     * nothing drawn, the gizmo, the gizmo plus a dangling endpoint, nothing
+     * drawn again. The gate compares them with cmp: plain against clear is what
+     * says a clear returns the frame to the state it was in, and the ten against
+     * the eleven says a lone trailing vertex draws nothing. */
+    if (mr_capture(renderer, plainPath) != MR_OK) {
+        report("mr_capture (lines plain)");
+        ++failures;
+    }
+    if (mr_overlay_set_lines(renderer, gizmo, 10u) != MR_OK) {
+        report("mr_overlay_set_lines(10)");
+        ++failures;
+    }
+    if (failures == 0 && !run_frames(renderer, 2, "lines")) {
+        ++failures;
+    }
+    if (mr_capture(renderer, linesPath) != MR_OK) {
+        report("mr_capture (lines)");
+        ++failures;
+    }
+    if (mr_overlay_set_lines(renderer, gizmo, 11u) != MR_OK) {
+        report("mr_overlay_set_lines(11)");
+        ++failures;
+    }
+    if (failures == 0 && !run_frames(renderer, 2, "lines")) {
+        ++failures;
+    }
+    if (mr_capture(renderer, oddPath) != MR_OK) {
+        report("mr_capture (lines odd)");
+        ++failures;
+    }
+    if (mr_overlay_clear(renderer) != MR_OK) {
+        report("mr_overlay_clear after the draw legs");
+        ++failures;
+    }
+    if (failures == 0 && !run_frames(renderer, 2, "lines")) {
+        ++failures;
+    }
+    if (mr_capture(renderer, clearPath) != MR_OK) {
+        report("mr_capture (lines clear)");
+        ++failures;
+    }
+
+    printf("mr_api_host: lines: 5 line(s) drawn twice, guards refused %d call(s)\n",
+        refusals);
+    printf("mr_api_host: lines: captured %s, %s, %s, %s\n",
+        plainPath, linesPath, oddPath, clearPath);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: lines: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: lines: PASS\n");
+    return 0;
+}
+
+#undef LINES_EXPECT
+#undef LINES_REFUSE
+#undef LINES_REFUSE_AS
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -2206,6 +2438,7 @@ int main(int argc, char** argv)
     int want_introspect = 0;
     int want_material = 0;
     int want_pick = 0;
+    int want_lines = 0;
     int retained = 0;
     int declare_bytes = 0;
     uint32_t declared = 0u;
@@ -2263,6 +2496,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--pick") == 0) {
             want_pick = 1;
+            continue;
+        }
+        if (strcmp(argument, "--lines") == 0) {
+            want_lines = 1;
             continue;
         }
         if (strcmp(argument, "--retain") == 0) {
@@ -2339,6 +2576,13 @@ int main(int argc, char** argv)
      * not the showcase the descriptor defaults to. */
     if (want_pick && !model) {
         fputs("mr_api_host: --pick needs --model PATH\n", stderr);
+        return 1;
+    }
+    /* The line arm sizes its square against the same fixture the picking arm
+     * reads: the gizmo clears a cube that spans +/- 0.75 and runs a line behind
+     * its front face, which is what makes the depth-free overlay observable. */
+    if (want_lines && !model) {
+        fputs("mr_api_host: --lines needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -2441,6 +2685,11 @@ int main(int argc, char** argv)
     }
 
     if (want_pick && pick(renderer, declared, retained, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_lines && lines(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

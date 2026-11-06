@@ -476,7 +476,9 @@ set(MR_CAPI_SYMBOLS
   mr_material_get_params
   mr_material_set_params
   mr_query_ray
-  mr_query_box)
+  mr_query_box
+  mr_overlay_set_lines
+  mr_overlay_clear)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

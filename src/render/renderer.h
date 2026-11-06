@@ -229,6 +229,16 @@ enum class PresentMode
     Host
 };
 
+// One endpoint of a host line list (M11-05 E5). Same two vec4 fields as the
+// private OverlayVertex the overlays already upload, and published as
+// MrLineVertex; the facade copies the array in and the renderer uploads it, so
+// the layout agreement is compiled in rather than remembered.
+struct LineVertex
+{
+    glm::vec4 position{0.0f, 0.0f, 0.0f, 1.0f};
+    glm::vec4 color{1.0f};
+};
+
 // The view a viewport renders with, in the renderer's own terms. The facade
 // validates and copies the published MrViewParams into this.
 struct ViewportView
@@ -286,6 +296,10 @@ public:
     // background loading, and each renderViewport records one frame of the
     // loaded scene into that viewport's colour target. The default path above
     // is untouched, which is what keeps every historical pixel arm identical.
+    // Up to kMaxViewportCount can share one host frame (M11-06 E6). Each render
+    // runs the whole chain again for its own viewport, shadow map included, and
+    // the shared intermediate targets take the size of whichever viewport drew
+    // last, so a size difference between two viewports is paid for twice.
     static constexpr std::size_t kMaxViewportCount = 4;
 
     void setPresentMode(PresentMode mode) { presentMode_ = mode; }
@@ -302,7 +316,30 @@ public:
     bool resizeViewport(Viewport& viewport, int width, int height);
     bool setViewportView(Viewport& viewport, const ViewportView& view, std::string& error);
     bool renderViewport(Viewport& viewport, std::string& error);
+    // Names no viewport because the fence it waits is not per viewport either:
+    // hostFence_ carries the last submit of the frame, so this can only
+    // over-wait a viewport, never under-wait it (M11-06 E6).
     bool waitViewport(std::string& error);
+
+    // Host line list (M11-05 E5): the endpoints an editor wants drawn over the
+    // scene -- selection boxes, gizmos, highlight shapes. The renderer keeps the
+    // copy, so the host's array is finished with when this returns, and the
+    // upload happens ahead of the draw that first uses a generation rather than
+    // inside the call, which keeps every GPU write on the frame thread. count is
+    // vertices, not lines: two endpoints make a line and a lone trailing vertex
+    // draws nothing. kMaxHostLineVertices is what mr_overlay_set_lines refuses
+    // above. The lines share the overlay pipeline, so they land on top of the
+    // scene in the library presentation and in every viewport, and they are
+    // drawn on their own -- turning the library's overlays off leaves these
+    // exactly as they were, and clearing these leaves the scene.
+    static constexpr std::uint32_t kMaxHostLineVertices = 1u << 20;
+
+    void setHostLines(const LineVertex* vertices, std::uint32_t count);
+    void clearHostLines() { setHostLines(nullptr, 0); }
+    std::uint32_t hostLineCount() const
+    {
+        return static_cast<std::uint32_t>(hostLines_.size());
+    }
 
     // Attached-form window geometry and state (M8-01 batch E7). The convenience
     // form reads the window it owns through SDL every time it needs the size;
@@ -957,6 +994,13 @@ private:
         // two-box frozen frustum.
         gpu::Buffer debugOverlayBuffer;
         gpu::TransferBuffer debugOverlayTransfer;
+        // Host line list (M11-05 E5). One slot per frame because two frames are
+        // in flight, and the generation the slot carries is what tells a draw
+        // whether it already holds the current copy. Sized on demand and grown
+        // only, so a host that submits 1k endpoints then 100k pays one rebuild.
+        gpu::Buffer hostLineBuffer;
+        gpu::TransferBuffer hostLineTransfer;
+        std::uint32_t hostLineGeneration = 0;
         // Forward+ cluster data (M6-01 P2): the up-to-256 entry light list and
         // its 16 B params are rewritten every frame because the view-space
         // centers follow the camera; counts/indices are written by the compute
@@ -1129,6 +1173,14 @@ private:
     void buildDebugOverlay();
     bool createDebugOverlayBuffers(std::string& error);
     bool uploadDebugOverlayData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    // Host line list upload (M11-05 E5). Both run on the draw's own command
+    // buffer before the scene pass opens, so a generation reaches the GPU
+    // exactly once per slot; ensure only rebuilds the pair when the list needs
+    // more bytes than the slots already hold.
+    bool ensureHostLineBuffers(FrameResources& frame, std::string& error);
+    bool uploadHostLineData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    void releaseHostLineBuffers();
+
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
@@ -1877,6 +1929,14 @@ private:
     std::array<glm::vec3, 8> debugFrustumCorners_{};
     glm::vec3 debugFrustumBoundsMin_{ 0.0f };
     glm::vec3 debugFrustumBoundsMax_{ 0.0f };
+    // Host line list (M11-05 E5): the copy the ABI handed over, the generation
+    // that copy belongs to, and the byte size both slots are allocated at. A
+    // slot uploads when the generation it holds falls behind this one, which is
+    // what makes "at most one upload per generation" true whether the next draw
+    // is the library presentation, a viewport, or both.
+    std::vector<LineVertex> hostLines_;
+    std::uint32_t hostLineGeneration_ = 1;
+    std::uint32_t hostLineBytes_ = 0;
     std::uint32_t lastLodCulledPrimitives_ = 0;
     std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};
     std::uint64_t lastTrianglesDrawn_ = 0;

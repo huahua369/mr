@@ -21,7 +21,9 @@
 #include <string.h>
 
 #define INTEROP_USAGE \
-    "usage: mr_interop_host --window | --device | --refuse | --span | --events | --viewport\n" \
+    "usage: mr_interop_host --window | --device | --refuse | --span\n" \
+    "                     --events | --viewport | --lines\n" \
+    "                     --multi\n" \
     "                     [--model PATH] [--frames N] [--capture PATH]\n" \
     "                     [--driver NAME] [--shader-dir PATH]\n"
 
@@ -684,6 +686,643 @@ static int runEventsArm(MrDesc* desc, SDL_Window* window, const char* capture)
     return failures;
 }
 
+/* Render, wait, take the lent colour target back and write the host's own
+ * readback. Three states of one viewport get compared below and the pattern is
+ * the viewport arm's, so only the path differs between the six calls. */
+static int renderReadback(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    SDL_GPUDevice* device,
+    int width,
+    int height,
+    const char* path,
+    size_t* nonzero)
+{
+    MrViewportTexture color = MR_VIEWPORT_TEXTURE_INIT;
+    if (mr_viewport_render(renderer, viewport) != MR_OK ||
+        mr_viewport_wait(renderer, viewport) != MR_OK ||
+        mr_viewport_get_color_texture(renderer, viewport, &color) != MR_OK) {
+        report("lines: the viewport render failed");
+        return 0;
+    }
+    return saveTextureBmp(
+        device, (SDL_GPUTexture*)color.texture, width, height, path, nonzero);
+}
+
+/* The multi-viewport arm needs the submit and the wait of one viewport as
+ * separate steps, which renderReadback above cannot express: it waits the
+ * viewport it just rendered, and the whole point of E6 is that one host frame
+ * carries two submits behind one fence. */
+static int submitViewport(MrRenderer* renderer, MrViewport* viewport)
+{
+    if (mr_viewport_render(renderer, viewport) != MR_OK) {
+        report("multi: mr_viewport_render failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int waitSubmitted(MrRenderer* renderer, MrViewport* viewport)
+{
+    if (mr_viewport_wait(renderer, viewport) != MR_OK) {
+        report("multi: mr_viewport_wait failed");
+        return 0;
+    }
+    return 1;
+}
+
+/* Reads one viewport's colour target back after the frame's last submit landed.
+ * The size is an argument, not something the helper picks up from the window,
+ * because two viewports of one arm deliberately differ in it. */
+static int readViewport(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    SDL_GPUDevice* device,
+    int width,
+    int height,
+    const char* path,
+    size_t* nonzero)
+{
+    MrViewportTexture color = MR_VIEWPORT_TEXTURE_INIT;
+    if (mr_viewport_get_color_texture(renderer, viewport, &color) != MR_OK ||
+        (int)color.width != width || (int)color.height != height || !color.texture) {
+        printf("mr_interop_host: multi: the colour target is %ux%u, wanted %dx%d\n",
+            (unsigned)color.width, (unsigned)color.height, width, height);
+        return 0;
+    }
+    return saveTextureBmp(device, (SDL_GPUTexture*)color.texture, width, height, path,
+        nonzero);
+}
+
+/* The view one viewport draws with. Every pose is framed on the same fixture
+ * and the same distance, so the only difference between two pictures is the
+ * direction they are looked at from; orthographic swaps the projection only. */
+static int poseViewport(
+    MrRenderer* renderer,
+    MrViewport* viewport,
+    int orthographic,
+    const float* position,
+    const float* target)
+{
+    MrViewParams view = MR_VIEW_PARAMS_INIT;
+
+    view.size = MR_VIEW_PARAMS_V0_SIZE;
+    view.projection = orthographic
+        ? MR_PROJECTION_ORTHOGRAPHIC
+        : MR_PROJECTION_PERSPECTIVE;
+    view.fov_y_radians = 1.0471976f;
+    view.near_plane = 0.05f;
+    view.far_plane = 100.0f;
+    view.ortho_height = 2.0f;
+    view.position[0] = position[0];
+    view.position[1] = position[1];
+    view.position[2] = position[2];
+    view.target[0] = target[0];
+    view.target[1] = target[1];
+    view.target[2] = target[2];
+    view.up[0] = 0.0f;
+    view.up[1] = 1.0f;
+    view.up[2] = 0.0f;
+    if (mr_viewport_set_view(renderer, viewport, &view) != MR_OK) {
+        report("multi: mr_viewport_set_view failed");
+        return 0;
+    }
+    return 1;
+}
+
+/* The multi-viewport arm (M11-06 batch E6). E1 registered that a frame may
+ * carry only one viewport, that the size is per viewport, and that the fence is
+ * shared, and every one of those claims was made with a second viewport never
+ * existing. This arm puts four of them in front of the path and decides each
+ * claim in bytes: the pictures are BMPs the host read back off the textures the
+ * library lent, so what is compared is the frame an editor would show, not a
+ * return code. The four legs are the four ways two viewports can be wrong
+ * together -- one pose bleeding into the other's picture, the shared
+ * intermediates keeping the size of whoever drew last, the wait landing before
+ * the submit it names, and the counters of a frame naming the wrong viewport. */
+static int runMultiViewportArm(
+    MrDesc* desc,
+    SDL_GPUDevice* device,
+    const char* capture)
+{
+    static const float frontPosition[3] = { 2.0f, 1.6f, 2.0f };
+    static const float leftPosition[3] = { -2.0f, 1.6f, 2.0f };
+    static const float highPosition[3] = { 0.0f, 1.5f, 4.0f };
+    static const float originTarget[3] = { 0.0f, 0.0f, 0.0f };
+    static const float awayTarget[3] = { 0.0f, 1.5f, 8.0f };
+    MrRenderer* renderer = NULL;
+    MrViewportDesc sized = MR_VIEWPORT_DESC_INIT;
+    MrViewport* first = NULL;
+    MrViewport* second = NULL;
+    MrViewport* third = NULL;
+    MrViewport* fourth = NULL;
+    MrViewport* spare = NULL;
+    MrSceneStats statsFirst = MR_SCENE_STATS_INIT;
+    MrSceneStats statsSecond = MR_SCENE_STATS_INIT;
+    MrSceneStats statsPair = MR_SCENE_STATS_INIT;
+    char firstSolo[512];
+    char secondSolo[512];
+    char firstPair[512];
+    char secondPair[512];
+    char secondOver[512];
+    char thirdSized[512];
+    char firstAfter[512];
+    char text[256];
+    int failure = 0;
+    int failures = 0;
+    int frame = 0;
+    int ready = 0;
+    size_t nonzero = 0;
+
+    renderer = mr_create(desc);
+    if (!renderer) {
+        report("multi: mr_create failed");
+        return 1;
+    }
+    if (mr_set_present_mode(renderer, MR_PRESENT_HOST) != MR_OK) {
+        report("multi: mr_set_present_mode(MR_PRESENT_HOST) failed");
+        mr_destroy(renderer);
+        return 1;
+    }
+    for (frame = 0; frame < 600 && !ready; ++frame) {
+        uint32_t isReady = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("multi: mr_begin_frame failed while waiting for the scene");
+            mr_destroy(renderer);
+            return 1;
+        }
+        if (mr_is_scene_ready(renderer, &isReady) == MR_OK && isReady) {
+            ready = 1;
+        }
+    }
+    if (!ready) {
+        printf("mr_interop_host: multi: the scene never became ready\n");
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    derivePath(capture, "multi-a-solo", firstSolo, sizeof(firstSolo));
+    derivePath(capture, "multi-b-solo", secondSolo, sizeof(secondSolo));
+    derivePath(capture, "multi-a-pair", firstPair, sizeof(firstPair));
+    derivePath(capture, "multi-b-pair", secondPair, sizeof(secondPair));
+    derivePath(capture, "multi-b-overwait", secondOver, sizeof(secondOver));
+    derivePath(capture, "multi-c-size", thirdSized, sizeof(thirdSized));
+    derivePath(capture, "multi-a-after-c", firstAfter, sizeof(firstAfter));
+
+    /* The two 640x360 viewports differ only in which way they look, and both
+     * solo pictures have to be worth reading before the pair means anything. */
+    sized.width = 640u;
+    sized.height = 360u;
+    if (mr_viewport_create(renderer, &sized, &first) != MR_OK ||
+        mr_viewport_create(renderer, &sized, &second) != MR_OK || !first || !second) {
+        report("multi: the two solo viewports were not created");
+        mr_destroy(renderer);
+        return 1;
+    }
+    if (!poseViewport(renderer, first, 0, frontPosition, originTarget) ||
+        !poseViewport(renderer, second, 0, leftPosition, originTarget)) {
+        printf("mr_interop_host: multi: a solo pose was not accepted\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!submitViewport(renderer, first) || !waitSubmitted(renderer, first) ||
+        !readViewport(renderer, first, device, 640, 360, firstSolo, &nonzero) ||
+        nonzero == 0) {
+        printf("mr_interop_host: multi: the first solo picture is not there\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!submitViewport(renderer, second) || !waitSubmitted(renderer, second) ||
+        !readViewport(renderer, second, device, 640, 360, secondSolo, &nonzero) ||
+        nonzero == 0) {
+        printf("mr_interop_host: multi: the second solo picture is not there\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    {
+        const long differing = countDifferingBytes(firstSolo, secondSolo);
+        if (differing <= 0) {
+            printf("mr_interop_host: multi: the two solo poses do not differ "
+                "(%ld bytes)\n", differing);
+            failures += 1;
+        } else {
+            printf("mr_interop_host: multi: the two solo poses differ by %ld bytes\n",
+                differing);
+        }
+    }
+
+    /* One host frame, two submits and no wait between them. Each picture must
+     * still be its own, and each must be the picture the same viewport drew
+     * alone: that is the whole of 「一帧两个视口、同一场景两个视角」 judged by
+     * bytes rather than by exit codes. */
+    if (!submitViewport(renderer, first) || !submitViewport(renderer, second) ||
+        !waitSubmitted(renderer, second) ||
+        !readViewport(renderer, first, device, 640, 360, firstPair, NULL) ||
+        !readViewport(renderer, second, device, 640, 360, secondPair, NULL)) {
+        printf("mr_interop_host: multi: the paired frame did not read back\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!filesDiffer(firstPair, secondPair)) {
+        printf("mr_interop_host: multi: the two viewports of one frame are the "
+            "same picture\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: multi: one frame holds two different pictures\n");
+    }
+    if (!filesDiffer(firstPair, firstSolo) && !filesDiffer(secondPair, secondSolo)) {
+        printf("mr_interop_host: multi: both paired pictures match their solo draws\n");
+    } else {
+        printf("mr_interop_host: multi: a paired picture differs from its solo draw\n");
+        failures += 1;
+    }
+
+    /* The over-wait the shared fence allows: waiting for the viewport that was
+     * not submitted last still drains the frame, so the second viewport's
+     * picture has to be complete. Reading it after that wait is the only way to
+     * tell an over-wait from an under-wait. */
+    if (!submitViewport(renderer, first) || !submitViewport(renderer, second) ||
+        !waitSubmitted(renderer, first) ||
+        !readViewport(renderer, second, device, 640, 360, secondOver, NULL)) {
+        printf("mr_interop_host: multi: the over-wait leg did not read back\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (filesDiffer(secondOver, secondSolo)) {
+        printf("mr_interop_host: multi: waiting for the first viewport left the "
+            "second one short\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: multi: one fence covers every submit of the frame\n");
+    }
+
+    /* The third viewport deliberately differs in size, and the orthographic
+     * projection is what makes the 960x540 frame comparable to the 640x360 one
+     * in its own right: the shared intermediates take the size of whoever drew
+     * last, so the first viewport's picture has to survive coming back after a
+     * larger neighbour used them. */
+    sized.width = 960u;
+    sized.height = 540u;
+    if (mr_viewport_create(renderer, &sized, &third) != MR_OK || !third) {
+        report("multi: the 960x540 viewport was not created");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!poseViewport(renderer, third, 1, highPosition, originTarget)) {
+        printf("mr_interop_host: multi: the orthographic pose was not accepted\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!submitViewport(renderer, first) || !submitViewport(renderer, third) ||
+        !waitSubmitted(renderer, third) ||
+        !readViewport(renderer, third, device, 960, 540, thirdSized, &nonzero) ||
+        nonzero == 0 ||
+        !readViewport(renderer, first, device, 640, 360, firstAfter, NULL)) {
+        printf("mr_interop_host: multi: the mixed-size frame did not read back\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (filesDiffer(firstAfter, firstSolo)) {
+        printf("mr_interop_host: multi: a larger viewport in the same frame changed "
+            "the smaller one's picture\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: multi: 960x540 and 640x360 hold their own sizes\n");
+    }
+
+    /* The counters of a multi-viewport frame name the viewport that drew last,
+     * and a pose that sees nothing is what makes the two readable states. */
+    if (!poseViewport(renderer, second, 0, highPosition, awayTarget)) {
+        printf("mr_interop_host: multi: the away pose was not accepted\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!submitViewport(renderer, first) || !waitSubmitted(renderer, first) ||
+        mr_scene_stats(renderer, &statsFirst) != MR_OK ||
+        !submitViewport(renderer, second) || !waitSubmitted(renderer, second) ||
+        mr_scene_stats(renderer, &statsSecond) != MR_OK) {
+        printf("mr_interop_host: multi: a stats readback after a viewport draw failed\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (memcmp(&statsFirst, &statsSecond, MR_SCENE_STATS_V0_SIZE) == 0) {
+        printf("mr_interop_host: multi: seeing the scene and seeing nothing counted "
+            "the same\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: multi: the last draw counted %u calls, %u visible, "
+            "%u culled\n", statsSecond.draw_calls, statsSecond.visible_primitives,
+            statsSecond.culled_primitives);
+    }
+    if (!submitViewport(renderer, first) || !submitViewport(renderer, second) ||
+        !waitSubmitted(renderer, second) ||
+        mr_scene_stats(renderer, &statsPair) != MR_OK) {
+        printf("mr_interop_host: multi: the paired frame has no stats\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (memcmp(&statsPair, &statsSecond, MR_SCENE_STATS_V0_SIZE) != 0) {
+        printf("mr_interop_host: multi: the counters of a two-viewport frame name "
+            "the wrong viewport\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: multi: the counters name the viewport drawn last\n");
+    }
+
+    /* Four alive is the cap, so one small create fills it and the next is the
+     * state refusal E1 froze; giving one back has to open the slot again. The
+     * refusal text is printed rather than repeated here, because the string
+     * belongs to the ABI and one host file must not pin it twice. */
+    sized.width = 64u;
+    sized.height = 64u;
+    if (mr_viewport_create(renderer, &sized, &fourth) != MR_OK || !fourth) {
+        report("multi: the fourth viewport was not created");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    {
+        MrViewportDesc over = MR_VIEWPORT_DESC_INIT;
+        over.width = 64u;
+        over.height = 64u;
+        failure = mr_viewport_create(renderer, &over, &spare) != MR_ERR_UNAVAILABLE
+            || spare != NULL;
+        if (failure) {
+            printf("mr_interop_host: multi: the fifth create answered %d\n",
+                (int)MR_ERR_UNAVAILABLE);
+            failures += 1;
+        } else if (mr_get_last_error(text, (uint32_t)sizeof(text)) != MR_OK) {
+            report("multi: the fifth create left no text");
+            failures += 1;
+        } else {
+            printf("mr_interop_host: multi: the fifth create refused: %s\n", text);
+        }
+    }
+    if (mr_viewport_destroy(renderer, third) != MR_OK) {
+        report("multi: the 960x540 viewport was not destroyed");
+        failures += 1;
+    }
+    third = NULL;
+    if (mr_viewport_create(renderer, &sized, &spare) != MR_OK || !spare) {
+        report("multi: the slot a destroy opened was not reusable");
+        failures += 1;
+    }
+    if (mr_viewport_destroy(renderer, spare) != MR_OK ||
+        mr_viewport_destroy(renderer, first) != MR_OK ||
+        mr_viewport_destroy(renderer, second) != MR_OK ||
+        mr_viewport_destroy(renderer, fourth) != MR_OK) {
+        report("multi: a viewport was not destroyed");
+        failures += 1;
+    }
+
+    /* Every target this arm created was a viewport's own, so the ledger the
+     * library prints as it goes down has nothing left to release. */
+    mr_destroy(renderer);
+    return failures;
+}
+
+/* The host line-list arm (M11-05 batch E5). The library-side arm already proves
+ * the guards and the overlay itself; what only an attached host can prove is
+ * that the lines land in the target the library *lent* -- read back here by the
+ * host, not by a capture the library made for it -- and that a frame with no
+ * scene in it still draws them, which is the 「画，与场景无关」 the freeze
+ * recorded. The second half is why the no-scene leg runs before the loader is
+ * pumped: with HOST mode set and no mr_begin_frame yet, the frame carries no
+ * vertex, index or instance buffer, so the picture is the sky and the gizmo
+ * only. The first half ends with the byte-for-byte match between that readback
+ * and mr_capture of the same line list, which puts the same pixels in front of
+ * both consumers of the contract. */
+static int runLinesArm(
+    MrDesc* desc,
+    SDL_Window* window,
+    SDL_GPUDevice* device,
+    const char* capture)
+{
+    /* The gizmo sample/api/host.c --lines draws: a +/- 1.2 square and a +/- 1.9
+     * line through the middle, sized against the framing the library picks for
+     * this fixture (radius 1.30, distance 2.78). The colours go over 1.0 on
+     * purpose -- the overlay lands before tone mapping, and the published
+     * contract passes the values through untouched. The no-scene leg frames the
+     * same coordinates with its own view parameters instead. */
+    static const MrLineVertex gizmo[10] = {
+        { { -1.2f, -1.2f, 0.0f, 1.0f }, { 2.0f, 0.0f, 0.0f, 1.0f } },
+        { {  1.2f, -1.2f, 0.0f, 1.0f }, { 2.0f, 0.0f, 0.0f, 1.0f } },
+        { {  1.2f, -1.2f, 0.0f, 1.0f }, { 2.0f, 1.0f, 0.0f, 1.0f } },
+        { {  1.2f,  1.2f, 0.0f, 1.0f }, { 2.0f, 1.0f, 0.0f, 1.0f } },
+        { {  1.2f,  1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.2f,  1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.2f,  1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.2f, -1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.9f,  0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f } },
+        { {  1.9f,  0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f } }
+    };
+    MrRenderer* renderer = NULL;
+    MrViewport* viewport = NULL;
+    MrViewportDesc viewportDesc = MR_VIEWPORT_DESC_INIT;
+    MrViewParams view = MR_VIEW_PARAMS_INIT;
+    char noScenePath[512];
+    char noSceneEmptyPath[512];
+    char plainPath[512];
+    char linesPath[512];
+    char clearPath[512];
+    char libraryPath[512];
+    uint32_t sceneReady = 1;
+    size_t nonzero = 0;
+    int windowWidth = 0;
+    int windowHeight = 0;
+    int failures = 0;
+    int frame = 0;
+    int ready = 0;
+    long differing = 0;
+
+    renderer = mr_create(desc);
+    if (!renderer) {
+        report("lines: mr_create failed");
+        return 1;
+    }
+    if (!SDL_GetWindowSizeInPixels(window, &windowWidth, &windowHeight)) {
+        printf("mr_interop_host: lines: SDL_GetWindowSizeInPixels failed: %s\n",
+            SDL_GetError());
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    /* The library's own word that nothing has loaded, read before the first
+     * frame: the leg below is only evidence about an empty scene if the scene
+     * really is empty at that point. */
+    if (mr_is_scene_ready(renderer, &sceneReady) != MR_OK || sceneReady != 0u) {
+        printf("mr_interop_host: lines: the scene read ready=%u before the first frame\n",
+            (unsigned)sceneReady);
+        failures += 1;
+    } else {
+        printf("mr_interop_host: lines: no scene exists before the first frame\n");
+    }
+
+    if (mr_set_present_mode(renderer, MR_PRESENT_HOST) != MR_OK) {
+        report("lines: mr_set_present_mode(MR_PRESENT_HOST) failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (mr_viewport_create(renderer, &viewportDesc, &viewport) != MR_OK || !viewport) {
+        report("lines: mr_viewport_create failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+
+    /* A pose of the host's own, because the library camera has not framed a
+     * scene that does not exist yet: distance 4.27 at 60 degrees puts about 2.4
+     * world units between the centre and the top of the frame, so the square
+     * that legs below use stays whole here too. */
+    memset(&view, 0, sizeof(view));
+    view.size = MR_VIEW_PARAMS_V0_SIZE;
+    view.projection = MR_PROJECTION_PERSPECTIVE;
+    view.fov_y_radians = 1.0471976f;
+    view.near_plane = 0.05f;
+    view.far_plane = 100.0f;
+    view.position[0] = 0.0f;
+    view.position[1] = 1.5f;
+    view.position[2] = 4.0f;
+    view.target[0] = 0.0f;
+    view.target[1] = 0.0f;
+    view.target[2] = 0.0f;
+    view.up[0] = 0.0f;
+    view.up[1] = 1.0f;
+    view.up[2] = 0.0f;
+    if (mr_viewport_set_view(renderer, viewport, &view) != MR_OK) {
+        report("lines: mr_viewport_set_view failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+
+    derivePath(capture, "noscene", noScenePath, sizeof(noScenePath));
+    derivePath(capture, "noscene-clear", noSceneEmptyPath, sizeof(noSceneEmptyPath));
+    if (mr_overlay_set_lines(renderer, gizmo, 10u) != MR_OK) {
+        report("lines: mr_overlay_set_lines failed");
+        failures += 1;
+    }
+    if (!renderReadback(
+            renderer, viewport, device, windowWidth, windowHeight, noScenePath, &nonzero)) {
+        failures += 1;
+    } else if (nonzero == 0) {
+        printf("mr_interop_host: lines: the no-scene readback is all zero\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: lines: the no-scene readback is non-zero\n");
+    }
+    if (mr_overlay_clear(renderer) != MR_OK) {
+        report("lines: mr_overlay_clear failed");
+        failures += 1;
+    }
+    if (!renderReadback(
+            renderer, viewport, device, windowWidth, windowHeight, noSceneEmptyPath, NULL)) {
+        failures += 1;
+    }
+    differing = countDifferingBytes(noScenePath, noSceneEmptyPath);
+    if (differing <= 0) {
+        printf("mr_interop_host: lines: a sceneless frame does not change with the gizmo\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: lines: a sceneless frame changes by %ld bytes\n", differing);
+    }
+
+    /* The parameterised viewport goes back: the scene leg wants the unparameterised
+     * one, whose picture is the library camera and therefore comparable with
+     * mr_capture byte for byte. */
+    if (mr_viewport_destroy(renderer, viewport) != MR_OK) {
+        report("lines: mr_viewport_destroy failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    viewport = NULL;
+
+    /* HOST frames advance the loader and the clock without a swapchain, and the
+     * first swap frames the camera on the fixture. */
+    for (frame = 0; frame < 600 && !ready; ++frame) {
+        uint32_t isReady = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("lines: mr_begin_frame failed while waiting for the scene");
+            mr_destroy(renderer);
+            return failures + 1;
+        }
+        if (mr_is_scene_ready(renderer, &isReady) == MR_OK && isReady) {
+            ready = 1;
+        }
+    }
+    if (!ready) {
+        printf("mr_interop_host: lines: the scene never became ready\n");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+
+    derivePath(capture, "plain", plainPath, sizeof(plainPath));
+    derivePath(capture, "scene", linesPath, sizeof(linesPath));
+    derivePath(capture, "scene-clear", clearPath, sizeof(clearPath));
+    derivePath(capture, "library", libraryPath, sizeof(libraryPath));
+
+    if (mr_viewport_create(renderer, &viewportDesc, &viewport) != MR_OK || !viewport) {
+        report("lines: the scene leg viewport create failed");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!renderReadback(
+            renderer, viewport, device, windowWidth, windowHeight, plainPath, NULL)) {
+        failures += 1;
+    }
+    if (mr_overlay_set_lines(renderer, gizmo, 10u) != MR_OK) {
+        report("lines: the scene leg set failed");
+        failures += 1;
+    }
+    if (!renderReadback(
+            renderer, viewport, device, windowWidth, windowHeight, linesPath, NULL)) {
+        failures += 1;
+    }
+    differing = countDifferingBytes(plainPath, linesPath);
+    if (differing <= 0) {
+        printf("mr_interop_host: lines: the viewport does not change with the gizmo\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: lines: the viewport changes by %ld bytes\n", differing);
+    }
+
+    /* The same line list through the library's own capture of the same frame:
+     * byte-identical means the overlay reached both consumers, which is what
+     * 「线在库呈现与视口里都可见」 asks for. */
+    if (mr_capture(renderer, libraryPath) != MR_OK) {
+        report("lines: mr_capture failed");
+        failures += 1;
+    } else if (filesDiffer(libraryPath, linesPath)) {
+        printf("mr_interop_host: lines: the viewport BMP and mr_capture differ\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: lines: the viewport BMP matches the line-bearing "
+            "mr_capture byte for byte\n");
+    }
+
+    /* clear returns the frame to the state it was in before the gizmo, which is
+     * the one reading of 「画，与场景无关」 that can be checked byte for byte. */
+    if (mr_overlay_clear(renderer) != MR_OK) {
+        report("lines: the scene leg clear failed");
+        failures += 1;
+    }
+    if (!renderReadback(
+            renderer, viewport, device, windowWidth, windowHeight, clearPath, NULL)) {
+        failures += 1;
+    } else if (filesDiffer(plainPath, clearPath)) {
+        printf("mr_interop_host: lines: the frame after mr_overlay_clear is not the "
+            "line-free one\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: lines: mr_overlay_clear returns the viewport to the "
+            "line-free frame\n");
+    }
+
+    if (mr_viewport_destroy(renderer, viewport) != MR_OK) {
+        report("lines: the scene leg viewport destroy failed");
+        failures += 1;
+    }
+    mr_destroy(renderer);
+    return failures;
+}
+
 /* The editor-backend arm (M11-01 batch E1). The library owns no window of its
  * own here: presenting moves to the host, the scene is drawn into a lent
  * offscreen target, and this host reads that target back itself. The two hard
@@ -1061,6 +1700,10 @@ int main(int argc, char** argv)
             arm = 5;
         } else if (strcmp(argument, "--viewport") == 0) {
             arm = 6;
+        } else if (strcmp(argument, "--lines") == 0) {
+            arm = 7;
+        } else if (strcmp(argument, "--multi") == 0) {
+            arm = 8;
         } else if (strcmp(argument, "--model") == 0 && value) {
             desc.model_path = value;
             ++index;
@@ -1197,6 +1840,108 @@ int main(int argc, char** argv)
         SDL_DestroyWindow(window);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         printf("mr_interop_host: viewport: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
+
+    if (arm == 7) {
+        /* The line arm adopts both halves like the viewport arm, and needs the
+         * fixture by name: the gizmo coordinates are calibrated against the
+         * framing this model gets, so a default model would put them somewhere
+         * else in the frame and the byte comparisons would say nothing. */
+        if (!capture) {
+            fputs("mr_interop_host: --lines needs --capture PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        if (!desc.model_path) {
+            fputs("mr_interop_host: --lines needs --model PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        window = SDL_CreateWindow(
+            "mr_interop_host | host-owned lines",
+            1280,
+            720,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+        if (!window) {
+            printf("mr_interop_host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        {
+            char reason[256];
+            reason[0] = '\0';
+            device = createHostDevice(driver, reason, sizeof(reason));
+            if (!device) {
+                printf("mr_interop_host: the host device the header promises failed: %s\n",
+                    reason);
+                SDL_DestroyWindow(window);
+                return 1;
+            }
+        }
+        interop.sdl_window = window;
+        interop.sdl_gpu_device = device;
+        desc.interop = &interop;
+        printf("mr_interop_host: lines: declare MrDesc %u of %u, interop %u of %u\n",
+            (unsigned)desc.size,
+            (unsigned)sizeof(MrDesc),
+            (unsigned)interop.size,
+            (unsigned)sizeof(MrInteropDesc));
+        failures = runLinesArm(&desc, window, device, capture);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        printf("mr_interop_host: lines: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
+
+    if (arm == 8) {
+        /* The multi-viewport arm adopts both halves like the viewport arm and
+         * needs the fixture by name: the poses are framed on the scene this
+         * model loads, so a default model would put something else in front of
+         * the two cameras and the byte comparisons would say nothing. */
+        if (!capture) {
+            fputs("mr_interop_host: --multi needs --capture PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        if (!desc.model_path) {
+            fputs("mr_interop_host: --multi needs --model PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        window = SDL_CreateWindow(
+            "mr_interop_host | host-owned viewports",
+            1280,
+            720,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+        if (!window) {
+            printf("mr_interop_host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        {
+            char reason[256];
+            reason[0] = '\0';
+            device = createHostDevice(driver, reason, sizeof(reason));
+            if (!device) {
+                printf("mr_interop_host: the host device the header promises failed: %s\n",
+                    reason);
+                SDL_DestroyWindow(window);
+                return 1;
+            }
+        }
+        interop.sdl_window = window;
+        interop.sdl_gpu_device = device;
+        desc.interop = &interop;
+        printf("mr_interop_host: multi: declare MrDesc %u of %u, interop %u of %u\n",
+            (unsigned)desc.size,
+            (unsigned)sizeof(MrDesc),
+            (unsigned)interop.size,
+            (unsigned)sizeof(MrInteropDesc));
+        failures = runMultiViewportArm(&desc, device, capture);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        printf("mr_interop_host: multi: %s\n", failures == 0 ? "PASS" : "FAIL");
         return failures == 0 ? 0 : 1;
     }
 

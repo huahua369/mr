@@ -92,6 +92,11 @@ Twelve arms. The first two share a process, the way they did before E1:
      miss record, the capacity arithmetic and the twelve refusals. The move that
      makes the box follow a write belongs to the C host, which is the only one of
      the two that also has the entity arm.
+ 13. The host line list (--arm lines, M11-05 batch E5). The 32-byte record, the
+     ceiling restated as a number, four refusals and one rewrite-in-place: the
+     array is Python-owned, so the capture taken after every byte of it went to
+     zero is the copy the contract promises rather than a claim about it. The
+     byte comparison of the two captures is the gate's.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -114,6 +119,7 @@ Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pi
                         or:    python tools/abi_ctypes.py --arm introspect
                         or:    python tools/abi_ctypes.py --arm material
                         or:    python tools/abi_ctypes.py --arm pick
+                        or:    python tools/abi_ctypes.py --arm lines
 """
 
 import argparse
@@ -748,6 +754,21 @@ class MrEntityList(ctypes.Structure):
     ]
 
 
+# The host line vertex of M11-05 batch E5. There is no size slot here: the record
+# is two float4s and the array length is the argument, so the mirror is the whole
+# layout and the ceiling below is the header's MR_OVERLAY_MAX_VERTICES restated as
+# a number rather than read out of the register.
+MR_OVERLAY_MAX_VERTICES = 1048576
+MR_LINE_VERTEX_SIZE = 32
+
+
+class MrLineVertex(ctypes.Structure):
+    _fields_ = [
+        ("position", ctypes.c_float * 4),
+        ("color", ctypes.c_float * 4),
+    ]
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -869,6 +890,13 @@ _PLAIN_FUNCTIONS = {
                                        ctypes.POINTER(MrRayHit)]),
     "mr_query_box": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(MrBox),
                                        ctypes.POINTER(MrEntityList)]),
+    # M11-05 E5: the host line list. The array crosses as a pointer to the
+    # record above and its length as a uint32 -- the two widths that decide
+    # whether a host on a 32-bit Python would corrupt the call.
+    "mr_overlay_set_lines": (ctypes.c_uint32, [ctypes.c_void_p,
+                                               ctypes.POINTER(MrLineVertex),
+                                               ctypes.c_uint32]),
+    "mr_overlay_clear": (ctypes.c_uint32, [ctypes.c_void_p]),
 }
 
 
@@ -2569,6 +2597,155 @@ def run_pick_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_lines_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The host line list of M11-05 batch E5, over one renderer lifetime.
+
+    The half an FFI host can prove and a C host cannot: the array handed in is
+    Python-owned memory whose lifetime this function controls, so rewriting every
+    byte of it after the call is the copy test rather than a reading of the
+    comment. The two captures around that rewrite go to the gate, which owns byte
+    comparisons. What is checked here is the 32-byte layout, the ceiling, the
+    order the two refusals answer in, and that every accepted call returns.
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrLineVertex sizeof", ctypes.sizeof(MrLineVertex), MR_LINE_VERTEX_SIZE),
+        ("MrLineVertex.position offset", MrLineVertex.position.offset, 0),
+        ("MrLineVertex.color offset", MrLineVertex.color.offset, 16),
+        ("MR_OVERLAY_MAX_VERTICES", MR_OVERLAY_MAX_VERTICES, 1 << 20),
+        ("the ceiling in bytes", MR_OVERLAY_MAX_VERTICES * MR_LINE_VERTEX_SIZE, 32 << 20),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    # Two refusals need no renderer, and the ceiling one is asked with a null
+    # array on purpose: it is the order proof, not a second way to say null.
+    failures += refuse("mr_overlay_set_lines",
+        lambda: lib.mr_overlay_set_lines(None, None, 2),
+        "mr_overlay_set_lines: renderer is null.")
+    failures += refuse("mr_overlay_clear",
+        lambda: lib.mr_overlay_clear(None),
+        "mr_overlay_clear: renderer is null.")
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def shoot(suffix: str) -> Path | None:
+        """One capture, or None when the arm runs without --capture."""
+        if not args.capture:
+            return None
+        base = Path(args.capture)
+        target = base.with_name(f"{base.stem}-{suffix}{base.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_capture -> {target}: {last_error(lib)}")
+            return None
+        print(f"abi_ctypes: lines: captured {target} ({target.stat().st_size} bytes)")
+        return target
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "lines")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: lines: the scene arrived after {waited} frame(s)")
+
+        failures += refuse("mr_overlay_set_lines",
+            lambda: lib.mr_overlay_set_lines(handle, None, MR_OVERLAY_MAX_VERTICES + 1),
+            "mr_overlay_set_lines: count exceeds MR_OVERLAY_MAX_VERTICES.")
+        failures += refuse("mr_overlay_set_lines",
+            lambda: lib.mr_overlay_set_lines(handle, None, 1),
+            "mr_overlay_set_lines: vertices is null but count is non-zero.")
+
+        # The two spellings of empty both answer OK: a count of zero names no
+        # vertex to read, so the null array the header allows with it is a clear
+        # rather than the refusal above.
+        if lib.mr_overlay_set_lines(handle, None, 0) != MR_OK:
+            print(f"abi_ctypes: FAIL a null array with count zero refused: "
+                  f"{last_error(lib)}")
+            failures += 1
+        if lib.mr_overlay_clear(handle) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_overlay_clear on an empty list: {last_error(lib)}")
+            failures += 1
+
+        # Four edges of a square around the fixture plus one line through it, the
+        # same ten vertices the C arms draw: +/- 1.2 is the largest square the
+        # framing of this model keeps whole, and the colours pass 1.0 because the
+        # overlay lands before tone mapping.
+        vertices = (MrLineVertex * 10)()
+        square = ((-1.2, -1.2), (1.2, -1.2), (1.2, 1.2), (-1.2, 1.2))
+        for index in range(4):
+            ax, ay = square[index]
+            bx, by = square[(index + 1) % 4]
+            vertices[2 * index].position = (ax, ay, 0.0, 1.0)
+            vertices[2 * index + 1].position = (bx, by, 0.0, 1.0)
+            vertices[2 * index].color = (2.0, 0.0, 0.0, 1.0)
+            vertices[2 * index + 1].color = (2.0, 0.0, 0.0, 1.0)
+        vertices[8].position = (-1.9, 0.0, 0.0, 1.0)
+        vertices[9].position = (1.9, 0.0, 0.0, 1.0)
+        vertices[8].color = (1.0, 1.0, 1.0, 1.0)
+        vertices[9].color = (1.0, 1.0, 1.0, 1.0)
+
+        if lib.mr_overlay_set_lines(handle, vertices, 10) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_overlay_set_lines: {last_error(lib)}")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        kept = shoot("lines-kept")
+
+        # The host reuses its own array, which is what the lifecycle rule promises
+        # it may do. Nothing is re-submitted here, so the only way the picture can
+        # stay put is that the library copied the ten records above.
+        for index in range(10):
+            vertices[index].position = (0.0, 0.0, 0.0, 0.0)
+            vertices[index].color = (0.0, 0.0, 0.0, 0.0)
+        if not frames(TIER_FRAMES):
+            failures += 1
+        reused = shoot("lines-reused")
+        if kept and reused:
+            print("abi_ctypes: lines: the gate compares the kept capture with the one "
+                  "taken after the host overwrote its array")
+
+        if lib.mr_overlay_clear(handle) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_overlay_clear: {last_error(lib)}")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("lines-cleared")
+    finally:
+        # Destroy on every path: the ledger line the gate greps comes out of here.
+        lib.mr_destroy(handle)
+    if not failures:
+        print("abi_ctypes: lines: 10 vertices set, refused 4 call(s), cleared twice")
+    return failures
+
+
 def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The nine tier A groups (M8-01 E1) through mirrors, not headers.
 
@@ -3463,7 +3640,7 @@ def main() -> int:
     parser.add_argument(
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
-                 "entities", "viewport", "introspect", "material", "pick"),
+                 "entities", "viewport", "introspect", "material", "pick", "lines"),
         default="both")
     args = parser.parse_args()
 
@@ -3513,6 +3690,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "pick":
         failures += run_pick_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "lines":
+        failures += run_lines_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:
