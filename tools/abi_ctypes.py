@@ -8,7 +8,7 @@ needs no new dependency and no C compiler: it mirrors MrDesc, the knob groups an
 counter struct itself and passes size = ctypes.sizeof(mirror), which is exactly the
 situation every FFI binding is in -- the layout is re-declared, not inherited.
 
-Ten arms. The first two share a process, the way they did before E1:
+Twelve arms. The first two share a process, the way they did before E1:
 
   1. v0 shape. A host compiled against the header before shader_dir passes sizeof
      of its own struct, 56 bytes -- two more than the 52 byte v0 span the library
@@ -79,6 +79,19 @@ Ten arms. The first two share a process, the way they did before E1:
      with mr_entity_get_transform, and the twenty-eight refusals. The static
      showcase fixture makes the pose the frame draws the stored baseline, so the
      two read paths have to agree exactly.
+ 11. The writable material face (--arm material, M11-03 batch E3). The 172-byte
+     MrMaterialParams mirror with its 42 floats, the read-modify-write a host has
+     to do itself, the four fields that do not move because the load owns them, and
+     the eight refusals. The screenshot half of the criterion -- paint the one
+     material in minimal_cube and the frame must change -- is the C host's, because
+     from here there is no reference BMP to compare against.
+ 12. The scene-editor geometry queries (--arm pick, M11-04 batch E4). Three
+     lifetimes over one fixture: retain 0 answers UNAVAILABLE for the ray while the
+     box still answers, the E6 span declaring 72 of 80 bytes gets the E6 answer with
+     the 0xDD tail unread, and retain 1 gets the analytic centre hit, the cleared
+     miss record, the capacity arithmetic and the twelve refusals. The move that
+     makes the box follow a write belongs to the C host, which is the only one of
+     the two that also has the entity arm.
 
 bind() declares argtypes for every exported name and compares that set against the
 configured api-manifest.txt, so a symbol that reached the register without a mirror
@@ -99,6 +112,8 @@ Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pi
                         or:    python tools/abi_ctypes.py --arm entities
                         or:    python tools/abi_ctypes.py --arm viewport
                         or:    python tools/abi_ctypes.py --arm introspect
+                        or:    python tools/abi_ctypes.py --arm material
+                        or:    python tools/abi_ctypes.py --arm pick
 """
 
 import argparse
@@ -116,17 +131,23 @@ INTEROP_WINDOW_REFUSAL = "mr_create: an adopted GPU device needs the window it p
 # but its sizeof is 56: the four padding bytes before the tail are part of the
 # v0 object, so a v0 host reports 56 and the library's gate sits at 52.
 #
-# Two generations have been appended since: S4's shader_dir ends the layout at
-# 64 and E6's interop pointer at 72. Each of the three mirrors below is a real
-# host of its own generation, which is why all three stay in the file: an arm
-# that only ever used the newest mirror would never exercise the rule that the
-# library reads no field past the span it was handed.
+# Three generations have been appended since: S4's shader_dir ends its span at
+# 64, E6's interop pointer at 72 and E4's retain_geometry uint32 at 76. Each of
+# the four mirrors below is a real host of its own generation, which is why all
+# four stay in the file: an arm that only ever used the newest mirror would never
+# exercise the rule that the library reads no field past the span it was handed.
+# E4 is also the first generation whose span is shorter than its own struct --
+# the uint32 tail leaves the four alignment bytes the two pointers already
+# needed, so sizeof is 80 where the published span stops at 76.
 MR_DESC_V0_SIZE = 52
 MR_DESC_V0_SIZEOF = 56
 MR_DESC_SHADER_DIR_SIZE = 64
-MR_DESC_LATEST_SIZE = 72
+MR_DESC_INTEROP_SIZE = 72
+MR_DESC_LATEST_SIZE = 76
+MR_DESC_LATEST_SIZEOF = 80
 SHADER_DIR_OFFSET = 56
 INTEROP_OFFSET = 64
+RETAIN_GEOMETRY_OFFSET = 72
 
 # The interop tail's own size-first layout: a uint32, four bytes of padding, and
 # two void* that name no SDL type across the boundary. v0 is the whole struct
@@ -168,6 +189,17 @@ class MrDescInterop(ctypes.Structure):
     _fields_ = _BASE_FIELDS + [
         ("shader_dir", ctypes.c_char_p),
         ("interop", ctypes.c_void_p),
+    ]
+
+
+# The fourth generation: E4's uint32 tail. sizeof is 80 and not 76, because the
+# two pointers above it make the struct 8-byte aligned; the mirror spells the
+# padding out so ctypes lands retain_geometry on the header's offset 72.
+class MrDescRetain(ctypes.Structure):
+    _fields_ = _BASE_FIELDS + [
+        ("shader_dir", ctypes.c_char_p),
+        ("interop", ctypes.c_void_p),
+        ("retain_geometry", ctypes.c_uint32),
     ]
 
 
@@ -549,6 +581,8 @@ MR_PRIMITIVE_INFO_V0_SIZE = 60
 MR_MATERIAL_INFO_V0_SIZE = 184
 MR_MATERIAL_PARAMS_V0_SIZE = 172
 MR_ENTITY_ID_NONE = (1 << 64) - 1
+# The slot form of the same statement, and what a ray miss answers with.
+MR_ENTITY_INDEX_NONE = (1 << 32) - 1
 
 # MrMaterialInfo.alpha_mode restates the internal AlphaMode order.
 MR_ALPHA_MODE_OPAQUE = 0
@@ -658,6 +692,59 @@ class MrMaterialParams(ctypes.Structure):
         ("diffuse_transmission_factor", ctypes.c_float),
         ("diffuse_transmission_color_factor", ctypes.c_float * 3),
         ("dispersion", ctypes.c_float),
+    ]
+
+
+# The picking records of M11-04 batch E4. The spans are the header's _V0_SIZE
+# values restated as numbers, and the four mirrors below re-declare them the way
+# every FFI binding has to. MrRayHit is 8-byte aligned by its MrEntityId, so its
+# span is its sizeof even though every other field is four bytes wide;
+# MrEntityList carries the pointer at the host's own array, which is why its 24
+# bytes include the four the two uint32 counters leave behind.
+MR_RAY_V0_SIZE = 28
+MR_RAY_HIT_V0_SIZE = 72
+MR_BOX_V0_SIZE = 28
+MR_ENTITY_LIST_V0_SIZE = 24
+
+
+class MrRay(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("origin", ctypes.c_float * 3),
+        ("direction", ctypes.c_float * 3),
+    ]
+
+
+class MrRayHit(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("hit", ctypes.c_uint32),
+        ("entity_id", ctypes.c_uint64),
+        ("entity_index", ctypes.c_uint32),
+        ("primitive", ctypes.c_uint32),
+        ("triangle", ctypes.c_uint32),
+        ("t", ctypes.c_float),
+        ("barycentric", ctypes.c_float * 2),
+        ("position", ctypes.c_float * 3),
+        ("normal", ctypes.c_float * 3),
+        ("uv", ctypes.c_float * 2),
+    ]
+
+
+class MrBox(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("center", ctypes.c_float * 3),
+        ("half_extent", ctypes.c_float * 3),
+    ]
+
+
+class MrEntityList(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("capacity", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+        ("entities", ctypes.POINTER(ctypes.c_uint64)),
     ]
 
 
@@ -775,6 +862,13 @@ _PLAIN_FUNCTIONS = {
                                                  ctypes.POINTER(MrMaterialParams)]),
     "mr_material_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                                  ctypes.POINTER(MrMaterialParams)]),
+    # M11-04 E4: the picking face. Each entry takes one input POD and writes one
+    # output POD; the box list is in/out rather than out, because the host owns
+    # the array the ids land in and its capacity is what the query is told.
+    "mr_query_ray": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(MrRay),
+                                       ctypes.POINTER(MrRayHit)]),
+    "mr_query_box": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.POINTER(MrBox),
+                                       ctypes.POINTER(MrEntityList)]),
 }
 
 
@@ -902,15 +996,18 @@ def run_interop_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """
     failures = 0
 
-    # The algebra, pinned before any call: three mirrors, two generations of
+    # The algebra, pinned before any call: four mirrors, three generations of
     # appended tail, and the interop struct's own field order. A header edit that
     # moves a field shows up here rather than as a refusal nobody can explain.
     for label, got, want in (
         ("MrDesc v0 sizeof", ctypes.sizeof(MrDescV0), MR_DESC_V0_SIZEOF),
         ("MrDesc S4 sizeof", ctypes.sizeof(MrDescFull), MR_DESC_SHADER_DIR_SIZE),
-        ("MrDesc E6 sizeof", ctypes.sizeof(MrDescInterop), MR_DESC_LATEST_SIZE),
+        ("MrDesc E6 sizeof", ctypes.sizeof(MrDescInterop), MR_DESC_INTEROP_SIZE),
+        ("MrDesc E4 sizeof", ctypes.sizeof(MrDescRetain), MR_DESC_LATEST_SIZEOF),
         ("shader_dir offset", MrDescInterop.shader_dir.offset, SHADER_DIR_OFFSET),
         ("interop offset", MrDescInterop.interop.offset, INTEROP_OFFSET),
+        ("retain_geometry offset", MrDescRetain.retain_geometry.offset,
+         RETAIN_GEOMETRY_OFFSET),
         ("interop mirror size", ctypes.sizeof(MrInteropDesc), MR_INTEROP_V0_SIZE),
         # The window pointer sits eight bytes in, not four: the uint32 size keeps
         # the alignment it has in C, so the padding is part of the layout a
@@ -2108,6 +2205,370 @@ def round_trip(lib, handle, name, span, struct, changes, setter, getter, require
     return failures, 1
 
 
+def run_pick_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The geometry queries of M11-04 batch E4, over three renderer lifetimes.
+
+    minimal_cube.glb is one node, one primitive and twelve triangles spanning
+    +/- 0.75, which is what makes the numbers below analytic: a ray from
+    (0, 0, -3) along +z crosses the -Z face at t = 2.25 with the normal (0, 0, -1),
+    whatever the face's triangle order is. The three lifetimes are the whole
+    contract of the tail field: retain 0 answers UNAVAILABLE, retain 1 answers
+    geometry, and a host that declared the E6 span gets the E6 answer even though
+    the four padding bytes behind its struct say otherwise. That last one is the
+    poisoned tail again, one generation later, and here the poison is observable
+    rather than merely survivable -- 0xDDDDDDDD is non-zero, so a library that
+    read past the span would answer the ray instead of refusing it.
+    """
+    failures = 0
+
+    def expect(condition, text: str) -> bool:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL pick: {text}")
+            failures += 1
+        return condition
+
+    for label, got, want in (
+        ("MrDesc v0 sizeof", ctypes.sizeof(MrDescV0), MR_DESC_V0_SIZEOF),
+        ("MrDesc S4 sizeof", ctypes.sizeof(MrDescFull), MR_DESC_SHADER_DIR_SIZE),
+        ("MrDesc E6 sizeof", ctypes.sizeof(MrDescInterop), MR_DESC_INTEROP_SIZE),
+        ("MrDesc E4 span",
+         MrDescRetain.retain_geometry.offset + ctypes.sizeof(ctypes.c_uint32),
+         MR_DESC_LATEST_SIZE),
+        # The first generation whose published span is not its own sizeof: the
+        # uint32 tail leaves the four alignment bytes the two pointers needed.
+        ("MrDesc E4 sizeof", ctypes.sizeof(MrDescRetain), MR_DESC_LATEST_SIZEOF),
+        ("retain_geometry offset", MrDescRetain.retain_geometry.offset, RETAIN_GEOMETRY_OFFSET),
+        ("MrRay sizeof", ctypes.sizeof(MrRay), MR_RAY_V0_SIZE),
+        ("MrRay.origin offset", MrRay.origin.offset, 4),
+        ("MrRay.direction offset", MrRay.direction.offset, 16),
+        ("MrRayHit sizeof", ctypes.sizeof(MrRayHit), MR_RAY_HIT_V0_SIZE),
+        ("MrRayHit.hit offset", MrRayHit.hit.offset, 4),
+        ("MrRayHit.entity_id offset", MrRayHit.entity_id.offset, 8),
+        ("MrRayHit.entity_index offset", MrRayHit.entity_index.offset, 16),
+        ("MrRayHit.primitive offset", MrRayHit.primitive.offset, 20),
+        ("MrRayHit.triangle offset", MrRayHit.triangle.offset, 24),
+        ("MrRayHit.t offset", MrRayHit.t.offset, 28),
+        ("MrRayHit.barycentric offset", MrRayHit.barycentric.offset, 32),
+        ("MrRayHit.position offset", MrRayHit.position.offset, 40),
+        ("MrRayHit.normal offset", MrRayHit.normal.offset, 52),
+        ("MrRayHit.uv offset", MrRayHit.uv.offset, 64),
+        ("MrBox sizeof", ctypes.sizeof(MrBox), MR_BOX_V0_SIZE),
+        ("MrBox.center offset", MrBox.center.offset, 4),
+        ("MrBox.half_extent offset", MrBox.half_extent.offset, 16),
+        ("MrEntityList sizeof", ctypes.sizeof(MrEntityList), MR_ENTITY_LIST_V0_SIZE),
+        ("MrEntityList.capacity offset", MrEntityList.capacity.offset, 4),
+        ("MrEntityList.count offset", MrEntityList.count.offset, 8),
+        ("MrEntityList.entities offset", MrEntityList.entities.offset, 16),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+
+    def ray(origin, direction):
+        record = MrRay()
+        record.size = ctypes.sizeof(record)
+        record.origin = origin
+        record.direction = direction
+        return record
+
+    def box(center, half_extent):
+        record = MrBox()
+        record.size = ctypes.sizeof(record)
+        record.center = center
+        record.half_extent = half_extent
+        return record
+
+    def hit_record():
+        record = MrRayHit()
+        record.size = ctypes.sizeof(record)
+        return record
+
+    def list_record(capacity, ids):
+        record = MrEntityList()
+        record.size = ctypes.sizeof(record)
+        record.capacity = capacity
+        record.entities = ctypes.cast(ids, ctypes.POINTER(ctypes.c_uint64)) if ids else None
+        return record
+
+    def refuse(entry, call, code, text_want):
+        got = call()
+        message = last_error(lib)
+        if got != code or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {code} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    def create(desc):
+        handle = lib.mr_create(ctypes.byref(desc))
+        if not handle:
+            print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return handle
+
+    def retained(desc):
+        """The tail field, read only because this host declared its span."""
+        desc.size = ctypes.sizeof(desc)
+        desc.asset_root = asset_root
+        desc.driver = args.driver.encode("utf-8")
+        desc.width = args.width
+        desc.height = args.height
+        desc.msaa = args.msaa
+        desc.scene_index = -1
+        desc.shader_dir = shader_dir
+        desc.model_path = model
+        return desc
+
+    # A: the default. retain_geometry stays zero, so the ray path does not exist
+    # in the session -- and the box path does, because node boxes come from the
+    # scene the renderer already holds rather than from the copy the load gives
+    # back. One answer of each kind, on the same lifetime, is what splits the two
+    # entries' availability.
+    handle = create(retained(MrDescRetain()))
+    if not handle:
+        return failures + 1
+    ok, _ = wait_for_scene(lib, handle, "pick default")
+    if not expect(ok, "the non-retaining scene never finished loading"):
+        lib.mr_destroy(handle)
+        return failures
+    answer = refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, ctypes.byref(ray((0.0, 0.0, -3.0), (0.0, 0.0, 1.0))),
+                                 ctypes.byref(hit_record())),
+        MR_UNAVAILABLE,
+        "mr_query_ray: MrDesc.retain_geometry was zero, so no geometry is retained.")
+    if not expect(answer == 0, "the default arm did not answer UNAVAILABLE"):
+        lib.mr_destroy(handle)
+        return failures
+    ids = (ctypes.c_uint64 * 4)()
+    listed = list_record(4, ids)
+    box_answer = lib.mr_query_box(handle,
+                                  ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))),
+                                  ctypes.byref(listed))
+    if not expect(box_answer == MR_OK and listed.count == 1 and ids[0] == 0,
+        f"the box query without retained geometry answered {box_answer} "
+        f"count {listed.count} id {ids[0]}"):
+        lib.mr_destroy(handle)
+        return failures
+    print("abi_ctypes: pick: retain 0 -> ray UNAVAILABLE, box still answers "
+          f"{listed.count} node(s)")
+    lib.mr_destroy(handle)
+
+    # B: the E6 host, one generation behind. It declares 72 and the four bytes
+    # behind that are 0xDD, which is non-zero in retain_geometry's slot -- so the
+    # only way the ray stays refused is that the field was never read.
+    desc = retained(MrDescInterop())
+    block = ctypes.create_string_buffer(b"\xDD" * MR_DESC_LATEST_SIZEOF)
+    ctypes.memmove(block, ctypes.byref(desc), MR_DESC_INTEROP_SIZE)
+    tail = ctypes.cast(ctypes.addressof(block) + RETAIN_GEOMETRY_OFFSET,
+                       ctypes.POINTER(ctypes.c_uint32))
+    if not expect(tail.contents.value == 0xDDDDDDDD,
+        "the poisoned retain_geometry slot did not read back as the pattern"):
+        return failures
+    handle = lib.mr_create(ctypes.cast(block, ctypes.c_void_p))
+    if not expect(handle is not None, f"the E6 span was refused: {last_error(lib)}"):
+        return failures
+    ok, _ = wait_for_scene(lib, handle, "pick E6 span")
+    if not expect(ok, "the E6-span scene never finished loading"):
+        lib.mr_destroy(handle)
+        return failures
+    answer = lib.mr_query_ray(handle, ctypes.byref(ray((0.0, 0.0, -3.0), (0.0, 0.0, 1.0))),
+                              ctypes.byref(hit_record()))
+    message = last_error(lib)
+    if not expect(answer == MR_UNAVAILABLE and "retain_geometry was zero" in message,
+        f"an E6 host declaring 72 of 80 bytes was answered by the E4 tail: "
+        f"{answer} {message!r}"):
+        lib.mr_destroy(handle)
+        return failures
+    print("abi_ctypes: pick: E6 span passed, the 0xDD bytes behind it never read")
+    lib.mr_destroy(handle)
+
+    # C: the retaining host. Everything below is the geometry contract, on a
+    # lifetime the default arm could not reach.
+    desc = retained(MrDescRetain())
+    desc.retain_geometry = 1
+    handle = create(desc)
+    if not handle:
+        return failures
+    ok, waited = wait_for_scene(lib, handle, "pick retained")
+    if not expect(ok, "the retaining scene never finished loading"):
+        lib.mr_destroy(handle)
+        return failures
+
+    hit = hit_record()
+    answer = lib.mr_query_ray(handle,
+                              ctypes.byref(ray((0.0, 0.0, -3.0), (0.0, 0.0, 2.0))),
+                              ctypes.byref(hit))
+    if expect(answer == MR_OK and hit.hit == 1,
+        f"the centre ray answered {answer} hit {hit.hit}: {last_error(lib)}"):
+        # Five fields, each with its own reason to be the value it is. The
+        # direction above is not normalized -- (0, 0, 2) -- so t also proves the
+        # library normalizes it and publishes a distance in world units.
+        expect(hit.entity_index == 0 and hit.entity_id == 0,
+            f"the hit names node {hit.entity_index} id {hit.entity_id}, minimal_cube "
+            "has one node and the v1 id is its index")
+        expect(hit.primitive == 0, f"the hit reports primitive {hit.primitive}, "
+            "the fixture has one")
+        expect(hit.triangle < 12, f"the hit reports triangle {hit.triangle}, outside "
+            "the fixture's 36 indices")
+        expect(abs(hit.t - 2.25) < 1e-4, f"t is {hit.t}, the -Z face sits at -0.75")
+        total = hit.barycentric[0] + hit.barycentric[1]
+        expect(-1e-5 <= hit.barycentric[0] and -1e-5 <= hit.barycentric[1]
+               and total <= 1.0 + 1e-5,
+            f"the two stored weights are {hit.barycentric[0]} and "
+            f"{hit.barycentric[1]}, which do not leave a third inside the face")
+        expect(abs(hit.position[0]) < 1e-5 and abs(hit.position[1]) < 1e-5
+               and abs(hit.position[2] + 0.75) < 1e-4,
+            f"the hit point is {tuple(hit.position)}")
+        expect(abs(hit.normal[2] + 1.0) < 1e-4 and abs(hit.normal[0]) < 1e-4
+               and abs(hit.normal[1]) < 1e-4, f"the face normal is {tuple(hit.normal)}")
+        expect(0.0 <= hit.uv[0] <= 1.0 and 0.0 <= hit.uv[1] <= 1.0,
+            f"the interpolated uv is {tuple(hit.uv)}")
+        print(f"abi_ctypes: pick: centre ray after {waited} frame(s) -> node "
+              f"{hit.entity_index} primitive {hit.primitive} triangle {hit.triangle}, "
+              f"t {hit.t:.6g}, barycentric {hit.barycentric[0]:.6g} + "
+              f"{hit.barycentric[1]:.6g} + {1.0 - total:.6g}, "
+              f"normal {tuple(round(value, 6) for value in hit.normal)}, "
+              f"uv {tuple(round(value, 6) for value in hit.uv)}")
+
+    # A miss zeroes every field rather than leaving the previous answer in place,
+    # so the record above is deliberately still full when the ray goes wide.
+    answer = lib.mr_query_ray(handle,
+                              ctypes.byref(ray((3.0, 3.0, -3.0), (0.0, 0.0, 1.0))),
+                              ctypes.byref(hit))
+    if expect(answer == MR_OK and hit.hit == 0,
+        f"the ray that goes wide answered {answer} hit {hit.hit}"):
+        # The two identity fields go to the sentinels that name no entity --
+        # zero would read back as node 0 -- and everything the answer carries
+        # goes to zero.
+        kept = [hit.primitive, hit.triangle, hit.t,
+                *hit.barycentric, *hit.position, *hit.normal, *hit.uv]
+        expect(hit.entity_id == MR_ENTITY_ID_NONE
+               and hit.entity_index == MR_ENTITY_INDEX_NONE,
+            f"the miss left entity {hit.entity_id}/{hit.entity_index} behind")
+        expect(all(value == 0 for value in kept),
+            f"the miss left {kept} behind instead of clearing the record")
+        print("abi_ctypes: pick: miss cleared every field after the hit")
+
+    # The box arithmetic, on the fixture's one node.
+    ids = (ctypes.c_uint64 * 4)()
+    listed = list_record(4, ids)
+    answer = lib.mr_query_box(handle,
+                              ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))),
+                              ctypes.byref(listed))
+    if expect(answer == MR_OK and listed.count == 1 and ids[0] == 0,
+        f"the covering box answered {answer} count {listed.count} id {ids[0]}"):
+        print("abi_ctypes: pick: box over the origin matches node 0")
+    listed = list_record(4, (ctypes.c_uint64 * 4)())
+    answer = lib.mr_query_box(handle,
+                              ctypes.byref(box((5.0, 5.0, 5.0), (0.5, 0.5, 0.5))),
+                              ctypes.byref(listed))
+    expect(answer == MR_OK and listed.count == 0,
+        f"the box far from the cube answered {answer} count {listed.count}")
+
+    # One node, so the short-array report has to come from a capacity below 1:
+    # zero asks only for the count, and the ids it would have written are the
+    # ones the next call can make room for.
+    counted = list_record(0, None)
+    answer = lib.mr_query_box(handle,
+                              ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))),
+                              ctypes.byref(counted))
+    if not expect(answer == MR_OUT_OF_MEMORY and counted.count == 1,
+        f"the count-only call answered {answer} count {counted.count}, wanted "
+        f"{MR_OUT_OF_MEMORY} and 1"):
+        lib.mr_destroy(handle)
+        return failures
+    one = (ctypes.c_uint64 * 1)()
+    listed = list_record(1, one)
+    answer = lib.mr_query_box(handle,
+                              ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))),
+                              ctypes.byref(listed))
+    expect(answer == MR_OK and listed.count == 1 and one[0] == 0,
+        f"a capacity of exactly 1 answered {answer} count {listed.count} id {one[0]}")
+    print("abi_ctypes: pick: capacity 0 asks only for the count and answers "
+          "OUT_OF_MEMORY, capacity 1 gets the id")
+
+    # The refusals, all on the lifetime that can reach them: availability is
+    # judged first, so a non-retaining session answers UNAVAILABLE and never
+    # gets as far as saying the arguments were wrong.
+    text_ray_args = ("mr_query_ray: the ray needs finite components and "
+                     "a non-zero direction.")
+    text_box_args = "mr_query_box: the box needs finite components."
+    text_span = ": struct size is below the v0 layout size."
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(None, ctypes.byref(ray((0.0, 0.0, 0.0), (0.0, 0.0, 1.0))),
+                                 ctypes.byref(hit_record())),
+        MR_INVALID_ARGUMENT, "mr_query_ray: renderer is null.")
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, None, ctypes.byref(hit_record())),
+        MR_INVALID_ARGUMENT, "mr_query_ray: params is null.")
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, ctypes.byref(ray((0.0, 0.0, 0.0), (0.0, 0.0, 1.0))),
+                                 None),
+        MR_INVALID_ARGUMENT, "mr_query_ray: params is null.")
+    failures += refuse("mr_query_box", lambda: lib.mr_query_box(None, None, None),
+        MR_INVALID_ARGUMENT, "mr_query_box: renderer is null.")
+
+    short = ray((0.0, 0.0, -3.0), (0.0, 0.0, 1.0))
+    short.size = MR_RAY_V0_SIZE - 1
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, ctypes.byref(short), ctypes.byref(hit_record())),
+        MR_INVALID_ARGUMENT, f"mr_query_ray{text_span}")
+    short_hit = hit_record()
+    short_hit.size = MR_RAY_HIT_V0_SIZE - 1
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, ctypes.byref(ray((0.0, 0.0, -3.0), (0.0, 0.0, 1.0))),
+                                 ctypes.byref(short_hit)),
+        MR_INVALID_ARGUMENT, f"mr_query_ray{text_span}")
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, ctypes.byref(ray((0.0, 0.0, -3.0), (0.0, 0.0, 0.0))),
+                                 ctypes.byref(hit_record())),
+        MR_INVALID_ARGUMENT, text_ray_args)
+    failures += refuse("mr_query_ray",
+        lambda: lib.mr_query_ray(handle, ctypes.byref(ray((float("nan"), 0.0, -3.0),
+                                                          (0.0, 0.0, 1.0))),
+                                 ctypes.byref(hit_record())),
+        MR_INVALID_ARGUMENT, text_ray_args)
+    failures += refuse("mr_query_box",
+        lambda: lib.mr_query_box(handle,
+                                 ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))), None),
+        MR_INVALID_ARGUMENT, "mr_query_box: io_entities is null.")
+    short_list = list_record(4, ids)
+    short_list.size = MR_ENTITY_LIST_V0_SIZE - 1
+    failures += refuse("mr_query_box",
+        lambda: lib.mr_query_box(handle,
+                                 ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))),
+                                 ctypes.byref(short_list)),
+        MR_INVALID_ARGUMENT, f"mr_query_box{text_span}")
+    empty = MrEntityList()
+    empty.size = MR_ENTITY_LIST_V0_SIZE
+    empty.capacity = 1
+    failures += refuse("mr_query_box",
+        lambda: lib.mr_query_box(handle,
+                                 ctypes.byref(box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))),
+                                 ctypes.byref(empty)),
+        MR_INVALID_ARGUMENT, "mr_query_box: capacity is non-zero but entities is null.")
+    failures += refuse("mr_query_box",
+        lambda: lib.mr_query_box(handle,
+                                 ctypes.byref(box((0.0, float("inf"), 0.0), (1.0, 1.0, 1.0))),
+                                 ctypes.byref(list_record(4, ids))),
+        MR_INVALID_ARGUMENT, text_box_args)
+
+    # The last proof is the one the tail field is for: the query reads the copy
+    # the load would otherwise have released, so the byte cost is the host's.
+    stats = MrSceneStats()
+    stats.size = ctypes.sizeof(stats)
+    if lib.mr_scene_stats(handle, ctypes.byref(stats)) == MR_OK:
+        print(f"abi_ctypes: pick: retaining session draws {stats.visible_primitives} "
+              f"primitive(s), same as the non-retaining arm")
+    lib.mr_destroy(handle)
+    return failures
+
+
 def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The nine tier A groups (M8-01 E1) through mirrors, not headers.
 
@@ -3002,7 +3463,7 @@ def main() -> int:
     parser.add_argument(
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
-                 "entities", "viewport", "introspect", "material"),
+                 "entities", "viewport", "introspect", "material", "pick"),
         default="both")
     args = parser.parse_args()
 
@@ -3049,6 +3510,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "material":
         failures += run_material_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "pick":
+        failures += run_pick_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

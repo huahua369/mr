@@ -423,6 +423,11 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
             ? desc->model_path
             : mr::joinPath(assetRoot, "assets/models/pbr_showcase.glb");
         config.sceneIndex = desc->scene_index;
+        // E4's tail field follows the same rule as shader_dir above: read only
+        // when the declared span reaches it, so an older host's shorter descriptor
+        // keeps its untouched memory untouched and defaults to no retention.
+        config.retainGeometry =
+            desc->size >= MR_DESC_RETAIN_GEOMETRY_SIZE && desc->retain_geometry != 0u;
         if (desc->msaa > 0) {
             config.msaa = static_cast<int>(desc->msaa);
         }
@@ -2493,6 +2498,130 @@ MR_API MrResult mr_material_set_params(
     // so the read-back after a refusal is the value that was there before.
     storeMaterialParams(*params, *entry);
     return MR_OK;
+}
+
+// Scene-editor geometry queries (M11-04 batch E4). Both read what the renderer
+// kept, so neither allocates, uploads or waits on a fence: a host may call them
+// between two draws, on the frame thread, as often as it likes.
+MR_API MrResult mr_query_ray(
+    MrRenderer* renderer,
+    const MrRay* ray,
+    MrRayHit* out_hit)
+{
+    Session* session = nullptr;
+    // Both structs are guarded with the same helper, so one null or short-span
+    // verdict covers either half of the call.
+    if (!beginGroup("mr_query_ray", renderer, ray, MR_RAY_V0_SIZE, session) ||
+        !beginGroup("mr_query_ray", renderer, out_hit, MR_RAY_HIT_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    // The copy the load releases is what the hierarchy is built over, so without
+    // retain_geometry this path does not exist in the session at all -- a
+    // different answer from "your arguments are wrong", and the answer given
+    // before the arguments are read.
+    if (!session->renderer.geometryRetained()) {
+        remember("mr_query_ray: MrDesc.retain_geometry was zero, so no geometry is retained.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+
+    const glm::vec3 origin(ray->origin[0], ray->origin[1], ray->origin[2]);
+    const glm::vec3 direction(ray->direction[0], ray->direction[1], ray->direction[2]);
+    // Invented answers are refused, not searched for: a zero-length direction has
+    // no forward along which a surface could be the nearest one, and a
+    // non-finite component would make every comparison below meaningless.
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+        !std::isfinite(direction.x) || !std::isfinite(direction.y) ||
+        !std::isfinite(direction.z) || glm::dot(direction, direction) <= 0.0f) {
+        remember("mr_query_ray: the ray needs finite components and a non-zero direction.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    mr::RayHit hit;
+    const bool found = session->renderer.queryRay(origin, direction, hit);
+    return applyKnob("mr_query_ray", [&] {
+        // Every field is written on both answers, so a host that reuses one
+        // record across clicks cannot read the previous hit. The identity pair
+        // goes to the sentinels that name no entity, because zero is a slot the
+        // scene can actually have.
+        out_hit->hit = found ? 1u : 0u;
+        out_hit->entity_id = found ? entityIdOf(hit.node) : MR_ENTITY_ID_NONE;
+        out_hit->entity_index = found ? static_cast<uint32_t>(hit.node) : UINT32_MAX;
+        out_hit->primitive = found ? hit.primitive : 0u;
+        out_hit->triangle = found ? hit.triangle : 0u;
+        out_hit->t = found ? hit.t : 0.0f;
+        out_hit->barycentric[0] = found ? hit.barycentric.x : 0.0f;
+        out_hit->barycentric[1] = found ? hit.barycentric.y : 0.0f;
+        out_hit->position[0] = found ? hit.position.x : 0.0f;
+        out_hit->position[1] = found ? hit.position.y : 0.0f;
+        out_hit->position[2] = found ? hit.position.z : 0.0f;
+        out_hit->normal[0] = found ? hit.normal.x : 0.0f;
+        out_hit->normal[1] = found ? hit.normal.y : 0.0f;
+        out_hit->normal[2] = found ? hit.normal.z : 0.0f;
+        out_hit->uv[0] = found ? hit.uv.x : 0.0f;
+        out_hit->uv[1] = found ? hit.uv.y : 0.0f;
+    });
+}
+
+MR_API MrResult mr_query_box(
+    MrRenderer* renderer,
+    const MrBox* box,
+    MrEntityList* io_entities)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_query_box", renderer, box, MR_BOX_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!io_entities) {
+        remember("mr_query_box: io_entities is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (io_entities->size < MR_ENTITY_LIST_V0_SIZE) {
+        remember("mr_query_box: struct size is below the v0 layout size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // A capacity of zero asks the question "how many?" and needs no array; any
+    // other capacity does.
+    if (io_entities->capacity > 0u && io_entities->entities == nullptr) {
+        remember("mr_query_box: capacity is non-zero but entities is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    const glm::vec3 center(box->center[0], box->center[1], box->center[2]);
+    const glm::vec3 halfExtent(box->half_extent[0], box->half_extent[1], box->half_extent[2]);
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+        !std::isfinite(halfExtent.x) || !std::isfinite(halfExtent.y) ||
+        !std::isfinite(halfExtent.z)) {
+        remember("mr_query_box: the box needs finite components.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    std::vector<std::size_t> nodes;
+    const std::size_t matched = session->renderer.queryBox(
+        center,
+        halfExtent,
+        io_entities->capacity,
+        nodes);
+    const MrResult written = applyKnob("mr_query_box", [&] {
+        for (std::size_t index = 0; index < nodes.size(); ++index) {
+            io_entities->entities[index] = entityIdOf(nodes[index]);
+        }
+        io_entities->count = static_cast<uint32_t>(matched);
+    });
+    if (written != MR_OK) {
+        return written;
+    }
+    // The ids written are the ones that would have been there anyway, so a short
+    // array costs nothing beyond the report of the size actually needed.
+    return matched > static_cast<std::size_t>(io_entities->capacity)
+        ? MR_ERR_OUT_OF_MEMORY
+        : MR_OK;
 }
 
 }

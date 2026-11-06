@@ -954,6 +954,9 @@ bool Renderer::initialize(
     sceneReady_ = true;
     ++worldGeneration_;
     logSceneSummary(loadMs);
+    // The synchronous path never released the CPU copies, so building over them is
+    // the whole cost retention adds here.
+    buildPickGeometry();
     logRegistrySwap(key, false, metadataCopyMs);
     logInfo("Renderer initialized: PBR metallic-roughness, shader format %s",
         device_->shaderFormatName());
@@ -1441,6 +1444,8 @@ void Renderer::shutdown()
     morphDrawCount_ = 0;
     morphTargetTotal_ = 0;
     scene_ = {};
+    pickGeometry_.clear();
+    pickGeometryBytes_ = 0;
     worldGeneration_ = 0;
     modelName_.clear();
     config_ = {};
@@ -5709,7 +5714,10 @@ bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
         return false;
     }
     const asset::AssetKey key = makeSceneKey(path, sceneIndex);
-    if (key.valid() && registry_.find(key)) {
+    // Retained picking needs the CPU copies, which a snapshot does not keep, so a
+    // resident entry is not usable here and the decode is asked for again. Only
+    // the opt-in path changes; the default still takes hits.
+    if (key.valid() && !config_.retainGeometry && registry_.find(key)) {
         // The entry is already resident, so the worker is never asked to decode it
         // again. The install itself waits for the frame path, because that is the
         // only moment an eviction may happen, and anything still in flight belongs
@@ -5794,7 +5802,7 @@ void Renderer::pumpAsyncLoad()
         // being uploaded replaces it, because the newer request is what the
         // caller asked for last.
         discardPendingSlot();
-        if (key.valid() && registry_.find(key)) {
+        if (key.valid() && !config_.retainGeometry && registry_.find(key)) {
             // The same file was requested twice and the first answer is already
             // retained; this decode is the redundant one, so it is dropped and the
             // resident entry installs instead.
@@ -6681,7 +6689,10 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     ++worldGeneration_;
     logSceneSummary(report.decodeMs);
 
-    const std::size_t releasedBytes = releaseSceneCpuCopies();
+    // Retention is opt-in, so the byte-identical default path still gives the
+    // copies back here and queryRay has nothing to read.
+    const std::size_t releasedBytes = config_.retainGeometry ? 0u : releaseSceneCpuCopies();
+    buildPickGeometry();
     const double tailMs = elapsedMilliseconds(tailStart);
     const double swapMs = report.drainMs + report.waitMs + report.retireMs + tailMs;
     // Measured from the request, so a miss carries its decode and every frame its
@@ -6809,6 +6820,196 @@ std::size_t Renderer::releaseSceneCpuCopies()
         std::vector<glm::vec4>().swap(morph.deltas);
     }
     return released;
+}
+
+// One hierarchy per primitive over the copies retention kept (M11-04 E4). The
+// build reads positions only, so the surface a query answers with is the bind
+// pose: a morph weight or a skin palette moves what is drawn without moving what
+// is hit.
+void Renderer::buildPickGeometry()
+{
+    pickGeometry_.clear();
+    pickGeometryBytes_ = 0;
+    if (!config_.retainGeometry) {
+        return;
+    }
+    pickGeometryBytes_ =
+        scene_.vertices.size() * sizeof(asset::Vertex) +
+        scene_.indices.size() * sizeof(std::uint32_t);
+
+    std::size_t triangles = 0;
+    pickGeometry_.resize(scene_.primitives.size());
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        const asset::Primitive& primitive = scene_.primitives[index];
+        pickGeometry_[index].build(
+            scene_.vertices,
+            scene_.indices,
+            primitive.firstIndex,
+            primitive.indexCount);
+        triangles += pickGeometry_[index].triangleCount();
+    }
+    // The host that pays for picking pays in RAM, so the install that asks for it
+    // reports what it kept instead of what it gave back.
+    logInfo("Picking geometry: %zu hierarchies, %zu triangle(s), %.2f MiB of vertex and index copies kept",
+        pickGeometry_.size(),
+        triangles,
+        mibOf(pickGeometryBytes_));
+}
+
+bool Renderer::queryRay(const glm::vec3& origin, const glm::vec3& direction, RayHit& out) const
+{
+    if (!config_.retainGeometry) {
+        return false;
+    }
+    const float length = glm::length(direction);
+    // The published t is a distance along the normalized direction, so the
+    // normalization happens here rather than in every caller. A zero or
+    // non-finite direction has no forward to search along.
+    if (!(length > 0.0f) || !std::isfinite(length)) {
+        return false;
+    }
+    const glm::vec3 unit = direction / length;
+
+    bool found = false;
+    for (std::size_t index = 0; index < pickGeometry_.size(); ++index) {
+        const pick::Geometry& geometry = pickGeometry_[index];
+        if (geometry.empty()) {
+            continue;
+        }
+        const asset::Primitive& primitive = scene_.primitives[index];
+        // A primitive its LOD chain is not drawing stays out of the answer, on the
+        // same predicate buildDrawList culls it with, so a query never reports a
+        // surface the frame does not show.
+        if (primitive.lod >= 0 &&
+            static_cast<std::size_t>(primitive.lod) < lodChoice_.size() &&
+            primitive.lodLevel != lodChoice_[static_cast<std::size_t>(primitive.lod)]) {
+            continue;
+        }
+        // A primitive no entity owns cannot be selected.
+        if (primitive.node < 0 ||
+            static_cast<std::size_t>(primitive.node) >= scene_.nodes.size()) {
+            continue;
+        }
+
+        // The hierarchy is in the space the importer read the vertices in, so the
+        // world ray is mapped into it rather than the vertices mapped out. For a
+        // skinned primitive that space is already world space at the bind pose --
+        // the palette is joint world times inverse bind, which is the identity
+        // there, and which is why the mesh node transform is ignored -- so the map
+        // is the identity, matching the skip applyPoseDerivedState makes.
+        const bool skinned = skinningEnabled_ && primitive.skin >= 0;
+        glm::mat4 toLocal(1.0f);
+        if (!skinned) {
+            const float determinant = glm::determinant(glm::mat3(primitive.worldTransform));
+            if (!std::isfinite(determinant) || std::abs(determinant) < 1.0e-8f) {
+                // A collapsed transform has no inverse to map through, and a guess
+                // would answer for a surface the draw does not have.
+                continue;
+            }
+            toLocal = glm::inverse(primitive.worldTransform);
+        }
+        // An affine map sends origin + unit * s onto the local ray with the same
+        // parameter, so a local t is already a world distance.
+        const glm::vec3 localOrigin = glm::vec3(toLocal * glm::vec4(origin, 1.0f));
+        const glm::vec3 localDirection = glm::mat3(toLocal) * unit;
+
+        pick::TriangleHit hit{};
+        if (!geometry.ray(localOrigin, localDirection, hit) || (found && hit.t >= out.t)) {
+            continue;
+        }
+
+        glm::uvec3 corners{};
+        geometry.corners(hit.face, corners);
+        const asset::Vertex& a = scene_.vertices[corners[0]];
+        const asset::Vertex& b = scene_.vertices[corners[1]];
+        const asset::Vertex& c = scene_.vertices[corners[2]];
+        const float third = 1.0f - hit.barycentric.x - hit.barycentric.y;
+        const glm::vec3 localNormal =
+            a.normal * third + b.normal * hit.barycentric.x + c.normal * hit.barycentric.y;
+
+        out.node = static_cast<std::size_t>(primitive.node);
+        out.primitive = static_cast<std::uint32_t>(index);
+        out.triangle = hit.triangle;
+        out.t = hit.t;
+        out.barycentric = hit.barycentric;
+        out.position = origin + unit * hit.t;
+        out.uv = a.uv * third + b.uv * hit.barycentric.x + c.uv * hit.barycentric.y;
+        const glm::vec3 worldNormal =
+            skinned ? localNormal : glm::mat3(primitive.normalTransform) * localNormal;
+        const float normalLength = glm::length(worldNormal);
+        // An asset without normals leaves them zero, and a zero-length normal stays
+        // zero rather than becoming an invented up vector.
+        out.normal = normalLength > 0.0f ? worldNormal / normalLength : glm::vec3(0.0f);
+        found = true;
+    }
+    return found;
+}
+
+std::size_t Renderer::queryBox(
+    const glm::vec3& center,
+    const glm::vec3& halfExtent,
+    std::size_t capacity,
+    std::vector<std::size_t>& outNodes) const
+{
+    outNodes.clear();
+    const glm::vec3 reach = glm::abs(halfExtent);
+    const glm::vec3 boxMin = center - reach;
+    const glm::vec3 boxMax = center + reach;
+
+    const std::size_t nodeCount = scene_.nodes.size();
+    std::vector<glm::vec3> boundsMin(nodeCount, boxMin);
+    std::vector<glm::vec3> boundsMax(nodeCount, boxMax);
+    std::vector<char> hasBox(nodeCount, 0);
+    // A primitive's world box belongs to its own node and to every ancestor of
+    // that node -- the same subtree rule nodeSnapshot reports, walked from the
+    // other end, which is what keeps a node with no geometry of its own selectable
+    // through its children. Only nodes with no geometry anywhere are left out:
+    // their box is a point at the origin, and a marquee that selects it selects
+    // something no frame draws.
+    for (const asset::Primitive& primitive : scene_.primitives) {
+        if (primitive.node < 0 || static_cast<std::size_t>(primitive.node) >= nodeCount) {
+            continue;
+        }
+        std::size_t owner = static_cast<std::size_t>(primitive.node);
+        std::size_t guard = 0;
+        while (true) {
+            if (!hasBox[owner]) {
+                boundsMin[owner] = primitive.boundsMin;
+                boundsMax[owner] = primitive.boundsMax;
+                hasBox[owner] = 1;
+            } else {
+                boundsMin[owner] = glm::min(boundsMin[owner], primitive.boundsMin);
+                boundsMax[owner] = glm::max(boundsMax[owner], primitive.boundsMax);
+            }
+            const int parent = scene_.nodes[owner].parent;
+            // The parent links are read as authored, so a malformed chain has to
+            // stop the walk; the guard is nodeSnapshot's own bound.
+            if (parent < 0 || static_cast<std::size_t>(parent) >= nodeCount ||
+                ++guard > nodeCount) {
+                break;
+            }
+            owner = static_cast<std::size_t>(parent);
+        }
+    }
+
+    std::size_t matched = 0;
+    for (std::size_t node = 0; node < nodeCount; ++node) {
+        if (!hasBox[node]) {
+            continue;
+        }
+        const bool separated =
+            boundsMin[node].x > boxMax.x || boundsMax[node].x < boxMin.x ||
+            boundsMin[node].y > boxMax.y || boundsMax[node].y < boxMin.y ||
+            boundsMin[node].z > boxMax.z || boundsMax[node].z < boxMin.z;
+        if (separated) {
+            continue;
+        }
+        ++matched;
+        if (outNodes.size() < capacity) {
+            outNodes.push_back(node);
+        }
+    }
+    return matched;
 }
 
 bool Renderer::createShadowResources(std::string& error)
