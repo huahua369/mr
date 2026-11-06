@@ -474,7 +474,9 @@ set(MR_CAPI_SYMBOLS
   mr_material_info
   mr_material_name
   mr_material_get_params
-  mr_material_set_params)
+  mr_material_set_params
+  mr_query_ray
+  mr_query_box)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

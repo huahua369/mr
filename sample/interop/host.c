@@ -1206,7 +1206,7 @@ int main(int argc, char** argv)
          * that span has to exist and be poisoned for a read of it to be visible
          * rather than merely undefined. Nothing here names a window or a device,
          * so the library keeps its own convenience pair. */
-        unsigned char block[72];
+        unsigned char block[sizeof(MrDesc)];
         MrDesc* old;
         memset(block, 0xDD, sizeof(block));
         memcpy(block, &desc, MR_DESC_SHADER_DIR_SIZE);

@@ -36,20 +36,28 @@ _Static_assert(sizeof(MrDesc) >= 4, "MrDesc must carry its own size");
 _Static_assert(offsetof(MrDesc, model_path) >= 4, "the descriptor keeps size first");
 
 /* S4 exercised the size-first rule for real: shader_dir was appended, so the v0
- * span stayed 52 bytes and the library reads the tail only above it. E6 appends a
- * second generation the same way, so the rule now has three published spans and
- * the middle one has to keep its own number. Pinned as numbers because a host
- * written in another language re-declares this layout and cannot see the C
- * library's reasoning. */
+ * span stayed 52 bytes and the library reads the tail only above it. E6 and E4
+ * each appended a generation the same way, so the rule now has four published
+ * spans and every earlier one has to keep its own number. Pinned as numbers
+ * because a host written in another language re-declares this layout and cannot
+ * see the C library's reasoning. */
 _Static_assert(MR_DESC_V0_SIZE == 52u, "the v0 layout span is frozen at 52 bytes");
 _Static_assert(MR_DESC_SHADER_DIR_SIZE == 64u, "the S4 layout span ends at 64 bytes");
-_Static_assert(MR_DESC_LATEST_SIZE == 72u, "the interop tail ends the layout at 72 bytes");
+_Static_assert(MR_DESC_INTEROP_SIZE == 72u, "the E6 layout span ends at 72 bytes");
+_Static_assert(MR_DESC_LATEST_SIZE == 76u, "the E4 tail ends the layout at 76 bytes");
 _Static_assert(offsetof(MrDesc, shader_dir) == 56u, "shader_dir keeps its S4 offset");
-_Static_assert(offsetof(MrDesc, interop) == 64u, "interop is the last field");
+_Static_assert(offsetof(MrDesc, interop) == 64u, "interop keeps its E6 offset");
+_Static_assert(offsetof(MrDesc, retain_geometry) == 72u, "retain_geometry is the E4 tail");
 _Static_assert(MR_DESC_V0_SIZE < MR_DESC_SHADER_DIR_SIZE, "S4 grew the layout");
-_Static_assert(MR_DESC_SHADER_DIR_SIZE < MR_DESC_LATEST_SIZE, "E6 grew the layout again");
+_Static_assert(MR_DESC_SHADER_DIR_SIZE < MR_DESC_INTEROP_SIZE, "E6 grew the layout again");
+_Static_assert(MR_DESC_INTEROP_SIZE < MR_DESC_LATEST_SIZE, "E4 grew the layout once more");
+/* E4 is the first generation whose span is shorter than the struct: a 4-byte
+ * field after two 8-byte pointers leaves the padding the C alignment owns. The
+ * library reads through byte 76 and no further unless the host says otherwise,
+ * which is exactly what the four spans above are for. */
+_Static_assert(sizeof(MrDesc) == 80u, "the E4 field leaves four bytes of tail padding");
 _Static_assert(
-    MR_DESC_LATEST_SIZE == (uint32_t)sizeof(MrDesc), "the published span is the whole struct");
+    MR_DESC_LATEST_SIZE < (uint32_t)sizeof(MrDesc), "the published span stops at the field");
 
 /* The interop descriptor is size-first for the same reason and in the same way:
  * two pointers behind a uint32, with the padding the C layout of MrDesc already
@@ -144,6 +152,49 @@ _Static_assert(
         MR_MATERIAL_PARAMS_V0_SIZE == 172u,
     "MrMaterialParams is the frozen 172-byte v0 layout");
 
+/* The picking records of M11-04 batch E4. MrRay and MrBox are what a host writes,
+ * MrRayHit is the answer and MrEntityList is the host-owned array a box query
+ * writes through. The first three are 4-byte aligned, so each span is exactly its
+ * sizeof; the fourth holds a pointer, so the padding between count and entities
+ * is inside the span the offset pair already counts. */
+_Static_assert(
+    sizeof(MrRay) == 28u &&
+        offsetof(MrRay, size) == 0u &&
+        offsetof(MrRay, origin) == 4u &&
+        offsetof(MrRay, direction) == 16u &&
+        MR_RAY_V0_SIZE == 28u,
+    "MrRay is the frozen 28-byte v0 layout");
+_Static_assert(
+    sizeof(MrRayHit) == 72u &&
+        offsetof(MrRayHit, size) == 0u &&
+        offsetof(MrRayHit, hit) == 4u &&
+        offsetof(MrRayHit, entity_id) == 8u &&
+        offsetof(MrRayHit, entity_index) == 16u &&
+        offsetof(MrRayHit, primitive) == 20u &&
+        offsetof(MrRayHit, triangle) == 24u &&
+        offsetof(MrRayHit, t) == 28u &&
+        offsetof(MrRayHit, barycentric) == 32u &&
+        offsetof(MrRayHit, position) == 40u &&
+        offsetof(MrRayHit, normal) == 52u &&
+        offsetof(MrRayHit, uv) == 64u &&
+        MR_RAY_HIT_V0_SIZE == 72u,
+    "MrRayHit is the frozen 72-byte v0 layout");
+_Static_assert(
+    sizeof(MrBox) == 28u &&
+        offsetof(MrBox, size) == 0u &&
+        offsetof(MrBox, center) == 4u &&
+        offsetof(MrBox, half_extent) == 16u &&
+        MR_BOX_V0_SIZE == 28u,
+    "MrBox is the frozen 28-byte v0 layout");
+_Static_assert(
+    sizeof(MrEntityList) == 24u &&
+        offsetof(MrEntityList, size) == 0u &&
+        offsetof(MrEntityList, capacity) == 4u &&
+        offsetof(MrEntityList, count) == 8u &&
+        offsetof(MrEntityList, entities) == 16u &&
+        MR_ENTITY_LIST_V0_SIZE == 24u,
+    "MrEntityList is the frozen 24-byte v0 layout");
+
 /* The three published enum orders. A host writes these numbers into its own
  * structures and switches on the ones the library writes back, so the order
  * inside each enum is part of the ABI and not an implementation detail. */
@@ -197,7 +248,11 @@ static void testDescriptorInitialiser(void)
     CHECK(desc.hidden == 0u);
     CHECK(desc.shader_dir == 0);
     CHECK(desc.interop == 0);
-    CHECK(desc.size == MR_DESC_LATEST_SIZE);
+    CHECK(desc.retain_geometry == 0u);
+    /* The initialiser declares the struct, padding and all, which since E4 is
+     * four bytes more than the newest published span. mr_create reads the tail
+     * field because the declared size reaches it. */
+    CHECK(desc.size == MR_DESC_LATEST_SIZE + 4u);
 }
 
 /* The event enumerators are what a host writes into MrEvent, so they are pinned
@@ -465,6 +520,39 @@ static void testViewportEntryNullHandles(void)
     CHECK(strcmp(text, "mr_viewport_wait: renderer is null.") == 0);
 }
 
+/* The two picking entries of M11-04 batch E4 answer a null handle before either
+ * of their structs is read, so both refusals are reachable here. Their short
+ * spans, the non-finite and zero-length rays, the retain_geometry verdict and the
+ * capacity arms need a live renderer and live in the API host and the ctypes arm.
+ * The four _INIT macros are checked because a host that declared one generation
+ * short would be refused by the very guards the entries open with. */
+static void testQueryEntryGuards(void)
+{
+    char text[128];
+    MrRay ray = MR_RAY_INIT;
+    MrRayHit hit = MR_RAY_HIT_INIT;
+    MrBox box = MR_BOX_INIT;
+    MrEntityList list = MR_ENTITY_LIST_INIT;
+
+    CHECK(ray.size == MR_RAY_V0_SIZE);
+    CHECK(hit.size == MR_RAY_HIT_V0_SIZE);
+    CHECK(box.size == MR_BOX_V0_SIZE);
+    CHECK(list.size == MR_ENTITY_LIST_V0_SIZE);
+    CHECK(list.capacity == 0u && list.count == 0u && list.entities == 0);
+    CHECK(hit.hit == 0u && hit.t == 0.0f);
+    /* The initialiser states "no entity" the way a miss does, so a host that
+     * ignores the return code cannot read node 0 out of an unanswered record. */
+    CHECK(hit.entity_id == MR_ENTITY_ID_NONE && hit.entity_index == UINT32_MAX);
+
+    CHECK(mr_query_ray(0, &ray, &hit) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_query_ray: renderer is null.") == 0);
+
+    CHECK(mr_query_box(0, &box, &list) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_query_box: renderer is null.") == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -525,6 +613,7 @@ int main(void)
     testNativeEntryNullHandles();
     testEntityEntryNullHandles();
     testViewportEntryNullHandles();
+    testQueryEntryGuards();
     testCaptureGuards();
     testErrorBufferContract();
 

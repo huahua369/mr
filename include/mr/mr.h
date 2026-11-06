@@ -8,10 +8,11 @@
  *     field past that declared size. MR_DESC_V0_SIZE is where the rule was
  *     first exercised: a descriptor of the v0 span still reaches mr_create, and
  *     the fields added after it stay untouched. Each generation after that one
- *     gets its own named span (MR_DESC_SHADER_DIR_SIZE, MR_DESC_INTEROP_SIZE),
- *     and MR_DESC_LATEST_SIZE is only an alias for the newest of them: reading
- *     a tail field through LATEST rather than through its own span would make
- *     the first host that appends a field lose the one before it.
+ *     gets its own named span (MR_DESC_SHADER_DIR_SIZE, MR_DESC_INTEROP_SIZE,
+ *     MR_DESC_RETAIN_GEOMETRY_SIZE), and MR_DESC_LATEST_SIZE is only an alias
+ *     for the newest of them: reading a tail field through LATEST rather than
+ *     through its own span would make the first host that appends a field lose
+ *     the one before it.
  *   - Handles are opaque. Never take the address of an internal object and
  *     never free a handle yourself: mr_destroy is the only release.
  *   - Whoever allocates frees. Desc structs live on the host stack, handles
@@ -161,6 +162,15 @@ extern "C"
          * library adopts what it is handed and frees nothing it did not create;
          * mr_interop.h states when a host is able to share its handles at all. */
         const void* interop;
+        /* Non-zero keeps the CPU copies of the loaded geometry -- vertex, index,
+         * image and morph delta arrays -- that the load otherwise releases once
+         * the upload to the GPU is done, and builds a per-primitive bounding
+         * volume hierarchy over them. mr_query_ray and mr_query_box read that
+         * data and report MR_ERR_UNAVAILABLE without it. Zero is the default,
+         * which is the memory behaviour every host has until now asks for; the
+         * hierarchy is built once per load and costs the source's own geometry
+         * size in RAM. Added in E4 as a tail field. */
+        uint32_t retain_geometry;
     } MrDesc;
 
     /* The byte span a v0 descriptor covers: every field up to and including
@@ -170,27 +180,32 @@ extern "C"
 #define MR_DESC_V0_SIZE ((uint32_t)(offsetof(MrDesc, hidden) + sizeof(((MrDesc*)0)->hidden)))
 
     /* One named span per generation, each frozen at the value it was published
-     * with: S4 appended shader_dir, E6 appended interop. A tail field is read
-     * only when the declared size reaches its own span, which is what lets a
-     * host built against any earlier header keep the behaviour it was written
-     * for -- reading a tail field through LATEST instead would make the first
-     * batch that appends a field cost the host the field before it. */
+     * with: S4 appended shader_dir, E6 appended interop, E4 appended
+     * retain_geometry. A tail field is read only when the declared size reaches
+     * its own span, which is what lets a host built against any earlier header
+     * keep the behaviour it was written for -- reading a tail field through
+     * LATEST instead would make the first batch that appends a field cost the
+     * host the field before it. */
 #define MR_DESC_SHADER_DIR_SIZE \
     ((uint32_t)(offsetof(MrDesc, shader_dir) + sizeof(((MrDesc*)0)->shader_dir)))
 
 #define MR_DESC_INTEROP_SIZE \
     ((uint32_t)(offsetof(MrDesc, interop) + sizeof(((MrDesc*)0)->interop)))
 
+#define MR_DESC_RETAIN_GEOMETRY_SIZE \
+    ((uint32_t)(offsetof(MrDesc, retain_geometry) + \
+                sizeof(((MrDesc*)0)->retain_geometry)))
+
     /* The byte span this header's layout covers, tail field included. A host
      * that declares less than this gets the behaviour of the generation it does
-     * reach, and all three macros are published because they are the readable
+     * reach, and all four macros are published because they are the readable
      * boundary, not an implementation detail of the library. */
-#define MR_DESC_LATEST_SIZE MR_DESC_INTEROP_SIZE
+#define MR_DESC_LATEST_SIZE MR_DESC_RETAIN_GEOMETRY_SIZE
 
-#define MR_DESC_INIT                        \
-    {                                       \
-        (uint32_t)sizeof(MrDesc), 0, 0,     \
-        0, 0, 0, 0, -1, 0, 0, 0             \
+#define MR_DESC_INIT                     \
+    {                                    \
+        (uint32_t)sizeof(MrDesc), 0, 0,  \
+        0, 0, 0, 0, -1, 0, 0, 0, 0       \
     }
 
     /* ---------------------------------------------------------------------
@@ -1424,6 +1439,128 @@ extern "C"
         MrRenderer* renderer,
         uint32_t material,
         const MrMaterialParams* params);
+
+    /* ---------------------------------------------------------------------
+     * Scene-editor backend, batch E4 (M11-04): geometry queries.
+     *
+     * mr_query_ray reads the CPU copy of the loaded geometry, which the load
+     * releases once the upload to the GPU is done unless the descriptor's
+     * retain_geometry asked for it. Without that copy the entry reports
+     * MR_ERR_UNAVAILABLE: the path does not exist in this session, which is a
+     * different answer from "your arguments are wrong".
+     *
+     * The hierarchy is per primitive, built over the bind-pose vertices once
+     * per load. A query maps the ray through the primitive's current world
+     * transform, so moving a node with mr_entity_set_transform moves what the
+     * ray hits; a skinned or morphed primitive is answered where its bind-pose
+     * surface is, because re-baking a hierarchy inside a frame is not in this
+     * batch. That is the same limitation mr_scene_primitive_info states for the
+     * joint-palette box.
+     * ------------------------------------------------------------------- */
+
+    /* A world-space ray. direction is any non-zero vector: the library
+     * normalizes it, so t is measured in world units from origin. A zero-length
+     * direction is refused rather than normalized into an invented answer. */
+    typedef struct MrRay
+    {
+        uint32_t size;
+        float origin[3];
+        float direction[3];
+    } MrRay;
+
+/* Span of the layout first published: every field through direction. */
+#define MR_RAY_V0_SIZE MR_FIELD_SPAN(MrRay, direction)
+
+#define MR_RAY_INIT                             \
+    { (uint32_t)sizeof(MrRay), { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
+
+    /* The nearest triangle the ray crosses. hit is 0 or 1, and on a miss every
+     * field after it is cleared, so a host never reads a stale record: the two
+     * identity fields take the same pair of sentinels MrPrimitiveInfo uses when
+     * a primitive names no node -- UINT32_MAX for the slot, MR_ENTITY_ID_NONE
+     * for the id -- because zero is a real node slot, while everything else the
+     * answer carries goes to zero.
+     * entity_index is the node slot mr_entity_* addresses and entity_id the
+     * same answer in identity form; primitive is the index
+     * mr_scene_primitive_info takes, and triangle counts inside that primitive's
+     * index range. position and normal are in world space, uv is interpolated
+     * from the vertex attribute (0,0 when the asset carries no texture
+     * coordinates), and barycentric carries the x and y weights -- the third is
+     * 1 - x - y. */
+    typedef struct MrRayHit
+    {
+        uint32_t size;
+        uint32_t hit;
+        MrEntityId entity_id;
+        uint32_t entity_index;
+        uint32_t primitive;
+        uint32_t triangle;
+        float t;
+        float barycentric[2];
+        float position[3];
+        float normal[3];
+        float uv[2];
+    } MrRayHit;
+
+/* Span of the layout first published: every field through uv. */
+#define MR_RAY_HIT_V0_SIZE MR_FIELD_SPAN(MrRayHit, uv)
+
+#define MR_RAY_HIT_INIT                                                       \
+    { (uint32_t)sizeof(MrRayHit), 0, MR_ENTITY_ID_NONE, UINT32_MAX, 0, 0,    \
+      0.0f, { 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f },       \
+      { 0.0f, 0.0f } }
+
+    /* An axis-aligned box in world space: its center plus half of each side. The
+     * half extent is used as a magnitude, so a box built from two corners gives
+     * the same answer whichever corner came first. */
+    typedef struct MrBox
+    {
+        uint32_t size;
+        float center[3];
+        float half_extent[3];
+    } MrBox;
+
+/* Span of the layout first published: every field through half_extent. */
+#define MR_BOX_V0_SIZE MR_FIELD_SPAN(MrBox, half_extent)
+
+#define MR_BOX_INIT                             \
+    { (uint32_t)sizeof(MrBox), { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
+
+    /* The host-owned array a box query writes. entities points at capacity
+     * MrEntityId slots and count reports how many the query matched. When
+     * count exceeds capacity the first capacity ids are still written and the
+     * call reports MR_ERR_OUT_OF_MEMORY, so the caller learns the size it needs
+     * from the same call instead of running the query twice. A capacity of zero
+     * asks only for the count, and then entities may be null. */
+    typedef struct MrEntityList
+    {
+        uint32_t size;
+        uint32_t capacity;
+        uint32_t count;
+        MrEntityId* entities;
+    } MrEntityList;
+
+/* Span of the layout first published: every field through entities. */
+#define MR_ENTITY_LIST_V0_SIZE MR_FIELD_SPAN(MrEntityList, entities)
+
+#define MR_ENTITY_LIST_INIT \
+    { (uint32_t)sizeof(MrEntityList), 0, 0, 0 }
+
+    MR_API MrResult mr_query_ray(
+        MrRenderer* renderer,
+        const MrRay* ray,
+        MrRayHit* out_hit);
+
+    /* Nodes whose world AABB overlaps the box, in node-index order. The test is
+     * the box, not the geometry: a node is reported when its subtree bounds
+     * touch, which is what a selection pass or a culling pass asks for, and it
+     * is not a promise that a triangle of that node is inside. Node boxes are
+     * refreshed by the pose pass, so this entry follows what
+     * mr_entity_set_transform writes. */
+    MR_API MrResult mr_query_box(
+        MrRenderer* renderer,
+        const MrBox* box,
+        MrEntityList* io_entities);
 
 #if defined(__cplusplus)
 }

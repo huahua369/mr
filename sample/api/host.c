@@ -20,7 +20,8 @@ static void usage(void)
         "                   [--shader-dir PATH] [--capture FILE]\n"
         "                   [--hidden] [--tier-a] [--selftest]\n"
         "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
-        "                   [--entities] [--introspect] [--material]\n",
+        "                   [--entities] [--introspect] [--material]\n"
+        "                   [--pick] [--retain] [--declare BYTES]\n",
         stderr);
 }
 
@@ -1870,6 +1871,323 @@ static int material(MrRenderer* renderer, const char* capture)
 #undef MATERIAL_EXPECT
 #undef MATERIAL_REFUSE
 
+#define PICK_EXPECT(condition, text) ARM_EXPECT("pick", condition, text)
+#define PICK_REFUSE(entry, call) ARM_REFUSE("pick", entry, call, refusals)
+
+/* A refusal that has to name both its code and its reason. The two query
+ * entries answer three different failures -- an argument error, an unretained
+ * session, and an array too small for the answer -- and "an error came back"
+ * would not tell them apart. */
+static int pick_refused(
+    const char* entry,
+    MrResult result,
+    MrResult want,
+    const char* needle,
+    char* reason,
+    uint32_t reasonSize)
+{
+    reason[0] = '\0';
+    if (result != want) {
+        fprintf(stderr, "mr_api_host: pick: %s answered %d, not %d\n", entry, result, want);
+        return 0;
+    }
+    if (mr_get_last_error(reason, reasonSize) != MR_OK || reason[0] == '\0') {
+        fprintf(stderr, "mr_api_host: pick: %s refused without leaving a reason\n", entry);
+        return 0;
+    }
+    if (strstr(reason, needle) == NULL) {
+        fprintf(stderr,
+            "mr_api_host: pick: %s refused for \"%s\", not for \"%s\"\n",
+            entry,
+            reason,
+            needle);
+        return 0;
+    }
+    return 1;
+}
+
+#define PICK_REFUSE_AS(entry, call, want, needle)                  \
+    do {                                                           \
+        if (pick_refused(entry, call, want, needle, reason,       \
+                (uint32_t)sizeof(reason))) {                       \
+            ++refusals;                                            \
+        } else {                                                   \
+            ++failures;                                            \
+        }                                                          \
+    } while (0)
+
+/* A call that has to answer. Every entry clears the reason text on the way in,
+ * so a refusal is the only case that leaves one behind -- report covers both. */
+#define PICK_OK(entry, call)           \
+    do {                               \
+        if ((call) != MR_OK) {         \
+            report(entry);             \
+            ++failures;                \
+        }                              \
+    } while (0)
+
+/* The geometry-query arm (M11-04 E4). minimal_cube.glb is one node, one
+ * primitive and twelve triangles spanning +/- 0.75, so the answers below are
+ * analytic: a ray from (0, 0, -3) along +z crosses the -Z face at t = 2.25 with
+ * the normal (0, 0, -1), and the fixture's only node is entity 0.
+ *
+ * declared is what the descriptor said about itself, which decides the first
+ * half of the contract: a span that stops before MR_DESC_RETAIN_GEOMETRY_SIZE
+ * cannot have set retain_geometry, and the bytes behind it are 0xDD -- non-zero,
+ * so a library that read them would answer this ray instead of refusing it. The
+ * rest of the arm needs the retained session the other half of the flag buys. */
+static int pick(MrRenderer* renderer, uint32_t declared, int retained, const char* capture)
+{
+    MrRay ray = MR_RAY_INIT;
+    MrRayHit hit = MR_RAY_HIT_INIT;
+    MrRay tiny = MR_RAY_INIT;
+    MrRayHit tinyHit = MR_RAY_HIT_INIT;
+    MrBox box = MR_BOX_INIT;
+    MrEntityList list = MR_ENTITY_LIST_INIT;
+    MrEntityId ids[4] = { 0, 0, 0, 0 };
+    MrEntityTransform original = MR_ENTITY_TRANSFORM_INIT;
+    MrEntityTransform moved = MR_ENTITY_TRANSFORM_INIT;
+    char reason[256];
+    char movedCapture[512];
+    float third;
+    uint32_t count = 0u;
+    int failures = 0;
+    int refusals = 0;
+
+    /* The guards come before the availability verdict, so every lifetime answers
+     * them -- including the three spans that never reach the E4 field. */
+    tiny.size = MR_RAY_V0_SIZE - 4u;
+    tinyHit.size = MR_RAY_HIT_V0_SIZE - 4u;
+    PICK_REFUSE("mr_query_ray", mr_query_ray(NULL, &ray, &hit));
+    PICK_REFUSE("mr_query_ray", mr_query_ray(renderer, NULL, &hit));
+    PICK_REFUSE("mr_query_ray", mr_query_ray(renderer, &ray, NULL));
+    PICK_REFUSE("mr_query_ray short ray span", mr_query_ray(renderer, &tiny, &hit));
+    PICK_REFUSE("mr_query_ray short hit span", mr_query_ray(renderer, &ray, &tinyHit));
+    PICK_REFUSE("mr_query_box", mr_query_box(NULL, &box, &list));
+    PICK_REFUSE("mr_query_box", mr_query_box(renderer, &box, NULL));
+
+    ray.origin[0] = 0.0f;
+    ray.origin[1] = 0.0f;
+    ray.origin[2] = -3.0f;
+    ray.direction[0] = 0.0f;
+    ray.direction[1] = 0.0f;
+    ray.direction[2] = 1.0f;
+    box.center[0] = 0.0f;
+    box.center[1] = 0.0f;
+    box.center[2] = 0.0f;
+    box.half_extent[0] = 1.0f;
+    box.half_extent[1] = 1.0f;
+    box.half_extent[2] = 1.0f;
+
+    /* The box query reads the node boxes the pose pass already maintains, so it
+     * answers whether or not the CPU geometry was kept. The ray does not. */
+    list.capacity = 4u;
+    list.entities = ids;
+    PICK_OK("mr_query_box", mr_query_box(renderer, &box, &list));
+    PICK_EXPECT(list.count == 1u && ids[0] == 0u,
+        "the box over the origin should match the fixture's one node");
+    if (list.count != 1u) {
+        fprintf(stderr, "mr_api_host: pick: node count read as %u, not 1\n", list.count);
+    }
+
+    if (declared < MR_DESC_RETAIN_GEOMETRY_SIZE || !retained) {
+        PICK_REFUSE_AS("mr_query_ray unavailable",
+            mr_query_ray(renderer, &ray, &hit),
+            MR_ERR_UNAVAILABLE,
+            "retain_geometry was zero");
+        printf("mr_api_host: pick: declared %u of %u bytes, ray refused, box matched %u\n",
+            declared,
+            (uint32_t)sizeof(MrDesc),
+            list.count);
+        printf("mr_api_host: pick: guards refused %d call(s)\n", refusals);
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: pick: FAIL (%d problem(s))\n", failures);
+            return 1;
+        }
+        printf("mr_api_host: pick: PASS\n");
+        return 0;
+    }
+
+    PICK_EXPECT(mr_entity_count(renderer, &count) == MR_OK && count == 1u,
+        "the picking arm expects one entity");
+
+    /* Five fields, each with its own reason to be what it is. */
+    PICK_OK("mr_query_ray", mr_query_ray(renderer, &ray, &hit));
+    PICK_EXPECT(hit.hit == 1u, "the ray through the cube centre missed");
+    if (hit.hit == 1u) {
+        PICK_EXPECT(hit.entity_index == 0u && hit.entity_id == 0u,
+            "the hit names an entity the fixture does not have");
+        PICK_EXPECT(hit.primitive == 0u, "the hit names a second primitive");
+        PICK_EXPECT(hit.triangle < 12u, "the triangle index is outside 36 indices");
+        PICK_EXPECT(same_float(hit.t, 2.25f), "t is not the distance to the face at -0.75");
+        third = 1.0f - hit.barycentric[0] - hit.barycentric[1];
+        PICK_EXPECT(hit.barycentric[0] >= -1.0e-5f && hit.barycentric[1] >= -1.0e-5f
+                && third >= -1.0e-5f,
+            "the three weights do not add up to one inside the triangle");
+        PICK_EXPECT(same_float(hit.position[0], 0.0f)
+                && same_float(hit.position[1], 0.0f)
+                && same_float(hit.position[2], -0.75f),
+            "the hit point is not where the ray crossed the face");
+        PICK_EXPECT(same_float(hit.normal[0], 0.0f) && same_float(hit.normal[1], 0.0f)
+                && same_float(hit.normal[2], -1.0f),
+            "the interpolated normal is not the -Z face");
+        PICK_EXPECT(hit.uv[0] >= 0.0f && hit.uv[0] <= 1.0f
+                && hit.uv[1] >= 0.0f && hit.uv[1] <= 1.0f,
+            "the interpolated uv left the texture");
+        printf("mr_api_host: pick: centre hit node %u primitive %u triangle %u, "
+            "t %.6f, barycentric %.6f/%.6f/%.6f, normal %.4f/%.4f/%.4f, "
+            "uv %.4f/%.4f\n",
+            hit.entity_index,
+            hit.primitive,
+            hit.triangle,
+            hit.t,
+            hit.barycentric[0],
+            hit.barycentric[1],
+            third,
+            hit.normal[0],
+            hit.normal[1],
+            hit.normal[2],
+            hit.uv[0],
+            hit.uv[1]);
+
+        /* A miss clears the record it was handed, so a host that reuses one
+         * struct across clicks cannot read the previous hit. */
+        ray.origin[0] = 3.0f;
+        ray.origin[1] = 3.0f;
+        PICK_OK("mr_query_ray", mr_query_ray(renderer, &ray, &hit));
+        PICK_EXPECT(hit.hit == 0u, "the ray that goes wide still reported a hit");
+        PICK_EXPECT(hit.entity_id == MR_ENTITY_ID_NONE
+                && hit.entity_index == UINT32_MAX,
+            "the miss left an entity behind instead of the sentinels");
+        PICK_EXPECT(same_float(hit.t, 0.0f) && hit.triangle == 0u && hit.primitive == 0u
+                && same_float(hit.position[2], 0.0f) && same_float(hit.normal[2], 0.0f)
+                && same_float(hit.uv[0], 0.0f),
+            "the miss left geometry answers behind instead of clearing them");
+        printf("mr_api_host: pick: miss cleared entity, triangle, t and normal to (%.4f, "
+            "%.4f, %.4f)\n",
+            hit.normal[0],
+            hit.normal[1],
+            hit.normal[2]);
+        ray.origin[0] = 0.0f;
+        ray.origin[1] = 0.0f;
+    }
+
+    /* The list arithmetic: one node, so a capacity below one is the short array,
+     * and the count-only call must not touch the storage it was not given. */
+    memset(ids, 0xAA, sizeof(ids));
+    list.capacity = 0u;
+    list.entities = NULL;
+    /* The count-only question is a legal call, and the answer that it is too
+     * small for the array is the short-array verdict -- no reason text, because
+     * nothing was refused about the arguments. */
+    PICK_EXPECT(mr_query_box(renderer, &box, &list) == MR_ERR_OUT_OF_MEMORY,
+        "a capacity of zero did not report the size needed");
+    PICK_EXPECT(list.count == 1u, "the count-only call did not report the size needed");
+    PICK_EXPECT(ids[0] == 0xAAAAAAAAAAAAAAAAull,
+        "a capacity of zero wrote into the array anyway");
+    list.capacity = 1u;
+    list.entities = ids;
+    PICK_OK("mr_query_box", mr_query_box(renderer, &box, &list));
+    PICK_EXPECT(list.count == 1u && ids[0] == 0u, "the one-slot array did not get the node");
+    box.center[0] = 5.0f;
+    box.center[1] = 5.0f;
+    box.center[2] = 5.0f;
+    box.half_extent[0] = 0.5f;
+    box.half_extent[1] = 0.5f;
+    box.half_extent[2] = 0.5f;
+    PICK_OK("mr_query_box", mr_query_box(renderer, &box, &list));
+    PICK_EXPECT(list.count == 0u, "a box five units away still matched the cube");
+    box.center[0] = 0.0f;
+    box.center[1] = 0.0f;
+    box.center[2] = 0.0f;
+    box.half_extent[0] = 1.0f;
+    box.half_extent[1] = 1.0f;
+    box.half_extent[2] = 1.0f;
+
+    /* The arguments the entries refuse rather than guess about. */
+    ray.direction[2] = 0.0f;
+    PICK_REFUSE_AS("mr_query_ray zero direction", mr_query_ray(renderer, &ray, &hit),
+        MR_ERR_INVALID_ARGUMENT, "non-zero direction");
+    ray.direction[2] = 1.0f;
+    ray.origin[0] = NAN;
+    PICK_REFUSE_AS("mr_query_ray non-finite origin", mr_query_ray(renderer, &ray, &hit),
+        MR_ERR_INVALID_ARGUMENT, "finite components");
+    ray.origin[0] = 0.0f;
+    box.half_extent[0] = INFINITY;
+    PICK_REFUSE_AS("mr_query_box non-finite box", mr_query_box(renderer, &box, &list),
+        MR_ERR_INVALID_ARGUMENT, "finite components");
+    box.half_extent[0] = 1.0f;
+    list.size = MR_ENTITY_LIST_V0_SIZE - 4u;
+    PICK_REFUSE("mr_query_box short list span", mr_query_box(renderer, &box, &list));
+    list.size = MR_ENTITY_LIST_V0_SIZE;
+    list.capacity = 4u;
+    list.entities = NULL;
+    PICK_REFUSE("mr_query_box no array", mr_query_box(renderer, &box, &list));
+    list.entities = ids;
+
+    /* The M7-03 write moves what both queries answer: the box because the pose
+     * pass refits it, the ray because the query maps through the current world
+     * transform. Two frames is what the dirty flag costs. */
+    if (mr_entity_get_transform(renderer, 0u, &original) != MR_OK) {
+        report("mr_entity_get_transform");
+        return 1;
+    }
+    moved = original;
+    moved.translation[1] += 100.0f;
+    PICK_OK("mr_entity_set_transform", mr_entity_set_transform(renderer, 0u, &moved));
+    if (!run_frames(renderer, 2, "pick")) {
+        return 1;
+    }
+    PICK_OK("mr_query_box", mr_query_box(renderer, &box, &list));
+    PICK_EXPECT(list.count == 0u, "the box at the origin still held the lifted cube");
+    box.center[1] = 100.0f;
+    PICK_OK("mr_query_box", mr_query_box(renderer, &box, &list));
+    PICK_EXPECT(list.count == 1u && ids[0] == 0u,
+        "the box where the cube moved to did not find it");
+    box.center[1] = 0.0f;
+    PICK_OK("mr_query_ray", mr_query_ray(renderer, &ray, &hit));
+    PICK_EXPECT(hit.hit == 0u, "the ray still hit where the cube used to be");
+
+    PICK_OK("mr_entity_set_transform", mr_entity_set_transform(renderer, 0u, &original));
+    if (!run_frames(renderer, 2, "pick")) {
+        return 1;
+    }
+    PICK_OK("mr_query_box", mr_query_box(renderer, &box, &list));
+    PICK_EXPECT(list.count == 1u, "the restored cube did not come back into the box");
+    PICK_OK("mr_query_ray", mr_query_ray(renderer, &ray, &hit));
+    PICK_EXPECT(hit.hit == 1u && same_float(hit.t, 2.25f),
+        "the restored surface did not answer the same t");
+    printf("mr_api_host: pick: box and ray followed the move and came back, t %.6f\n",
+        hit.t);
+
+    /* The capture is of the restored scene, so the gate can compare it against
+     * the picture the same host takes without the arm: queries draw nothing. */
+    if (capture) {
+        snprintf(movedCapture, sizeof(movedCapture), "%s.pick.bmp", capture);
+        if (mr_capture(renderer, movedCapture) != MR_OK) {
+            report("mr_capture (pick)");
+            return 1;
+        }
+        printf("mr_api_host: pick: captured %s\n", movedCapture);
+    }
+
+    printf("mr_api_host: pick: declared %u of %u bytes, guards refused %d call(s)\n",
+        declared,
+        (uint32_t)sizeof(MrDesc),
+        refusals);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: pick: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: pick: PASS\n");
+    return 0;
+}
+
+#undef PICK_EXPECT
+#undef PICK_REFUSE
+#undef PICK_REFUSE_AS
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -1887,6 +2205,15 @@ int main(int argc, char** argv)
     int want_entities = 0;
     int want_introspect = 0;
     int want_material = 0;
+    int want_pick = 0;
+    int retained = 0;
+    int declare_bytes = 0;
+    uint32_t declared = 0u;
+    union
+    {
+        MrDesc view;
+        unsigned char bytes[sizeof(MrDesc)];
+    } block;
     int number = 0;
     int index;
     int frame;
@@ -1934,6 +2261,15 @@ int main(int argc, char** argv)
             want_material = 1;
             continue;
         }
+        if (strcmp(argument, "--pick") == 0) {
+            want_pick = 1;
+            continue;
+        }
+        if (strcmp(argument, "--retain") == 0) {
+            desc.retain_geometry = 1u;
+            retained = 1;
+            continue;
+        }
         if (!value) {
             fprintf(stderr, "mr_api_host: %s needs a value\n", argument);
             usage();
@@ -1955,6 +2291,8 @@ int main(int argc, char** argv)
             desc.scene_index = number;
         } else if (strcmp(argument, "--shader-dir") == 0) {
             desc.shader_dir = value;
+        } else if (strcmp(argument, "--declare") == 0 && parse_int(value, &number)) {
+            declare_bytes = number;
         } else if (strcmp(argument, "--capture") == 0) {
             capture = value;
         } else {
@@ -1990,6 +2328,19 @@ int main(int argc, char** argv)
         fputs("mr_api_host: --tier-c needs --model PATH\n", stderr);
         return 1;
     }
+    /* The picking arm is the one that reads the verdict --declare produces, so a
+     * span with no arm would silently measure nothing. */
+    if (declare_bytes != 0 && !want_pick) {
+        fputs("mr_api_host: --declare needs --pick\n", stderr);
+        return 1;
+    }
+    /* Every answer the picking arm expects is analytic -- one node, one primitive,
+     * twelve triangles spanning +/- 0.75 -- so it needs the cube fixture by name,
+     * not the showcase the descriptor defaults to. */
+    if (want_pick && !model) {
+        fputs("mr_api_host: --pick needs --model PATH\n", stderr);
+        return 1;
+    }
 
     desc.model_path = model;
     desc.driver = driver;
@@ -2005,7 +2356,34 @@ int main(int argc, char** argv)
         desc.height,
         frames);
 
-    renderer = mr_create(&desc);
+    /* --declare is what a host compiled against an older header looks like: the
+     * descriptor says it covers fewer bytes than this one has, so the tail it
+     * never mentioned is poisoned with 0xDD -- a value that is non-zero on
+     * purpose. A library that read past the declared span would act on that
+     * byte, and the --pick arm would then get a hit where it must get a
+     * refusal. The union is what keeps the block aligned as a MrDesc. */
+    if (declare_bytes != 0) {
+        declared = (uint32_t)declare_bytes;
+        if (declared < MR_DESC_V0_SIZE || declared > (uint32_t)sizeof(MrDesc)) {
+            fprintf(stderr,
+                "mr_api_host: --declare must be within %u..%u bytes\n",
+                MR_DESC_V0_SIZE,
+                (uint32_t)sizeof(MrDesc));
+            return 1;
+        }
+        memset(block.bytes, 0xDD, sizeof(block.bytes));
+        memcpy(block.bytes, &desc, declared);
+        block.view.size = declared;
+        /* Only the shortened run says so: every other host in every other gate
+         * keeps the output it had before this flag existed. */
+        printf("mr_api_host: declaring MrDesc %u of %u bytes, retain_geometry asked %u\n",
+            declared,
+            (uint32_t)sizeof(MrDesc),
+            desc.retain_geometry);
+    } else {
+        declared = (uint32_t)sizeof(MrDesc);
+    }
+    renderer = declare_bytes != 0 ? mr_create(&block.view) : mr_create(&desc);
     if (!renderer) {
         report("mr_create failed");
         return 1;
@@ -2058,6 +2436,11 @@ int main(int argc, char** argv)
     }
 
     if (want_material && material(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_pick && pick(renderer, declared, retained, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

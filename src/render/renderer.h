@@ -13,6 +13,7 @@
 #include "render/instance_batch.h"
 #include "render/lod.h"
 #include "render/mip.h"
+#include "render/picking.h"
 #include "render/post.h"
 #include "render/shader_types.h"
 
@@ -161,6 +162,11 @@ struct RendererConfig
     // Ceiling on the device bytes the registry may keep beyond the displayed
     // scene; over budget evicts the least recently used entries.
     int registryGpuMib = 256;
+    // Scene-editor picking (M11-04 E4). Keeps the CPU copies of the geometry the
+    // swap otherwise releases and builds a per-primitive hierarchy over them,
+    // which is what queryRay reads. False is every earlier behaviour, and the
+    // queries then report that no path exists.
+    bool retainGeometry = false;
     // One of the --inject-failure stages, empty when injection is off.
     std::string injectFailure;
 };
@@ -192,6 +198,26 @@ struct NodeSnapshot
     glm::mat4 world{1.0f};
     glm::vec3 boundsMin{0.0f};
     glm::vec3 boundsMax{0.0f};
+};
+
+// One triangle hit of the editor picking pass (M11-04 E4), in the renderer's own
+// terms; the facade copies it into MrRayHit. Everything is world space, so the
+// host that fired the ray needs no second transform to draw a marker at it.
+struct RayHit
+{
+    // Index into Scene::nodes, which is the entity index mr_query_ray publishes.
+    std::size_t node = 0;
+    // Index into Scene::primitives, and the triangle ordinal inside that
+    // primitive's own index range -- first_index + triangle * 3 is its first
+    // index, the same pair mr_scene_primitive_info reports.
+    std::uint32_t primitive = 0;
+    std::uint32_t triangle = 0;
+    // Distance along the normalized direction.
+    float t = 0.0f;
+    glm::vec2 barycentric{0.0f};
+    glm::vec3 position{0.0f};
+    glm::vec3 normal{0.0f};
+    glm::vec2 uv{0.0f};
 };
 
 // Who acquires and presents the swapchain (M11-01 E1). Library is every
@@ -335,6 +361,21 @@ public:
     // node table, in or out of the selected glTF scene, because the count is an
     // upper bound and the caller is told which slots are not drawn.
     bool nodeSnapshot(std::size_t node, NodeSnapshot& out) const;
+    // Editor picking (M11-04 E4). The ray query reads the CPU copies a load keeps
+    // only when MrDesc.retain_geometry asked for them, so geometryRetained() is
+    // the answer to "does this path exist at all" and the facade reports
+    // MR_ERR_UNAVAILABLE when it does not. The direction is normalized here and
+    // the box test runs against the node world boxes the pose pass maintains,
+    // which is what makes both queries follow mr_entity_set_transform.
+    bool geometryRetained() const { return config_.retainGeometry; }
+    bool queryRay(const glm::vec3& origin, const glm::vec3& direction, RayHit& out) const;
+    // Total number of matching nodes, which may exceed what was written: the list
+    // receives the first `capacity` node indices and is emptied first.
+    std::size_t queryBox(
+        const glm::vec3& center,
+        const glm::vec3& halfExtent,
+        std::size_t capacity,
+        std::vector<std::size_t>& outNodes) const;
     // Successful installs since construction; 0 while no scene is installed.
     std::uint64_t worldGeneration() const { return worldGeneration_; }
     const std::string& modelName() const { return modelName_; }
@@ -1247,6 +1288,10 @@ private:
     void logRegistrySwap(const asset::AssetKey& key, bool hit, double metadataCopyMs);
     void logRegistryStats();
     std::size_t releaseSceneCpuCopies();
+    // One hierarchy per primitive over the copies that were just kept
+    // (M11-04 E4). Costs a pass over the index buffer at load and one triangle
+    // list per primitive for the life of the install.
+    void buildPickGeometry();
     void logSceneSummary(double importMs);
     // The one place that answers "how big is the drawable": SDL in the
     // convenience form, the host's last notification in the attached form.
@@ -1416,6 +1461,13 @@ private:
     bool windowMinimized_ = false;
     RendererConfig config_;
     asset::Scene scene_;
+    // Per-primitive pick hierarchies over the CPU copies of `scene_` (M11-04 E4),
+    // built with each install and empty while retention is off. Indexed the same
+    // way as Scene::primitives, so an entry is empty for a primitive whose
+    // triangles were all dropped as out-of-range.
+    std::vector<pick::Geometry> pickGeometry_;
+    // Vertex plus index bytes the retention kept, reported by the swap log.
+    std::size_t pickGeometryBytes_ = 0;
     Camera camera_;
     std::string modelName_;
     float exposure_ = 1.0f;
