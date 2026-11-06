@@ -739,8 +739,11 @@ extern "C"
      * decides, the same way the CLI treats it as fatal. */
     MR_API MrResult mr_load_failed(MrRenderer* renderer, uint32_t* out);
 
-    /* Fills the counters of the last drawn frame. Writes every field the
-     * declared span reaches and nothing past it; never writes size. */
+    /* Fills the counters of the last drawn frame. In host present mode every
+     * mr_viewport_render is such a frame, so these are the counters of the last
+     * viewport rendered -- not an aggregate over the host frame, and not the
+     * last mr_begin_frame. Writes every field the declared span reaches and
+     * nothing past it; never writes size. */
     MR_API MrResult mr_scene_stats(MrRenderer* renderer, MrSceneStats* stats);
 
     /* ---------------------------------------------------------------------
@@ -1146,7 +1149,10 @@ extern "C"
 
     /* Draws one frame of the loaded scene into the viewport. HOST mode only;
      * never acquires or presents the swapchain. Each viewport may be rendered
-     * once per host frame, and several viewports may share a frame. */
+     * once per host frame, and several viewports may share a frame: every call
+     * runs the whole chain again for its own viewport, shadow map included, so a
+     * change lands on the next draw of the viewport it names and the price of a
+     * frame is the number of viewports rendered in it. */
     MR_API MrResult mr_viewport_render(MrRenderer* renderer, MrViewport* viewport);
 
     /* Borrows the viewport colour target: MR_VIEWPORT_FORMAT_RGBA8_UNORM. */
@@ -1162,8 +1168,12 @@ extern "C"
         MrViewport* viewport,
         MrViewportTexture* out_texture);
 
-    /* Waits until the viewport's last submitted render completed on the GPU,
-     * which is the precondition for reading either target back. */
+    /* Waits until the last render submitted by this renderer completed on the
+     * GPU, which is the precondition for reading either target back. One host
+     * frame carries one submit fence rather than one per viewport, so waiting
+     * for a viewport that was not rendered last also waits out the one that
+     * was: the wait is never shorter than the render it names, and may be
+     * longer. */
     MR_API MrResult mr_viewport_wait(MrRenderer* renderer, MrViewport* viewport);
 
     /* ---------------------------------------------------------------------
@@ -1561,6 +1571,54 @@ extern "C"
         MrRenderer* renderer,
         const MrBox* box,
         MrEntityList* io_entities);
+
+    /* ---------------------------------------------------------------------
+     * Scene-editor backend, batch E5 (M11-05): host line lists.
+     *
+     * A gizmo, a selection box or a highlight shape is geometry the library
+     * never sees, so the line list is host data: mr_overlay_set_lines copies
+     * the array and the host may reuse or free it as soon as the call returns.
+     * The copy is uploaded ahead of the next draw rather than inside the call,
+     * which keeps every GPU write on the frame thread in the frame path.
+     *
+     * The lines go through the pipeline the shadow-frustum and --debug-view
+     * overlays already use, at the same place in the frame: after the scene,
+     * before tone mapping, with depth test and depth write off. "On top of the
+     * scene" is therefore the existing overlay semantics rather than a second
+     * blend mode, and it holds for the library presentation and for every
+     * viewport, because both draw the same content pass. Host lines and the
+     * library's own overlays are independent: each is drawn on its own, so
+     * clearing one leaves the other exactly as it was.
+     * ------------------------------------------------------------------- */
+
+    /* One line endpoint. position is world space and reaches the clip volume
+     * through this frame's view-projection, so w = 1 is an ordinary point;
+     * color is linear RGBA written into the HDR target ahead of tone mapping,
+     * and alpha blends the line over what is already there -- the values the
+     * library's own overlays write are allowed past 1.0 for that reason.
+     * Two vertices make one line, so the array is read in pairs and a lone
+     * trailing vertex draws nothing. */
+    typedef struct MrLineVertex
+    {
+        float position[4];
+        float color[4];
+    } MrLineVertex;
+
+/* The ceiling mr_overlay_set_lines refuses above, in vertices rather than
+ * lines: 1 Mi vertices at 32 B is 32 MiB of library-owned storage. */
+#define MR_OVERLAY_MAX_VERTICES 1048576u
+
+    /* Replaces the host line list with a copy of the array. A count of zero
+     * empties it, which is what mr_overlay_clear does. null with a non-zero
+     * count is a parameter error; null with zero is a clear. */
+    MR_API MrResult mr_overlay_set_lines(
+        MrRenderer* renderer,
+        const MrLineVertex* vertices,
+        uint32_t count);
+
+    /* Empties the host line list. The next draw shows no host lines; the
+     * library's own overlays are untouched. */
+    MR_API MrResult mr_overlay_clear(MrRenderer* renderer);
 
 #if defined(__cplusplus)
 }

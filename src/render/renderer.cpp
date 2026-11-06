@@ -1156,6 +1156,12 @@ void Renderer::logResidentMemory() const
             sizeof(OverlayVertex) * kFramesInFlight;
     }
     overlays += debugOverlayBytes_ * kFramesInFlight;
+    // Host line list (M11-05 E5): both slots hold the same generation, so both
+    // are counted. An empty list releases the pair and adds nothing, which is
+    // why the default path still reports the historical total.
+    if (frames_[0].hostLineBuffer) {
+        overlays += static_cast<std::size_t>(hostLineBytes_) * kFramesInFlight;
+    }
     const std::size_t shadowMap = shadowMap_
         ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ * kDepthBytes
         : 0;
@@ -1415,6 +1421,13 @@ void Renderer::shutdown()
 
     overlayLineBuffer_.reset();
     overlayLineVertexCount_ = 0;
+    // The host line list is session state, not scene state, but it owns device
+    // bytes just the same, so a session coming down releases the copy and the
+    // pair together. Restarting the generation at 1 against the slots' 0 is
+    // what makes the first draw after a re-initialize upload again.
+    hostLines_.clear();
+    hostLineGeneration_ = 1;
+    releaseHostLineBuffers();
     opaqueDraws_.clear();
     transparentDraws_.clear();
     transmissionDraws_.clear();
@@ -3124,6 +3137,26 @@ void Renderer::setShadowFrustumDebug(bool enabled)
     logInfo("Knob: shadow frustum view %s (shadow pass %s, lines on the next scene load)",
         enabled ? "on" : "off",
         shadowsEnabled_ ? "on" : "off");
+}
+
+// Host line list (M11-05 E5). The array is read here and nowhere else: the
+// library keeps its own copy, so the host may free or rewrite it the moment
+// mr_overlay_set_lines returns. Nothing is recorded on the command list from
+// this call -- the draw that first needs the new generation uploads it -- which
+// is what keeps a write outside the frame path cheap and safe. The count is
+// already capped by the facade; an empty list also releases the device pair so
+// a session that clears its gizmo stops owning 32 MiB it cannot draw with.
+void Renderer::setHostLines(const LineVertex* vertices, std::uint32_t count)
+{
+    if (count == 0) {
+        hostLines_.clear();
+    } else {
+        hostLines_.assign(vertices, vertices + count);
+    }
+    ++hostLineGeneration_;
+    if (hostLines_.empty()) {
+        releaseHostLineBuffers();
+    }
 }
 
 void Renderer::setLightScale(float scale)
@@ -8302,6 +8335,114 @@ bool Renderer::uploadDebugOverlayData(SDL_GPUCommandBuffer* command, FrameResour
     return true;
 }
 
+// Host line list (M11-05 E5). One buffer pair per frame slot, because two
+// frames are in flight and a slot may only be rewritten once its own fence has
+// passed -- the same rule the instance and overlay streams follow. The size
+// grows only: a host that submits 1k endpoints and then 100k pays one rebuild,
+// and one that stays at 100k pays none.
+bool Renderer::ensureHostLineBuffers(FrameResources& frame, std::string& error)
+{
+    const std::uint32_t needed = static_cast<std::uint32_t>(
+        hostLines_.size() * sizeof(LineVertex));
+    if (frame.hostLineBuffer && hostLineBytes_ >= needed) {
+        return true;
+    }
+
+    // Both slots are rebuilt together so they cannot end up sized differently:
+    // the draw picks the slot it is recording into, not slot 0.
+    releaseHostLineBuffers();
+    for (FrameResources& slot : frames_) {
+        SDL_GPUBufferCreateInfo bufferInfo{};
+        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+        bufferInfo.size = needed;
+        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+        if (!buffer) {
+            error = std::string("SDL_CreateGPUBuffer failed for the host line list: ") +
+                SDL_GetError();
+            return false;
+        }
+        slot.hostLineBuffer = gpu::Buffer(device_->handle(), buffer);
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = needed;
+        SDL_GPUTransferBuffer* transfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!transfer) {
+            error = std::string(
+                "SDL_CreateGPUTransferBuffer failed for the host line list: ") +
+                SDL_GetError();
+            return false;
+        }
+        slot.hostLineTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+    }
+    hostLineBytes_ = needed;
+    logInfo(
+        "Host line buffers: %zu slot(s) x %u B for %u vertices",
+        frames_.size(),
+        needed,
+        static_cast<std::uint32_t>(hostLines_.size()));
+    return true;
+}
+
+bool Renderer::uploadHostLineData(SDL_GPUCommandBuffer* command, FrameResources& frame)
+{
+    if (hostLines_.empty()) {
+        return true;
+    }
+
+    std::string error;
+    if (!ensureHostLineBuffers(frame, error)) {
+        logError("%s", error.empty() ? "Host line buffers could not be created." : error.c_str());
+        return false;
+    }
+
+    const Uint32 byteSize =
+        static_cast<Uint32>(hostLines_.size() * sizeof(LineVertex));
+    void* mapped = SDL_MapGPUTransferBuffer(
+        device_->handle(),
+        frame.hostLineTransfer.get(),
+        false);
+    if (!mapped) {
+        logError("SDL_MapGPUTransferBuffer failed for the host line list: %s", SDL_GetError());
+        return false;
+    }
+    // LineVertex and OverlayVertex publish the same two vec4 fields, and the
+    // upload writes bytes the shared pipeline reads as a 32 B stride.
+    static_assert(sizeof(LineVertex) == sizeof(OverlayVertex),
+        "LineVertex drifted from the overlay vertex layout");
+    std::memcpy(mapped, hostLines_.data(), byteSize);
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.hostLineTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        logError("SDL_BeginGPUCopyPass failed for the host line list: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTransferBufferLocation source{};
+    source.transfer_buffer = frame.hostLineTransfer.get();
+    source.offset = 0;
+    SDL_GPUBufferRegion destination{};
+    destination.buffer = frame.hostLineBuffer.get();
+    destination.offset = 0;
+    destination.size = byteSize;
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    frame.hostLineGeneration = hostLineGeneration_;
+    return true;
+}
+
+void Renderer::releaseHostLineBuffers()
+{
+    for (FrameResources& frame : frames_) {
+        frame.hostLineBuffer.reset();
+        frame.hostLineTransfer.reset();
+        frame.hostLineGeneration = 0;
+    }
+    hostLineBytes_ = 0;
+}
+
 SDL_GPUTexture* Renderer::resolveTexture(
     const asset::TextureRef& reference,
     bool srgbSlot,
@@ -9837,11 +9978,21 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
     }
     // Serialised through one fence: a second viewport render may reuse the
     // shared frame targets only after the previous submit released them.
+    //
+    // One host frame can therefore hold several viewport submits, in order
+    // (M11-06 E6). The chain below is the whole frame graph of one viewport,
+    // shadow pass included, because renderContent re-runs every view-dependent
+    // stage per call: that is what makes a viewport's picture depend on nothing
+    // but its own view, and it prices a multi-viewport frame as one shadow bake
+    // per viewport. The shadow matrix itself only reads the scene bounds and the
+    // key light, so the bakes of two viewports of one scene are the same image.
     if (!waitForHostFence(error)) {
         return false;
     }
     // The intermediate targets are sized by the viewport; the library path's
     // own targets are rebuilt when the window size returns in Library mode.
+    // Two viewports of different sizes pay for that rebuild twice per frame,
+    // and the "Render targets recreated:" line below is the count of that cost.
     if (!ensureTargets(viewport.width, viewport.height, error) ||
         !ensureViewportTargets(viewport, error)) {
         return false;
@@ -9929,6 +10080,10 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
     return true;
 }
 
+// The host fence names the last submit of the frame, not the submit of the
+// viewport the host asked about, so a wait issued for an earlier viewport also
+// completes the later one. Over-wait, never under-wait: reading a target back
+// after this call is defined for every viewport of the frame (M11-06 E6).
 bool Renderer::waitViewport(std::string& error)
 {
     return waitForHostFence(error);
@@ -10430,6 +10585,20 @@ void Renderer::renderContent(
     depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 
+    // The host line list is drawn whether or not a scene loaded: a gizmo over an
+    // empty scene is the same call, and the scene pass is what both the library
+    // presentation and every viewport record, so one upload here covers both
+    // paths. frameVS only carries the camera the scene path filled in, so with
+    // no scene the lines get the view-projection this frame computes.
+    if (!hostLines_.empty() && frame.hostLineGeneration != hostLineGeneration_) {
+        if (!uploadHostLineData(command, frame)) {
+            return;
+        }
+    }
+    if (!hasScene) {
+        frameVS.viewProjection = viewProjection;
+    }
+
     const auto sceneStart = std::chrono::steady_clock::now();
     SDL_GPURenderPass* renderPass =
         SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
@@ -10496,6 +10665,26 @@ void Renderer::renderContent(
             SDL_DrawGPUPrimitives(renderPass, debugOverlayVertexCount_, 1, 0, 0);
             ++lastDrawCalls_;
         }
+    }
+
+    // Host lines draw last and outside the scene guard: the overlay pipeline
+    // turns depth test and depth write off, so what the editor drew covers what
+    // the scene drew regardless of the scene's own depth, and an empty list
+    // costs no state change and no draw call at all. A dangling endpoint is
+    // dropped here rather than left to the topology: D3D ignores an odd vertex
+    // and Vulkan says nothing about one, so the even count is what makes the
+    // published "two vertices make one line" wording hold on both backends.
+    const std::size_t hostLineVertices = hostLines_.size() & ~std::size_t(1u);
+    if (hostLineVertices > 0 && frame.hostLineBuffer) {
+        SDL_BindGPUGraphicsPipeline(renderPass, overlayLinePipeline_.get());
+        SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+        SDL_GPUBufferBinding hostBinding{};
+        hostBinding.buffer = frame.hostLineBuffer.get();
+        hostBinding.offset = 0;
+        SDL_BindGPUVertexBuffers(renderPass, 0, &hostBinding, 1);
+        SDL_DrawGPUPrimitives(renderPass, static_cast<Uint32>(hostLineVertices), 1, 0, 0);
+        ++lastDrawCalls_;
     }
 
     SDL_EndGPURenderPass(renderPass);

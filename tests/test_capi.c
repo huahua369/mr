@@ -195,6 +195,19 @@ _Static_assert(
         MR_ENTITY_LIST_V0_SIZE == 24u,
     "MrEntityList is the frozen 24-byte v0 layout");
 
+/* The host line vertex of M11-05 batch E5 carries no size field: it is a pair of
+ * float4s the library hands to the GPU as its own vertex stream, so the stride
+ * is the layout and the whole array is measured in vertices against the one
+ * published ceiling. */
+_Static_assert(
+    sizeof(MrLineVertex) == 32u &&
+        offsetof(MrLineVertex, position) == 0u &&
+        offsetof(MrLineVertex, color) == 16u,
+    "MrLineVertex is the frozen 32-byte line layout");
+_Static_assert(
+    MR_OVERLAY_MAX_VERTICES == 1048576u,
+    "MR_OVERLAY_MAX_VERTICES is 1 Mi vertices, 32 MiB at 32 bytes");
+
 /* The three published enum orders. A host writes these numbers into its own
  * structures and switches on the ones the library writes back, so the order
  * inside each enum is part of the ABI and not an implementation detail. */
@@ -553,6 +566,38 @@ static void testQueryEntryGuards(void)
     CHECK(strcmp(text, "mr_query_box: renderer is null.") == 0);
 }
 
+/* The two line-list entries of M11-05 batch E5 read no struct span, so their
+ * only guard is the handle one and it answers first: a null renderer with an
+ * over-ceiling count still reports "renderer is null". The ceiling, the null
+ * array and what actually reaches the frame need a live renderer, so they live
+ * in the API host and the ctypes arm. */
+static void testOverlayLineGuards(void)
+{
+    char text[128];
+    MrLineVertex vertex;
+
+    vertex.position[0] = 1.0f;
+    vertex.position[1] = 2.0f;
+    vertex.position[2] = 3.0f;
+    vertex.position[3] = 1.0f;
+    vertex.color[0] = 1.0f;
+    vertex.color[1] = 0.0f;
+    vertex.color[2] = 0.0f;
+    vertex.color[3] = 1.0f;
+
+    CHECK(mr_overlay_set_lines(0, &vertex, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_overlay_set_lines: renderer is null.") == 0);
+
+    CHECK(mr_overlay_set_lines(0, 0, 0u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_overlay_set_lines: renderer is null.") == 0);
+
+    CHECK(mr_overlay_clear(0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_overlay_clear: renderer is null.") == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -614,6 +659,7 @@ int main(void)
     testEntityEntryNullHandles();
     testViewportEntryNullHandles();
     testQueryEntryGuards();
+    testOverlayLineGuards();
     testCaptureGuards();
     testErrorBufferContract();
 

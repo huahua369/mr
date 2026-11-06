@@ -230,6 +230,19 @@ static_assert(
     offsetof(MrViewportTexture, texture) == 16,
     "MrViewportTexture.texture drifted from offset 16");
 
+// The host line vertex of M11-05 batch E5 is two float4s the ABI probe writes a
+// byte into, and the renderer keeps the same 32 B layout so the copy below is a
+// component walk rather than a stride surprise. The ceiling is published twice
+// -- once for the host to size its array against, once for the renderer to
+// refuse against -- and only means something while the two agree.
+static_assert(sizeof(MrLineVertex) == 32, "MrLineVertex drifted from 32 B");
+static_assert(
+    sizeof(mr::LineVertex) == sizeof(MrLineVertex),
+    "mr::LineVertex drifted from the published MrLineVertex layout");
+static_assert(
+    MR_OVERLAY_MAX_VERTICES == mr::Renderer::kMaxHostLineVertices,
+    "MR_OVERLAY_MAX_VERTICES drifted from Renderer::kMaxHostLineVertices");
+
 // And for the shading family of the tier C group: the published numbers are what
 // a host writes into MrPipelineParams.forward_plus, the guard in that entry
 // refuses anything past the third one, and both hold only while the two orders
@@ -2622,6 +2635,66 @@ MR_API MrResult mr_query_box(
     return matched > static_cast<std::size_t>(io_entities->capacity)
         ? MR_ERR_OUT_OF_MEMORY
         : MR_OK;
+}
+
+// Host overlay line list (M11-05 batch E5). Neither entry touches the GPU: the
+// copy is stored and the upload happens on the frame thread in the draw path,
+// so a host may push a gizmo from its own UI code between two frames.
+MR_API MrResult mr_overlay_set_lines(
+    MrRenderer* renderer,
+    const MrLineVertex* vertices,
+    uint32_t count)
+{
+    Session* session = nullptr;
+    // The guard is the handle one: this entry takes a plain array, not a struct
+    // with a declared span, so there is no v0 size to read. Order is guard,
+    // then parameter value, and nothing in between -- there is no availability
+    // step because a line list does not depend on what the load kept.
+    if (!beginHandle("mr_overlay_set_lines", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // Checked before the pointer: a list over the ceiling is refused on its
+    // length alone, whether or not the array is there, so a host that sized its
+    // gizmo wrong gets the same answer either way.
+    if (count > MR_OVERLAY_MAX_VERTICES) {
+        remember(
+            "mr_overlay_set_lines: count exceeds MR_OVERLAY_MAX_VERTICES.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // null with a non-zero count names no vertex to read. Treating it as the
+    // empty list would silently throw away whatever the host meant to draw, so
+    // it is a parameter error; null with zero is the documented clear.
+    if (vertices == nullptr && count > 0u) {
+        remember("mr_overlay_set_lines: vertices is null but count is non-zero.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    return applyKnob("mr_overlay_set_lines", [&] {
+        // The component walk is the copy the published contract promises: the
+        // host array is read here and not referenced after the return, so the
+        // caller may build it on the stack, reuse it next frame or free it.
+        // Doing the work inside the knob block is what turns an allocation
+        // failure into MR_ERR_INTERNAL instead of an unwind into the host.
+        std::vector<mr::LineVertex> lines(count);
+        for (uint32_t index = 0; index < count; ++index) {
+            for (int component = 0; component < 4; ++component) {
+                lines[index].position[component] = vertices[index].position[component];
+                lines[index].color[component] = vertices[index].color[component];
+            }
+        }
+        session->renderer.setHostLines(lines.data(), count);
+    });
+}
+
+MR_API MrResult mr_overlay_clear(MrRenderer* renderer)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_overlay_clear", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_overlay_clear", [&] { session->renderer.clearHostLines(); });
 }
 
 }
