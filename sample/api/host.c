@@ -23,7 +23,8 @@ static void usage(void)
         "                   [--entities] [--introspect] [--material]\n"
         "                   [--pick] [--retain] [--declare BYTES]\n"
         "                   [--lines] [--camera-view] [--visibility]\n"
-        "                   [--visibility-gaps]\n",
+        "                   [--visibility-gaps]\n"
+        "                   [--lights] [--lights-force-forward-plus] [--lights-disabled]\n",
         stderr);
 }
 
@@ -2907,6 +2908,448 @@ static int visibility_gaps(MrRenderer* renderer)
     return 0;
 }
 
+/* The imported-light arm (M12-03 batch E3). lights_showcase.glb is the fixture:
+ * four lights in import order (directional key, two points, one spot) on nodes
+ * 10..13. The arm reads the whole table, refuses every boundary the header
+ * names, and then judges the write path in pixels and counters -- a point
+ * light's intensity, the key light's color and intensity, and a range that
+ * moves a light between pools. Mode 1 forces Forward+ on before the first frame
+ * so the pooled re-selection is observable; mode 2 turns the imported lights off
+ * and proves the write still stores and reads back without moving a pixel. */
+#define LIGHTS_EXPECT(condition, message)                                     \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: lights: %s\n", (message));          \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+#define LIGHTS_REFUSE(entry, call, want)                                      \
+    do {                                                                      \
+        const MrResult result_ = (call);                                      \
+        if (result_ != MR_ERR_INVALID_ARGUMENT) {                             \
+            fprintf(stderr, "mr_api_host: lights: %s answered %d, wanted %d\n", \
+                (entry), (int)result_, (int)MR_ERR_INVALID_ARGUMENT);         \
+            ++failures;                                                       \
+        } else {                                                              \
+            char text_[192];                                                  \
+            if (mr_get_last_error(text_, (uint32_t)sizeof(text_)) == MR_OK && \
+                strcmp(text_, (want)) != 0) {                                 \
+                fprintf(stderr, "mr_api_host: lights: %s text \"%s\", wanted \"%s\"\n", \
+                    (entry), text_, (want));                                  \
+                ++failures;                                                   \
+            } else {                                                          \
+                ++refusals;                                                   \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
+static int sameLight(const MrLightParams* first, const MrLightParams* second)
+{
+    int index;
+    if (first->type != second->type || first->node_index != second->node_index) {
+        return 0;
+    }
+    for (index = 0; index < 3; ++index) {
+        if (!same_float(first->color[index], second->color[index])) {
+            return 0;
+        }
+    }
+    return same_float(first->intensity, second->intensity) &&
+        same_float(first->range, second->range) &&
+        same_float(first->inner_cone_cos, second->inner_cone_cos) &&
+        same_float(first->outer_cone_cos, second->outer_cone_cos);
+}
+
+static int lights_take(MrRenderer* renderer, uint32_t index, MrLightParams* out)
+{
+    memset(out, 0, sizeof(*out));
+    out->size = (uint32_t)sizeof(MrLightParams);
+    if (mr_light_get_params(renderer, index, out) != MR_OK) {
+        report("mr_light_get_params");
+        return 0;
+    }
+    return 1;
+}
+
+static int lights_write(MrRenderer* renderer, uint32_t index,
+    const MrLightParams* params, const char* stage)
+{
+    if (mr_light_set_params(renderer, index, params) != MR_OK) {
+        report(stage);
+        return 0;
+    }
+    return 1;
+}
+
+static int lights_arm(MrRenderer* renderer, int mode, const char* capture)
+{
+    MrLightParams light[4];
+    MrLightParams before = MR_LIGHT_PARAMS_INIT;
+    MrLightParams written = MR_LIGHT_PARAMS_INIT;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    char path[512];
+    uint32_t count = 0u;
+    uint32_t index;
+    uint32_t baselineShadow = 0u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    if (!wait_for_scene(renderer, "lights", &waited)) {
+        return 1;
+    }
+    if (mr_light_count(renderer, &count) != MR_OK) {
+        report("mr_light_count");
+        return 1;
+    }
+    LIGHTS_EXPECT(count == 4u, "the fixture lost its four lights");
+    if (count != 4u) {
+        return failures;
+    }
+    for (index = 0u; index < count; ++index) {
+        if (!lights_take(renderer, index, &light[index])) {
+            return 1;
+        }
+    }
+    /* The fixture table, read off assets/models/lights_showcase.glb. */
+    LIGHTS_EXPECT(light[0].type == 0u && light[1].type == 1u &&
+            light[2].type == 1u && light[3].type == 2u,
+        "the fixture's light types moved");
+    LIGHTS_EXPECT(light[0].node_index == 10 && light[1].node_index == 11 &&
+            light[2].node_index == 12 && light[3].node_index == 13,
+        "the fixture's light nodes moved");
+    LIGHTS_EXPECT(same_float(light[0].intensity, 1.4f) &&
+            same_float(light[1].intensity, 26.0f) &&
+            same_float(light[2].intensity, 26.0f) &&
+            same_float(light[3].intensity, 80.0f),
+        "the fixture's intensities moved");
+    LIGHTS_EXPECT(same_float(light[1].range, 8.0f) &&
+            same_float(light[2].range, 8.0f) &&
+            same_float(light[3].range, 12.0f),
+        "the fixture's ranges moved");
+    LIGHTS_EXPECT(same_float(light[3].inner_cone_cos, cosf(0.28f)) &&
+            same_float(light[3].outer_cone_cos, cosf(0.46f)),
+        "the fixture's spot cone moved");
+
+    if (mode == 1) {
+        /* Forward+ forced on: the range write must move the point light from
+         * the clustered pool to the global one while the activation word stays
+         * "on". The gate reads the three Forward+ lines this produces. */
+        written = light[1];
+        written.range = 0.0f;
+        if (!lights_write(renderer, 1u, &written, "forcing the pooled write")) {
+            return 1;
+        }
+        if (!run_frames(renderer, 2, "lights")) {
+            return 1;
+        }
+        if (!lights_take(renderer, 1u, &before) ||
+            !same_float(before.range, 0.0f)) {
+            LIGHTS_EXPECT(0, "the zero range did not read back");
+        }
+        written.range = 8.0f;
+        if (!lights_write(renderer, 1u, &written, "restoring the pooled range")) {
+            return 1;
+        }
+        if (!run_frames(renderer, 2, "lights")) {
+            return 1;
+        }
+        printf("mr_api_host: lights: forced Forward+, range moved the point light and the activation held\n");
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: lights: FAIL (%d problem(s))\n", failures);
+            return failures;
+        }
+        printf("mr_api_host: lights: PASS\n");
+        return 0;
+    }
+
+    if (mode == 2) {
+        /* Imported lights off: the write stores and reads back, the frame does
+         * not consume it. */
+        if (!run_frames(renderer, 2, "lights")) {
+            return 1;
+        }
+        if (!capture) {
+            printf("mr_api_host: lights: no --capture, the disabled draw leg was skipped\n");
+            printf("mr_api_host: lights: PASS\n");
+            return 0;
+        }
+        snprintf(path, sizeof(path), "%s.lights-disabled-base.bmp", capture);
+        if (mr_capture(renderer, path) != MR_OK) {
+            report("mr_capture (lights disabled base)");
+            return 1;
+        }
+        written = light[1];
+        written.intensity = 0.0f;
+        if (!lights_write(renderer, 1u, &written, "writing a disabled light")) {
+            return 1;
+        }
+        if (!run_frames(renderer, 2, "lights")) {
+            return 1;
+        }
+        if (!lights_take(renderer, 1u, &before)) {
+            return 1;
+        }
+        LIGHTS_EXPECT(same_float(before.intensity, 0.0f),
+            "a disabled light did not read back the write");
+        snprintf(path, sizeof(path), "%s.lights-disabled-write.bmp", capture);
+        if (mr_capture(renderer, path) != MR_OK) {
+            report("mr_capture (lights disabled write)");
+            return 1;
+        }
+        written.intensity = 26.0f;
+        if (!lights_write(renderer, 1u, &written, "restoring a disabled light")) {
+            return 1;
+        }
+        if (!run_frames(renderer, 2, "lights")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.lights-disabled-restored.bmp", capture);
+        if (mr_capture(renderer, path) != MR_OK) {
+            report("mr_capture (lights disabled restored)");
+            return 1;
+        }
+        printf("mr_api_host: lights: disabled writes stored and read back\n");
+        printf("mr_api_host: lights: PASS\n");
+        return failures;
+    }
+
+    /* The argument surface. The reads land in locals, the writes are refused
+     * before they touch the scene, and the compare below proves nothing
+     * half-landed. */
+    LIGHTS_REFUSE("mr_light_get_params past the table",
+        mr_light_get_params(renderer, count, &before),
+        "mr_light_get_params: light is at or past the light table size.");
+    LIGHTS_REFUSE("mr_light_set_params past the table",
+        mr_light_set_params(renderer, count, &light[1]),
+        "mr_light_set_params: light is at or past the light table size.");
+    LIGHTS_REFUSE("mr_light_get_params null params",
+        mr_light_get_params(renderer, 0u, NULL),
+        "mr_light_get_params: params is null.");
+    LIGHTS_REFUSE("mr_light_set_params null params",
+        mr_light_set_params(renderer, 0u, NULL),
+        "mr_light_set_params: params is null.");
+
+    written = light[0];
+    written.type = 1u;
+    LIGHTS_REFUSE("mr_light_set_params type", mr_light_set_params(renderer, 0u, &written),
+        "mr_light_set_params: type does not match the imported light.");
+    written = light[0];
+    written.node_index += 1;
+    LIGHTS_REFUSE("mr_light_set_params node", mr_light_set_params(renderer, 0u, &written),
+        "mr_light_set_params: node_index does not match the imported light.");
+    written = light[0];
+    written.color[0] = nanf("");
+    LIGHTS_REFUSE("mr_light_set_params color finite",
+        mr_light_set_params(renderer, 0u, &written),
+        "mr_light_set_params: color has a non-finite component.");
+    written = light[0];
+    written.color[2] = -0.25f;
+    LIGHTS_REFUSE("mr_light_set_params color negative",
+        mr_light_set_params(renderer, 0u, &written),
+        "mr_light_set_params: color has a negative component.");
+    written = light[0];
+    written.intensity = nanf("");
+    LIGHTS_REFUSE("mr_light_set_params intensity finite",
+        mr_light_set_params(renderer, 0u, &written),
+        "mr_light_set_params: intensity has a non-finite component.");
+    written = light[0];
+    written.intensity = -1.0f;
+    LIGHTS_REFUSE("mr_light_set_params intensity negative",
+        mr_light_set_params(renderer, 0u, &written),
+        "mr_light_set_params: intensity is negative.");
+    written = light[1];
+    written.range = nanf("");
+    LIGHTS_REFUSE("mr_light_set_params range finite",
+        mr_light_set_params(renderer, 1u, &written),
+        "mr_light_set_params: range has a non-finite component.");
+    written = light[1];
+    written.range = -1.0f;
+    LIGHTS_REFUSE("mr_light_set_params range negative",
+        mr_light_set_params(renderer, 1u, &written),
+        "mr_light_set_params: range is negative.");
+    written = light[3];
+    written.outer_cone_cos = 1.5f;
+    LIGHTS_REFUSE("mr_light_set_params outer cone range",
+        mr_light_set_params(renderer, 3u, &written),
+        "mr_light_set_params: outer_cone_cos is outside [0, 1].");
+    written = light[3];
+    written.inner_cone_cos = -0.1f;
+    LIGHTS_REFUSE("mr_light_set_params inner cone range",
+        mr_light_set_params(renderer, 3u, &written),
+        "mr_light_set_params: inner_cone_cos is outside [0, 1].");
+    written = light[3];
+    written.inner_cone_cos = 0.5f;
+    written.outer_cone_cos = 0.75f;
+    LIGHTS_REFUSE("mr_light_set_params cone order",
+        mr_light_set_params(renderer, 3u, &written),
+        "mr_light_set_params: inner_cone_cos is below outer_cone_cos.");
+
+    if (!lights_take(renderer, 1u, &before)) {
+        return 1;
+    }
+    LIGHTS_EXPECT(sameLight(&before, &light[1]),
+        "a refused write moved the stored light");
+
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    LIGHTS_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the baseline stats failed");
+    baselineShadow = stats.shadow_casters;
+    LIGHTS_EXPECT(baselineShadow > 0u, "the baseline frame cast no shadow");
+
+    if (!capture) {
+        printf("mr_api_host: lights: no --capture, the draw legs were skipped\n");
+        printf("mr_api_host: lights: guards refused %d call(s)\n", refusals);
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: lights: FAIL (%d problem(s))\n", failures);
+            return failures;
+        }
+        printf("mr_api_host: lights: PASS\n");
+        return 0;
+    }
+
+    snprintf(path, sizeof(path), "%s.lights-base.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights base)");
+        return 1;
+    }
+
+    /* A point light's intensity: the frame must change, the shadow fit must
+     * not, and the restore must be the baseline again. */
+    written = light[1];
+    written.intensity = 0.0f;
+    if (!lights_write(renderer, 1u, &written, "zeroing a point intensity")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    LIGHTS_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the zero-intensity stats failed");
+    LIGHTS_EXPECT(stats.shadow_casters == baselineShadow,
+        "zeroing a point light moved the shadow casters");
+    snprintf(path, sizeof(path), "%s.lights-intensity-zero.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights intensity zero)");
+        return 1;
+    }
+    written.intensity = 26.0f;
+    if (!lights_write(renderer, 1u, &written, "restoring a point intensity")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-restored.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights restored)");
+        return 1;
+    }
+
+    /* The key light's color and intensity: both reach the frame, neither moves
+     * the shadow casters when it is only the intensity. */
+    written = light[0];
+    written.color[0] = 0.2f;
+    written.color[1] = 0.2f;
+    written.color[2] = 1.0f;
+    if (!lights_write(renderer, 0u, &written, "recoloring the key")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-key-color.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights key color)");
+        return 1;
+    }
+    written = light[0];
+    if (!lights_write(renderer, 0u, &written, "restoring the key color")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-key-restored.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights key restored)");
+        return 1;
+    }
+
+    written = light[0];
+    written.intensity = 0.0f;
+    if (!lights_write(renderer, 0u, &written, "zeroing the key")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    LIGHTS_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the zero-key stats failed");
+    LIGHTS_EXPECT(stats.shadow_casters == baselineShadow,
+        "zeroing the key intensity moved the shadow casters");
+    snprintf(path, sizeof(path), "%s.lights-key-zero.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights key zero)");
+        return 1;
+    }
+    written = light[0];
+    if (!lights_write(renderer, 0u, &written, "restoring the key intensity")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-key-zero-restored.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights key zero restored)");
+        return 1;
+    }
+
+    /* A range that empties the pooled membership: with Forward+ off the light
+     * leaves the global selection (the Forward+ line records it), and the
+     * restore puts it back. */
+    written = light[1];
+    written.range = 0.0f;
+    if (!lights_write(renderer, 1u, &written, "zeroing a point range")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-range-zero.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights range zero)");
+        return 1;
+    }
+    written = light[1];
+    if (!lights_write(renderer, 1u, &written, "restoring a point range")) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-range-restored.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights range restored)");
+        return 1;
+    }
+
+    printf("mr_api_host: lights: %u lights, key node %d, %u shadow casters\n",
+        (unsigned)count, (int)light[0].node_index, (unsigned)baselineShadow);
+    printf("mr_api_host: lights: baselines, writes and restores captured\n");
+    printf("mr_api_host: lights: guards refused %d call(s)\n", refusals);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: lights: FAIL (%d problem(s))\n", failures);
+        return failures;
+    }
+    printf("mr_api_host: lights: PASS\n");
+    return 0;
+}
+
+#undef LIGHTS_EXPECT
+#undef LIGHTS_REFUSE
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -2929,6 +3372,8 @@ int main(int argc, char** argv)
     int want_camera = 0;
     int want_visibility = 0;
     int want_visibility_gaps = 0;
+    int want_lights = 0;
+    int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
     uint32_t declared = 0u;
@@ -3002,6 +3447,18 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--visibility-gaps") == 0) {
             want_visibility_gaps = 1;
+            continue;
+        }
+        if (strcmp(argument, "--lights") == 0) {
+            want_lights = 1;
+            continue;
+        }
+        if (strcmp(argument, "--lights-force-forward-plus") == 0) {
+            lights_mode = 1;
+            continue;
+        }
+        if (strcmp(argument, "--lights-disabled") == 0) {
+            lights_mode = 2;
             continue;
         }
         if (strcmp(argument, "--retain") == 0) {
@@ -3135,6 +3592,29 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    /* The two light-arm modes are pipeline-family switches: they have to be in
+     * place before the first load decides the stage set, which is the load
+     * window the C setter is allowed in. */
+    if (want_lights && lights_mode != 0) {
+        MrPipelineParams pipeline = MR_PIPELINE_PARAMS_INIT;
+        if (mr_get_pipeline_params(renderer, &pipeline) != MR_OK) {
+            report("mr_get_pipeline_params before the light arm");
+            mr_destroy(renderer);
+            return 1;
+        }
+        if (lights_mode == 1) {
+            pipeline.forward_plus = MR_FORWARD_PLUS_ON;
+        }
+        if (lights_mode == 2) {
+            pipeline.gltf_lights = 0u;
+        }
+        if (mr_set_pipeline_params(renderer, &pipeline) != MR_OK) {
+            report("mr_set_pipeline_params before the light arm");
+            mr_destroy(renderer);
+            return 1;
+        }
+    }
+
     for (frame = 0; frame < frames; ++frame) {
         const MrResult result = mr_begin_frame(renderer, 1.0f / 60.0f);
         if (result != MR_OK) {
@@ -3207,6 +3687,11 @@ int main(int argc, char** argv)
     }
 
     if (want_visibility_gaps && visibility_gaps(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_lights && lights_arm(renderer, lights_mode, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

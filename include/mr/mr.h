@@ -1695,6 +1695,63 @@ extern "C"
         uint32_t entity,
         uint32_t* out_visible);
 
+    /* ---------------------------------------------------------------------
+     * Game-runtime backend, batch M12-03 (E3): imported light parameters.
+     *
+     * The table is the imported KHR_lights_punctual set, in import order. get /
+     * set answer source values (scene_.lights), so light_scale never leaks into
+     * a read. The write changes only color, intensity, range and the two cone
+     * cosines; type and node_index are identity fields and must equal the
+     * imported light. A write lands on the next drawn frame: the key light's
+     * color and intensity apply immediately, a range change re-selects the two
+     * Forward+ pools, but the activation itself stays as the load decided it
+     * (a page that draws a different shading family would need a new pipeline).
+     * Writing does not add or remove lights, refilter the sky / IBL, or change
+     * the shadow switch; with --no-gltf-lights the values are stored and read
+     * back but the frame does not consume them. Writes do not survive a load.
+     * ------------------------------------------------------------------- */
+
+    /* One imported light. `type` is 0 directional, 1 point, 2 spot; node_index
+     * is the glTF node the light hangs from (-1 when none). */
+    typedef struct MrLightParams
+    {
+        uint32_t size;
+        uint32_t type;
+        int32_t node_index;
+        float color[3];
+        float intensity;
+        float range;
+        float inner_cone_cos;
+        float outer_cone_cos;
+    } MrLightParams;
+
+/* Span of the layout first published: every field through outer_cone_cos. */
+#define MR_LIGHT_PARAMS_V0_SIZE MR_FIELD_SPAN(MrLightParams, outer_cone_cos)
+
+/* A size-only placeholder: the values are meaningless until a get fills them. */
+#define MR_LIGHT_PARAMS_INIT                                                  \
+    { (uint32_t)sizeof(MrLightParams), 0u, 0, { 0.0f, 0.0f, 0.0f },           \
+      0.0f, 0.0f, 0.0f, 0.0f }
+
+    /* Reports the imported light count; 0 with no scene. */
+    MR_API MrResult mr_light_count(
+        MrRenderer* renderer,
+        uint32_t* out_count);
+
+    /* Reports one imported light: identity plus the writable values. */
+    MR_API MrResult mr_light_get_params(
+        MrRenderer* renderer,
+        uint32_t light,
+        MrLightParams* out_params);
+
+    /* Stores the five writable values when type / node_index match. Values must
+     * be finite; color components and intensity / range non-negative; the cone
+     * cosines within [0, 1] with outer <= inner. */
+    MR_API MrResult mr_light_set_params(
+        MrRenderer* renderer,
+        uint32_t light,
+        const MrLightParams* params);
+
 #if defined(__cplusplus)
 }
 #endif
