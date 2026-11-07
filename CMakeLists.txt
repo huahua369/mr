@@ -482,7 +482,9 @@ set(MR_CAPI_SYMBOLS
   mr_overlay_clear
   mr_set_camera_view
   mr_get_camera_view
-  mr_reset_camera_view)
+  mr_reset_camera_view
+  mr_entity_set_visible
+  mr_entity_get_visible)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

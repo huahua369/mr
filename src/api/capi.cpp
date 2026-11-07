@@ -2803,4 +2803,54 @@ MR_API MrResult mr_reset_camera_view(MrRenderer* renderer)
     });
 }
 
+MR_API MrResult mr_entity_set_visible(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t visible)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_entity_set_visible", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (entity >= session->renderer.entityCount()) {
+        remember("mr_entity_set_visible: entity is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // A data write, not a Knob: the renderer's answer is the entry's answer, so
+    // it cannot sit inside applyKnob, whose lambda result is always MR_OK.
+    if (!session->renderer.setEntityVisible(
+            static_cast<std::size_t>(entity), visible != 0u)) {
+        remember("mr_entity_set_visible: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_get_visible(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t* out_visible)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_entity_get_visible", renderer, out_visible, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (entity >= session->renderer.entityCount()) {
+        remember("mr_entity_get_visible: entity is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    bool effective = true;
+    if (!session->renderer.entityVisible(
+            static_cast<std::size_t>(entity), effective)) {
+        remember("mr_entity_get_visible: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_visible = effective ? 1u : 0u;
+    return MR_OK;
+}
+
 }

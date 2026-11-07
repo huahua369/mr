@@ -648,6 +648,23 @@ static void testCameraViewNullHandles(void)
     CHECK(strcmp(text, "mr_reset_camera_view: renderer is null.") == 0);
 }
 
+/* M12-02 E2: the visibility pair. The write takes the handle and two scalars, the
+ * read an out pointer, so the null-handle texts differ between them. */
+static void testVisibilityEntryGuards(void)
+{
+    char text[128];
+    uint32_t visible = 7u;
+
+    CHECK(mr_entity_set_visible(0, 0u, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_set_visible: renderer is null.") == 0);
+
+    CHECK(mr_entity_get_visible(0, 0u, &visible) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_get_visible: renderer is null.") == 0);
+    CHECK(visible == 7u);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -712,6 +729,7 @@ int main(void)
     testOverlayLineGuards();
     testCameraViewInitialiser();
     testCameraViewNullHandles();
+    testVisibilityEntryGuards();
     testCaptureGuards();
     testErrorBufferContract();
 

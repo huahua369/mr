@@ -917,6 +917,12 @@ _PLAIN_FUNCTIONS = {
     "mr_get_camera_view": (ctypes.c_uint32, [ctypes.c_void_p,
                                              ctypes.POINTER(MrCameraView)]),
     "mr_reset_camera_view": (ctypes.c_uint32, [ctypes.c_void_p]),
+    # M12-02 E2: per-node visibility. The write takes the index and the flag as
+    # scalars; the read reports into a host-owned uint32.
+    "mr_entity_set_visible": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                ctypes.c_uint32]),
+    "mr_entity_get_visible": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                ctypes.POINTER(ctypes.c_uint32)]),
 }
 
 
@@ -2983,6 +2989,193 @@ def run_camera_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_visibility_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """Per-node visibility of M12-02 batch E2.
+
+    The fixture is pbr_showcase.glb, whose node 4 ("Textured parent") owns no
+    mesh and whose child carries one: hiding the parent must therefore move the
+    child's effective answer without writing to the child. The arm also checks
+    the one sentence the header states about counting -- a hidden primitive is
+    neither visible nor culled -- against the stats record the library reports.
+    """
+    failures = 0
+    refusals = 0
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        nonlocal refusals
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        refusals += 1
+        return 0
+
+    failures += refuse("mr_entity_set_visible",
+        lambda: lib.mr_entity_set_visible(None, 0, 1),
+        "mr_entity_set_visible: renderer is null.")
+    failures += refuse("mr_entity_get_visible",
+        lambda: lib.mr_entity_get_visible(None, 0, ctypes.byref(ctypes.c_uint32(0))),
+        "mr_entity_get_visible: renderer is null.")
+
+    model = asset_root + b"/assets/models/pbr_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def visible_of(entity: int) -> int | None:
+        value = ctypes.c_uint32(7)
+        if lib.mr_entity_get_visible(handle, entity, ctypes.byref(value)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_entity_get_visible({entity}): "
+                  f"{last_error(lib)}")
+            return None
+        return int(value.value)
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def shoot(suffix: str) -> Path | None:
+        if not args.capture:
+            return None
+        base = Path(args.capture)
+        target = base.with_name(f"{base.stem}-{suffix}{base.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_capture -> {target}: {last_error(lib)}")
+            return None
+        print(f"abi_ctypes: visibility: captured {target} "
+              f"({target.stat().st_size} bytes)")
+        return target
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "visibility")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: visibility: the scene arrived after {waited} frame(s)")
+
+        node_count = ctypes.c_uint32(0)
+        if lib.mr_scene_node_count(handle, ctypes.byref(node_count)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_scene_node_count: {last_error(lib)}")
+            return failures + 1
+
+        # The fixture's inheritance pair, found by name rather than by index: the
+        # arm then still means the same thing if the importer reorders the table.
+        def name_of(entity: int) -> str:
+            buffer = ctypes.create_string_buffer(128)
+            if lib.mr_scene_node_name(handle, entity, buffer, 128) != MR_OK:
+                return ""
+            return buffer.value.decode("utf-8", "replace")
+
+        parent = None
+        child = None
+        for entity in range(int(node_count.value)):
+            name = name_of(entity)
+            if name == "Textured parent":
+                parent = entity
+            elif name == "Textured child":
+                child = entity
+        if parent is None or child is None:
+            print("abi_ctypes: FAIL the fixture lost its Textured parent / child pair")
+            return failures + 1
+        print(f"abi_ctypes: visibility: parent {parent}, child {child}")
+
+        if visible_of(parent) != 1 or visible_of(child) != 1:
+            print("abi_ctypes: FAIL the baseline is not all-visible")
+            failures += 1
+        shoot("visibility-base")
+        stats = MrSceneStats()
+        stats.size = ctypes.sizeof(stats)
+        lib.mr_scene_stats(handle, ctypes.byref(stats))
+        baseline_visible = int(stats.visible_primitives)
+        count_record = ctypes.c_uint32(0)
+        primitive_count = 0
+        if lib.mr_scene_primitive_count(handle, ctypes.byref(count_record)) == MR_OK:
+            primitive_count = int(count_record.value)
+
+        failures += refuse("mr_entity_set_visible",
+            lambda: lib.mr_entity_set_visible(handle, node_count.value, 0),
+            "mr_entity_set_visible: entity is at or past the node table size.")
+        failures += refuse("mr_entity_get_visible",
+            lambda: lib.mr_entity_get_visible(handle, node_count.value,
+                                              ctypes.byref(ctypes.c_uint32(0))),
+            "mr_entity_get_visible: entity is at or past the node table size.")
+        failures += refuse("mr_entity_get_visible",
+            lambda: lib.mr_entity_get_visible(handle, 0, None),
+            "mr_entity_get_visible: out is null.")
+
+        if lib.mr_entity_set_visible(handle, parent, 0) != MR_OK:
+            print(f"abi_ctypes: FAIL hiding the parent: {last_error(lib)}")
+            failures += 1
+        if visible_of(parent) != 0:
+            print("abi_ctypes: FAIL the parent still reads visible")
+            failures += 1
+        if visible_of(child) != 0:
+            print("abi_ctypes: FAIL the child did not inherit the hidden parent")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        hidden = shoot("visibility-hidden")
+        lib.mr_scene_stats(handle, ctypes.byref(stats))
+        hidden_visible = int(stats.visible_primitives)
+        hidden_culled = int(stats.culled_primitives)
+        if hidden_visible >= baseline_visible:
+            print(f"abi_ctypes: FAIL hiding moved no primitive "
+                  f"({baseline_visible} -> {hidden_visible})")
+            failures += 1
+        if primitive_count and hidden_visible + hidden_culled >= primitive_count:
+            print(f"abi_ctypes: FAIL a hidden primitive was counted as culled "
+                  f"({hidden_visible} + {hidden_culled} >= {primitive_count})")
+            failures += 1
+        print(f"abi_ctypes: visibility: visible {baseline_visible} -> "
+              f"{hidden_visible}, culled {hidden_culled} of {primitive_count}")
+
+        # The child's own switch survives the parent being shown again: showing
+        # the parent is not a write to the child.
+        if lib.mr_entity_set_visible(handle, child, 0) != MR_OK:
+            print(f"abi_ctypes: FAIL hiding the child: {last_error(lib)}")
+            failures += 1
+        if lib.mr_entity_set_visible(handle, parent, 1) != MR_OK:
+            print(f"abi_ctypes: FAIL showing the parent: {last_error(lib)}")
+            failures += 1
+        if visible_of(child) != 0:
+            print("abi_ctypes: FAIL showing the parent overrode the child's own flag")
+            failures += 1
+        if lib.mr_entity_set_visible(handle, child, 1) != MR_OK:
+            print(f"abi_ctypes: FAIL showing the child: {last_error(lib)}")
+            failures += 1
+        if visible_of(child) != 1:
+            print("abi_ctypes: FAIL the child stayed hidden after both flags were 1")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("visibility-restored")
+
+        # A non-zero flag of any value is a show, and a repeated write is a no-op.
+        if lib.mr_entity_set_visible(handle, parent, 9) != MR_OK \
+                or visible_of(parent) != 1:
+            print("abi_ctypes: FAIL a non-zero flag did not read back as visible")
+            failures += 1
+        if lib.mr_entity_set_visible(handle, parent, 1) != MR_OK \
+                or visible_of(parent) != 1:
+            print("abi_ctypes: FAIL the repeated write was not idempotent")
+            failures += 1
+    finally:
+        lib.mr_destroy(handle)
+    if not failures:
+        print(f"abi_ctypes: visibility: inheritance and counting held, "
+              f"{refusals} call(s) refused")
+    return failures
+
+
 def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The nine tier A groups (M8-01 E1) through mirrors, not headers.
 
@@ -3877,7 +4070,8 @@ def main() -> int:
     parser.add_argument(
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
-                 "entities", "viewport", "introspect", "material", "pick", "lines", "camera"),
+                 "entities", "viewport", "introspect", "material", "pick", "lines", "camera",
+                 "visibility"),
         default="both")
     args = parser.parse_args()
 
@@ -3933,6 +4127,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "camera":
         failures += run_camera_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "visibility":
+        failures += run_visibility_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

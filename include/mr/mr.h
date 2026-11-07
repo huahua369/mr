@@ -1670,6 +1670,31 @@ extern "C"
      * override. */
     MR_API MrResult mr_reset_camera_view(MrRenderer* renderer);
 
+    /* ---------------------------------------------------------------------
+     * Game-runtime backend, batch M12-02 (E2): per-node visibility.
+     *
+     * The write stores the node's own switch; the read reports the effective
+     * answer, which is that switch and every ancestor's. A hidden primitive
+     * leaves the opaque, transparent, transmission and shadow lists before the
+     * cull test, so visible_primitives + culled_primitives can be smaller than
+     * the primitive count -- visibility is not culling. Lights, scene bounds
+     * and the debug overlays are unaffected. A write does not survive a load.
+     * ------------------------------------------------------------------- */
+
+    /* 0 hides the node and its descendants, non-zero shows it (subject to its
+     * ancestors). */
+    MR_API MrResult mr_entity_set_visible(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t visible);
+
+    /* Reports the effective visibility: 1 only when this node and every
+     * ancestor is visible. */
+    MR_API MrResult mr_entity_get_visible(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t* out_visible);
+
 #if defined(__cplusplus)
 }
 #endif

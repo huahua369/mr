@@ -100,6 +100,10 @@ struct SceneNode
     int parent = -1;
     bool inScene = false;
     bool hasMatrix = false;
+    // Per-node visibility (M12-02 E2). The stored flag is the node's own switch;
+    // what a frame draws is the conjunction with every ancestor's flag. The
+    // importer leaves it true, so a scene nobody writes draws exactly as before.
+    bool visible = true;
     glm::mat4 localMatrix{ 1.0f };
     glm::vec3 translation{ 0.0f };
     glm::quat rotation{ 1.0f, 0.0f, 0.0f, 0.0f };
