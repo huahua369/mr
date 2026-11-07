@@ -1,6 +1,7 @@
 #include "core/failure.h"
 #include "core/incident.h"
 #include "core/log.h"
+#include "asset/merge.h"
 #include "gpu/device.h"
 #include "gpu/ledger.h"
 #include "gpu/upload_probe.h"
@@ -109,7 +110,9 @@ struct Options
     // leaves. "none" installs nothing.
     std::string incidentArm = "none";
     std::string assetRoot;
-    std::string modelPath;
+    // Repeatable --model: every entry is one merge source, decoded in request
+    // order. Empty keeps the built-in showcase default.
+    std::vector<std::string> modelPaths;
     bool benchmark = false;
     int benchmarkPoses = 1;
     // Soak heartbeat: every N presented frames log the retirement queue, the
@@ -133,7 +136,7 @@ void printUsage()
         "mr - SDL3 GPU glTF PBR renderer\n"
         "\n"
         "Usage: mr [options]\n"
-        "  --model FILE         glTF/GLB to load (default: assets/models/pbr_showcase.glb)\n"
+        "  --model FILE         glTF/GLB to load; repeat to merge sources (default: assets/models/pbr_showcase.glb)\n"
         "  --scene N            scene index in the glTF file (default: the file's default scene)\n"
         "  --camera MODE        orbit or fly (default: orbit)\n"
         "  --exposure VALUE     tonemap exposure (default 1.1)\n"
@@ -182,7 +185,7 @@ void printUsage()
         "  --upload-probe       submit a batch of buffer/texture uploads, verify them byte-for-byte, then exit\n"
         "  --load-budget KiB    background upload budget per frame, 64-100000 (default 8192)\n"
         "  --load-slice MS      CPU time one frame may spend preparing uploads, 1-500 (default 4)\n"
-        "  --load-during FRAME=MODEL  queue MODEL after FRAME presented frames (repeatable)\n"
+        "  --load-during FRAME=MODEL  queue MODEL after FRAME presented frames; empty MODEL re-queues every --model (repeatable)\n"
         "  --capture-at FRAME=FILE    write a BMP after FRAME presented frames, keep running (repeatable)\n"
         "  --no-gltf-lights     ignore KHR_lights_punctual and keep the built-in sun\n"
         "  --light-scale V      scale imported light intensities (default 1.0)\n"
@@ -545,7 +548,6 @@ bool parseOptions(int argc, char** argv, Options& options)
             const std::size_t separator = spec.find('=');
             int frame = 0;
             if (separator == std::string_view::npos ||
-                separator + 1 >= spec.size() ||
                 !parseInteger(
                     std::string(spec.substr(0, separator)).c_str(),
                     frame,
@@ -672,7 +674,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 mr::logError("Missing path for --model");
                 return false;
             }
-            options.modelPath = argv[++index];
+            options.modelPaths.push_back(argv[++index]);
         } else if (argument == "--driver") {
             if (index + 1 >= argc) {
                 mr::logError("Missing name for --driver");
@@ -696,6 +698,12 @@ bool parseOptions(int argc, char** argv, Options& options)
 
     if (!options.animation && !options.animationSelection.empty()) {
         mr::logError("--animation cannot be combined with --no-animation.");
+        return false;
+    }
+    if (!options.asyncLoad && options.modelPaths.size() > 1) {
+        // The synchronous path decodes one file inline; merging lives in the
+        // loader worker, so this combination is refused before a device exists.
+        mr::logError("--no-async-load cannot be combined with more than one --model.");
         return false;
     }
     if (!options.asyncLoad && !options.loadDuring.empty()) {
@@ -970,12 +978,14 @@ int main(int argc, char** argv)
 
         const std::string assetRoot = options.assetRoot.empty() ? basePath : options.assetRoot;
         const std::string shaderDir = mr::joinPath(basePath, "shaders");
-        const std::string modelPath = options.modelPath.empty()
-            ? mr::joinPath(assetRoot, "assets/models/pbr_showcase.glb")
-            : options.modelPath;
+        const std::vector<std::string> modelPaths = options.modelPaths.empty()
+            ? std::vector<std::string>{ mr::joinPath(
+                  assetRoot, "assets/models/pbr_showcase.glb") }
+            : options.modelPaths;
+        const std::string modelLabel = mr::asset::joinSourcePaths(modelPaths);
         mr::logInfo("Asset root: %s", assetRoot.c_str());
         mr::logInfo("Shader dir: %s", shaderDir.c_str());
-        mr::logInfo("Model: %s", modelPath.c_str());
+        mr::logInfo("Model: %s", modelLabel.c_str());
 
         if (options.mipProbe) {
             // The probe runs before any scene exists: it only needs the device
@@ -1040,7 +1050,10 @@ int main(int argc, char** argv)
         mr::RendererConfig rendererConfig;
         rendererConfig.assetRoot = assetRoot;
         rendererConfig.shaderDir = shaderDir;
-        rendererConfig.modelPath = modelPath;
+        rendererConfig.modelPath = modelPaths.front();
+        rendererConfig.modelPaths = modelPaths.size() > 1
+            ? modelPaths
+            : std::vector<std::string>{};
         rendererConfig.sceneIndex = options.sceneIndex;
         rendererConfig.exposure = options.exposure;
         rendererConfig.cameraMode = options.cameraMode;
@@ -1322,12 +1335,12 @@ int main(int argc, char** argv)
                         pendingScreenshot = mr::joinPath(basePath, "screenshot.bmp");
                         screenshotRequested = true;
                     } else if (event.key.key == SDLK_F3) {
-                        if (renderer.requestModelLoad(modelPath, rendererConfig.sceneIndex)) {
-                            mr::logInfo("Reload queued: %s", modelPath.c_str());
+                        if (renderer.requestModelLoad(modelPaths, rendererConfig.sceneIndex)) {
+                            mr::logInfo("Reload queued: %s", modelLabel.c_str());
                         } else {
                             mr::logWarn(
                                 "Cannot reload '%s': background loading is off.",
-                                modelPath.c_str());
+                                modelLabel.c_str());
                         }
                     } else if (event.key.key == SDLK_C) {
                         renderer.camera().toggleMode(window.handle());
@@ -1416,10 +1429,17 @@ int main(int argc, char** argv)
                 const int frameNumber = options.loadDuring[loadDuringIndex].first;
                 const std::string& path = options.loadDuring[loadDuringIndex].second;
                 ++loadDuringIndex;
-                if (renderer.requestModelLoad(path, rendererConfig.sceneIndex)) {
-                    mr::logInfo("Load queued at frame %d: %s", frameNumber, path.c_str());
+                // An empty MODEL re-queues the startup request itself, which is
+                // the only way a gate can repeat a merged request without F3.
+                const bool requeue = path.empty();
+                const std::string& label = requeue ? modelLabel : path;
+                const bool queued = requeue
+                    ? renderer.requestModelLoad(modelPaths, rendererConfig.sceneIndex)
+                    : renderer.requestModelLoad(path, rendererConfig.sceneIndex);
+                if (queued) {
+                    mr::logInfo("Load queued at frame %d: %s", frameNumber, label.c_str());
                 } else {
-                    mr::logWarn("Could not queue '%s' at frame %d.", path.c_str(), frameNumber);
+                    mr::logWarn("Could not queue '%s' at frame %d.", label.c_str(), frameNumber);
                 }
             }
 

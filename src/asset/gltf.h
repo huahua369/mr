@@ -348,6 +348,26 @@ struct SamplerDesc
     bool operator==(const SamplerDesc&) const = default;
 };
 
+// Import and merge limits. The merger re-checks the merged totals against the
+// same numbers the importer applies per source, so one request can never hand
+// the renderer a scene the single-source path would have refused.
+inline constexpr std::size_t kMaxVertices = 8'000'000;
+inline constexpr std::size_t kMaxIndices = 24'000'000;
+inline constexpr std::size_t kMaxPrimitives = 65'536;
+inline constexpr std::size_t kMaxImages = 128;
+inline constexpr std::size_t kMaxMaterials = 4096;
+
+// One source's slice of a merged node table. Single-source scenes leave
+// Scene::sources empty, so their node indices and registry metadata stay
+// exactly as imported; a merged scene records the range each source occupies so
+// an entity id can be traced back to the source that contributed it.
+struct SceneSource
+{
+    std::string path;
+    std::uint32_t firstNode = 0;
+    std::uint32_t nodeCount = 0;
+};
+
 struct Scene
 {
     std::string path;
@@ -381,6 +401,8 @@ struct Scene
     // reflect the selection; the material table itself is never rewritten.
     std::vector<std::string> variants;
     int selectedVariant = -1;
+    // Non-empty only for a merged scene; see SceneSource.
+    std::vector<SceneSource> sources;
 
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };

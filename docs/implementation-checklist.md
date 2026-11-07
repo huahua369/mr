@@ -2372,7 +2372,7 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 | 里程碑 | 内容 | 为什么在这个位置 |
 | --- | --- | --- |
 | M7-00 | ABI 契约冻结 + 3 函数 spike（本节） | 便宜、零像素风险，先把 DLL/CMake/checker/迁移链路验证通。 |
-| M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。**`M7-01 的「三选一摊开」已交付（2026-11-03）**：本清单末「M7-01 场景形态三选一评估」一节给出 19 处单源钉点（逐条 `file:line`）、三形态各自改动面、九条不变量矩阵、七项门禁影响、五个 P0 探针与八个必须由作者回答的问题；**冻结动作没做，该行上面那句「未拍板」照旧成立**。同轮核出这一行的 `renderer.cpp:4721` 是 2026-11-01 冻结时的行号、2026-11-03 实测在 `:5077`（原句按「就地标注、不重写历史记录」保留，其余七处同类漂移见该节表 6）。（**同日 2026-11-03 补跑追加**：五个 P0 探针里不碰产品源码的两条已跑——P0-c 给 C 的出路 ① 定价（31 源 CPU 几何 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB），P0-b 把「不重编号会静默合批」从论证升级为实测（八条断言全 PASS，并测出 `InstanceKey` 里没有源这一维）；P0-a / P0-d / P0-e 仍未跑。数字与判据在该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；这一轮仍未构建、未跑门禁、未拍板。）（**同日 2026-11-03 拍板追加**：这一行上面那句「形态 A/B/C 未拍板」与前面两处「未拍板」到此作废——**作者选定 A（多源在装载窗口合并进单个 `Scene`），去重口径「只合并材质与纹理、几何不去重」**，登记在开放项 10 与该节「表 7 答复登记」。右侧那一列 `M7-02`…`M7-07` 的档位与范围**一字未改**：拍板只是让 `M7-02`「装载期组合」第一次有了可冻结的形状，本轮没有冻结它，缺的两件输入（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问）已写进该节。产品树仍零改动。）（**2026-11-05 M7-03 落地追加**：这一行右侧列里的 `M7-03` 运行期变换与阴影 AABB refit **已落地**——符号 50 → 53（`mr_entity_count` / `mr_entity_get_transform` / `mr_entity_set_transform`）、门禁 `out/m7-03-verify.sh` 八段末行 `M7-03 verify: PASS`（`.exit` 0），机制见架构 §5.52 的落地注、逐条读数见本节末「M7-03 实施快照」。这一行上面两处「产品树仍零改动」是 M7-01 那两轮的实况、保留原样；**M7 从此有了第一格代码**，但同列其余各格一字未动：`M7-02` 仍只有拍板没有冻结，`M7-04`…`M7-07` 的范围与硬约束（单模型臂逐字节不变）照旧，`mr_world_*` 仍未进 ABI。） |
+| M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。**`M7-01 的「三选一摊开」已交付（2026-11-03）**：本清单末「M7-01 场景形态三选一评估」一节给出 19 处单源钉点（逐条 `file:line`）、三形态各自改动面、九条不变量矩阵、七项门禁影响、五个 P0 探针与八个必须由作者回答的问题；**冻结动作没做，该行上面那句「未拍板」照旧成立**。同轮核出这一行的 `renderer.cpp:4721` 是 2026-11-01 冻结时的行号、2026-11-03 实测在 `:5077`（原句按「就地标注、不重写历史记录」保留，其余七处同类漂移见该节表 6）。（**同日 2026-11-03 补跑追加**：五个 P0 探针里不碰产品源码的两条已跑——P0-c 给 C 的出路 ① 定价（31 源 CPU 几何 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB），P0-b 把「不重编号会静默合批」从论证升级为实测（八条断言全 PASS，并测出 `InstanceKey` 里没有源这一维）；P0-a / P0-d / P0-e 仍未跑。数字与判据在该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；这一轮仍未构建、未跑门禁、未拍板。）（**同日 2026-11-03 拍板追加**：这一行上面那句「形态 A/B/C 未拍板」与前面两处「未拍板」到此作废——**作者选定 A（多源在装载窗口合并进单个 `Scene`），去重口径「只合并材质与纹理、几何不去重」**，登记在开放项 10 与该节「表 7 答复登记」。右侧那一列 `M7-02`…`M7-07` 的档位与范围**一字未改**：拍板只是让 `M7-02`「装载期组合」第一次有了可冻结的形状，本轮没有冻结它，缺的两件输入（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问）已写进该节。产品树仍零改动。）（**2026-11-05 M7-03 落地追加**：这一行右侧列里的 `M7-03` 运行期变换与阴影 AABB refit **已落地**——符号 50 → 53（`mr_entity_count` / `mr_entity_get_transform` / `mr_entity_set_transform`）、门禁 `out/m7-03-verify.sh` 八段末行 `M7-03 verify: PASS`（`.exit` 0），机制见架构 §5.52 的落地注、逐条读数见本节末「M7-03 实施快照」。这一行上面两处「产品树仍零改动」是 M7-01 那两轮的实况、保留原样；**M7 从此有了第一格代码**，但同列其余各格一字未动：`M7-02` 仍只有拍板没有冻结，`M7-04`…`M7-07` 的范围与硬约束（单模型臂逐字节不变）照旧，`mr_world_*` 仍未进 ABI。）（**2026-11-07 M7-02 冻结追加**：同列 `M7-02` 那一格从「只有拍板没有冻结」变成**设计已冻结**——本节末「M7-02 装载期组合」给出九条决定、逐字段重编号表、装载 / 注册表路径、三条判据与门禁计划；`M7-02` 本身仍零代码，右侧硬约束「单模型臂逐字节不变」被写成结构性旁路（路径数 = 1 时不调用合并器）。E7 的前置因此解除，但 E7 也是本轮之后的事；`M7-04`…`M7-07` 与 `mr_world_*` 的档位一字未改。） |
 | M8 | libmr C ABI v0 全表面（表 4） | 在「多源 + 每实体」的内容模型上切第一版，避免 API 被 M7 打断重来（决策 4）。（**2026-11-03 边界追加，档位与范围一字未改**：作者指令把窗口、输入、交互、UI 全判归宿主之后，本行的第一优先变成表 4 的 attached 路径与事件注入——现役 `src/api/capi.cpp:130-138` 库自建窗口与 `src/render/camera.cpp:220` 库内读键盘都在违约侧；而新开放项 13 / 14 / 15 是它的三条新判据。逐条与判定见「渲染 / 物理封装边界与编辑器 / 运行时能力评估」一节） |
 | M9 | 固定步长 tick、更新顺序契约、seed 化确定性 | 物理与脚本绑定的前置，也给 M8 门禁提供可复现输入。 |
 | M10 | 物理作为 `step` 系统落地：Jolt 与自研最小 AABB/球/胶囊两套都做成可选构建参数（决策 6） | 验证 `MrSystem` 扩展点足够，不动渲染器 ABI。启用 Jolt 会改依赖与许可普查（`tools/collect_licenses.py` → `docs/third-party-licenses.md` → `check_licenses.py`）。**依赖声明已预置**（2026-11-02）：`vcpkg.json` 的 `features.jolt` → `joltphysics` 5.6.0#1，非默认、`builtin-baseline` 不动、默认安装计划逐字节不变；CMake 开关命名与 `find_package(Jolt)` 接线仍是 M10-01 的事，见开放项 12。**开关与消费者已落地**（同日 M10-00，2026-11-02）：`MR_PHYSICS_JOLT`（默认 OFF，`CMakeLists.txt:452-471`）+ `find_package(Jolt CONFIG QUIET)` + `sample/physics/probe.cpp` 三条断言；那句「启用 Jolt 会改许可普查」被绕开而不是偿还——ON 臂把包装在隔离的 classic 根 `out/vcpkg_installed_jolt`、只经 `-DCMAKE_PREFIX_PATH` 喂进配置，默认根的 `status` 恒 0 行，所以 30 份文本 / 14 端口 / FROZEN 包表一条未动；真正的账在「物理进 `MrSystem`」那天到期（那需要 M8 表面）。机制见架构 §5.47、偏离见 §12 第 56 条、验收见本节末「M10-00 实施快照」。**决策 6 的另一半也已落地**（同日 M10-01，2026-11-02）：`MR_PHYSICS_NARROW`（默认 OFF，`CMakeLists.txt:473-487`）+ 本仓库自己写的 `sample/physics/narrow_probe.cpp`（408 行、九条 CPU 断言、AABB/球/胶囊且胶囊轴钉死世界 Y、目标 `mr_narrow_probe` 仍不是第 7 个 CTest 项）。它与 Jolt 档的形状差别只有一条且代价为零：**不引入任何第三方依赖**，所以 ON 臂直接用默认安装根、不需要 `-DCMAKE_PREFIX_PATH` 也不需要隔离根，`out/vcpkg_installed/vcpkg/status` 的 `joltphysics` 行在这条 ON 臂前后都实测 0——许可普查、FROZEN 包表、M4-04 白名单与 CI 缓存键是被**绕开**而不是被偿还的那笔账照旧挂在 M10-00 表 3。两个开关互不联动也互不排斥（红臂把两个一起打开、一个前缀都不给，仍停在 `CMakeLists.txt:464`）。数值上两条臂刻意共用同一套积分约定（速度先行、`h = 1/60`、无阻尼 ⇒ 落体都打印 `15.013252`），而接触模型不同（自研一次修正到零穿透、停在几何值 `0.500000` / `1.000000`；Jolt 求解器停在 `0.480000` 的接触皮深），门禁第 12 段因此同时要求落体相等与静止不相等。自研档还能给一条 Jolt 档给不了的证据：Debug 与 Release 两次独立构建的探针 stdout `cmp` 逐字节相同（Jolt 档的 ON 臂只冻了 Release）。仍没做的是「物理进 `MrSystem`」——那是 M8 表面，且卡开放项 10；本轮既没有宽相、也没有求解器 / 摩擦 / 休眠 / 关节 / 旋转。机制见架构 §5.48、偏离见 §12 第 57 条、验收见本节末「M10-01 实施快照」 |
@@ -3580,7 +3580,7 @@ MR_API MrResult mr_entity_set_transform(MrRenderer* renderer, uint32_t entity, c
 | M11-04 E4 | 2 | 76 | 保留几何、BVH、射线与盒查询 | 默认臂 `mr_query_ray` 报 `MR_ERR_UNAVAILABLE`；`retain_geometry = 1` 臂对 `minimal_cube.glb` 打过中心，命中面、`t`、重心和、实体 / 图元 / 三角形五条逐项断言；未命中 `hit = 0`；盒查询随 M7-03 的移动写跟着走；`MrDesc` 四次换代跨度臂（52 / 64 / 72 / 76）齐备。 |
 | M11-05 E5 | 2 | 78 | 宿主线列表 | 线在库呈现与视口里都可见、遮挡关系为「永远在上」（与 `--shadow-frustum-debug` 的现役管线同一条）；`clear` 后画面回到无线的状态；`count` 越上限拒绝；无新着色器产物。 |
 | M11-06 E6 | 0 | 78 | 多视口（至多 4） | 一帧两个视口、同一场景两个视角，两张读回图逐字节不同、各自与单视口同参臂相同；第 5 个创建报 `MR_ERR_UNAVAILABLE`；销毁后账本归零。 |
-| M11-07 E7 | 0 | 78 | M7-02 多源 + 编辑器样例 | **前置是 M7-02 的设计冻结**：材质 / 纹理「相同」的判据、LOD 链可否跨源、跨源蒙皮 / 动画要不要（开放项 10 的三件未答判据）。三个答案落定之前 E7 不开始；M11 自己的符号面不因它变化。 |
+| M11-07 E7 | 0 | 78 | M7-02 多源 + 编辑器样例 | **前置是 M7-02 的设计冻结**：材质 / 纹理「相同」的判据、LOD 链可否跨源、跨源蒙皮 / 动画要不要（开放项 10 的三件未答判据）。三个答案落定之前 E7 不开始；M11 自己的符号面不因它变化。（**2026-11-07 前置解除**：本节末「M7-02 装载期组合」已完成设计冻结，三条判据逐条落定——纹理按 `ImageData::sourceKey`、采样器按 `SamplerDesc` 值、材质按 `name` + 全部渲染字段（纹理引用先重映射）、LOD 链不跨源、跨源蒙皮不做、动画只合并成一条列表且仍单 clip；C 表面 0 新符号，多源只经可重复 `--model` 与内部 `requestModelLoad(vector)`。E7 自此可以开工，但**本轮仍零代码**，符号面仍 78、`add_test(` 仍 6、产物仍 106。） |
 | M11-08 E8 | 0 | 78 | 收口 | 全部 M11 门禁 + 三个检查器 + 状态面文档；12 条历史像素臂与六份冻结 720p 基线逐条 `identical`；`add_test(` 仍 6、产物仍 `106 = 53 + 53`、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12。 |
 
 ### 表 4：门禁计划与前置欠账
@@ -3870,6 +3870,146 @@ M13 是游戏运行时的第二条线：**精灵批次**（billboard / 2D 面片
 
 **这三个读数证明的只是文档口径没动**——符号面仍是 53、着色器产物仍是 106、`add_test(` 仍是 6 条、FROZEN 包仍是 134 文件；**「已冻结」不等于「已实施」**：E1 的第一个符号 `mr_set_camera_view` 还不存在，`CMakeLists.txt` 的 `MR_CAPI_SYMBOLS` 一字未加，`include/mr/mr.h` 一字未动。本轮改动面只有 5 份 Markdown——本清单（本节、路线表、边界评估指针）、架构 §5.54 与 §12 第 71 条、根 README 与 docs/README 的状态字、release-notes 的一条；零代码、零构建、零门禁。下一批（M12-01 E1）动手那天，第一件事仍是把 `out/m4-09-pin-check.py` 的前缀元组补上 `"m12-"`（表 4 已登记）。
 
+## M7-02 装载期组合（2026-11-07，实施前冻结；作者指令「继续」+ 2026-11-03 形态 A 拍板）
+
+**这一节把 E7 的前置从「三件未答判据」变成一张可实施的表**：材质 / 纹理「相同」的判据、LOD 链可否跨源、跨源蒙皮 / 动画要不要，外加 C 表面与装载 / 注册表路径。作者 2026-11-03 已拍板「形态 A + 只合并材质与纹理、几何不去重」，本轮按「继续」把 A 之下的实现口径写死。**这一轮只写文档**：`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`sample/`、`CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；E7 仍不开工，符号面仍是 78。
+
+**表 0：九条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | 纹理「相同」的判据 | **`ImageData::sourceKey` 字符串相等**（外部文件 = 归一化绝对路径，Windows 大小写折叠；嵌入块 / data URI = `<model path>#image/<index>`），不做内容哈希；`sourceKey` 为空的两项永不合并。同一请求内 `--ktx2` / `--no-ktx2` 是全局的，所以同一 `sourceKey` 的解码格式必然相同。 | 这是导入期已经填好的字节身份（`src/asset/gltf.h:39-45`、`src/asset/gltf.cpp:4851-4860`、`:4893/4915/4939`），`imageToken` 在注册表开着时也拿它当键（`src/render/renderer.cpp:5462-5502`）。合并层再用一次同一身份，GPU 侧不需要第二套规则。内容哈希会引入新失败模式（同一文件两种写法的字节相等但路径不同）与新的 CPU 成本，收益只在「不同路径的同一图片」这一种语料上。 |
+| 2 | 采样器「相同」的判据 | **`SamplerDesc::operator==` 值相等**（`src/asset/gltf.h:341-349`）。合并时先去重 `Scene::samplers`，再改写材质的 `TextureRef::sampler`。 | 现役 `ensureSampler` 已经按同一套 `==` 在 GPU 侧去重；资产层不去重只会让 `samplerRemap_` 白扫一遍，不改变画面。采样器是纹理绑定的一半，按「只合并材质与纹理」的口径它跟着纹理走。 |
+| 3 | 材质「相同」的判据 | **`name` + 全部渲染相关字段逐字段相等**；19 个 `TextureRef` 的 `image` / `sampler` 先经全局重映射再比较，`texCoord` / `transform` / `hasTransform` 原样比较；浮点用精确 `==`，不设 epsilon。首个出现的材质胜出，后续引用改写为它的全局下标。两个无名材质（`name` 皆空）在字段全等时合并；名字不同但字段全等**不**合并。 | 材质身份必须同时覆盖「叫什么」与「画出来是什么」：只用名字会让两个源的同名但不同因子的材质被错误合成一个；只用字段会让同名字段的材质失去供宿主寻址的名字。逐字段比较是唯一不需要新哈希、新序列化或新资产字段的形状；`Material`（`src/asset/gltf.h:110-188`）是纯值类型，比较面有界。 |
+| 4 | LOD 链可否跨源 | **否，链结构上永不跨源**。每源的链原样保留，合并只做两件事：`LodChain::root += nodeBase`，`Primitive::lod += chainBase`；`lodLevel` 与 `levels` 表不变。 | 导入期把链成员重挂到 root 之下、世界矩阵来自同一次逐帧位姿（`Scene::lodChains` 注释，`src/asset/gltf.h:373-377`）。跨源链要先定义「父是谁、世界矩阵从哪个源来」，这是新特性而不是合并细节；A 的装载窗口合并没有为它留任何语义。 |
+| 5 | 跨源蒙皮要不要 | **不要，蒙皮天然按源封闭**。合并只做 `Skin::joints[i] += nodeBase` 与 `Primitive::skin += skinBase`；`inverseBindMatrices` 原样追加。 | `Skin::joints` 指向本源节点（`src/asset/gltf.h:206-211`），跨源关节意味着一个图元同时骑两套骨架，GPU 调色板与逐关节包围盒都要重定义。M7-03 的实体变换也只写单节点，没有跨源姿态语义。 |
+| 6 | 跨源动画要不要 | **一条合并动画列表，每源通道的节点下标加源偏移；仍只有一个 `animationIndex_` 选中的 clip**。未选中源的节点保持 bind pose；不做每源各播各的、不做 clip 混合、不做按源分层。重名 clip 按合并顺序首个匹配；数字索引在合并列表上无歧义。 | `initializeAnimation` 只持一个 `animationIndex_`，`resetPoseToBind` 把全部节点先归位（`src/render/renderer.cpp:2196-2282`），所以「选中一条、其余源静止」是现役单 clip 语义的直接延伸；每源并发播放是独立特性，范围远超装载期合并。 |
+| 7 | 灯与天空 / IBL | **一套世界灯**：按源序追加，`PunctualLight::node += nodeBase`；8 全局 + 256 簇、key 灯取遍历序第一个 directional、`--no-gltf-lights` 等既有规则全部不变。**一份天空 / IBL**：`refreshEnvironment` 仍在装载尾跑一次，跟着合并后的 key 灯走；不生成第二套环境。 | A 只有一份 `scene_`，两套灯池会与 `renderer.cpp:2490` 一带的单一 `shadowViewProjection_` 相撞；一份环境则是现役「key 灯决定天空与 IBL」的直接结果（`src/render/renderer.cpp:7235-7256` 的比较键就是 key 灯三元组）。 |
+| 8 | 变体选择 | **全局 `LoadOptions.variant` 对每个源各解析一次**；任一源没有该变体或没有 `KHR_materials_variants`，整个请求失败（all-or-nothing），旧场景保留。合并后 `selectedVariant = -1`，`variants` 取各源按序首见的并集（仅信息性，不用于重选）。 | `resolveVariantSelection` 在导入期就把图元的材质下标改好了（`src/asset/gltf.cpp:2058-2101`、`:5125-5130`），合并只是把改好的下标重映射。按源分别选变体需要新的跨源选择面与新的 CLI 语法，登记为非目标。 |
+| 9 | 空源、重复源与源数上限 | 空路径元素在请求时拒绝；重复路径**允许**（每次出现是一个独立的源，节点区间不同）；一个请求至多 **64** 个源（`kMaxMergedSources = 64`，实施时落成命名常量），超过即整请求失败。 | 重复源是「同一资产叠两次」的合法用法，也是去重臂最便宜的语料；64 给组合键长度与「空源刷屏」一个上界，同时远高于任何现役资产组合。上界是实施期可改的常量，但改动必须同批改本节与门禁。 |
+
+**表 0-2：C 表面与 CLI（0 个新符号）**
+
+| # | 面 | 冻结形状 | 理由 |
+| --- | --- | --- | --- |
+| 1 | 导出符号 | **0 个**。`MR_CAPI_SYMBOLS` 仍 78、`abort`/`mr.h` 一字不改；多源只经 CLI 与内部 `Renderer::requestModelLoad(const std::vector<std::string>&, int)` 抵达。 | M11 E7 的冻结行就是「0 / 78」，M7-01 的「实施合并器不产生导出符号」也要求如此。多源的 C 表面属于 M7-06 的 `mr_world_load_add/remove`（它会把合并器当实现细节复用），M8 才冻结写侧世界表面。 |
+| 2 | `mr_load_model` | 仍是单源入口，行为不变；它走 `requestModelLoad(path, sceneIndex)` 的单元素包装。多源装载**覆盖**已安装的多源场景是合法的（最新请求胜出，整场景替换）。 | 现役语义就是整场景替换；给 `mr_load_model` 加路径数组会改已发布签名，违背 M7-00 表 2 的「0.x 只增不改」之外还会把 M7-06 的范围提前烧掉。 |
+| 3 | CLI | `--model FILE` 改为**可重复**，收集成有序列表；只给一次时与今天逐字节相同；不给时仍是默认 `pbr_showcase.glb`。`--help` 的同一行注明 repeatable，旗标总数仍 79。 | 旗标名不变就不改 CLI 契约；列表顺序就是合并顺序，也是注册表键的一部分。 |
+| 4 | 同步装载路径 | `--no-async-load` + 多于一个 `--model` 在启动解析期拒绝（`logError` + 退出码 1），不创建设备。单源同步路径不变。 | 同步路径直接调 `loadGltf` 再 `installSceneTail`，没有 worker 侧的合并位置；为它造第二条合并路径会重演「两套实现」的账。多源本来就是异步装载的特性。 |
+| 5 | `RendererConfig` | 新增 `std::vector<std::string> modelPaths`；非空时覆盖 `modelPath`，为空时等价于 `{modelPath}`。`initialize` 的首次入队与 `requestModelLoad` 共用同一个「请求路径表」助手。 | 首次装载在 `initialize` 里直接入队（`src/render/renderer.cpp:790-812`），不经过 `requestModelLoad`；只改后者会让 CLI 多源首帧永远只加载第一个源。 |
+| 6 | 日志面 | 单源日志一字节不改。多源新增两条内部日志（格式见下），错误统一以 `Merge rejected:` 开头。 | 门禁需要可判定的计数（节点 / 图元 / 材质 / 图像 / 采样器的共享数），但单源臂的日志形状是历史门禁契约，不能为多源改它。 |
+
+多源日志的固定形状（内部日志，不是 ABI；实施时逐字落地，门禁按这些前缀抓取）：
+
+```text
+Merge source <i>/<N>: <path> | nodes <n> | primitives <p> | materials <m> | images <i> | <ms> ms
+Merge: <N> sources | nodes <n> | primitives <p> | vertices <v> | indices <x> | materials <m> (<shared> shared) | images <i> (<shared> shared) | samplers <s> (<shared> shared) | animations <a> | lights <l>
+Merge rejected: source[<i>] '<path>': <error>
+```
+
+**表 1：合并时的重编号与逐字段清单**
+
+所有偏移先在 64 位里算，再对 `uint32_t` 目标做上界检查；任何一项溢出或超过表 3 的合并上限都整请求失败，绝不写半份场景。源顺序 = 请求顺序，合并结果对同一请求确定。
+
+| 字段 | 合并动作 | 备注 |
+| --- | --- | --- |
+| `vertices` / `indices` | 逐源追加；记录 `vertexBase` / `indexBase`。 | 几何不去重（作者拍板）。 |
+| `primitives` | 逐源追加；`firstIndex += indexBase`、`baseVertex += vertexBase`、`node += nodeBase`、`skin >= 0 ? += skinBase`、`morph >= 0 ? += morphBase`、`lod >= 0 ? += chainBase`、`material = materialMap[source.material]`、`morphWeightBase += weightBase`；`worldTransform` / 包围盒 / 关节包围盒原样。 | P0-b 已证「不重编号会静默合批且画错」，这张表就是那个正确性前置条件。 |
+| `materials` | 按表 0 第 3 条判等去重；`materialMap` 逐源记录。 | 去重发生在 images / samplers 的全局表建好之后，因为 `TextureRef` 比较读的是重映射后的下标。 |
+| `images` / `samplers` | 按表 0 第 1、2 条去重；`imageMap` / `samplerMap` 逐源记录。19 个 `TextureRef` 的 `image` / `sampler` 在材质表里改写。 | 嵌入图 `sourceKey` 带模型路径，所以不同模型的内嵌图即使字节相同也不合并；同一模型重复出现时合并。 |
+| `nodes` | 逐源追加；`parent >= 0 ? += nodeBase`；`localMatrix` / `worldTransform` / `inScene` / 名字原样。 | 没有源级根变换：各源在同一个世界原点下并置，重叠就是重叠。 |
+| `nodeOrder` | 逐源追加，值 `+= nodeBase`。 | 保持每源自己的遍历序。 |
+| `lights` | 逐源追加；`node += nodeBase`。 | 灯池规则不变。 |
+| `skins` | 逐源追加；`joints[i] += nodeBase`，IBM 原样。 | 不跨源。 |
+| `animations` | 逐源追加；`channels[i].node += nodeBase`；名字 / 时长 / 采样器原样。 | 一条列表、一个选中 clip。 |
+| `morphs` | 逐源追加；`MorphGeometry::vertexBase += vertexBase`，`deltas` 追加。 | `targetCount` / `layout` 原样。 |
+| `nodeMorphWeights` | 逐源追加；有效 range 的 `offset += weightBase`（`weightBase = 合并前 morphWeightDefaults.size()`）。 | `nodeMorphWeights` 是节点长度（`src/asset/gltf.cpp:5265`），追加后仍是节点长度。 |
+| `morphWeightDefaults` | 逐源追加。 | 与上一条同批。 |
+| `lodChains` | 逐源追加；`root += nodeBase`；`levels` 原样。 | 每源独立。 |
+| `dracoPrimitives` | 求和。 | 计数语义不变。 |
+| `variants` / `selectedVariant` | 并集按源序首见；`selectedVariant = -1`。 | 信息性字段。 |
+| `boundsMin` / `boundsMax` | 只对「至少有一个图元」的源取并集；全空时为 0。 | 空源不能把取景拖到原点。 |
+| `path` / `name` | `path` = 第一个源的路径；`name` = 第一个源的 `name`。 | `installSceneTail` 从 `scene_.path` 的文件名派生 `modelName_`（`src/render/renderer.cpp:6627-6630`），所以模型名保持单源语法的第一源。 |
+| `sources` | **新增** `std::vector<SceneSource>`，每项 `{std::string path; std::uint32_t firstNode; std::uint32_t nodeCount;}`；单源为空。 | 实体身份要按节点反查源；空源保持单源元数据字节不变。 |
+
+**表 2：装载与注册表路径**
+
+| 环节 | 冻结形状 | 现有锚点 |
+| --- | --- | --- |
+| 合并位置 | worker 线程内、`loadGltf` 之后、`LoadResult` 发布之前；纯 CPU，不碰 GPU，不跨线程共享 `Scene`。 | `src/asset/loader.cpp:134-185` |
+| 装载器接口 | `LoadFunction` 签名不变（单源）；`Job` 增 `std::vector<std::string> paths`；新增 `request(const std::vector<std::string>&, int)`，单路径 `request` 变成它的单元素包装。单元素请求**直接走现有单源分支**，不调用合并器。 | `src/asset/loader.h:45-60`、`src/asset/loader.cpp:29-49` |
+| 单源旁路 | 路径数 = 1 时，装载、`LoadResult.path`、`Scene::path`、`Scene::sources`（空）、日志与今天逐字节相同。这是结构性保证，不靠门禁「碰巧一致」。 | 现役单源路径 |
+| 多源键 | 单路径返回 `makeAssetKey` 的原值；多路径返回 `merge|<N>|<len>:<id>|…`（每个 `<id>` 是各源 `makeAssetKey` 的 `id`，带十进制长度前缀）。键对源顺序与重复敏感，`size` / `mtime` 进键，编辑源文件会让缓存失效。 | `src/asset/registry.cpp:56-79` |
+| 注册表语义 | 一个合并请求 = 一条注册表项；命中即整份安装，不可能部分复用。capacity 3、256 MiB 预算、`retainGeometry` 禁用命中、`--no-asset-registry` 无键的现役语义一条不改。 | `src/render/renderer.cpp:5744-5773`、`:6770-6835` |
+| 元数据字节 | `estimateMetadataBytes` 增加 `vectorBytes(scene.sources)` 与每个源路径的 `stringBytes`；`makeSceneMetadata` 随 `metadata.scene = source` 自动复制。单源 `sources` 为空，字节数与今天相同。 | `src/asset/registry.cpp:81-160` |
+| 显示路径 | `AssetKey.displayPath` 与 `LoadResult.path` = 各源调用方拼写按 `" + "` 连接；`Scene::path` 仍是第一源。 | `makeAssetKey` 的 displayPath |
+| 失败原子性 | 任一源导入失败、任一源变体解析失败、合并上限溢出、源数超限：整请求失败，`LoadResult` 只报该源下标与路径；旧场景保留；首帧无场景时走现役装载失败退出路径（`sample/app/main.cpp:1505`）。 | 现役 `loadFailed_` 路径 |
+| 取消 | 合并请求就是一个 job；取消 / 最新请求胜出的语义不变（worker 跑完当前 job 后结果按 `Discarded` 处理）。 | `src/asset/loader.cpp:51-88` |
+
+**表 3：合并上限与实体身份**
+
+| 项 | 冻结值 | 判据 |
+| --- | --- | --- |
+| 源数 | 64 | 请求期拒绝，错误以 `Merge rejected:` 开头。 |
+| 合并顶点 / 索引 / 图元 | 沿用 `kMaxVertices = 8,000,000`、`kMaxIndices = 24,000,000`、`kMaxPrimitives = 65,536` 三个导入期常量，对**合并后总数**复检。 | 防止 `uint32_t` 偏移溢出与下游缓冲假设失效；两个各自合法的源合起来超限时整请求失败（all-or-nothing）。 |
+| 合并图像 / 材质 | `kMaxImages = 128`、`4096` 个材质，对**去重后**的表复检。 | 共享纹理的多源组合因此可能通过；几何去重不存在，所以顶点 / 索引 / 图元按求和复检。 |
+| 单源上限 | 每源自己的 256 MiB 模型 / 外部文件、8192 边长、64 层节点深度、128 图像、4096 材质一条不改。 | `src/asset/gltf.cpp:48-55`、`:5156` |
+| 实体 ID | 单源：`entityIdOf(node) = node`（高 32 位为 0）；合并源：`(source << 32) | node`。源 = `Scene::sources` 里满足 `firstNode <= node < firstNode + nodeCount` 的那一项。`MrNodeInfo.id` / `parent`、`MrPrimitiveInfo.node_id`、`mr_query_ray` 的 `entity_id`、盒查询的实体数组全走同一函数。 | `include/mr/mr.h:1188-1199` 已把「源代号左移 32 位 + 节点索引」写成 v1 契约；`src/api/capi.cpp:2028-2031` 现在是高半恒 0 的单源实现，M7-02 把它接上源表。 |
+| 索引面 | `mr_entity_count` / `mr_entity_get_transform` / `mr_entity_set_transform` 仍用节点下标；重编号后下标全局唯一，语义不变。 | M7-03 的写入口不感知源。 |
+
+**表 4：批次**
+
+| 批次 | 交付 | 退出门槛 |
+| --- | --- | --- |
+| M7-02-a | 新 `src/asset/merge.{h,cpp}`：表 1 的全部重编号、表 0 的三条身份、表 3 的上限复检；`SceneSource`；`estimateMetadataBytes` / `makeSceneMetadata` 的 sources 面；单元测试写进现有资产测试目标（**不开新 CTest**）。 | 合成场景单测逐字段断言偏移与去重；单源旁路逐字节；上限溢出 / 空源 / 重复源的拒绝路径。 |
+| M7-02-b | `AssetLoader` 的 vector 请求与 worker 合并；`Renderer::requestModelLoad(vector)` 与 `RendererConfig.modelPaths`；合并注册表键；CLI 可重复 `--model`；`entityIdOf` 接源表；多源日志。 | 两配置零警告；单源日志 / 像素与今天一致；多源臂计数与日志断言；`--no-async-load` 多源拒绝；`mr_load_model` 签名与行为不变。 |
+| M7-02-c | `out/m7-02-verify.sh` 九段；单源逐字节与多源功能臂；历史门禁复跑；文档快照。 | 末行 `M7-02 verify: PASS`、`.exit` 0；12 条历史像素臂与六份 720p 基线逐条 `identical`；`MR_CAPI_SYMBOLS` 仍 78、`add_test(` 仍 6、产物仍 106。 |
+| M11-07 E7 | `sample/interop/host.c` 的 `--editor` 臂（两视口 + 内省 + 材质因子写 / 还原 + 拾取 + 线列表，单源）与 `out/m11-07-verify.sh`。 | 见 E7 行与表 5；M7-02 门禁先绿，编辑器臂 D3D12 / Vulkan 各跑一遍，账本归零。 |
+
+**表 5：门禁计划**
+
+| 段 | `out/m7-02-verify.sh` | `out/m11-07-verify.sh`（E7） |
+| --- | --- | --- |
+| 1 | 静态：`MR_CAPI_SYMBOLS` = 78、`add_test(` = 6、产物 106、FROZEN 134、`mr.h` 与 M11-06 收口字节相同、CLI 旗标 79。 | 同左 + E7 臂的用法行与拒绝文案。 |
+| 2 | Release / Debug 干净构建、`warning lines=0`。 | 同左。 |
+| 3 | CTest `6/6` ×2。 | 同左。 |
+| 4 | 产物 census `106 = 53 + 53` 零变化；12 条历史像素臂 + 六份 720p 基线逐条 `identical`。 | 同左。 |
+| 5 | 单源日志形状与今天逐字节相同（无 `Merge` 行）；`Scene loaded` / `Scene summary` 计数不变。 | `--editor` 金路径：两视口读回非空且互不相同、内省计数与装载一致、材质写后截图变、还原后与参考逐字节相同、射线命中、线可见、`GPU resource ledger: 0 live`。 |
+| 6 | 混合多源臂：`registry_shared_a.gltf` + `registry_shared_b.gltf`，断言两源、两材质（名字不同不合并）、共享图像 2、采样器按值合并；截图非空。 | 编辑器臂的写 / 还原与拾取在 D3D12 + Vulkan 各一遍。 |
+| 7 | 重复源臂：`minimal_cube.glb` ×2，断言节点 / 图元 / 顶点翻倍、材质与嵌入图共享；截图与单源不同。 | 调 `out/m7-02-verify.sh` 并要求 `.exit` 0。 |
+| 8 | 负臂：缺第二个源、65 个源、`--no-async-load` + 2 源、`--variant` 只存在于一个源；全部以 `Merge rejected:` / 启动错误收束且旧场景保留。 | `check_capi.py` 两配置 `manifest=78 header=78 exported=78`；ctypes 臂与 M11-06 相同。 |
+| 9 | 注册表命中：同一多源请求 F3 重载走 `Registry hit`，合并键不分裂；`check_capi.py` 两配置 78/78。 | 历史 M11 门禁 E1–E6 复跑 + 三检查器 + 文档链接计数。 |
+
+**表 6：风险与已知后果**
+
+| # | 风险 / 后果 | 处置 |
+| --- | --- | --- |
+| 1 | **材质去重会把两个源的编辑耦合成一个**：写合并后的某个材质，两个源的图元一起变。 | 这是「同一材质」判据的直接后果，不是缺陷；E7 编辑器臂显式测「写一次、两处变」，文档写明。要独立编辑就在导出前重命名或复制材质。 |
+| 2 | **不同路径但字节相同的图片不合并**；同一模型重复出现时内嵌图会合并。 | v1 明确不做内容哈希；门禁用共享夹具（同一外部 PNG）与重复 GLB 两种语料把边界钉死。 |
+| 3 | 多源装载的 CPU 峰值是各源几何之和，合并期间同时存在；P0-c 的全树 31 源 45.22 MiB / 八源 3.83 MiB 只是参照。 | 不设毫秒或字节预算门禁（与 M6-03 / M6-04 的「代价只记录」同口径）；门禁只断言计数与功能。 |
+| 4 | 各源没有放置变换，默认全部叠在原点；重叠的源会交错。 | 这是 A 形态的边界；摆位由宿主在装载后用 M7-03 的 `mr_entity_set_transform` 完成，或由资产导出时预摆。 |
+| 5 | 重名动画只按源序取首个；不同源的动画不会同时播放。 | 单 clip 语义的延伸；数字索引无歧义。想同时播放要等每源分层 / 混合，登记为非目标。 |
+| 6 | 合并后的实体 ID 高 32 位可能非零；只认低 32 位或假设高半为 0 的宿主工具会读错。 | `mr.h:1188-1199` 已把规则写进 v1；`MrRayHit` 同时给 `entity_id` 与 `entity_index`，索引路径不受影响。单源仍恒 0。 |
+| 7 | 注册表键长度随源数与路径长度增长；64 源上界把它压在可控范围。 | 键是内存字符串，不进文件名、不进日志；`displayPath` 只用于日志标签。 |
+| 8 | `Scene::sources` 若漏进 `estimateMetadataBytes`，注册表预算会少算路径字节。 | 表 2 已写；单测对多源快照断言 `bytes` 包含源路径。 |
+| 9 | 源文件被同尺寸、同 mtime 替换时注册表键不变，命中旧快照。 | 单源已有的边界（`makeAssetKey` 不含内容哈希），不在 M7-02 扩大。 |
+| 10 | Metal / Linux 上的多源只经 CPU 合并，没有真机臂；合并是后端中立的，但像素臂只在 Windows 两后端跑。 | 与 M4-03 真机、托管 CI 首跑一起欠；门禁的分母不假装覆盖。 |
+
+**表 7：明确不承诺（M7-02 与 E7 都不做）**
+
+- 几何去重、网格合并、实例化跨源识别、图元排序改写。
+- 图像内容哈希、跨路径同内容去重、纹理压缩转码策略变化。
+- 跨源 LOD 链、跨源蒙皮、每源各播各的动画、动画混合、动画重定向。
+- 按源选材质变体、按源覆盖 `LoadOptions`、按源设置变换 / 可见性 / 灯开关。
+- 运行期增删源（M7-06）、源级重挂 / 父子关系、场景图层级。
+- `mr_world_*`、`mr_load_model` 多源签名、任何新 C 符号、`mr.h` 改动。
+- 新着色器、新管线、新 CTest、新资产 / 新许可、发布包与 FROZEN 表改动。
+- 编辑器样例的新 UI / 输入 / gizmo：E7 的样例只组合 M11 E1–E6 的现有 C 面。
+
+**这一轮证不了的事**：以上全部是读码与 2026-11-07 现场行号的冻结，不是实测。合并器一行代码都还没有，所以没有合并毫秒、没有峰值字节、没有去重计数；单源「逐字节不变」是结构性论证（路径数 = 1 时不调用合并器），要等 M7-02-c 的像素臂才算证据；共享夹具的材质名不同（`Registry sphere` / `Registry cube`）是读 JSON 得到的，实际合并计数要等门禁；`Scene::sources` 对注册表元数据字节的增量未测；两个镜像臂（`sample/api/host.c` 与 `sample/interop/host.c`）在 E7 之前都不加载多源，`--editor` 臂的形状要在实施时按现有助手复用，不新增 CTest；Metal / Linux / 托管 CI 仍未跑。
+
+**检查器**：本轮按 docs-only 轮次复跑三个检查器并归档到 `out/m7-02-freeze/`（`check_docs.log` / `check_licenses.log` / `check_ci.log` 与同名 `.exit`）；文档链接计数在收口后重读。检查器只证明本轮的 Markdown 没有牵动文档口径判据，不证明本节任何一条技术结论。**收口读数**：三个 `.exit` 全 0（`m4-08 docs check: 0 failure(s)`、`m4-06 license census check: 0 failure(s)`、`workflow: PASS` 81/81 + 12/12）；文档链接 **358** 个相对目标 / 7 份文档 / 0 断链（E6 收口时是 348），新增 10 条正好是五份状态面各两条（清单与架构）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
@@ -3881,7 +4021,7 @@ M13 是游戏运行时的第二条线：**精灵批次**（billboard / 2D 面片
 7. MikkTSpace 切线生成的引入时机（影响法线贴图与 glTF 规范一致性）。
 8. 资产规范的最终约束（最大纹理尺寸、压缩格式、模型面数/材质数上限）。
 9. libmr C ABI 的九项参数（库形态、窗口归属、interop 头、切入时点、公开头落点、物理、脚本、版本承诺、CLI 改写）。（**已决 2026-11-01**：动静两态并存、宿主拥有窗口与事件且 `src/app` 迁为 `sample/app` 示例、提供 `void*` interop 头、v0 全表面随 M8、公开头落 `include/mr/`、Jolt 与自研最小窄相都做成可选构建参数、不内置脚本 VM（C ABI 即脚本缝）、`MR_ABI_VERSION` 口径不变、CLI 不改写为 C API 宿主。逐项冻结内容见「M7-00 libmr C ABI 契约冻结与 spike」表 0）
-10. M7 场景组合的形态三选一（A 合并进单个 `Scene`、B Entity/SceneGraph 层持多份 `Scene`、C CPU 侧多源 + 提交前扁平化）。（未决：M7-01 的第一件事，也是 M8 全表面的语义地基；C 是推荐项，因为它保住 `makeBatches`/实例流/LOD/Forward+ 的既有不变量。在拍板前 `mr_world_*` 与 `mr_entity_set_transform` 不进 ABI）（**评估稿已交付、仍未拍板，2026-11-03**：见本节末「M7-01 场景形态三选一评估」。这句的判定一字未改，该节只补一条此前不存在的前提——「C 保住既有不变量」成立，但「提交前扁平化」所依赖的 CPU 几何在每次装载尾已被 `releaseSceneCpuCopies` swap 掉（定义 `src/render/renderer.cpp:6150-6171`，调用 `:6043`，释放量由 `:6081` 的 `CPU copies released: %.2f MiB` 打印），所以 C 实际有三条出路、选哪条是一个新的决定项（该节表 7 第 8 问）。开放项 10 的状态因此从「未决」变为「已摊开、待拍板」，**不是「已决」**；表 0 那三条硬约束——含这句「拍板前不进 ABI」——在该节原样沿用，未行使、未放宽。）（**同日 2026-11-03 补跑 P0-b / P0-c 后追加**：上面这段的「每次装载尾」按实测精确化为「异步 `installSceneTail` 的 `:6043` 那一个调用点」，同步首帧路径不经过它——这不改变 C 的三条出路的形状，因为运行期换场景只有 swap 那条。三条出路里 ①「保留各源 CPU 几何」现在**有价了**：八源演示集 3.83 MiB、全树 31 源 45.22 MiB、最贵单源 `load_stress` 23.31 MiB，相对现役 `Resident GPU memory: 251.10 MiB` 属可忽略量，因此 ① 不再因内存被自动淘汰，表 7 第 8 问的取舍从「贵不贵」变成「按什么资产画像保留」；②③ 两条的定性不变。另有两条从论证升级为实测：不重编号并两源**确实**静默合批且幸存的是第一份的索引区间（画错东西，不是画丑），而 `InstanceKey` 里**根本没有源这一维**。数字与判据见该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；形态仍未拍板，这一句的状态字仍是「待拍板」。P0-a / P0-d / P0-e 要动产品源码或 GPU 绑定路径，未获授权、未跑。）（**同日 2026-11-03 拍板：本项状态从「待拍板」改为「已决」**——作者答复表 7 的第 1、2 两问：**形态 A**（多源在装载窗口合并进单个 `mr::asset::Scene`，重编号一次）+ **去重口径「只合并材质与纹理，几何不去重」**。上面那句「形态仍未拍板」和原文里那句「C 是推荐项」都是拍板之前的实况、一字未改地保留；C 的这个推荐地位恰恰是被本轮补跑的证据撤掉的——出路 ① 已定价不等于它比 A 便宜，两者的 GPU 改动面都是 0，差别只在什么时候付重编号的代价（见该节「这一节改变了什么判断」②）。拍板解除的是「形态未定 ⇒ 世界表面无法设计」这条阻塞，**不是**符号追加：`mr_world_*` 与 `mr_entity_set_transform` 仍未进 ABI，5 个导出符号与普查口径一字未动。本项剩下的开放部分是三件下一轮的事：① **「同一材质 / 同一纹理」的判据**——答复规定了合并、没规定判据，而现役已有两层身份（`ensureSampler` 按 `SamplerDesc` 值去重、`imageToken` 按 `sourceKey` + 形状去重且 `--no-asset-registry` 臂完全不去重），M7-02 要显式选边或另立资产层第三层；② 表 7 第 4、5 两问（LOD 链可否跨源、跨源蒙皮 / 动画要不要）——它们决定那次合并走到哪一步；③ 把 ①② 写成 `M7-02` 的设计冻结。**这三件本轮一件没做，`M7-02`…`M7-07` 的范围本轮一字未改。**）（**2026-11-05 M7-03 落地注**：本项那两处「`mr_world_*` 与 `mr_entity_set_transform` 仍未进 ABI」到这里只剩前半句成立——`mr_entity_set_transform` 连同 `mr_entity_count` / `mr_entity_get_transform` 已于 M7-03 进 ABI（符号 50 → 53），`mr_world_*` 仍不进。这不是对形态 A 态度的变化：M7-03 写的是**已装载场景里的节点局部 TRS**，一源、不增删、不重挂，所以它不依赖合并结果、也不预支 `M7-02` 的任何决定；上面三条开放部分（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问、`M7-02` 设计冻结）一件没动。）
+10. M7 场景组合的形态三选一（A 合并进单个 `Scene`、B Entity/SceneGraph 层持多份 `Scene`、C CPU 侧多源 + 提交前扁平化）。（未决：M7-01 的第一件事，也是 M8 全表面的语义地基；C 是推荐项，因为它保住 `makeBatches`/实例流/LOD/Forward+ 的既有不变量。在拍板前 `mr_world_*` 与 `mr_entity_set_transform` 不进 ABI）（**评估稿已交付、仍未拍板，2026-11-03**：见本节末「M7-01 场景形态三选一评估」。这句的判定一字未改，该节只补一条此前不存在的前提——「C 保住既有不变量」成立，但「提交前扁平化」所依赖的 CPU 几何在每次装载尾已被 `releaseSceneCpuCopies` swap 掉（定义 `src/render/renderer.cpp:6150-6171`，调用 `:6043`，释放量由 `:6081` 的 `CPU copies released: %.2f MiB` 打印），所以 C 实际有三条出路、选哪条是一个新的决定项（该节表 7 第 8 问）。开放项 10 的状态因此从「未决」变为「已摊开、待拍板」，**不是「已决」**；表 0 那三条硬约束——含这句「拍板前不进 ABI」——在该节原样沿用，未行使、未放宽。）（**同日 2026-11-03 补跑 P0-b / P0-c 后追加**：上面这段的「每次装载尾」按实测精确化为「异步 `installSceneTail` 的 `:6043` 那一个调用点」，同步首帧路径不经过它——这不改变 C 的三条出路的形状，因为运行期换场景只有 swap 那条。三条出路里 ①「保留各源 CPU 几何」现在**有价了**：八源演示集 3.83 MiB、全树 31 源 45.22 MiB、最贵单源 `load_stress` 23.31 MiB，相对现役 `Resident GPU memory: 251.10 MiB` 属可忽略量，因此 ① 不再因内存被自动淘汰，表 7 第 8 问的取舍从「贵不贵」变成「按什么资产画像保留」；②③ 两条的定性不变。另有两条从论证升级为实测：不重编号并两源**确实**静默合批且幸存的是第一份的索引区间（画错东西，不是画丑），而 `InstanceKey` 里**根本没有源这一维**。数字与判据见该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；形态仍未拍板，这一句的状态字仍是「待拍板」。P0-a / P0-d / P0-e 要动产品源码或 GPU 绑定路径，未获授权、未跑。）（**同日 2026-11-03 拍板：本项状态从「待拍板」改为「已决」**——作者答复表 7 的第 1、2 两问：**形态 A**（多源在装载窗口合并进单个 `mr::asset::Scene`，重编号一次）+ **去重口径「只合并材质与纹理，几何不去重」**。上面那句「形态仍未拍板」和原文里那句「C 是推荐项」都是拍板之前的实况、一字未改地保留；C 的这个推荐地位恰恰是被本轮补跑的证据撤掉的——出路 ① 已定价不等于它比 A 便宜，两者的 GPU 改动面都是 0，差别只在什么时候付重编号的代价（见该节「这一节改变了什么判断」②）。拍板解除的是「形态未定 ⇒ 世界表面无法设计」这条阻塞，**不是**符号追加：`mr_world_*` 与 `mr_entity_set_transform` 仍未进 ABI，5 个导出符号与普查口径一字未动。本项剩下的开放部分是三件下一轮的事：① **「同一材质 / 同一纹理」的判据**——答复规定了合并、没规定判据，而现役已有两层身份（`ensureSampler` 按 `SamplerDesc` 值去重、`imageToken` 按 `sourceKey` + 形状去重且 `--no-asset-registry` 臂完全不去重），M7-02 要显式选边或另立资产层第三层；② 表 7 第 4、5 两问（LOD 链可否跨源、跨源蒙皮 / 动画要不要）——它们决定那次合并走到哪一步；③ 把 ①② 写成 `M7-02` 的设计冻结。**这三件本轮一件没做，`M7-02`…`M7-07` 的范围本轮一字未改。**）（**2026-11-05 M7-03 落地注**：本项那两处「`mr_world_*` 与 `mr_entity_set_transform` 仍未进 ABI」到这里只剩前半句成立——`mr_entity_set_transform` 连同 `mr_entity_count` / `mr_entity_get_transform` 已于 M7-03 进 ABI（符号 50 → 53），`mr_world_*` 仍不进。这不是对形态 A 态度的变化：M7-03 写的是**已装载场景里的节点局部 TRS**，一源、不增删、不重挂，所以它不依赖合并结果、也不预支 `M7-02` 的任何决定；上面三条开放部分（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问、`M7-02` 设计冻结）一件没动。）（**2026-11-07 三件已答、本项关闭**：本节末「M7-02 装载期组合」把 ① 材质 / 纹理判据、② 表 7 第 4 与第 5 问、③ M7-02 设计冻结一次写完——纹理按 `ImageData::sourceKey`、采样器按 `SamplerDesc` 值、材质按 `name` + 全部渲染字段；LOD 链不跨源；跨源蒙皮不做、动画只合并一条列表且仍单 clip。**关闭的是「判据未答」这一半，不是「多源已实现」**：M7-02 仍零代码，`mr_world_*` 仍不进 ABI，符号面仍 78；E7 的前置解除但尚未开工。）
 11. ABI 制品是否需要独立分发（SDK 包：`mr.dll` + 导入库 + 头 + 符号清单）。（未决：M4-04 的运行包合同是静态 CRT + 零 DLL + 白名单 134 文件，`tools/check_docs.py:38` 的 `FROZEN` 表把它钉死；M7-00 的 `mr.dll` 只活在构建树。真要分发就是第二件制品，需重钉包体判据并单独门禁）（**2026-11-03 优先级上调，状态字仍是未决**：同日的边界指令把宿主固定在外部工程那一侧，「等真实宿主需求再拍」这条理由消失了——只要 attached 路径落地，分发形态就是前置而不是后续；见评估节表 6 第 2 行）
 12. 物理两套可选构建的开关命名与 Jolt 是否进 `vcpkg.json` manifest。（**拆成两半，2026-11-02**：**「Jolt 是否进 manifest」已决**——作者指令「jolt进vcpkg.json」，落法是顶层 `"default-features": []` + `features.jolt`（依赖 `joltphysics`），因为直接依赖项会立刻把 Jolt 装进默认闭包、违反「默认全 OFF 才能保住许可普查与包体不变」这条冻结约束。取证三臂：改前 `out/m10-00-dryrun-before.log` 与改后 `out/m10-00-dryrun-after-off.log` **逐字节相同**（15 行、无 jolt），`--x-feature=jolt` 的 `out/m10-00-dryrun-on.log` 只多 `joltphysics:x64-windows-static@5.6.0#1` 一行；本机 vcpkg 检出等于 `builtin-baseline`，故 baseline 未动；`tools/check_licenses.py` 复跑仍 14 端口 / 30 份文本 / 0 DLL（`out/m10-00-check-licenses.log`），`tools/check_ci_workflow.py` 81/81（`out/m10-00-check-ci.log`），本轮 `CMakeLists.txt`、`src/`、`shaders/` 一行未动。**「开关命名」仍开放**：`features.jolt` 现在没有消费者——`CMakeLists.txt` 里 `option(` 计数为 0，`find_package(Jolt)` 与那条自研最小窄相（AABB/球/胶囊）的开关名都要等 M10-01 冻结时一起定；本轮只把依赖声明的位置占住，不构成 M10 开工）（**同日 2026-11-02 M10-00 落地，两半到此都决**：上面「仍开放」与「`option(` 计数为 0」是依赖声明那一轮的实况、保留原样。Jolt 那一半的名字就是表 0 钉的 `MR_PHYSICS_JOLT`，`CMakeLists.txt:452-471` 的 21 行块是本项目第一个 `option(`（实测现树计数 1），配 `find_package(Jolt CONFIG QUIET)` 与一条点名 `-DVCPKG_MANIFEST_FEATURES=jolt` 的 `FATAL_ERROR`，消费者是 `sample/physics/probe.cpp`；隔离臂（Jolt 只进 `out/vcpkg_installed_jolt`、由 `-DCMAKE_PREFIX_PATH` 喂）保住默认闭包与普查不动，`out/m10-00-verify.sh` 十四段末行 `M10-00 verify: PASS`、机制见架构 §5.47、偏离见 §12 第 56 条。**剩下开放的只有自研那一档**：`MR_PHYSICS_MINIMAL`（AABB/球/胶囊）还没有名字也没有代码，它与 Jolt 档是否互斥、要不要共用一条 `step` 系统，都等 M10-01 冻结时定；「物理进 `MrSystem`」本身仍是 M8 表面）（**2026-11-02 M10-01 落地，自研那一档到此也决**：上面那句「还没有名字也没有代码」是 M10-00 那一轮的实况、保留原样。名字先改正——上句写的 `MR_PHYSICS_MINIMAL` 是我收口时的笔误，M10-00 表 0 预留、本轮落地的都是 **`MR_PHYSICS_NARROW`**（`CMakeLists.txt` 里第二个 `option(`，紧跟 Jolt 块之后）。互斥问题按「不互斥也不联动」答：两个开关各自独立、默认都 OFF，`NARROW=ON` 替 `JOLT` 找不到包（红臂在 `CMakeLists.txt:464` 证）。「要不要共用一条 `step` 系统」这一半**本轮没资格答**，因为 `step` 系统要 `MrSystem`、那是 M8 表面；现在有的是一条 `option` 加一个 CPU 探针（`sample/physics/narrow_probe.cpp` → `mr_narrow_probe`，仍是门禁臂、`add_test(` 计数不动）。与 Jolt 档的形状差别只有一条：自研档零第三方依赖，所以 ON 臂用默认安装根、许可普查与包体白名单一条不碰。机制见架构 §5.48、偏离见 §12 第 57 条、验收见「M10-01 自研最小窄相开关」一节）
 13. 拾取 / 查询服务的数据源三选一（为宿主保留一份 CPU 几何、库内建查询服务、还是暴露 gbuffer 走 GPU 拾取）。（**2026-11-03 新立，未拍板**：边界把「鼠标点中谁」的决策判给宿主之后，几何数据仍在库内，而现役默认行为是装载尾释放 CPU 副本（`src/render/renderer.cpp:6150-6171`，唯一调用点 `:6043` 只在异步尾）；③ 还要先把场景深度变成可采样（`:7693-7696` 现在没有 `SAMPLER`）。① 的价格已由上一节 P0-c 实测，不在这里重复。判据、三条出路与被顶住的既有行为见评估节表 4 的 A 条。**不拍板则 `M8` 的只读枚举面写不出第一条查询函数**）（**2026-11-05 已决：选 ①「为宿主保留一份 CPU 几何」**——形态是 `MrDesc.retain_geometry` 第四个尾字段 opt-in（默认 0 时装载尾照旧释放、行为与现役逐字节相同），配逐图元 BVH 与 `mr_query_ray` / `mr_query_box` 两条 E4 符号；②「库内建查询服务」与 ③「GPU 拾取」否决的理由（AAB 与 T 的改动面、深度不可采样、回读延迟）见「M11-00」表 0 第 2 行。深度不可采样这条前提一字未变，③ 因此仍不可行而不是未选。）

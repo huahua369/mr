@@ -312,6 +312,7 @@ add_library(mr_core STATIC
   src/asset/gltf.cpp
   src/asset/ktx2.cpp
   src/asset/loader.cpp
+  src/asset/merge.cpp
   src/asset/morph.cpp
   src/asset/path.cpp
   src/asset/registry.cpp

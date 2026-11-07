@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "platform/window.h"
+#include "asset/merge.h"
 #include "asset/morph.h"
 #include "asset/skinning.h"
 #include "asset/texture_transform.h"
@@ -797,20 +798,22 @@ bool Renderer::initialize(
                 return asset::loadGltf(path, sceneIndex, scene, error,
                     asset::LoadOptions{ ktx2, draco, variant });
             });
+        const std::vector<std::string> paths = requestedPaths();
+        const std::string requestLabel = asset::joinSourcePaths(paths);
         const std::uint64_t requestId =
-            loader_->request(config_.modelPath, config_.sceneIndex);
+            loader_->request(paths, config_.sceneIndex);
         if (requestId == 0) {
-            error = "Could not queue '" + config_.modelPath + "' for background loading.";
+            error = "Could not queue '" + requestLabel + "' for background loading.";
             shutdown();
             return false;
         }
-        trackRequest(requestId, makeSceneKey(config_.modelPath, config_.sceneIndex));
+        trackRequest(requestId, makeSceneKey(paths, config_.sceneIndex));
         // The first scene is queued here rather than through requestModelLoad(),
         // so its clock starts on the same line -- the first swap then reports the
         // request-to-ready latency of the initial model like any later one.
         loadRequestAt_ = std::chrono::steady_clock::now();
         logInfo("Async load queued: %s | budget %u MiB per frame",
-            config_.modelPath.c_str(),
+            requestLabel.c_str(),
             static_cast<Uint32>(loadBudgetBytes() / (1024u * 1024u)));
 
         // Everything the scene does not influence is built here, so the frames
@@ -5431,6 +5434,39 @@ std::uint64_t Renderer::loadTimeSliceNs() const
 // Asset registry
 // ---------------------------------------------------------------------------
 
+std::vector<std::string> Renderer::requestedPaths() const
+{
+    if (!config_.modelPaths.empty()) {
+        return config_.modelPaths;
+    }
+    return { config_.modelPath };
+}
+
+asset::AssetKey Renderer::makeSceneKey(const std::vector<std::string>& paths, int sceneIndex) const
+{
+    // One source keeps the exact pre-merge identity: the importer and registry
+    // must not be able to tell a one-element request from the old single path.
+    if (paths.size() <= 1) {
+        return makeSceneKey(paths.empty() ? std::string() : paths.front(), sceneIndex);
+    }
+    if (!registryEnabled_) {
+        return asset::AssetKey{};
+    }
+    const asset::LoadOptions options{ config_.ktx2, config_.draco, config_.variant };
+    asset::AssetKey key;
+    key.id = "merge|" + std::to_string(paths.size());
+    for (const std::string& path : paths) {
+        // The source key already folds in the normalized path, scene index,
+        // decode options, size and mtime, so an edited source invalidates the
+        // whole merged entry. The length prefix keeps the concatenation
+        // unambiguous, and order and duplicates stay significant.
+        const asset::AssetKey source = asset::makeAssetKey(path, sceneIndex, options);
+        key.id += '|' + std::to_string(source.id.size()) + ':' + source.id;
+    }
+    key.displayPath = asset::joinSourcePaths(paths);
+    return key;
+}
+
 asset::AssetKey Renderer::makeSceneKey(const std::string& path, int sceneIndex) const
 {
     if (!registryEnabled_) {
@@ -5743,10 +5779,20 @@ void Renderer::logRegistryStats()
 
 bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
 {
-    if (!loader_ || path.empty()) {
+    return requestModelLoad(std::vector<std::string>{ path }, sceneIndex);
+}
+
+bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int sceneIndex)
+{
+    if (!loader_ || paths.empty()) {
         return false;
     }
-    const asset::AssetKey key = makeSceneKey(path, sceneIndex);
+    for (const std::string& path : paths) {
+        if (path.empty()) {
+            return false;
+        }
+    }
+    const asset::AssetKey key = makeSceneKey(paths, sceneIndex);
     // Retained picking needs the CPU copies, which a snapshot does not keep, so a
     // resident entry is not usable here and the decode is asked for again. Only
     // the opt-in path changes; the default still takes hits.
@@ -5763,7 +5809,7 @@ bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
         return true;
     }
 
-    const std::uint64_t id = loader_->request(path, sceneIndex);
+    const std::uint64_t id = loader_->request(paths, sceneIndex);
     if (id == 0) {
         return false;
     }
@@ -5818,10 +5864,17 @@ void Renderer::pumpAsyncLoad()
         // identity leaves the table here.
         const asset::AssetKey key = untrackRequest(result.id);
         if (result.state == asset::LoadState::Failed) {
-            logError(
-                "Async load failed: %s | %s",
-                result.path.c_str(),
-                result.error.c_str());
+            // A merge rejection already carries the frozen
+            // "Merge rejected: source[i] '<path>': <error>" shape, so it is
+            // printed as-is instead of nested in the single-source line.
+            if (result.error.starts_with("Merge rejected:")) {
+                logError("%s", result.error.c_str());
+            } else {
+                logError(
+                    "Async load failed: %s | %s",
+                    result.path.c_str(),
+                    result.error.c_str());
+            }
             if (!sceneReady_) {
                 loadFailed_ = true;
             }

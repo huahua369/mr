@@ -1,5 +1,6 @@
 #include "asset/loader.h"
 
+#include "asset/merge.h"
 #include "core/log.h"
 
 #include <chrono>
@@ -28,13 +29,35 @@ AssetLoader::~AssetLoader()
 
 std::uint64_t AssetLoader::request(const std::string& path, int sceneIndex)
 {
+    return request(std::vector<std::string>{ path }, sceneIndex);
+}
+
+std::uint64_t AssetLoader::request(const std::vector<std::string>& paths, int sceneIndex)
+{
+    if (paths.empty()) {
+        logError("Merge rejected: a merged request needs at least one source.");
+        return 0;
+    }
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        if (paths[index].empty()) {
+            logError("Merge rejected: source[%zu] '': the source path is empty.", index);
+            return 0;
+        }
+    }
+    if (paths.size() > kMaxMergedSources) {
+        logError("Merge rejected: a merged request carries more than %zu sources.",
+            kMaxMergedSources);
+        return 0;
+    }
+
     Job job;
-    job.path = path;
+    job.paths = paths;
+    job.path = joinSourcePaths(paths);
     job.sceneIndex = sceneIndex;
 
     std::lock_guard lock(mutex_);
     if (stopped_) {
-        logWarn("Asset loader is stopped; ignoring '%s'", path.c_str());
+        logWarn("Asset loader is stopped; ignoring '%s'", job.path.c_str());
         return 0;
     }
 
@@ -134,7 +157,7 @@ void AssetLoader::stop()
 void AssetLoader::run()
 {
     for (;;) {
-        std::string path;
+        std::vector<std::string> paths;
         int sceneIndex = -1;
         Job* job = nullptr;
         {
@@ -147,7 +170,7 @@ void AssetLoader::run()
             waiting_.pop_front();
             active_->state = LoadState::Decoding;
             job = &active_.value();
-            path = job->path;
+            paths = job->paths;
             sceneIndex = job->sceneIndex;
         }
 
@@ -155,12 +178,81 @@ void AssetLoader::run()
         Scene scene;
         std::string error;
         bool loaded = false;
-        try {
-            loaded = load_(path, sceneIndex, scene, error);
-        }
-        catch (const std::exception& exception) {
-            loaded = false;
-            error = std::string("Import threw: ") + exception.what();
+        if (paths.size() == 1) {
+            // Single-source requests keep the pre-merge path exactly: one
+            // importer call, one error string, no merger and no merge logs.
+            try {
+                loaded = load_(paths.front(), sceneIndex, scene, error);
+            }
+            catch (const std::exception& exception) {
+                loaded = false;
+                error = std::string("Import threw: ") + exception.what();
+            }
+        } else {
+            std::vector<Scene> sources;
+            sources.reserve(paths.size());
+            for (std::size_t index = 0; index < paths.size(); ++index) {
+                const std::string& path = paths[index];
+                const auto sourceStart = std::chrono::steady_clock::now();
+                Scene sourceScene;
+                std::string sourceError;
+                bool sourceLoaded = false;
+                try {
+                    sourceLoaded = load_(path, sceneIndex, sourceScene, sourceError);
+                }
+                catch (const std::exception& exception) {
+                    sourceLoaded = false;
+                    sourceError = std::string("Import threw: ") + exception.what();
+                }
+                if (!sourceLoaded) {
+                    error = "Merge rejected: source[" + std::to_string(index) + "] '" +
+                        path + "': " + sourceError;
+                    break;
+                }
+                const double sourceMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - sourceStart).count();
+                logInfo("Merge source %zu/%zu: %s | nodes %zu | primitives %zu | "
+                        "materials %zu | images %zu | %.2f ms",
+                    index + 1,
+                    paths.size(),
+                    path.c_str(),
+                    sourceScene.nodes.size(),
+                    sourceScene.primitives.size(),
+                    sourceScene.materials.size(),
+                    sourceScene.images.size(),
+                    sourceMs);
+                sources.push_back(std::move(sourceScene));
+            }
+            if (error.empty()) {
+                MergeStats stats;
+                std::string mergeError;
+                std::size_t failedSource = 0;
+                if (mergeScenes(std::move(sources), scene, stats, failedSource, mergeError)) {
+                    loaded = true;
+                    logInfo("Merge: %zu sources | nodes %zu | primitives %zu | "
+                            "vertices %zu | indices %zu | materials %zu (%zu shared) | "
+                            "images %zu (%zu shared) | samplers %zu (%zu shared) | "
+                            "animations %zu | lights %zu",
+                        paths.size(),
+                        scene.nodes.size(),
+                        scene.primitives.size(),
+                        scene.vertices.size(),
+                        scene.indices.size(),
+                        scene.materials.size(),
+                        stats.sharedMaterials,
+                        scene.images.size(),
+                        stats.sharedImages,
+                        scene.samplers.size(),
+                        stats.sharedSamplers,
+                        scene.animations.size(),
+                        scene.lights.size());
+                } else if (failedSource < paths.size()) {
+                    error = "Merge rejected: source[" + std::to_string(failedSource) + "] '" +
+                        paths[failedSource] + "': " + mergeError;
+                } else {
+                    error = "Merge rejected: " + mergeError;
+                }
+            }
         }
         const double decodeMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();

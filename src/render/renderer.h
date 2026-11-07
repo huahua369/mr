@@ -67,6 +67,11 @@ struct RendererConfig
     std::string shaderDir;
     std::string assetRoot;
     std::string modelPath;
+    // Multi-source request (M7-02). Non-empty overrides modelPath: every entry
+    // is decoded in order and merged during the async load window, so the scene
+    // name and camera framing still come from the first source. Empty means the
+    // single `modelPath`. The synchronous path stays single-source.
+    std::vector<std::string> modelPaths;
     int sceneIndex = -1;
     float exposure = 1.0f;
     CameraMode cameraMode = CameraMode::Orbit;
@@ -352,7 +357,11 @@ public:
 
     // Queues a background decode of another model. The result is uploaded in
     // budget-sized chunks and adopted whole by a later frame; a newer request
-    // replaces one still in the upload slot. False means the loader is gone.
+    // replaces one still in the upload slot. False means the loader is gone or
+    // the request names no usable source. The vector form decodes every source
+    // in order and merges them on the worker; a one-element vector is the
+    // single-source request unchanged.
+    bool requestModelLoad(const std::vector<std::string>& paths, int sceneIndex);
     bool requestModelLoad(const std::string& path, int sceneIndex);
     // False until the first scene has been adopted; frames before that render
     // the sky only.
@@ -1284,8 +1293,15 @@ private:
     // allowed to happen; what the swap gives up goes through the deferred
     // retirement queue instead of the fence wait the miss path can afford.
     bool activateRegistryHit(const asset::AssetKey& key, std::string& error);
+    // The path table of one request: `modelPaths` when set, else the single
+    // `modelPath`. The initial queue and requestModelLoad() both go through it,
+    // so a multi-source initialization cannot load only the first source.
+    std::vector<std::string> requestedPaths() const;
     // The registry identity of one load request; invalid when the registry is
-    // off, which is what makes every bypass step key off `valid()`.
+    // off, which is what makes every bypass step key off `valid()`. Several
+    // paths compose their sources' keys into one entry, so a merge is never
+    // partially reusable.
+    asset::AssetKey makeSceneKey(const std::vector<std::string>& paths, int sceneIndex) const;
     asset::AssetKey makeSceneKey(const std::string& path, int sceneIndex) const;
     // One identity per loader request, kept until the result that reports the id
     // is polled. Every request produces exactly one result, so nothing piles up.

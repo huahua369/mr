@@ -48,10 +48,6 @@ namespace {
 constexpr size_t kMaxModelBytes = 256ull * 1024ull * 1024ull;
 constexpr size_t kMaxExternalBytes = 256ull * 1024ull * 1024ull;
 constexpr uint32_t kMaxImageDimension = 8192;
-constexpr size_t kMaxImages = 128;
-constexpr size_t kMaxVertices = 8'000'000;
-constexpr size_t kMaxIndices = 24'000'000;
-constexpr size_t kMaxPrimitives = 65'536;
 constexpr int kMaxNodeDepth = 64;
 constexpr std::size_t kMissingMaterial = std::numeric_limits<std::size_t>::max();
 
@@ -5153,8 +5149,8 @@ bool loadGltf(
         return false;
     }
 
-    if (model.materials.size() > 4096) {
-        error = "The model contains more than 4096 materials.";
+    if (model.materials.size() > kMaxMaterials) {
+        error = "The model contains more than " + std::to_string(kMaxMaterials) + " materials.";
         return false;
     }
     scene.materials.reserve(model.materials.size() + 1);
