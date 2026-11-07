@@ -3926,6 +3926,93 @@ M13 是游戏运行时的第二条线：**精灵批次**（billboard / 2D 面片
 
 **这三个读数证明的只是文档口径没动**——符号面仍是 53、着色器产物仍是 106、`add_test(` 仍是 6 条、FROZEN 包仍是 134 文件；**「已冻结」不等于「已实施」**：E1 的第一个符号 `mr_set_camera_view` 还不存在，`CMakeLists.txt` 的 `MR_CAPI_SYMBOLS` 一字未加，`include/mr/mr.h` 一字未动。本轮改动面只有 5 份 Markdown——本清单（本节、路线表、边界评估指针）、架构 §5.54 与 §12 第 71 条、根 README 与 docs/README 的状态字、release-notes 的一条；零代码、零构建、零门禁。下一批（M12-01 E1）动手那天，第一件事仍是把 `out/m4-09-pin-check.py` 的前缀元组补上 `"m12-"`（表 4 已登记）。
 
+## M13-00 精灵批次（2026-11-07，实施前冻结；作者指令「继续」；**只冻结、未实施**）
+
+M13 是 M12 之后的第二条游戏运行时线：**精灵批次**（view-plane billboard），给粒子、光斑、世界锚点这类「一批共享一张贴图的四边形」用。2026-11-05 的「M13 登记」只写了路线与草案——签名、混合、排序、采样器、批次表与门禁计划都留到本轮。**本轮只写文档**：`src/`、`shaders/`、`include/`、`sample/`、`tests/`、`assets/`、`CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；符号面仍是 **86**、`include/mr/mr.h` 一字未动、着色器产物仍是 `106 = 53 + 53`、`add_test(` 仍是 6、CLI 仍是 79 个旗标、FROZEN 仍是 134、许可仍是 14 / 30 / 156、CI 仍是 81 + 12。**「已冻结」不等于「已实施」**：`mr_sprite_set_texture` 等三个符号都还不存在，`MR_CAPI_SYMBOLS` 一字未加，`shaders/sprite.slang` 还没建。
+
+**表 0：十二条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | `set_texture` 入参 | **宿主文件路径**（`const char*`，PNG/JPEG/BMP），**不在调用内解码**：路径被拷贝，第一个绘制帧在帧线程上解码并建纹理。没有公开纹理句柄，也不收原始像素数组。空串与 NULL 在调用内拒绝（`mr_sprite_set_texture: path is null or empty.`，`MR_ERR_INVALID_ARGUMENT`）；文件读不到、不是支持的图片、尺寸超过 8192、解码失败四类**只记日志、不改调用返回值**，旧纹理继续使用，文案逐字为 `Sprite texture '<path>': could not be read.` / `... not a supported PNG/JPEG/BMP image.` / `... unsupported dimensions <W>x<H> (limit 8192).` / `... could not be decoded: <reason>.`，每次 `set_texture` 至多各记一次。 | 公开面没有 `MrTexture` 句柄（`MrViewportTexture` 是借出的 `void*`，不是可寻址的库内纹理），像素数组方案要再加一个结构体并让宿主承担一次整图拷贝；路径解码能直接复用导入器的 stb 口径与 8192 上限（`src/asset/gltf.cpp:50`、`:344-380`）。把解码推迟到帧线程是 host line list 的同一条纪律（`src/render/renderer.cpp:3235-3247`）：所有 GPU 写都在帧路径上，`mr_sprite_set_texture` 自己只做一次字符串拷贝。失败只走日志而不是返回值，是 `mr_load_model` 的排队形状（`include/mr/mr.h:719-726`）；它没有对应的 `load_failed` 查询，所以「保留旧纹理」必须由画面臂证明。 |
+| 2 | 实例布局 | `MrSpriteInstance` **56 B**：`position[3]`（偏移 0）/ `size[2]`（12）/ `rotation`（20）/ `color[4]`（24）/ `uv_rect[4]`（40）；**无 `size` 前导字段**，按数组元素使用；`MR_SPRITE_INSTANCE_STRIDE 56u` 与 `MR_SPRITE_MAX_INSTANCES 65536u` 同时发布。 | `size` 前导是整个 ABI 对**结构体实参**的规则（`include/mr/mr.h:5-15`），而数组元素没有尾部追加的语义；现成的先例是 `MrLineVertex` 32 B 无 `size` 头（`include/mr/mr.h:1594-1617`、`src/api/capi.cpp:238-244`）。`static_assert` 钉 56 B 与 `uv_rect` 偏移 40，宿主可以用 `MR_SPRITE_INSTANCE_STRIDE` 做 FFI 步长核对。 |
+| 3 | billboard 几何 | **view-plane 对齐**：`position` 是世界坐标，`size[2]` 是相机的 right / up 平面上的世界单位宽高（负值镜像），`rotation` 是绕视线轴的弧度、从 right 转向 up 为正；顶点由 `SV_VertexID` 生成 6 个角（两个三角形），**不建几何顶点缓冲**，实例数据走 slot 0 的 instance-rate 顶点缓冲。 | 相机基向量本来就是这一帧 `viewProjection` 的 right / up，view-plane 对齐让四个角的视图空间深度相同、不会出现跨四边形的深度斜切；`SV_VertexID` 生成全屏三角形是现役先例（`shaders/sky.slang:28-41`、`shaders/tonemap.slang:52`）。尺寸用世界单位而不是像素，才不会随分辨率 / FOV 改变同一粒子的大小。 |
+| 4 | UV 约定 | `uv_rect = (u0, v0, u1, v1)`，**(0,0) 是纹理左上角、v 向下**；`uv = (u0 + (u1-u0)*u, v0 + (v1-v0)*v)`，不做隐式翻转；角点的 u/v 由 `corner + 0.5` 与 `0.5 - corner.y` 得到。 | SDL_GPU 与导入器的纹理原点都是左上（`shaders/sky.slang:34-35` 的注释；M0-24 已钉住不翻转 V），glTF 的 UV 也是 v-down；再翻一次会把图集子矩形上下颠倒。 |
+| 5 | 混合公式 | **直通 alpha（straight）**：颜色 `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`，alpha `ONE / ONE_MINUS_SRC_ALPHA`，`ADD`；不是预乘。片元输出 `instance.color * texel`。 | 与现役场景 BLEND 管线同一套因子（`src/render/renderer.cpp:4182-4189`）和 overlay 管线（`:4657-4663`）；宿主的 `color[4]` 按直通 RGBA 解释，纹理按 sRGB 采样后得到线性色，再在 HDR 里按直通 alpha 合成。预乘会让「颜色 × alpha」由谁做这件事出现两个口径，而现役 ABI 没有预乘先例。 |
+| 6 | 排序键 | **每帧按到该帧相机位置的平方距离从远到近 `std::stable_sort`**；距离相等时保持宿主数组顺序；`count < 2` 不排序；排序在暂存副本上做，不改宿主写入的顺序。平方距离用 `double` 累加，防止大坐标在 `float` 里溢出成 `inf`。 | 深度写关闭时，远→近是直通 alpha 唯一正确的合成顺序；`stable_sort` 让同距离的精灵不因排序实现而换序，截图才可复现；相机每帧会动，排序不能只在写入时做一次。用 `double` 是因为「世界坐标 1e20」在 `float` 平方后必然溢出，而 ABI 只拒绝非有限值、不限制量级。 |
+| 7 | 采样器 | **linear min / linear mag / linear mipmap / clamp-to-edge u、v、w / anisotropy 1 / min_lod 0 / max_lod 1000**，一个采样器只服务精灵，不占材质的 16 个槽。 | 精灵通常是图集子矩形，clamp 不会把相邻图块拉进来；linear 与现役默认 sampler 一致；这些值只存在于一个 `SDL_GPUSamplerCreateInfo`，不暴露成 C 旋钮（避免把一个采样器选择膨胀成新参数组）。 |
+| 8 | 纹理格式与 mip | **`R8G8B8A8_UNORM_SRGB`**，usage 只有 `SAMPLER`；mip 用 `buildMipChain(image, /*srgb=*/true, /*normalMap=*/false)` 在 CPU 上建全链，再用 `createTextureWithRgba8Mips` 一次性上传（该路径只等自己的上传 fence，不等 GPU 空闲）。默认路径不吃 `--no-gpu-mip` / GPU mip 生成器，也不接受 KTX2。 | 精灵是颜色而不是法线 / 数据，sRGB 视图让「纹理 RGB → 线性 → 乘 tint → 再 ACES」只有一次解码；CPU 链对同一输入逐字节确定，不受 GPU mip 开关影响；`createTextureWithRgba8Mips` 是资产上传的现役入口（`src/gpu/device.cpp:547-678`），语义是「建完即可用」。 |
+| 9 | 深度 | **深度测试开（`LESS_OR_EQUAL`）、深度写关、不剔除、深度裁剪开**；深度目标就是这次 `renderContent` 的 `sceneDepth`。主 HDR 通道的深度 `store_op` 在「精灵将要绘制」时从 `DONT_CARE` 改成 `STORE`。 | 精灵要被不透明几何遮挡，但不能互相遮挡、也不能写深度影响后续 pass；`LESS_OR_EQUAL` 与天空 / 透明家族同口径（`src/render/renderer.cpp:4319-4321`），而 overlay 的全关深度（`:4681-4683`）是「永远在上」的编辑器语义，不适用于有遮挡关系的粒子。单独 pass 读深度，主通道必须先存下来；现役条件只在 OIT / 透射时存（`:10790-10792`），加精灵是第三类消费者。 |
+| 10 | pass 位次与目标 | **在透射 pass 与 OIT pass 之后、bloom / tonemap 之前**单独录一个 pass；颜色目标是 `hdrColor`（MSAA 打开时是 `msaaColor` + `RESOLVE` 到 `hdrColor`），`LOADOP_LOAD`、不清色；深度 `LOADOP_LOAD`、`STOREOP_DONT_CARE`；不采样任何场景颜色。**统计口径**：每个非空批次让 `lastDrawCalls_` +1，`lastInstances_` 与 `lastBatches_` 不动，`MrSceneStats` 不加字段。 | 这是 M13 登记冻结的位次（清单「M13 登记」），也是「HDR 层」的意思：精灵照常吃曝光、进 bloom（亮粒子会发光），但只在 tonemap 里才变成 LDR。OIT 的合成发生在 tonemap / bloom prefilter 的 `oit_resolve` 里（`src/render/renderer.cpp:11454-11476`、`:11508-11521`），所以**精灵像素在 OIT 合成之前就已经写进 HDR**，透明网格会盖在精灵上；这是 v1 的已知语义，不是逐帧缺陷（见风险 2）。`lastInstances_` 是场景实例流计数器，精灵是独立层，混进去会让所有历史统计臂的读数失去意义。 |
+| 11 | 批次上限与上传 | **`MR_SPRITE_MAX_INSTANCES 65536u`**；两个在飞槽各一条实例缓冲，最大 56 B × 65536 = 3.5 MiB / 槽；「代数」变化时整条重传，不做脏区间 / 部分更新。 | 每帧重排 65,536 个实例的 CPU 排序成本有界，显存也远小于场景实例流；整条上传是 M11-05 host line list 的现役形状（`src/render/renderer.h:1045-1051`），而部分更新要先定义脏区间语义，是另一个特性。上限是命名常量，改它必须同批改本节与门禁。 |
+| 12 | 空批次、`clear` 与生命周期 | `mr_sprite_clear` **只清实例、保留纹理**；`mr_sprite_set_instances(count = 0)` 与 `clear` 同义（NULL + 0 也合法）；实例与纹理都**独立于 `Scene`**，跨 `mr_load_model` 存活，只随 `mr_destroy` 消失；没有设过纹理时绑定现役 1×1 白色默认纹理，纯 tint 四边形可用；没有「取消纹理」入口。 | 精灵是宿主数据而不是场景数据，和 M12 的可见性 / 灯写「不跨装载」相反；`clear` 若把纹理也清掉，宿主每帧清批次都要重设纹理，且无法表达「换一批实例、同一张图」。白色默认纹理是现役 `createDefaultTextures` 的既有资源（`src/render/renderer.cpp:5008-5046`，`white-srgb` / `white-linear` 两张 1×1），不需要新占位。 |
+
+**表 1：批次（86 → 89；只有一批加符号）**
+
+| 批次 | 符号增量 | 86 → | 交付 | 退出门槛 |
+| --- | --- | --- | --- | --- |
+| M13-01 E1 | 3 | 89 | `MrSpriteInstance`（56 B）+ `MR_SPRITE_INSTANCE_STRIDE` / `MR_SPRITE_MAX_INSTANCES`；`mr_sprite_set_texture` / `mr_sprite_set_instances` / `mr_sprite_clear`；`shaders/sprite.slang` 一份双 stage 源（**登记稿写的两份源在冻结时改成一份**，变体增量仍 +2）、`sprite.vert` / `sprite.frag` 两变体、一条 alpha-blend 管线；`SpriteFrameVS` 96 B；每槽实例缓冲与纹理延迟回收；`sample/api/host.c --sprites` 与 `tools/abi_ctypes.py --arm sprites`。 | 静态分母 89 / 55 / 110 / 114；两配置干净构建零 `warning C`；CTest `6/6` ×2；旧 106 份产物 0 changed、4 行新增；12 条历史像素臂 `identical`；无精灵画面与 86 基线逐字节相同；「有精灵」各画面按表 3 的判据逐条过；ctypes `--arm sprites` 与 C 宿主同像素；历史门禁按 89 重钉后 dry-run 33/37（余四份仍是 m4-01 / m4-06 / m4-07 / m5-02 的旧口径欠账）；三检查器 `exit=0`。 |
+| M13-02 E2 | 0 | 89 | 收口：`out/m13-02-verify.sh` 四段（同一棵树上的 M13-01 PASS、M13-01 整跑、12 条像素臂、三检查器），四处文档同步。 | 末行 `M13-02 verify: PASS` 且 `.exit` 退出码 0；产品代码零改动；M13 的 3 个符号预算兑现 3 个。 |
+
+**表 2：分母与重钉计划**
+
+| 面 | 86 → 89 | 说明 |
+| --- | --- | --- |
+| 公开符号 | `5 + 48 + 13 + 20 = 86` → **`5 + 48 + 13 + 23 = 89`** | 三个入口各一条 `beginHandle`（handle 20 → 23），**没有新 span / query 家族**；`MrSpriteInstance` 是数组元素，不进 `*_V0_SIZE` 名单。 |
+| `applyKnob` 家族 | `len(names) - 22` 保持，64 → **67** | 三个入口都套旋钮：`set_texture` 的字符串守卫在旋钮之外、拷贝在旋钮之内；`set_instances` 的 cap 与空指针守卫在旋钮之外、逐分量拷贝在旋钮之内；`clear` 直接套。族常数不随符号数漂移。 |
+| ctypes | `_PLAIN_FUNCTIONS` **56 → 59**，`declared = len + 2 × groups` 不变 | `--arm sprites` 是第 14 条臂；`--arm` 元组加 `"sprites"`。 |
+| `_Static_assert(` | 50 → **54**（计划） | `src/api/capi.cpp` 三条（56 B / `uv_rect` 偏移 40 / `MR_SPRITE_MAX_INSTANCES == Renderer::kMaxSpriteInstances`），`tests/test_capi.c` 一条（56 B）；实施时以门禁实测重钉。 |
+| 着色器 | 变体 **53 → 55**、产物 **106 = 53 + 53 → 110 = 55 + 55** | 一份 `sprite.slang` 的 VS / PS 两变体，各出 DXIL + SPIR-V；累积快照 `out/m6-03-shader-md5.txt` **110 → 114 行**（110 现役 + 4 行退役 `ibl_env`），delta **4 行、0 changed**；SPIR-V 期望表 **55 → 57 行**；Metal 前端代理算术 **49 of 53 → 51 of 55**（真机仍不跑）。 |
+| 管线 | 直接创建一条 `sprite` 管线，**不进 `KeyedCache`** | 与 overlay / sky / tonemap 先例同形；`Pipelines created:` 那行从 `... overlay line` 变成 `... overlay line, sprite`，所有钉这一行的历史门禁同批重钉；`Pipeline cache: 7 miss(es)` 不变。 |
+| CMake | `MR_CAPI_SYMBOLS` 块 404 起 +3 行；物理 `FATAL_ERROR` 588 → **约 591** | 实施时以门禁实测行号重钉；名单哨兵（m7-00 / m8-01 / m8-02 / m8-03 / m8-04 / m8-06 / m8-07 / m10-01）全部 89。 |
+| 不变 | `add_test(` 6、CLI 79、`abi/` 8、`bin/` 0 份 DLL、`imports=11`、许可 14 / 30 / 156、CI 81 + 12 | 不新增 CTest（宿主的 `--sprites` 是门禁臂）、不新增 CLI 旗标、不新增第三方依赖。 |
+| FROZEN | 134 → **138**（只在重新打包时） | 包内着色器 74 → 78；本轮不重新打包，冻结包七键与 sha256 一律不动。按今天活树的新包算术是 **178**（1 exe + 1 map + 110 产物 + 35 资产 + 30 许可 + 1 声明），只是算术、不是打包。 |
+
+**表 3：门禁计划与像素判据**
+
+- **E1 门禁** `out/m13-01-verify.sh`，八段与 M7-03 / M11 / M12 同形：① 静态断言（89 名、CMake 起止行、`mr.h` 字节数与纯 ASCII、56 B / 偏移 40、cap、CLI 79、`add_test(` 6、变体 55 / 产物 110）；② 两配置干净构建（零 `warning C`）；③ CTest `6/6` ×2；④ 产物 `110 = 55 + 55`、旧 106 对 `out/m6-03-shader-md5.txt` 0 changed、delta 4 行；⑤ 12 条历史像素臂 `identical`；⑥ 新功能臂（下表）；⑦ ctypes `--arm sprites`；⑧ 历史门禁复跑与三检查器。
+- **E2 门禁** `out/m13-02-verify.sh`，四段与 M12-04 / M11-08 同形：静态收口读 `closure: 89 names, ...; M13-01 recorded PASS`；M13-01 在同一棵树上整跑；自跑 12 条历史像素臂；三检查器。
+- **前置欠账（先于第一道 M13 门禁）**：`out/m4-09-pin-check.py` 的 `POST_M4_09_FILES` 前缀元组补 `"m13-"`；`tools/abi_ctypes.py` 的 `_PLAIN_FUNCTIONS` 与 `--arm` 元组同批改；`out/m6-03-shader-md5.txt` / `out/m4-01-spv-expected.txt` 另存改前副本后再追加（历史快照不重写，只追加与另存）。
+- **像素判据（D3D12 与 Vulkan 各跑一遍，跨后端不承诺逐字节）**：
+  1. **中性**：不设精灵的 12 条历史臂逐条 `identical`；同一位姿的「无精灵」截图等于 86 基线。
+  2. **最小可见**：3 个纯 tint 四边形（不设纹理，走白色默认）必须让画面变；`set_texture assets/textures/checker.bmp` 后必须与纯 tint 不同。
+  3. **子矩形与姿态**：同一图集 `uv_rect` 的左上四分之一与右下四分之一不同；`rotation 0` 与 `45°` 不同；`size 1×1` 与 `2×2` 不同。
+  4. **排序**：两个重叠、半透明、颜色不同的精灵，按「远、近」与「近、远」两种宿主顺序写入，截图必须**逐字节相同**（stable far→near 的证据）；同距离的两项保持宿主序。
+  5. **遮挡**：把整张精灵放到不透明几何之后，截图必须与「无精灵」基线**逐字节相同**；放到几何之前必须不同（深度测试开、深度写关）。
+  6. **清空**：`mr_sprite_clear` 后截图必须回到无精灵基线；`mr_sprite_set_instances(count = 0)` 与 `clear` 逐字节相同；`clear` 后再设同一批必须回到清空前那幅。
+  7. **拒绝**：`instances = NULL` + 非零 `count`、`count > 65536`、`position` / `size` / `rotation` / `color` / `uv_rect` 五类非有限值各拒一次；每次拒绝后截图等于拒绝前（旧批次不变）。
+  8. **纹理失败**：不存在的路径、非图片文件、超 8192 的图、截断图片各记一次上表文案；每次失败后的截图等于失败前（旧纹理仍在）；失败后同一路径再设一次必须重试而不是永久沉默。
+  9. **MSAA**：`--msaa 1` 与 `--msaa 4` 都退出 0，且各自与同配置无精灵基线的关系成立；`--msaa 4` 的精灵 pass 走 `RESOLVE` 到 `hdrColor`。
+  10. **视口与空场景**：HOST 呈现模式下两个视口各看一个精灵批次，各自排序、各自画面；无模型的空场景上精灵可以画在天空之上。
+- **不走像素的**：合成公式的直通 / 预乘之别没有单独的解析像素臂（管线因子的正确性由静态复核 + 一条 50% alpha 的画面存在性背书）；排序性能、解码耗时、上传带宽都只记录、不判预算。
+
+**表 4：风险（实施前登记）**
+
+| # | 风险 | 处置 |
+| --- | --- | --- |
+| 1 | **旧 106 份产物必须逐字节不变**：把 `SpriteFrameVS` 放进 `shaders/include/mr_shared.slang` 会让所有包含它的旧源重新预处理。 | 新 uniform **只写在 `shaders/sprite.slang` 与 `src/render/shader_types.h` 两处**，共享 include 一字不改；门禁第 ④ 段逐份 `md5sum -c` 旧 106 份。 |
+| 2 | **OIT 合成顺序**：精灵在 OIT pass 之后写 HDR，但 OIT resolve 在 tonemap / bloom prefilter 里，所以透明网格会盖在精灵上。 | 这是冻结的 v1 语义，不是缺陷；若未来要「精灵永远在 OIT 之上」，必须先加一条独立的 OIT resolve pass，那是另一档，不在 M13。 |
+| 3 | **主通道深度存储条件**：精灵 pass 要读深度，主通道原先只在 OIT / 透射时 `STORE`。 | 条件扩成「OIT / 透射 / 精灵将要绘制」三者之一；无精灵时逐字不变，像素与带宽臂都按「无精灵 == 基线」判。 |
+| 4 | **MSAA 第二次 resolve**：同帧可能先由透射 pass resolve、再由精灵 pass resolve 到 `hdrColor`。 | 与 M5-03 透射 pass 同形（`src/render/renderer.cpp:11159-11170`）；`--msaa 1` 与 `4` 两条臂都跑，MSAA 1 不建 `msaaColor`。 |
+| 5 | **每帧 CPU 排序**：65,536 个实例的 `stable_sort` 是 O(n log n)，没有预算。 | 上限命名常量把成本压在有界范围；门禁只记录排序毫秒与帧时，不判预算；若未来放宽上限，必须先换排序策略（分桶 / 时间片），同批改本节。 |
+| 6 | **纹理解码与上传在帧线程**：stbi 解码 + `createTextureWithRgba8Mips` 的上传 fence 等待都在第一个绘制帧。 | 这是 host line list 的同一条纪律；一次 `set_texture` 只付一次，门禁记录 `Sprite texture` 段耗时但不判预算；要挪到 worker 是另一个特性（要与 `AssetLoader` 的预算 / 取消语义合并）。 |
+| 7 | **旧纹理的在飞生命周期**：两个帧槽可能仍在采样旧纹理。 | 旧纹理进一条按槽 fence 计数的延迟队列，两个槽的 fence 都过期后才释放；**绝不调用 `SDL_WaitForGPUIdle`**（M3-04 的纪律）。`--gpu-debug` 下反复 `set_texture` 的账本必须 `0 live`。 |
+| 8 | **`Pipelines created:` 与产物普查行**：历史门禁里有钉整行的断言。 | 精灵管线是直接创建，行尾追加 `, sprite`；所有钉这一行的门禁同批重钉，红日志保留。 |
+| 9 | **四个新产物抬分母**：`out/m6-03-shader-md5.txt`、`out/m4-01-spv-expected.txt`、`tools/ci_shader_census.py` 的 106 分母、多份门禁的 `ok=106` 都会失配。 | 先另存改前副本，再追加 4 行 / 2 行；历史快照只追加、不重写；全部门禁重钉后按 89 / 110 复跑。 |
+| 10 | **多视口共用实例缓冲**：同一条命令缓冲里两个视口各按自己的相机排序。 | 每次 `renderContent` 在命令流里先拷贝本条排序结果再画，命令按序执行，后一个视口看到后一次拷贝；HOST 双视口臂按「各自画面」判。若实测有跨视口串味，退回「每视口独立小缓冲」，同批登记。 |
+| 11 | **路径语义**：`set_texture` 的路径按宿主进程的当前目录解析，不走资产根。 | 与 `mr_load_model` / `mr_capture` 同口径（`include/mr/mr.h:719-726`、`:627-632`）；门禁只用仓库相对路径，文档写明「不解析资产根」。 |
+| 12 | **平台**：M4-03 的 macOS / Metal 真机仍未跑，精灵管线只用到 SDL_GPU 的标准三角形 / 实例 / 采样能力。 | 与 M12 第 12 条同处置：随 M4-03 一起验；Linux / 托管 CI 的覆盖照旧不假装。 |
+
+**表 5：非目标（v1 不做）**
+
+- decal、GPU 粒子模拟、逐实例纹理、屏幕空间 / UI 精灵、受光精灵、投影精灵、软粒子、与透明网格的逐片元排序（精灵是一个独立层，画在场景透明之后、OIT 合成之前）。
+- 球面 / 圆柱 billboard、3D 旋转、逐实例混合模式、深度写、运动矢量、TAA / 时间累积、逐实例裁剪与 GPU 剔除（全部实例都提交，不做视锥裁剪）。
+- 多纹理 / 多图层、纹理数组、图集动画（`uv_rect` 只给静态子矩形，不给逐帧帧序列）、9-slice、KTX2 / BC 压缩精灵纹理、GPU mip、纹理流送与热重载。
+- 精灵阴影、光照、体积雾 / 软边深度淡出、与 `MrSceneStats` / `MrPipelineParams` 的新字段、新 CLI 旗标、新 CTest、新第三方依赖。
+- 对 `mr_world_*`、`MrSystem` / `MrWorldView`、物理 `step`、M7-04…M7-07 与开放项 13 / 14 / 15 的任何回答。
+
+**这一轮证不了的事**：表 0 的十二条决定全是读码与 2026-11-07 现场行号的冻结，不是实测——`sprite.slang` 一行还没写，没有解码毫秒、没有排序毫秒、没有上传字节、没有像素；`106 → 110` 与 `134 → 138` 是算术，不是打包读数；OIT 合成顺序、纹理失败后「旧纹理仍在」、深度存储条件三条要等 E1 的画面臂才算证据。**「已冻结」不等于「已实施」**：三个符号都不存在，`MR_CAPI_SYMBOLS` 一字未加，`include/mr/mr.h` 一字未动；下一批（M13-01 E1）动手那天，第一件事仍是把 `out/m4-09-pin-check.py` 的前缀元组补上 `"m13-"`（表 3 已登记）。
+
 ## M7-02 装载期组合（2026-11-07，实施前冻结；作者指令「继续」+ 2026-11-03 形态 A 拍板）
 
 **这一节把 E7 的前置从「三件未答判据」变成一张可实施的表**：材质 / 纹理「相同」的判据、LOD 链可否跨源、跨源蒙皮 / 动画要不要，外加 C 表面与装载 / 注册表路径。作者 2026-11-03 已拍板「形态 A + 只合并材质与纹理、几何不去重」，本轮按「继续」把 A 之下的实现口径写死。**这一轮只写文档**：`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`sample/`、`CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；E7 仍不开工，符号面仍是 78。（**2026-11-07 同日后续落地注**：上面这句「这一轮只写文档」是冻结轮 10:14 前后的实况、保留原样；同日 a / b / c 三步已落地——`src/asset/merge.{h,cpp}`、装载器 vector 请求与 worker 合并、渲染器 vector 重载与 `modelPaths`、合并注册表键、可重复 `--model`、`entityIdOf` 接源表、合并单测与十段门禁 `out/m7-02-verify.sh`（末行 `M7-02 verify: PASS`、`.exit` 0）全部进树，逐条读数与偏离见本节末「M7-02 实施快照」。）

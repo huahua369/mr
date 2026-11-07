@@ -32,6 +32,8 @@ mr-0.1.0-windows-x64/
 
 **2026-11-02 口径注（M6-03）**：M6-03 SSAO 再加 **18** 份产物（9 个新变体 × 两后端：`prepass.frag`、`scene_ao.frag`、`scene_fp_ao.frag`、`oit_ao.frag`、`oit_fp_ao.frag`、`transmission_ao.frag`、`transmission_fp_ao.frag`、`ssao.compute`、`ao_blur.compute`，见 `out/m6-03-shader-delta.txt` 的 18 行哈希），它不新增任何资产、许可文本或声明，所以下一版包体的算术是 1 exe + 1 map + **106** 份着色器产物 + **35** 份资产 + 30 份许可文本 + 1 份声明 = **174 份**。**同批更正资产项**：上面那句 M6-04 口径注与本文「发布物」段末的「155 份（38 份资产）」都把资产数写成了 38，实测不是——`cmake --install` 的资产项只取仓库 `assets/` 目录并排除 `.gitkeep`（`CMakeLists.txt:462-463`），现测是 **35** 份 = 冻结包内的 27 份 + M5-01～M6-01 新增的 8 份 showcase（`material_shading`/`material_layers`/`material_transmission`/`material_diffuse_transmission`/`quantized`/`quantized_float`/`material_variants`/`lights_cluster`），因此 M6-01 那一轮的算式应是 152 份（84 产物 + 35 资产）、M6-04 那轮是 156 份（88 产物 + 35 资产），本轮 156 + 18 = **174**；原文按历史记录保留、只在此更正，两处都仍只是算术。资产项只能从活树测：`assets/**/*.glb` 在 `.gitignore:365` 里不入库，历史提交里查不到这一项。
 
+**2026-11-07 口径注（M12 与 M13-00）**：源码树的公开面在 M12 收口后是 **86** 个符号（M12 加 8 个；发布包仍是 M4-04 冻结的那一份、零导出 C 符号），着色器产物仍是 `106 = 53 + 53`。M13-00 精灵批次只做了**实施前冻结**，没有实施：3 个符号、56 B 的 `MrSpriteInstance`、一份 `sprite.slang` 双 stage 源、一条 alpha-blend 管线与一个独立 HDR pass；E1 实施后公开面是 **89**、产物是 `110 = 55 + 55`，本文件「发布物」七键表仍是 `0.1.0` / 134 份 / 74 份 / sha256 `345552fd…`。按今天活树的新包算术是 **178 份**（1 exe + 1 map + 110 产物 + 35 资产 + 30 许可 + 1 声明），重新打包必须重跑 `out/m4-04-package.sh`、`out/m4-04-zip.py` 与打包门禁并同批重冻七键与哈希。冻结正文见[实施清单](implementation-checklist.md)「M13-00 精灵批次」与[架构](architecture.md) §5.56、§12 第 80 条。
+
 ## 运行要求
 
 - Windows 10/11 x64，显卡驱动提供 Vulkan 1.x 或 D3D12。
