@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace mr::asset {
 
@@ -55,7 +56,12 @@ public:
     AssetLoader(const AssetLoader&) = delete;
     AssetLoader& operator=(const AssetLoader&) = delete;
 
-    // Starts the worker on first use. Returns 0 when the loader is stopped.
+    // Starts the worker on first use. Returns 0 when the loader is stopped or
+    // the request is malformed (no path, an empty path element, more than
+    // kMaxMergedSources sources). A one-element request runs the single-source
+    // branch unchanged; several paths are decoded in order and merged on the
+    // worker thread before the result is published.
+    std::uint64_t request(const std::vector<std::string>& paths, int sceneIndex);
     std::uint64_t request(const std::string& path, int sceneIndex);
 
     // Queued jobs are dropped before decoding, a decoding job cannot be
@@ -75,6 +81,8 @@ private:
     struct Job
     {
         std::uint64_t id = 0;
+        std::vector<std::string> paths;
+        // Caller spellings joined with " + "; one source keeps its spelling.
         std::string path;
         int sceneIndex = -1;
         LoadState state = LoadState::Queued;

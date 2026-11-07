@@ -98,6 +98,10 @@ std::size_t estimateMetadataBytes(const Scene& scene)
     for (const std::string& variant : scene.variants) {
         bytes += stringBytes(variant);
     }
+    bytes += vectorBytes(scene.sources);
+    for (const SceneSource& source : scene.sources) {
+        bytes += stringBytes(source.path);
+    }
 
     // The heap behind the flat arrays: per-primitive joint bounds, names, skin
     // and animation payloads, morph geometry ranges and LOD level tables.

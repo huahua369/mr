@@ -2023,10 +2023,19 @@ static_assert(
     "MrMaterialInfo.alpha_mode has drifted from mr::asset::AlphaMode");
 
 // The v1 identity: source code in the high half, node index in the low half.
-// A single installed source keeps the high half zero, so this is the node
-// index in every scene the library can install today.
-MrEntityId entityIdOf(std::size_t node)
+// A single installed source keeps the high half zero, so this is the node index
+// in every single-source scene. A merged scene reports the source whose node
+// range holds the index; the ranges partition the node table, so the first
+// match is the only one.
+MrEntityId entityIdOf(const mr::asset::Scene& scene, std::size_t node)
 {
+    for (std::size_t source = 0; source < scene.sources.size(); ++source) {
+        const mr::asset::SceneSource& range = scene.sources[source];
+        if (node >= range.firstNode && node - range.firstNode < range.nodeCount) {
+            return (static_cast<MrEntityId>(source) << 32) |
+                static_cast<MrEntityId>(node);
+        }
+    }
     return static_cast<MrEntityId>(node);
 }
 
@@ -2104,13 +2113,14 @@ MR_API MrResult mr_scene_node_info(
         return MR_ERR_INVALID_ARGUMENT;
     }
     const mr::asset::SceneNode& entry = session->renderer.scene().nodes[node];
+    const mr::asset::Scene& scene = session->renderer.scene();
     const std::int64_t parent = entry.parent;
     return applyKnob("mr_scene_node_info", [&] {
         out_info->flags = (entry.inScene ? 1u : 0u) | (entry.hasMatrix ? 2u : 0u);
-        out_info->id = entityIdOf(node);
+        out_info->id = entityIdOf(scene, node);
         out_info->parent = parent < 0
             ? MR_ENTITY_ID_NONE
-            : entityIdOf(static_cast<std::size_t>(parent));
+            : entityIdOf(scene, static_cast<std::size_t>(parent));
         out_info->translation[0] = snapshot.translation.x;
         out_info->translation[1] = snapshot.translation.y;
         out_info->translation[2] = snapshot.translation.z;
@@ -2194,8 +2204,9 @@ MR_API MrResult mr_scene_primitive_info(
     const int node = entry.node;
     return applyKnob("mr_scene_primitive_info", [&] {
         out_info->flags = (entry.skin >= 0 ? 1u : 0u) | (entry.morph >= 0 ? 2u : 0u);
-        out_info->node_id =
-            node < 0 ? MR_ENTITY_ID_NONE : entityIdOf(static_cast<std::size_t>(node));
+        out_info->node_id = node < 0
+            ? MR_ENTITY_ID_NONE
+            : entityIdOf(session->renderer.scene(), static_cast<std::size_t>(node));
         out_info->node_index = node < 0 ? UINT32_MAX : static_cast<uint32_t>(node);
         out_info->material = entry.material;
         out_info->first_index = entry.firstIndex;
@@ -2554,13 +2565,14 @@ MR_API MrResult mr_query_ray(
 
     mr::RayHit hit;
     const bool found = session->renderer.queryRay(origin, direction, hit);
+    const mr::asset::Scene& scene = session->renderer.scene();
     return applyKnob("mr_query_ray", [&] {
         // Every field is written on both answers, so a host that reuses one
         // record across clicks cannot read the previous hit. The identity pair
         // goes to the sentinels that name no entity, because zero is a slot the
         // scene can actually have.
         out_hit->hit = found ? 1u : 0u;
-        out_hit->entity_id = found ? entityIdOf(hit.node) : MR_ENTITY_ID_NONE;
+        out_hit->entity_id = found ? entityIdOf(scene, hit.node) : MR_ENTITY_ID_NONE;
         out_hit->entity_index = found ? static_cast<uint32_t>(hit.node) : UINT32_MAX;
         out_hit->primitive = found ? hit.primitive : 0u;
         out_hit->triangle = found ? hit.triangle : 0u;
@@ -2622,8 +2634,9 @@ MR_API MrResult mr_query_box(
         io_entities->capacity,
         nodes);
     const MrResult written = applyKnob("mr_query_box", [&] {
+        const mr::asset::Scene& scene = session->renderer.scene();
         for (std::size_t index = 0; index < nodes.size(); ++index) {
-            io_entities->entities[index] = entityIdOf(nodes[index]);
+            io_entities->entities[index] = entityIdOf(scene, nodes[index]);
         }
         io_entities->count = static_cast<uint32_t>(matched);
     });

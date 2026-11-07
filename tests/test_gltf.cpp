@@ -1,4 +1,5 @@
 #include "asset/gltf.h"
+#include "asset/merge.h"
 #include "asset/morph.h"
 #include "asset/path.h"
 #include "asset/registry.h"
@@ -3141,6 +3142,500 @@ void testImageSourceKeys()
 #endif
 }
 
+void testSceneMerge()
+{
+    // Two synthetic sources populate every table that merge renumbers, so each
+    // assertion below can name the exact offset or dedupe decision it checks.
+    mr::asset::Scene a;
+    a.path = "a.gltf";
+    a.name = "A";
+    a.vertices.resize(3);
+    a.indices = { 0, 1, 2 };
+    for (int i = 0; i < 3; ++i) {
+        a.vertices[static_cast<std::size_t>(i)].position = glm::vec3(static_cast<float>(i), 0.0f, 0.0f);
+    }
+
+    mr::asset::Primitive firstPrimitive;
+    firstPrimitive.firstIndex = 0;
+    firstPrimitive.indexCount = 3;
+    firstPrimitive.baseVertex = 0;
+    firstPrimitive.vertexCount = 3;
+    firstPrimitive.material = 0;
+    firstPrimitive.node = 1;
+    firstPrimitive.skin = 0;
+    firstPrimitive.morph = 0;
+    firstPrimitive.morphWeightBase = 0;
+    firstPrimitive.morphWeightCount = 1;
+    firstPrimitive.lod = 0;
+    a.primitives.push_back(firstPrimitive);
+
+    mr::asset::Material red;
+    red.name = "red";
+    red.roughnessFactor = 0.5f;
+    red.baseColorFactor = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+    red.baseColorTexture.image = 0;
+    red.baseColorTexture.sampler = 0;
+    a.materials.push_back(red);
+    a.materials.emplace_back();
+
+    a.images.resize(2);
+    a.images[0].sourceKey = "/tex/shared.png";
+    a.samplers.emplace_back();
+
+    a.nodes.resize(2);
+    a.nodes[0].name = "root";
+    a.nodes[0].inScene = true;
+    a.nodes[1].name = "child";
+    a.nodes[1].parent = 0;
+    a.nodes[1].inScene = true;
+    a.nodeOrder = { 0, 1 };
+
+    mr::asset::PunctualLight firstLight;
+    firstLight.node = 1;
+    a.lights.push_back(firstLight);
+
+    mr::asset::Skin firstSkin;
+    firstSkin.joints = { 1 };
+    firstSkin.inverseBindMatrices.push_back(glm::mat4(1.0f));
+    a.skins.push_back(firstSkin);
+
+    mr::asset::Animation spin;
+    spin.name = "spin";
+    mr::asset::AnimationChannel spinChannel;
+    spinChannel.node = 1;
+    spin.channels.push_back(spinChannel);
+    a.animations.push_back(spin);
+
+    mr::asset::MorphGeometry firstMorph;
+    firstMorph.vertexBase = 0;
+    firstMorph.vertexCount = 3;
+    firstMorph.declaredTargetCount = 1;
+    firstMorph.targetCount = 1;
+    firstMorph.deltas.resize(3);
+    a.morphs.push_back(firstMorph);
+    a.nodeMorphWeights.resize(2);
+    a.nodeMorphWeights[1].offset = 0;
+    a.nodeMorphWeights[1].count = 1;
+    a.morphWeightDefaults = { 0.5f };
+
+    mr::asset::LodChain firstChain;
+    firstChain.root = 0;
+    firstChain.levels = { { 0.5f, 1, 1 }, { 0.0f, 1, 1 } };
+    a.lodChains.push_back(firstChain);
+
+    a.dracoPrimitives = 1;
+    a.variants = { "a", "b" };
+    a.selectedVariant = 1;
+    a.boundsMin = glm::vec3(-1.0f);
+    a.boundsMax = glm::vec3(1.0f);
+
+    mr::asset::Scene b;
+    b.path = "b.gltf";
+    b.name = "B";
+    b.vertices.resize(3);
+    b.indices = { 0, 1, 2 };
+
+    mr::asset::Primitive secondPrimitive = firstPrimitive;
+    secondPrimitive.node = 1;
+    b.primitives.push_back(secondPrimitive);
+    mr::asset::Primitive staticPrimitive = firstPrimitive;
+    staticPrimitive.material = 2;
+    staticPrimitive.node = 1;
+    staticPrimitive.skin = -1;
+    staticPrimitive.morph = -1;
+    staticPrimitive.lod = -1;
+    b.primitives.push_back(staticPrimitive);
+
+    b.materials.push_back(red);
+    mr::asset::Material blue = red;
+    blue.name = "blue";
+    b.materials.push_back(blue);
+    mr::asset::Material redOtherUv = red;
+    redOtherUv.baseColorTexture.texCoord = 1;
+    b.materials.push_back(redOtherUv);
+    b.materials.emplace_back();
+
+    b.images.resize(2);
+    b.images[0].sourceKey = "/tex/shared.png";
+    b.samplers.emplace_back();
+    mr::asset::SamplerDesc clampSampler;
+    clampSampler.wrapS = 33071;
+    b.samplers.push_back(clampSampler);
+
+    b.nodes.resize(2);
+    b.nodes[0].name = "broot";
+    b.nodes[0].inScene = true;
+    b.nodes[1].name = "bchild";
+    b.nodes[1].parent = 0;
+    b.nodes[1].inScene = true;
+    b.nodeOrder = { 0, 1 };
+
+    mr::asset::PunctualLight secondLight;
+    secondLight.node = 1;
+    b.lights.push_back(secondLight);
+
+    mr::asset::Skin secondSkin;
+    secondSkin.joints = { 1 };
+    secondSkin.inverseBindMatrices.push_back(glm::mat4(1.0f));
+    b.skins.push_back(secondSkin);
+
+    mr::asset::Animation walk;
+    walk.name = "walk";
+    mr::asset::AnimationChannel walkChannel;
+    walkChannel.node = 1;
+    walk.channels.push_back(walkChannel);
+    b.animations.push_back(walk);
+
+    mr::asset::MorphGeometry secondMorph;
+    secondMorph.vertexBase = 0;
+    secondMorph.vertexCount = 3;
+    secondMorph.declaredTargetCount = 1;
+    secondMorph.targetCount = 1;
+    secondMorph.deltas.resize(3);
+    b.morphs.push_back(secondMorph);
+    b.nodeMorphWeights.resize(2);
+    b.nodeMorphWeights[1].offset = 0;
+    b.nodeMorphWeights[1].count = 1;
+    b.morphWeightDefaults = { 0.25f };
+
+    mr::asset::LodChain secondChain;
+    secondChain.root = 0;
+    secondChain.levels = { { 0.5f, 1, 1 }, { 0.0f, 1, 1 } };
+    b.lodChains.push_back(secondChain);
+
+    b.dracoPrimitives = 2;
+    b.variants = { "b", "c" };
+    b.selectedVariant = 0;
+    b.boundsMin = glm::vec3(-2.0f);
+    b.boundsMax = glm::vec3(2.0f);
+
+    std::vector<mr::asset::Scene> pair;
+    pair.push_back(std::move(a));
+    pair.push_back(std::move(b));
+
+    mr::asset::Scene merged;
+    mr::asset::MergeStats stats;
+    std::size_t failedSource = 0;
+    std::string error;
+    check(mr::asset::mergeScenes(std::move(pair), merged, stats, failedSource, error),
+        "the synthetic pair merges");
+    check(error.empty(), "a successful merge leaves the error empty");
+
+    check(merged.sources.size() == 2, "the merged scene records both sources");
+    if (merged.sources.size() == 2) {
+        check(merged.sources[0].path == "a.gltf" && merged.sources[0].firstNode == 0 &&
+                merged.sources[0].nodeCount == 2,
+            "the first source owns the first node range");
+        check(merged.sources[1].path == "b.gltf" && merged.sources[1].firstNode == 2 &&
+                merged.sources[1].nodeCount == 2,
+            "the second source starts at the first node base");
+    }
+    check(merged.path == "a.gltf" && merged.name == "A",
+        "path and name come from the first source");
+
+    check(merged.vertices.size() == 6, "vertices append without dedupe");
+    check(merged.indices.size() == 6, "indices append with the base offset");
+    if (merged.vertices.size() == 6) {
+        check(merged.vertices[3].position.x == 0.0f, "the second source's first vertex lands after the first");
+    }
+
+    check(merged.primitives.size() == 3, "every source primitive survives");
+    if (merged.primitives.size() == 3) {
+        const mr::asset::Primitive& p0 = merged.primitives[0];
+        check(p0.firstIndex == 0 && p0.baseVertex == 0, "the first source keeps its bases");
+        check(p0.material == 0 && p0.node == 1 && p0.skin == 0 && p0.morph == 0 &&
+                p0.lod == 0 && p0.morphWeightBase == 0,
+            "the first source keeps its references");
+        const mr::asset::Primitive& p1 = merged.primitives[1];
+        check(p1.firstIndex == 3 && p1.baseVertex == 3, "the second source shifts index and vertex bases");
+        check(p1.material == 0 && p1.node == 3 && p1.skin == 1 && p1.morph == 1 && p1.lod == 1,
+            "the second source shifts node, skin, morph and chain references");
+        check(p1.morphWeightBase == 1, "the second source shifts its morph weight base");
+        const mr::asset::Primitive& p2 = merged.primitives[2];
+        check(p2.material == 3, "a primitive keeps its own deduplicated material");
+        check(p2.skin == -1 && p2.morph == -1 && p2.lod == -1, "absent references stay -1");
+        check(p2.morphWeightBase == 1, "an un-morphed primitive still takes the weight base");
+    }
+
+    check(merged.materials.size() == 4, "materials dedupe by name and every render field");
+    if (merged.materials.size() == 4) {
+        check(merged.materials[0].name == "red" && merged.materials[0].roughnessFactor == 0.5f,
+            "an equal named material reuses the first occurrence");
+        check(merged.materials[1].name.empty(), "two unnamed fallbacks merge");
+        check(merged.materials[2].name == "blue", "a different name never merges");
+        check(merged.materials[3].name == "red" &&
+                merged.materials[3].baseColorTexture.texCoord == 1,
+            "a different texture texCoord never merges");
+        check(merged.materials[2].baseColorTexture.image == 0,
+            "texture image indices are remapped before comparison");
+    }
+    check(stats.sharedMaterials == 2, "two source materials reused an existing entry");
+
+    check(merged.images.size() == 3, "a shared source key dedupes while empty keys never do");
+    if (merged.images.size() == 3) {
+        check(merged.images[0].sourceKey == "/tex/shared.png", "the shared key lands once");
+        check(merged.images[1].sourceKey.empty() && merged.images[2].sourceKey.empty(),
+            "empty source keys append per occurrence");
+    }
+    check(stats.sharedImages == 1, "one image occurrence reused the shared key");
+
+    check(merged.samplers.size() == 2, "samplers dedupe by value");
+    check(stats.sharedSamplers == 1, "one sampler occurrence reused the equal descriptor");
+
+    check(merged.nodes.size() == 4, "nodes append with the base offset");
+    if (merged.nodes.size() == 4) {
+        check(merged.nodes[1].parent == 0, "the first source keeps its parent");
+        check(merged.nodes[3].parent == 2, "a parent shifts by the node base");
+    }
+    check(merged.nodeOrder.size() == 4 && merged.nodeOrder[2] == 2 && merged.nodeOrder[3] == 3,
+        "node order shifts by the node base");
+
+    check(merged.lights.size() == 2, "lights append in source order");
+    if (merged.lights.size() == 2) {
+        check(merged.lights[0].node == 1 && merged.lights[1].node == 3, "light nodes shift by the node base");
+    }
+
+    check(merged.skins.size() == 2, "skins never cross sources");
+    if (merged.skins.size() == 2) {
+        check(merged.skins[0].joints.size() == 1 && merged.skins[0].joints[0] == 1,
+            "the first skin keeps its joint");
+        check(merged.skins[1].joints.size() == 1 && merged.skins[1].joints[0] == 3,
+            "a skin joint shifts by the node base");
+    }
+
+    check(merged.animations.size() == 2, "one merged animation list");
+    if (merged.animations.size() == 2 && merged.animations[1].channels.size() == 1) {
+        check(merged.animations[0].channels[0].node == 1 &&
+                merged.animations[1].channels[0].node == 3,
+            "animation channels shift by the node base");
+    }
+
+    check(merged.morphs.size() == 2, "morph geometry appends");
+    if (merged.morphs.size() == 2) {
+        check(merged.morphs[0].vertexBase == 0 && merged.morphs[1].vertexBase == 3,
+            "a morph block shifts by the vertex base");
+    }
+
+    check(merged.nodeMorphWeights.size() == 4, "morph weight ranges follow the node table");
+    if (merged.nodeMorphWeights.size() == 4) {
+        check(!merged.nodeMorphWeights[0].valid() && !merged.nodeMorphWeights[2].valid(),
+            "nodes without targets stay invalid");
+        check(merged.nodeMorphWeights[1].offset == 0 && merged.nodeMorphWeights[3].offset == 1,
+            "a weight range shifts by the prior defaults");
+    }
+    check(merged.morphWeightDefaults.size() == 2 && merged.morphWeightDefaults[0] == 0.5f &&
+            merged.morphWeightDefaults[1] == 0.25f,
+        "morph defaults append in source order");
+
+    check(merged.lodChains.size() == 2, "LOD chains never cross sources");
+    if (merged.lodChains.size() == 2) {
+        check(merged.lodChains[0].root == 0 && merged.lodChains[1].root == 2,
+            "a chain root shifts by the node base");
+    }
+
+    check(merged.dracoPrimitives == 3, "Draco counts sum");
+    check(merged.variants.size() == 3 && merged.variants[0] == "a" && merged.variants[1] == "b" &&
+            merged.variants[2] == "c",
+        "variants union in source order");
+    check(merged.selectedVariant == -1, "the merged selection is informational only");
+    check(merged.boundsMin.x == -2.0f && merged.boundsMin.y == -2.0f && merged.boundsMin.z == -2.0f &&
+            merged.boundsMax.x == 2.0f && merged.boundsMax.y == 2.0f && merged.boundsMax.z == 2.0f,
+        "bounds union over the sources");
+
+    // The registry metadata estimate has to bill the source table and its
+    // paths, or a merged entry under-reports its heap footprint.
+    {
+        mr::asset::Scene withSources = merged;
+        const std::size_t full = mr::asset::estimateMetadataBytes(withSources);
+        withSources.sources.clear();
+        const std::size_t withoutSources = mr::asset::estimateMetadataBytes(withSources);
+        check(full >= withoutSources + 2 * sizeof(mr::asset::SceneSource) + 12u,
+            "metadata bytes count the source table and its paths");
+    }
+
+    // An empty source contributes no nodes, no primitives and no bounds.
+    {
+        mr::asset::Scene empty;
+        empty.path = "empty.gltf";
+        mr::asset::Scene solid;
+        solid.path = "solid.gltf";
+        solid.primitives.emplace_back();
+        solid.materials.emplace_back();
+        solid.boundsMin = glm::vec3(-3.0f);
+        solid.boundsMax = glm::vec3(3.0f);
+
+        std::vector<mr::asset::Scene> pair2;
+        pair2.push_back(std::move(empty));
+        pair2.push_back(std::move(solid));
+        mr::asset::Scene merged2;
+        mr::asset::MergeStats stats2;
+        std::size_t failed2 = 0;
+        std::string error2;
+        check(mr::asset::mergeScenes(std::move(pair2), merged2, stats2, failed2, error2),
+            "an empty source is allowed");
+        check(merged2.boundsMin.x == -3.0f && merged2.boundsMax.x == 3.0f,
+            "an empty source does not drag bounds to the origin");
+        check(merged2.sources.size() == 2 && merged2.sources[0].nodeCount == 0 &&
+                merged2.sources[0].firstNode == 0 && merged2.sources[1].firstNode == 0,
+            "an empty source still records its empty node range");
+    }
+
+    // Repeating one source doubles geometry and shares every identity table.
+    {
+        const auto makeDuplicate = []() {
+            mr::asset::Scene scene;
+            scene.path = "dup.gltf";
+            scene.vertices.resize(3);
+            scene.indices = { 0, 1, 2 };
+            mr::asset::Primitive primitive;
+            primitive.indexCount = 3;
+            primitive.vertexCount = 3;
+            scene.primitives.push_back(primitive);
+            mr::asset::Material material;
+            material.name = "dup";
+            scene.materials.push_back(material);
+            mr::asset::ImageData image;
+            image.sourceKey = "/tex/dup.png";
+            scene.images.push_back(image);
+            scene.samplers.emplace_back();
+            return scene;
+        };
+
+        std::vector<mr::asset::Scene> pair3;
+        pair3.push_back(makeDuplicate());
+        pair3.push_back(makeDuplicate());
+        mr::asset::Scene merged3;
+        mr::asset::MergeStats stats3;
+        std::size_t failed3 = 0;
+        std::string error3;
+        check(mr::asset::mergeScenes(std::move(pair3), merged3, stats3, failed3, error3),
+            "a repeated source merges");
+        check(merged3.vertices.size() == 6 && merged3.primitives.size() == 2,
+            "a repeated source doubles its geometry");
+        check(merged3.materials.size() == 1 && merged3.images.size() == 1 &&
+                merged3.samplers.size() == 1,
+            "a repeated source shares its material, image and sampler");
+        check(stats3.sharedMaterials == 1 && stats3.sharedImages == 1 &&
+                stats3.sharedSamplers == 1,
+            "every repeated identity counts as shared");
+        check(merged3.primitives.size() == 2 && merged3.primitives[1].firstIndex == 3,
+            "the repeated geometry still shifts its index base");
+    }
+
+    // An empty request and a request above the source cap are rejected whole.
+    {
+        std::vector<mr::asset::Scene> none;
+        mr::asset::Scene merged4;
+        mr::asset::MergeStats stats4;
+        std::size_t failed4 = 0;
+        std::string error4;
+        check(!mr::asset::mergeScenes(std::move(none), merged4, stats4, failed4, error4),
+            "an empty request is rejected");
+        check(error4.find("at least one source") != std::string::npos,
+            "the empty request says why");
+    }
+    {
+        std::vector<mr::asset::Scene> many(mr::asset::kMaxMergedSources + 1);
+        mr::asset::Scene merged5;
+        mr::asset::MergeStats stats5;
+        std::size_t failed5 = 0;
+        std::string error5;
+        check(!mr::asset::mergeScenes(std::move(many), merged5, stats5, failed5, error5),
+            "more than 64 sources are rejected");
+        check(failed5 == mr::asset::kMaxMergedSources,
+            "the rejection names the first source over the cap");
+        check(error5.find("64 sources") != std::string::npos,
+            "the rejection says how many sources are allowed");
+    }
+
+    // The merged tables are re-checked against the import limits; each overflow
+    // names the source that pushed the total over and leaves the target alone.
+    {
+        mr::asset::Scene kept;
+        kept.path = "keep.gltf";
+        kept.vertices.resize(1);
+
+        mr::asset::Scene first;
+        first.images.resize(100);
+        mr::asset::Scene second;
+        second.images.resize(mr::asset::kMaxImages - 100 + 1);
+        std::vector<mr::asset::Scene> over;
+        over.push_back(std::move(first));
+        over.push_back(std::move(second));
+        mr::asset::MergeStats stats6;
+        std::size_t failed6 = 0;
+        std::string error6;
+        check(!mr::asset::mergeScenes(std::move(over), kept, stats6, failed6, error6),
+            "the merged image table is re-checked");
+        check(failed6 == 1, "the image overflow names the second source");
+        check(error6.find("128 images") != std::string::npos, "the image rejection names the limit");
+        check(kept.path == "keep.gltf" && kept.vertices.size() == 1,
+            "a failed merge leaves the target scene untouched");
+    }
+    {
+        mr::asset::Scene first;
+        first.indices.assign(mr::asset::kMaxIndices / 2 + 1, 0u);
+        mr::asset::Scene second;
+        second.indices.assign(mr::asset::kMaxIndices / 2 + 1, 0u);
+        std::vector<mr::asset::Scene> over;
+        over.push_back(std::move(first));
+        over.push_back(std::move(second));
+        mr::asset::Scene merged7;
+        mr::asset::MergeStats stats7;
+        std::size_t failed7 = 0;
+        std::string error7;
+        check(!mr::asset::mergeScenes(std::move(over), merged7, stats7, failed7, error7),
+            "the merged index total is re-checked");
+        check(failed7 == 1, "the index overflow names the second source");
+        check(error7.find("24000000 indices") != std::string::npos,
+            "the index rejection names the limit");
+    }
+    {
+        mr::asset::Scene first;
+        first.materials.resize(2049);
+        for (std::size_t i = 0; i < first.materials.size(); ++i) {
+            first.materials[i].name = "m" + std::to_string(i);
+        }
+        mr::asset::Scene second;
+        second.materials.resize(2049);
+        for (std::size_t i = 0; i < second.materials.size(); ++i) {
+            second.materials[i].name = "n" + std::to_string(i);
+        }
+        std::vector<mr::asset::Scene> over;
+        over.push_back(std::move(first));
+        over.push_back(std::move(second));
+        mr::asset::Scene merged8;
+        mr::asset::MergeStats stats8;
+        std::size_t failed8 = 0;
+        std::string error8;
+        check(!mr::asset::mergeScenes(std::move(over), merged8, stats8, failed8, error8),
+            "the merged material table is re-checked");
+        check(failed8 == 1, "the material overflow names the second source");
+        check(error8.find("4096 materials") != std::string::npos,
+            "the material rejection names the limit");
+    }
+    {
+        mr::asset::Scene first;
+        first.materials.emplace_back();
+        first.primitives.resize(mr::asset::kMaxPrimitives / 2 + 1);
+        mr::asset::Scene second;
+        second.materials.emplace_back();
+        second.primitives.resize(mr::asset::kMaxPrimitives / 2 + 1);
+        std::vector<mr::asset::Scene> over;
+        over.push_back(std::move(first));
+        over.push_back(std::move(second));
+        mr::asset::Scene merged9;
+        mr::asset::MergeStats stats9;
+        std::size_t failed9 = 0;
+        std::string error9;
+        check(!mr::asset::mergeScenes(std::move(over), merged9, stats9, failed9, error9),
+            "the merged primitive total is re-checked");
+        check(failed9 == 1, "the primitive overflow names the second source");
+        check(error9.find("65536 primitives") != std::string::npos,
+            "the primitive rejection names the limit");
+    }
+}
+
 void testFailures()
 {
     expectFailure("triangles_strip.gltf", "triangle strips are rejected");
@@ -3194,6 +3689,7 @@ int main()
     testLodChains();
     testLodLevelCap();
     testLodValidation();
+    testSceneMerge();
     testFailures();
 
     if (failures != 0) {
