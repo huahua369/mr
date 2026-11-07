@@ -23,7 +23,7 @@
 #define INTEROP_USAGE \
     "usage: mr_interop_host --window | --device | --refuse | --span\n" \
     "                     --events | --viewport | --lines\n" \
-    "                     --multi\n" \
+    "                     --multi | --editor\n" \
     "                     [--model PATH] [--frames N] [--capture PATH]\n" \
     "                     [--driver NAME] [--shader-dir PATH]\n"
 
@@ -1080,6 +1080,315 @@ static int runMultiViewportArm(
     return failures;
 }
 
+/* The editor arm (M11-07 batch E7): one source, one scene, and E1-E6 in front
+ * of the host together -- two viewports, introspection, a material factor write
+ * and its restore, a retained-geometry ray and box query, and a host line list.
+ * The fixture is minimal_cube.glb because every number is small enough to pin:
+ * one node, one primitive, one material, 24 vertices, 36 indices, 12 triangles.
+ * The line leg also closes the combination E6 left unread: a host line list
+ * drawn in two viewports of one frame and cleared back to the two solo pictures. */
+static int runEditorArm(MrDesc* desc, SDL_GPUDevice* device, const char* capture)
+{
+    static const float eye[3] = { 2.0f, 1.6f, 2.0f };
+    static const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    static const MrLineVertex gizmo[10] = {
+        { { -1.2f, -1.2f, 0.0f, 1.0f }, { 2.0f, 0.0f, 0.0f, 1.0f } },
+        { {  1.2f, -1.2f, 0.0f, 1.0f }, { 2.0f, 0.0f, 0.0f, 1.0f } },
+        { {  1.2f, -1.2f, 0.0f, 1.0f }, { 2.0f, 1.0f, 0.0f, 1.0f } },
+        { {  1.2f,  1.2f, 0.0f, 1.0f }, { 2.0f, 1.0f, 0.0f, 1.0f } },
+        { {  1.2f,  1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.2f,  1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.2f,  1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.2f, -1.2f, 0.0f, 1.0f }, { 0.0f, 2.0f, 1.0f, 1.0f } },
+        { { -1.9f,  0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f } },
+        { {  1.9f,  0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f } }
+    };
+    MrRenderer* renderer = NULL;
+    MrViewportDesc sized = MR_VIEWPORT_DESC_INIT;
+    MrViewport* perspective = NULL;
+    MrViewport* orthographic = NULL;
+    MrNodeInfo node = MR_NODE_INFO_INIT;
+    MrPrimitiveInfo primitive = MR_PRIMITIVE_INFO_INIT;
+    MrMaterialParams original = MR_MATERIAL_PARAMS_INIT;
+    MrMaterialParams changed = MR_MATERIAL_PARAMS_INIT;
+    MrRay ray = MR_RAY_INIT;
+    MrRayHit hit = MR_RAY_HIT_INIT;
+    MrBox box = { (uint32_t)sizeof(MrBox), { 0.0f, 0.0f, 0.0f },
+        { 1.0f, 1.0f, 1.0f } };
+    MrEntityId entities[4] = { 0u, 0u, 0u, 0u };
+    MrEntityList list = { (uint32_t)sizeof(MrEntityList), 4u, 0u, entities };
+    char perspectiveSolo[512];
+    char orthoSolo[512];
+    char perspectivePair[512];
+    char orthoPair[512];
+    char materialBlue[512];
+    char materialRestored[512];
+    char linesPerspective[512];
+    char linesOrtho[512];
+    char clearedPerspective[512];
+    char clearedOrtho[512];
+    char nodeName[128];
+    char materialName[128];
+    uint64_t generation = 0;
+    uint32_t nodes = 0;
+    uint32_t primitives = 0;
+    uint32_t materials = 0;
+    size_t nonzero = 0;
+    int frame = 0;
+    int ready = 0;
+    int failures = 0;
+    long differing = 0;
+
+    renderer = mr_create(desc);
+    if (!renderer) {
+        report("editor: mr_create failed");
+        return 1;
+    }
+    if (mr_set_present_mode(renderer, MR_PRESENT_HOST) != MR_OK) {
+        report("editor: mr_set_present_mode(MR_PRESENT_HOST) failed");
+        mr_destroy(renderer);
+        return 1;
+    }
+    for (frame = 0; frame < 600 && !ready; ++frame) {
+        uint32_t isReady = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("editor: mr_begin_frame failed while waiting for the scene");
+            mr_destroy(renderer);
+            return 1;
+        }
+        if (mr_is_scene_ready(renderer, &isReady) == MR_OK && isReady) {
+            ready = 1;
+        }
+    }
+    if (!ready) {
+        printf("mr_interop_host: editor: the scene never became ready\n");
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    /* Introspection: the smallest fixture pins every count and both names. */
+    if (mr_world_generation(renderer, &generation) != MR_OK || generation == 0u) {
+        failures += 1;
+    }
+    if (mr_scene_node_count(renderer, &nodes) != MR_OK || nodes != 1u) {
+        failures += 1;
+    }
+    if (mr_scene_node_info(renderer, 0u, &node) != MR_OK ||
+        (node.flags & 1u) == 0u || node.parent != MR_ENTITY_ID_NONE ||
+        node.id != 0u) {
+        failures += 1;
+    }
+    nodeName[0] = '\0';
+    if (mr_scene_node_name(renderer, 0u, nodeName, (uint32_t)sizeof(nodeName)) != MR_OK) {
+        failures += 1;
+    }
+    if (mr_scene_primitive_count(renderer, &primitives) != MR_OK || primitives != 1u) {
+        failures += 1;
+    }
+    if (mr_scene_primitive_info(renderer, 0u, &primitive) != MR_OK ||
+        primitive.node_index != 0u || primitive.material != 0u ||
+        primitive.index_count != 36u || primitive.vertex_count != 24u) {
+        failures += 1;
+    }
+    if (mr_material_count(renderer, &materials) != MR_OK || materials != 1u) {
+        failures += 1;
+    }
+    materialName[0] = '\0';
+    if (mr_material_name(renderer, 0u, materialName, (uint32_t)sizeof(materialName)) !=
+            MR_OK ||
+        strcmp(materialName, "Orange") != 0) {
+        failures += 1;
+    }
+    printf("mr_interop_host: editor: generation %llu, nodes %u, primitives %u, "
+        "materials %u, node \"%s\", material \"%s\"\n",
+        (unsigned long long)generation, (unsigned)nodes, (unsigned)primitives,
+        (unsigned)materials, nodeName, materialName);
+
+    sized.width = 640u;
+    sized.height = 360u;
+    if (mr_viewport_create(renderer, &sized, &perspective) != MR_OK ||
+        mr_viewport_create(renderer, &sized, &orthographic) != MR_OK ||
+        !perspective || !orthographic) {
+        report("editor: the two viewports were not created");
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+    if (!poseViewport(renderer, perspective, 0, eye, origin) ||
+        !poseViewport(renderer, orthographic, 1, eye, origin)) {
+        printf("mr_interop_host: editor: a view was not accepted\n");
+        mr_viewport_destroy(renderer, perspective);
+        mr_viewport_destroy(renderer, orthographic);
+        mr_destroy(renderer);
+        return failures + 1;
+    }
+
+    derivePath(capture, "persp", perspectiveSolo, sizeof(perspectiveSolo));
+    derivePath(capture, "ortho", orthoSolo, sizeof(orthoSolo));
+    derivePath(capture, "persp-pair", perspectivePair, sizeof(perspectivePair));
+    derivePath(capture, "ortho-pair", orthoPair, sizeof(orthoPair));
+    derivePath(capture, "material-blue", materialBlue, sizeof(materialBlue));
+    derivePath(capture, "material-restored", materialRestored,
+        sizeof(materialRestored));
+    derivePath(capture, "lines-persp", linesPerspective, sizeof(linesPerspective));
+    derivePath(capture, "lines-ortho", linesOrtho, sizeof(linesOrtho));
+    derivePath(capture, "clear-persp", clearedPerspective,
+        sizeof(clearedPerspective));
+    derivePath(capture, "clear-ortho", clearedOrtho, sizeof(clearedOrtho));
+
+    /* Two solo pictures first: the perspective and the orthographic views must
+     * not be the same picture before the pair below can mean anything. */
+    if (!renderReadback(renderer, perspective, device, 640, 360, perspectiveSolo,
+            &nonzero) ||
+        nonzero == 0) {
+        printf("mr_interop_host: editor: the perspective solo picture is not there\n");
+        failures += 1;
+    }
+    if (!renderReadback(renderer, orthographic, device, 640, 360, orthoSolo,
+            &nonzero) ||
+        nonzero == 0) {
+        printf("mr_interop_host: editor: the orthographic solo picture is not there\n");
+        failures += 1;
+    }
+    differing = countDifferingBytes(perspectiveSolo, orthoSolo);
+    if (differing <= 0) {
+        printf("mr_interop_host: editor: the two views are the same picture\n");
+        failures += 1;
+    }
+
+    /* One host frame, two submits: each picture must be the one that viewport
+     * drew alone. */
+    if (!submitViewport(renderer, perspective) ||
+        !submitViewport(renderer, orthographic) ||
+        !waitSubmitted(renderer, orthographic) ||
+        !readViewport(renderer, perspective, device, 640, 360, perspectivePair, NULL) ||
+        !readViewport(renderer, orthographic, device, 640, 360, orthoPair, NULL)) {
+        printf("mr_interop_host: editor: the paired frame did not read back\n");
+        failures += 1;
+    } else if (filesDiffer(perspectivePair, perspectiveSolo) ||
+        filesDiffer(orthoPair, orthoSolo)) {
+        printf("mr_interop_host: editor: a paired picture is not its solo\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: editor: the two views differ by %ld bytes and "
+            "each pair picture equals its solo\n", differing);
+    }
+
+    /* The material write and its restore, judged by bytes: the write must move
+     * the picture, the restore must put it back exactly. */
+    if (mr_material_get_params(renderer, 0u, &original) != MR_OK) {
+        report("editor: mr_material_get_params failed");
+        failures += 1;
+    } else {
+        changed = original;
+        changed.base_color_factor[0] = 0.10f;
+        changed.base_color_factor[1] = 0.20f;
+        changed.base_color_factor[2] = 0.90f;
+        changed.base_color_factor[3] = 1.0f;
+        if (mr_material_set_params(renderer, 0u, &changed) != MR_OK) {
+            report("editor: mr_material_set_params failed");
+            failures += 1;
+        } else if (!renderReadback(renderer, perspective, device, 640, 360,
+                       materialBlue, &nonzero) ||
+            nonzero == 0) {
+            printf("mr_interop_host: editor: the written material did not draw\n");
+            failures += 1;
+        } else {
+            differing = countDifferingBytes(perspectiveSolo, materialBlue);
+            if (differing <= 0) {
+                printf("mr_interop_host: editor: the material write did not change "
+                    "the picture\n");
+                failures += 1;
+            }
+        }
+        if (mr_material_set_params(renderer, 0u, &original) != MR_OK) {
+            report("editor: the material restore failed");
+            failures += 1;
+        } else if (!renderReadback(renderer, perspective, device, 640, 360,
+                       materialRestored, &nonzero) ||
+            nonzero == 0) {
+            printf("mr_interop_host: editor: the restored material did not draw\n");
+            failures += 1;
+        } else if (filesDiffer(materialRestored, perspectiveSolo)) {
+            printf("mr_interop_host: editor: the restored picture is not the solo\n");
+            failures += 1;
+        } else {
+            printf("mr_interop_host: editor: material write moved %ld bytes, "
+                "restore equals the solo\n", differing);
+        }
+    }
+
+    /* Retained geometry: the ray through the centre and the box around it. */
+    ray.size = MR_RAY_V0_SIZE;
+    ray.origin[0] = 0.0f;
+    ray.origin[1] = 0.0f;
+    ray.origin[2] = 3.0f;
+    ray.direction[0] = 0.0f;
+    ray.direction[1] = 0.0f;
+    ray.direction[2] = -1.0f;
+    if (mr_query_ray(renderer, &ray, &hit) != MR_OK || hit.hit != 1u ||
+        hit.entity_index != 0u || hit.primitive != 0u || hit.triangle >= 12u ||
+        hit.t < 2.25f - 0.001f || hit.t > 2.25f + 0.001f) {
+        printf("mr_interop_host: editor: the centre ray did not hit the cube\n");
+        failures += 1;
+    }
+    if (mr_query_box(renderer, &box, &list) != MR_OK || list.count != 1u ||
+        list.entities == NULL || list.entities[0] != 0u) {
+        printf("mr_interop_host: editor: the box query did not return the node\n");
+        failures += 1;
+    }
+    printf("mr_interop_host: editor: ray hits node %u primitive %u triangle %u at "
+        "t %.6f; box returns %u\n",
+        (unsigned)hit.entity_index, (unsigned)hit.primitive, (unsigned)hit.triangle,
+        (double)hit.t, (unsigned)list.count);
+
+    /* Host lines in both viewports of one frame, then cleared back to the two
+     * solo pictures: the E5 x E6 combination E6 registered as unproven. */
+    if (mr_overlay_set_lines(renderer, gizmo, 10u) != MR_OK) {
+        report("editor: mr_overlay_set_lines failed");
+        failures += 1;
+    } else if (!submitViewport(renderer, perspective) ||
+        !submitViewport(renderer, orthographic) ||
+        !waitSubmitted(renderer, orthographic) ||
+        !readViewport(renderer, perspective, device, 640, 360, linesPerspective, NULL) ||
+        !readViewport(renderer, orthographic, device, 640, 360, linesOrtho, NULL)) {
+        printf("mr_interop_host: editor: the line frame did not read back\n");
+        failures += 1;
+    } else {
+        const long first = countDifferingBytes(perspectiveSolo, linesPerspective);
+        const long second = countDifferingBytes(orthoSolo, linesOrtho);
+        if (first <= 0 || second <= 0) {
+            printf("mr_interop_host: editor: the line list is not in both views\n");
+            failures += 1;
+        }
+        printf("mr_interop_host: editor: lines change both viewports by %ld / %ld "
+            "bytes\n", first, second);
+    }
+    if (mr_overlay_clear(renderer) != MR_OK) {
+        report("editor: mr_overlay_clear failed");
+        failures += 1;
+    } else if (!submitViewport(renderer, perspective) ||
+        !submitViewport(renderer, orthographic) ||
+        !waitSubmitted(renderer, orthographic) ||
+        !readViewport(renderer, perspective, device, 640, 360, clearedPerspective,
+            NULL) ||
+        !readViewport(renderer, orthographic, device, 640, 360, clearedOrtho, NULL)) {
+        printf("mr_interop_host: editor: the cleared frame did not read back\n");
+        failures += 1;
+    } else if (filesDiffer(clearedPerspective, perspectiveSolo) ||
+        filesDiffer(clearedOrtho, orthoSolo)) {
+        printf("mr_interop_host: editor: clearing the lines did not restore the "
+            "solos\n");
+        failures += 1;
+    } else {
+        printf("mr_interop_host: editor: clearing the lines returns both solos\n");
+    }
+
+    mr_viewport_destroy(renderer, perspective);
+    mr_viewport_destroy(renderer, orthographic);
+    mr_destroy(renderer);
+    return failures == 0 ? 0 : 1;
+}
+
 /* The host line-list arm (M11-05 batch E5). The library-side arm already proves
  * the guards and the overlay itself; what only an attached host can prove is
  * that the lines land in the target the library *lent* -- read back here by the
@@ -1704,6 +2013,8 @@ int main(int argc, char** argv)
             arm = 7;
         } else if (strcmp(argument, "--multi") == 0) {
             arm = 8;
+        } else if (strcmp(argument, "--editor") == 0) {
+            arm = 9;
         } else if (strcmp(argument, "--model") == 0 && value) {
             desc.model_path = value;
             ++index;
@@ -1942,6 +2253,58 @@ int main(int argc, char** argv)
         SDL_DestroyWindow(window);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         printf("mr_interop_host: multi: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
+
+    if (arm == 9) {
+        /* The editor arm needs both halves attached and the CPU geometry
+         * retained: the ray and box queries read the copy the library releases
+         * at the end of an opted-out load. */
+        if (!capture) {
+            fputs("mr_interop_host: --editor needs --capture PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        if (!desc.model_path) {
+            fputs("mr_interop_host: --editor needs --model PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        window = SDL_CreateWindow(
+            "mr_interop_host | editor backend",
+            1280,
+            720,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+        if (!window) {
+            printf("mr_interop_host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        {
+            char reason[256];
+            reason[0] = '\0';
+            device = createHostDevice(driver, reason, sizeof(reason));
+            if (!device) {
+                printf("mr_interop_host: the host device the header promises failed: %s\n",
+                    reason);
+                SDL_DestroyWindow(window);
+                return 1;
+            }
+        }
+        interop.sdl_window = window;
+        interop.sdl_gpu_device = device;
+        desc.interop = &interop;
+        desc.retain_geometry = 1u;
+        printf("mr_interop_host: editor: declare MrDesc %u of %u, interop %u of %u, "
+            "retain_geometry 1\n",
+            (unsigned)desc.size,
+            (unsigned)sizeof(MrDesc),
+            (unsigned)interop.size,
+            (unsigned)sizeof(MrInteropDesc));
+        failures = runEditorArm(&desc, device, capture);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        printf("mr_interop_host: editor: %s\n", failures == 0 ? "PASS" : "FAIL");
         return failures == 0 ? 0 : 1;
     }
 
