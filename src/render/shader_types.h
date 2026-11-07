@@ -16,6 +16,24 @@ struct SceneFrameVS
     glm::mat4 viewProjection;
 };
 
+// Sprite batch vertex uniform (M13-01 E1). right and up are the camera basis
+// of the view that records the frame, so a viewport's sprite batch faces that
+// viewport. Declared here and in shaders/sprite.slang only: putting it in
+// mr_shared.slang would re-preprocess every existing shader.
+struct SpriteFrameVS
+{
+    glm::mat4 viewProjection;
+    glm::vec4 right;
+    glm::vec4 up;
+};
+static_assert(sizeof(SpriteFrameVS) == 96, "SpriteFrameVS drifted from 96 B");
+static_assert(
+    offsetof(SpriteFrameVS, right) == 64,
+    "SpriteFrameVS.right drifted from offset 64");
+static_assert(
+    offsetof(SpriteFrameVS, up) == 80,
+    "SpriteFrameVS.up drifted from offset 80");
+
 // Per-instance payload for the M2-05 instancing path. It is uploaded as an
 // instance-rate vertex buffer, not a constant buffer: the shaders read it as
 // eight float4 attributes (model columns, then normal columns), so the byte

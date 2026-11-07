@@ -798,6 +798,23 @@ class MrLightParams(ctypes.Structure):
     ]
 
 
+# M13-01 E1: the sprite instance. Like MrLineVertex it is an array element with
+# no size preamble, so the whole layout is the mirror and the stride / ceiling
+# below restate the header's two macros.
+MR_SPRITE_INSTANCE_STRIDE = 56
+MR_SPRITE_MAX_INSTANCES = 65536
+
+
+class MrSpriteInstance(ctypes.Structure):
+    _fields_ = [
+        ("position", ctypes.c_float * 3),
+        ("size", ctypes.c_float * 2),
+        ("rotation", ctypes.c_float),
+        ("color", ctypes.c_float * 4),
+        ("uv_rect", ctypes.c_float * 4),
+    ]
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -947,6 +964,13 @@ _PLAIN_FUNCTIONS = {
                                               ctypes.POINTER(MrLightParams)]),
     "mr_light_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                               ctypes.POINTER(MrLightParams)]),
+    # M13-01 E1: the sprite batch. The texture entry takes a path, the instance
+    # entry a record array plus its length, and the clear takes the handle.
+    "mr_sprite_set_texture": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p]),
+    "mr_sprite_set_instances": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                  ctypes.POINTER(MrSpriteInstance),
+                                                  ctypes.c_uint32]),
+    "mr_sprite_clear": (ctypes.c_uint32, [ctypes.c_void_p]),
 }
 
 
@@ -2796,6 +2820,173 @@ def run_lines_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_sprites_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The sprite batch of M13-01 batch E1.
+
+    A mirror host is the only caller that re-derives the 56-byte record, so the
+    layout checks come first: no size preamble, five field groups, stride 56 and
+    the 65,536 ceiling. The renderer half then writes the same three tinted quads
+    the C host's `tint` leg writes, against the same cube and camera, which is
+    what lets the gate compare the two pictures byte for byte.
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrSpriteInstance sizeof", ctypes.sizeof(MrSpriteInstance), 56),
+        ("MrSpriteInstance.position offset", MrSpriteInstance.position.offset, 0),
+        ("MrSpriteInstance.size offset", MrSpriteInstance.size.offset, 12),
+        ("MrSpriteInstance.rotation offset", MrSpriteInstance.rotation.offset, 20),
+        ("MrSpriteInstance.color offset", MrSpriteInstance.color.offset, 24),
+        ("MrSpriteInstance.uv_rect offset", MrSpriteInstance.uv_rect.offset, 40),
+        ("MR_SPRITE_INSTANCE_STRIDE", MR_SPRITE_INSTANCE_STRIDE, 56),
+        ("MR_SPRITE_MAX_INSTANCES", MR_SPRITE_MAX_INSTANCES, 65536),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    failures += refuse("mr_sprite_set_texture",
+        lambda: lib.mr_sprite_set_texture(None, b"x"),
+        "mr_sprite_set_texture: renderer is null.")
+    failures += refuse("mr_sprite_set_instances",
+        lambda: lib.mr_sprite_set_instances(None, None, 1),
+        "mr_sprite_set_instances: renderer is null.")
+    failures += refuse("mr_sprite_clear",
+        lambda: lib.mr_sprite_clear(None),
+        "mr_sprite_clear: renderer is null.")
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def shoot(suffix: str) -> Path | None:
+        if not args.capture:
+            return None
+        base = Path(args.capture)
+        target = base.with_name(f"{base.stem}-{suffix}{base.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_capture -> {target}: {last_error(lib)}")
+            return None
+        print(f"abi_ctypes: sprites: captured {target} ({target.stat().st_size} bytes)")
+        return target
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "sprites")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: sprites: the scene arrived after {waited} frame(s)")
+        if not frames(TIER_FRAMES):
+            failures += 1
+
+        view = MrCameraView()
+        view.size = MR_CAMERA_VIEW_V0_SIZE
+        view.position = (3.0, 2.0, 3.0)
+        view.target = (0.0, 0.0, 0.0)
+        view.up = (0.0, 1.0, 0.0)
+        if lib.mr_set_camera_view(handle, ctypes.byref(view)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_set_camera_view: {last_error(lib)}")
+            return failures + 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+
+        forward = [view.target[i] - view.position[i] for i in range(3)]
+        length = math.sqrt(sum(value * value for value in forward))
+        forward = [value / length for value in forward]
+        right = [
+            forward[1] * view.up[2] - forward[2] * view.up[1],
+            forward[2] * view.up[0] - forward[0] * view.up[2],
+            forward[0] * view.up[1] - forward[1] * view.up[0],
+        ]
+        length = math.sqrt(sum(value * value for value in right))
+        right = [value / length for value in right]
+        up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ]
+        front = [view.target[i] - forward[i] * 2.0 for i in range(3)]
+
+        failures += refuse("mr_sprite_set_texture",
+            lambda: lib.mr_sprite_set_texture(handle, b""),
+            "mr_sprite_set_texture: path is null or empty.")
+        failures += refuse("mr_sprite_set_instances",
+            lambda: lib.mr_sprite_set_instances(handle, None, 1),
+            "mr_sprite_set_instances: instances is null but count is non-zero.")
+        failures += refuse("mr_sprite_set_instances",
+            lambda: lib.mr_sprite_set_instances(handle, None,
+                                                MR_SPRITE_MAX_INSTANCES + 1),
+            "mr_sprite_set_instances: count exceeds MR_SPRITE_MAX_INSTANCES.")
+
+        batch = (MrSpriteInstance * 3)()
+        for index in range(3):
+            offset_x = (index - 1) * 0.5
+            sprite = batch[index]
+            sprite.position = tuple(front[i] + right[i] * offset_x + up[i] * 0.25
+                                    for i in range(3))
+            sprite.size = (0.4, 0.4)
+            sprite.rotation = 0.0
+            sprite.color = (1.0, 0.2, 0.2, 1.0)
+            sprite.uv_rect = (0.0, 0.0, 1.0, 1.0)
+
+        bad = MrSpriteInstance()
+        bad.position = (float("nan"), 0.0, 0.0)
+        bad.size = (1.0, 1.0)
+        bad.color = (1.0, 1.0, 1.0, 1.0)
+        bad.uv_rect = (0.0, 0.0, 1.0, 1.0)
+        failures += refuse("mr_sprite_set_instances position",
+            lambda: lib.mr_sprite_set_instances(handle, ctypes.byref(bad), 1),
+            "mr_sprite_set_instances: instance 0 position is not finite.")
+
+        if lib.mr_sprite_set_instances(handle, batch, 3) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_sprite_set_instances: {last_error(lib)}")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("sprites")
+
+        if lib.mr_sprite_clear(handle) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_sprite_clear: {last_error(lib)}")
+            failures += 1
+        if lib.mr_sprite_set_instances(handle, None, 0) != MR_OK:
+            print(f"abi_ctypes: FAIL a null array with count zero refused: "
+                  f"{last_error(lib)}")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("sprites-cleared")
+    finally:
+        lib.mr_destroy(handle)
+    if not failures:
+        print("abi_ctypes: sprites: 56-byte record, 3 tinted quads, refused 7 call(s), "
+              "cleared twice")
+    return failures
+
+
 def run_camera_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The main-camera pose override of M12-01 batch E1.
 
@@ -4298,7 +4489,7 @@ def main() -> int:
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "pick", "lines", "camera",
-                 "visibility", "lights"),
+                 "visibility", "lights", "sprites"),
         default="both")
     args = parser.parse_args()
 
@@ -4360,6 +4551,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "lights":
         failures += run_lights_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "sprites":
+        failures += run_sprites_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:
