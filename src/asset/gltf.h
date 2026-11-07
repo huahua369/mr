@@ -51,6 +51,12 @@ struct ImageData
     std::size_t byteSize() const;
 };
 
+// Loads a PNG/JPEG/BMP file into an RGBA8 ImageData (M13-00 sprite texture).
+// The path is read with SDL_LoadFile and decoded with stb_image; the 8192-pixel
+// limit is the importer's, and the reason text is the part after the caller's
+// "Sprite texture '<path>':" prefix.
+bool loadImageFile(const std::string& path, ImageData& image, std::string& error);
+
 struct TextureRef
 {
     int image = -1;

@@ -24,7 +24,8 @@ static void usage(void)
         "                   [--pick] [--retain] [--declare BYTES]\n"
         "                   [--lines] [--camera-view] [--visibility]\n"
         "                   [--visibility-gaps]\n"
-        "                   [--lights] [--lights-force-forward-plus] [--lights-disabled]\n",
+        "                   [--lights] [--lights-force-forward-plus] [--lights-disabled]\n"
+        "                   [--sprites]\n",
         stderr);
 }
 
@@ -3350,6 +3351,408 @@ static int lights_arm(MrRenderer* renderer, int mode, const char* capture)
 #undef LIGHTS_EXPECT
 #undef LIGHTS_REFUSE
 
+/* Sprite batch arm (M13-01 E1). minimal_cube.glb spans +/- 0.75; the arm
+ * reads the camera's eye and target so the billboards sit in front of the cube
+ * along the view axis, and puts one small quad behind it to prove the depth
+ * test. Every capture is named <capture>.sprites.<leg>.bmp so the gate can
+ * compare legs without parsing the host's wording. */
+static void sprite_fill(
+    MrSpriteInstance* sprite,
+    const float position[3],
+    float width,
+    float height,
+    float rotation,
+    float r,
+    float g,
+    float b,
+    float a,
+    float u0,
+    float v0,
+    float u1,
+    float v1)
+{
+    memset(sprite, 0, sizeof(*sprite));
+    sprite->position[0] = position[0];
+    sprite->position[1] = position[1];
+    sprite->position[2] = position[2];
+    sprite->size[0] = width;
+    sprite->size[1] = height;
+    sprite->rotation = rotation;
+    sprite->color[0] = r;
+    sprite->color[1] = g;
+    sprite->color[2] = b;
+    sprite->color[3] = a;
+    sprite->uv_rect[0] = u0;
+    sprite->uv_rect[1] = v0;
+    sprite->uv_rect[2] = u1;
+    sprite->uv_rect[3] = v1;
+}
+
+static void sprite_offset(
+    float out[3],
+    const float base[3],
+    const float right[3],
+    const float up[3],
+    float x,
+    float y)
+{
+    out[0] = base[0] + right[0] * x + up[0] * y;
+    out[1] = base[1] + right[1] * x + up[1] * y;
+    out[2] = base[2] + right[2] * x + up[2] * y;
+}
+
+static int sprite_capture(MrRenderer* renderer, const char* capture, const char* leg)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s.sprites.%s.bmp", capture, leg);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (sprites)");
+        return 0;
+    }
+    printf("mr_api_host: sprites: captured %s\n", path);
+    return 1;
+}
+
+static int sprites_arm(MrRenderer* renderer, const char* capture)
+{
+    MrCameraView view = MR_CAMERA_VIEW_INIT;
+    MrSpriteInstance batch[3];
+    MrSpriteInstance one;
+    float forward[3];
+    float right[3];
+    float up[3];
+    float center[3];
+    float front[3];
+    float behind[3];
+    float farPosition[3];
+    float nearPosition[3];
+    float position[3];
+    float length;
+    int waited = 0;
+    int failures = 0;
+    int refusals = 0;
+    int index;
+
+    if (!wait_for_scene(renderer, "sprites", &waited)) {
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "sprites")) {
+        return 1;
+    }
+    if (mr_get_camera_view(renderer, &view) != MR_OK) {
+        report("mr_get_camera_view (sprites)");
+        return 1;
+    }
+    /* The convenience camera frames the fixture tightly; pin a known pose so
+     * the quads sit between the eye and the cube on every machine. */
+    memset(&view, 0, sizeof(view));
+    view.size = (uint32_t)sizeof(view);
+    view.position[0] = 3.0f;
+    view.position[1] = 2.0f;
+    view.position[2] = 3.0f;
+    view.target[0] = 0.0f;
+    view.target[1] = 0.0f;
+    view.target[2] = 0.0f;
+    view.up[0] = 0.0f;
+    view.up[1] = 1.0f;
+    view.up[2] = 0.0f;
+    if (mr_set_camera_view(renderer, &view) != MR_OK) {
+        report("mr_set_camera_view (sprites)");
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "sprites")) {
+        return 1;
+    }
+
+    forward[0] = view.target[0] - view.position[0];
+    forward[1] = view.target[1] - view.position[1];
+    forward[2] = view.target[2] - view.position[2];
+    length = sqrtf(forward[0] * forward[0] + forward[1] * forward[1]
+        + forward[2] * forward[2]);
+    if (length < 1.0e-4f) {
+        fputs("mr_api_host: sprites: the camera eye and target coincide\n", stderr);
+        return 1;
+    }
+    forward[0] /= length;
+    forward[1] /= length;
+    forward[2] /= length;
+    right[0] = forward[1] * view.up[2] - forward[2] * view.up[1];
+    right[1] = forward[2] * view.up[0] - forward[0] * view.up[2];
+    right[2] = forward[0] * view.up[1] - forward[1] * view.up[0];
+    length = sqrtf(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    if (length < 1.0e-4f) {
+        fputs("mr_api_host: sprites: the camera up is parallel to the view\n", stderr);
+        return 1;
+    }
+    right[0] /= length;
+    right[1] /= length;
+    right[2] /= length;
+    up[0] = right[1] * forward[2] - right[2] * forward[1];
+    up[1] = right[2] * forward[0] - right[0] * forward[2];
+    up[2] = right[0] * forward[1] - right[1] * forward[0];
+
+    center[0] = view.target[0];
+    center[1] = view.target[1];
+    center[2] = view.target[2];
+    front[0] = center[0] - forward[0] * 2.0f;
+    front[1] = center[1] - forward[1] * 2.0f;
+    front[2] = center[2] - forward[2] * 2.0f;
+    behind[0] = center[0] + forward[0] * 2.0f;
+    behind[1] = center[1] + forward[1] * 2.0f;
+    behind[2] = center[2] + forward[2] * 2.0f;
+    farPosition[0] = front[0] + forward[0] * 0.8f;
+    farPosition[1] = front[1] + forward[1] * 0.8f;
+    farPosition[2] = front[2] + forward[2] * 0.8f;
+    nearPosition[0] = front[0] - forward[0] * 0.8f;
+    nearPosition[1] = front[1] - forward[1] * 0.8f;
+    nearPosition[2] = front[2] - forward[2] * 0.8f;
+
+    if (!sprite_capture(renderer, capture, "baseline")) {
+        return 1;
+    }
+
+    /* Three tinted quads without a texture: the white 1x1 fallback is what
+     * makes colour-only sprites usable. */
+    for (index = 0; index < 3; ++index) {
+        sprite_offset(position, front, right, up, (float)(index - 1) * 0.5f, 0.25f);
+        sprite_fill(&batch[index], position, 0.4f, 0.4f, 0.0f,
+            1.0f, 0.2f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    }
+    if (mr_sprite_set_instances(renderer, batch, 3) != MR_OK) {
+        report("mr_sprite_set_instances (tint)");
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "tint")) {
+        return 1;
+    }
+
+    if (mr_sprite_set_texture(renderer, "assets/textures/checker.bmp") != MR_OK) {
+        report("mr_sprite_set_texture (checker)");
+        return 1;
+    }
+    sprite_fill(&one, front, 1.2f, 1.2f, 0.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK) {
+        report("mr_sprite_set_instances (texture)");
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "texture")) {
+        return 1;
+    }
+
+    one.uv_rect[0] = 0.0f;
+    one.uv_rect[1] = 0.0f;
+    one.uv_rect[2] = 0.5f;
+    one.uv_rect[3] = 0.5f;
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "uv-left")) {
+        return 1;
+    }
+    one.uv_rect[0] = 0.5f;
+    one.uv_rect[1] = 0.5f;
+    one.uv_rect[2] = 1.0f;
+    one.uv_rect[3] = 1.0f;
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "uv-right")) {
+        return 1;
+    }
+
+    one.uv_rect[0] = 0.0f;
+    one.uv_rect[1] = 0.0f;
+    one.uv_rect[2] = 1.0f;
+    one.uv_rect[3] = 1.0f;
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "rotation-0")) {
+        return 1;
+    }
+    one.rotation = 0.7853981633974483f;
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "rotation-45")) {
+        return 1;
+    }
+    one.rotation = 0.0f;
+    one.size[0] = 0.6f;
+    one.size[1] = 0.6f;
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "size-small")) {
+        return 1;
+    }
+    one.size[0] = 1.2f;
+    one.size[1] = 1.2f;
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "size-large")) {
+        return 1;
+    }
+
+    /* Two overlapping quads at different depths: sorted far-to-near, the two
+     * host orders must produce the same picture. */
+    sprite_fill(&batch[0], farPosition, 0.8f, 0.8f, 0.0f,
+        1.0f, 0.2f, 0.2f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f);
+    sprite_fill(&batch[1], nearPosition, 0.8f, 0.8f, 0.0f,
+        0.2f, 1.0f, 0.2f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, batch, 2) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "sort-far-near")) {
+        return 1;
+    }
+    sprite_fill(&batch[0], nearPosition, 0.8f, 0.8f, 0.0f,
+        0.2f, 1.0f, 0.2f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f);
+    sprite_fill(&batch[1], farPosition, 0.8f, 0.8f, 0.0f,
+        1.0f, 0.2f, 0.2f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, batch, 2) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "sort-near-far")) {
+        return 1;
+    }
+
+    /* Depth: a small quad wholly behind the cube must not change the baseline,
+     * while the same quad in front must. */
+    sprite_fill(&one, behind, 0.2f, 0.2f, 0.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "occluded")) {
+        return 1;
+    }
+    sprite_fill(&one, front, 0.2f, 0.2f, 0.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "in-front")) {
+        return 1;
+    }
+
+    if (mr_sprite_clear(renderer) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "clear")) {
+        return 1;
+    }
+
+    /* Guards: a valid batch is captured first, then every refused write must
+     * leave that batch in place. */
+    sprite_fill(&one, front, 0.4f, 0.4f, 0.0f,
+        0.2f, 0.4f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "guards-before")) {
+        return 1;
+    }
+    if (refused("sprites", "mr_sprite_set_texture null",
+            mr_sprite_set_texture(renderer, NULL))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    if (refused("sprites", "mr_sprite_set_texture empty",
+            mr_sprite_set_texture(renderer, ""))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    if (refused("sprites", "mr_sprite_set_instances null",
+            mr_sprite_set_instances(renderer, NULL, 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    if (refused("sprites", "mr_sprite_set_instances cap",
+            mr_sprite_set_instances(renderer, NULL, MR_SPRITE_MAX_INSTANCES + 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    one.position[0] = NAN;
+    if (refused("sprites", "mr_sprite_set_instances position",
+            mr_sprite_set_instances(renderer, &one, 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    one.position[0] = front[0];
+    one.size[0] = NAN;
+    if (refused("sprites", "mr_sprite_set_instances size",
+            mr_sprite_set_instances(renderer, &one, 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    one.size[0] = 0.4f;
+    one.rotation = NAN;
+    if (refused("sprites", "mr_sprite_set_instances rotation",
+            mr_sprite_set_instances(renderer, &one, 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    one.rotation = 0.0f;
+    one.color[0] = NAN;
+    if (refused("sprites", "mr_sprite_set_instances color",
+            mr_sprite_set_instances(renderer, &one, 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    one.color[0] = 0.2f;
+    one.uv_rect[0] = NAN;
+    if (refused("sprites", "mr_sprite_set_instances uv_rect",
+            mr_sprite_set_instances(renderer, &one, 1u))) {
+        ++refusals;
+    } else {
+        ++failures;
+    }
+    one.uv_rect[0] = 0.0f;
+    if (!run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "guards-after")) {
+        return 1;
+    }
+
+    /* A texture failure is a warning and the previous texture stays bound. */
+    if (mr_sprite_set_texture(renderer, "assets/textures/checker.bmp") != MR_OK) {
+        report("mr_sprite_set_texture (checker retry)");
+        return 1;
+    }
+    sprite_fill(&one, front, 0.8f, 0.8f, 0.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (mr_sprite_set_instances(renderer, &one, 1) != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "texture-ok")) {
+        return 1;
+    }
+    if (mr_sprite_set_texture(renderer, "assets/textures/does-not-exist.png") != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "texture-missing")) {
+        return 1;
+    }
+    if (mr_sprite_set_texture(renderer, "assets/models/minimal_cube.glb") != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "texture-unsupported")) {
+        return 1;
+    }
+    if (mr_sprite_set_texture(renderer, "assets/textures/checker.bmp") != MR_OK
+        || !run_frames(renderer, 2, "sprites")
+        || !sprite_capture(renderer, capture, "texture-retry")) {
+        return 1;
+    }
+
+    printf("mr_api_host: sprites: waited %d frame(s), guards refused %d call(s)\n",
+        waited,
+        refusals);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: sprites: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: sprites: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -3373,6 +3776,7 @@ int main(int argc, char** argv)
     int want_visibility = 0;
     int want_visibility_gaps = 0;
     int want_lights = 0;
+    int want_sprites = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -3461,6 +3865,10 @@ int main(int argc, char** argv)
             lights_mode = 2;
             continue;
         }
+        if (strcmp(argument, "--sprites") == 0) {
+            want_sprites = 1;
+            continue;
+        }
         if (strcmp(argument, "--retain") == 0) {
             desc.retain_geometry = 1u;
             retained = 1;
@@ -3542,6 +3950,12 @@ int main(int argc, char** argv)
      * its front face, which is what makes the depth-free overlay observable. */
     if (want_lines && !model) {
         fputs("mr_api_host: --lines needs --model PATH\n", stderr);
+        return 1;
+    }
+    /* The sprite arm reads the cube fixture's camera and writes a capture per
+     * leg, so both the model and the output prefix have to be given. */
+    if (want_sprites && (!model || !capture)) {
+        fputs("mr_api_host: --sprites needs --model PATH and --capture FILE\n", stderr);
         return 1;
     }
 
@@ -3692,6 +4106,11 @@ int main(int argc, char** argv)
     }
 
     if (want_lights && lights_arm(renderer, lights_mode, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_sprites && sprites_arm(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

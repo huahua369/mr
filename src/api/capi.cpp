@@ -243,6 +243,23 @@ static_assert(
     MR_OVERLAY_MAX_VERTICES == mr::Renderer::kMaxHostLineVertices,
     "MR_OVERLAY_MAX_VERTICES drifted from Renderer::kMaxHostLineVertices");
 
+// The sprite instance is an array element like MrLineVertex, so it has no
+// size preamble; the published stride, the renderer mirror and the ceiling are
+// all pinned here rather than remembered.
+static_assert(sizeof(MrSpriteInstance) == 56, "MrSpriteInstance drifted from 56 B");
+static_assert(
+    offsetof(MrSpriteInstance, uv_rect) == 40,
+    "MrSpriteInstance.uv_rect drifted from offset 40");
+static_assert(
+    sizeof(mr::SpriteInstance) == sizeof(MrSpriteInstance),
+    "mr::SpriteInstance drifted from the published MrSpriteInstance layout");
+static_assert(
+    MR_SPRITE_INSTANCE_STRIDE == sizeof(MrSpriteInstance),
+    "MR_SPRITE_INSTANCE_STRIDE drifted from sizeof(MrSpriteInstance)");
+static_assert(
+    MR_SPRITE_MAX_INSTANCES == mr::Renderer::kMaxSpriteInstances,
+    "MR_SPRITE_MAX_INSTANCES drifted from Renderer::kMaxSpriteInstances");
+
 // And for the shading family of the tier C group: the published numbers are what
 // a host writes into MrPipelineParams.forward_plus, the guard in that entry
 // refuses anything past the third one, and both hold only while the two orders
@@ -2994,6 +3011,123 @@ MR_API MrResult mr_light_set_params(
     return applyKnob("mr_light_set_params", [&] {
         session->renderer.setLightParams(static_cast<std::size_t>(light), values);
     });
+}
+
+// Sprite batch (M13-01 E1). The path entry copies a string and the instance
+// entry copies an array; neither touches the GPU, because the decode and the
+// upload both belong to the next drawn frame. The instance entry validates the
+// whole array before it copies anything, so a rejected call leaves the
+// previous batch exactly as it was.
+MR_API MrResult mr_sprite_set_texture(MrRenderer* renderer, const char* path)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_sprite_set_texture", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (path == nullptr || path[0] == '\0') {
+        remember("mr_sprite_set_texture: path is null or empty.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_sprite_set_texture", [&] {
+        session->renderer.setSpriteTexture(path);
+    });
+}
+
+MR_API MrResult mr_sprite_set_instances(
+    MrRenderer* renderer,
+    const MrSpriteInstance* instances,
+    uint32_t count)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_sprite_set_instances", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (count > MR_SPRITE_MAX_INSTANCES) {
+        remember("mr_sprite_set_instances: count exceeds MR_SPRITE_MAX_INSTANCES.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (instances == nullptr && count > 0u) {
+        remember("mr_sprite_set_instances: instances is null but count is non-zero.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    for (uint32_t index = 0; index < count; ++index) {
+        const MrSpriteInstance& instance = instances[index];
+        for (int component = 0; component < 3; ++component) {
+            if (!std::isfinite(instance.position[component])) {
+                remember("mr_sprite_set_instances: instance " +
+                    std::to_string(index) + " position is not finite.");
+                mr::logError("%s", g_lastError.c_str());
+                return MR_ERR_INVALID_ARGUMENT;
+            }
+        }
+        for (int component = 0; component < 2; ++component) {
+            if (!std::isfinite(instance.size[component])) {
+                remember("mr_sprite_set_instances: instance " +
+                    std::to_string(index) + " size is not finite.");
+                mr::logError("%s", g_lastError.c_str());
+                return MR_ERR_INVALID_ARGUMENT;
+            }
+        }
+        if (!std::isfinite(instance.rotation)) {
+            remember("mr_sprite_set_instances: instance " +
+                std::to_string(index) + " rotation is not finite.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+        for (int component = 0; component < 4; ++component) {
+            if (!std::isfinite(instance.color[component])) {
+                remember("mr_sprite_set_instances: instance " +
+                    std::to_string(index) + " color is not finite.");
+                mr::logError("%s", g_lastError.c_str());
+                return MR_ERR_INVALID_ARGUMENT;
+            }
+        }
+        for (int component = 0; component < 4; ++component) {
+            if (!std::isfinite(instance.uv_rect[component])) {
+                remember("mr_sprite_set_instances: instance " +
+                    std::to_string(index) + " uv_rect is not finite.");
+                mr::logError("%s", g_lastError.c_str());
+                return MR_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+
+    return applyKnob("mr_sprite_set_instances", [&] {
+        std::vector<mr::SpriteInstance> batch(count);
+        for (uint32_t index = 0; index < count; ++index) {
+            const MrSpriteInstance& source = instances[index];
+            batch[index].position = glm::vec3(
+                source.position[0],
+                source.position[1],
+                source.position[2]);
+            batch[index].size = glm::vec2(source.size[0], source.size[1]);
+            batch[index].rotation = source.rotation;
+            batch[index].color = glm::vec4(
+                source.color[0],
+                source.color[1],
+                source.color[2],
+                source.color[3]);
+            batch[index].uvRect = glm::vec4(
+                source.uv_rect[0],
+                source.uv_rect[1],
+                source.uv_rect[2],
+                source.uv_rect[3]);
+        }
+        session->renderer.setSpriteInstances(batch.data(), count);
+    });
+}
+
+MR_API MrResult mr_sprite_clear(MrRenderer* renderer)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_sprite_clear", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_sprite_clear", [&] { session->renderer.clearSprites(); });
 }
 
 }

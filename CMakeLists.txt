@@ -251,6 +251,8 @@ mr_add_shader_variant(shadowmap_debug vertex VSMain)
 mr_add_shader_variant(shadowmap_debug fragment PSMain)
 mr_add_shader_variant(overlay_line vertex VSMain)
 mr_add_shader_variant(overlay_line fragment PSMain)
+mr_add_shader_variant(sprite vertex VSMain)
+mr_add_shader_variant(sprite fragment PSMain)
 mr_add_shader_variant(ibl_filter vertex VSMain)
 mr_add_shader_variant(ibl_filter fragment PSMain)
 mr_add_shader_variant(brdf_lut vertex VSMain)
@@ -487,7 +489,10 @@ set(MR_CAPI_SYMBOLS
   mr_entity_get_visible
   mr_light_count
   mr_light_get_params
-  mr_light_set_params)
+  mr_light_set_params
+  mr_sprite_set_texture
+  mr_sprite_set_instances
+  mr_sprite_clear)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

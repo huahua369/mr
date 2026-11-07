@@ -1752,6 +1752,60 @@ extern "C"
         uint32_t light,
         const MrLightParams* params);
 
+    /* ---------------------------------------------------------------------
+     * Game-runtime backend, batch M13-01 (E1): sprite batches.
+     *
+     * A sprite batch is one host-owned array of view-plane quads that share one
+     * texture. The batch is independent of the loaded scene: it survives a
+     * model load, is drawn on top of the opaque and transmission content but
+     * before bloom / tone mapping, and keeps its own pipeline and sampler.
+     * mr_sprite_set_texture copies the path and decodes it on the first drawn
+     * frame, so every GPU write stays on the frame thread; a failed decode
+     * logs a warning and keeps the previous texture. No texture has been set
+     * when the batch first draws: the library's 1x1 white fallback is used,
+     * which makes colour-only quads usable without an image.
+     * ------------------------------------------------------------------- */
+
+    /* One sprite instance. position is world space, size is the width and
+     * height in world units on the camera's right / up plane, rotation is the
+     * counter-clockwise angle around the view axis in radians, color is linear
+     * RGBA, and uv_rect is (u0, v0, u1, v1) with (0, 0) at the texture's
+     * top-left. There is no size preamble: this struct is an array element, the
+     * way MrLineVertex is, and its 56 B stride is published below. */
+    typedef struct MrSpriteInstance
+    {
+        float position[3];
+        float size[2];
+        float rotation;
+        float color[4];
+        float uv_rect[4];
+    } MrSpriteInstance;
+
+#define MR_SPRITE_INSTANCE_STRIDE 56u
+
+/* The ceiling mr_sprite_set_instances refuses above: 65,536 instances at 56 B
+ * is 3.5 MiB in each of the two in-flight slots. */
+#define MR_SPRITE_MAX_INSTANCES 65536u
+
+    /* Stores the texture path; the decode and upload happen on the next drawn
+     * frame. NULL and an empty path are refused. The call succeeds even when
+     * the file turns out to be unreadable: the failure is the warning
+     * "Sprite texture '<path>': ..." and the previous texture stays bound. */
+    MR_API MrResult mr_sprite_set_texture(
+        MrRenderer* renderer,
+        const char* path);
+
+    /* Replaces the batch with a copy of the array. Every float must be finite;
+     * a rejected call leaves the previous batch untouched. count 0 is the same
+     * as mr_sprite_clear, and null with zero is legal. */
+    MR_API MrResult mr_sprite_set_instances(
+        MrRenderer* renderer,
+        const MrSpriteInstance* instances,
+        uint32_t count);
+
+    /* Empties the batch and keeps the texture. */
+    MR_API MrResult mr_sprite_clear(MrRenderer* renderer);
+
 #if defined(__cplusplus)
 }
 #endif

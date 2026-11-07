@@ -257,6 +257,19 @@ struct LineVertex
     glm::vec4 color{1.0f};
 };
 
+// One sprite instance (M13-01 E1). The facade copies MrSpriteInstance
+// component by component into this, so the published 56 B layout stays the
+// caller's contract while the renderer keeps glm types. The array is uploaded
+// as an instance-rate vertex stream, not as a constant buffer.
+struct SpriteInstance
+{
+    glm::vec3 position{0.0f};
+    glm::vec2 size{1.0f};
+    float rotation = 0.0f;
+    glm::vec4 color{1.0f};
+    glm::vec4 uvRect{0.0f, 0.0f, 1.0f, 1.0f};
+};
+
 // The view a viewport renders with, in the renderer's own terms. The facade
 // validates and copies the published MrViewParams into this.
 struct ViewportView
@@ -358,6 +371,16 @@ public:
     {
         return static_cast<std::uint32_t>(hostLines_.size());
     }
+
+    // Sprite batches (M13-01 E1). The texture path is copied and decoded on the
+    // next drawn frame; the instance array is copied whole and sorted per frame
+    // by the camera it is drawn with. Both are host state, not scene state: they
+    // survive a model load and only mr_destroy ends them.
+    static constexpr std::uint32_t kMaxSpriteInstances = 65536u;
+
+    void setSpriteTexture(const std::string& path);
+    void setSpriteInstances(const SpriteInstance* instances, std::uint32_t count);
+    void clearSprites() { setSpriteInstances(nullptr, 0); }
 
     // Attached-form window geometry and state (M8-01 batch E7). The convenience
     // form reads the window it owns through SDL every time it needs the size;
@@ -1049,6 +1072,11 @@ private:
         gpu::Buffer hostLineBuffer;
         gpu::TransferBuffer hostLineTransfer;
         std::uint32_t hostLineGeneration = 0;
+        // Sprite instance stream (M13-01 E1). One slot per frame, rewritten on
+        // every drawn sprite frame because the sort follows the camera. Sized
+        // on demand and grown only, like the host line pair above.
+        gpu::Buffer spriteInstanceBuffer;
+        gpu::TransferBuffer spriteInstanceTransfer;
         // Forward+ cluster data (M6-01 P2): the up-to-256 entry light list and
         // its 16 B params are rewritten every frame because the view-space
         // centers follow the camera; counts/indices are written by the compute
@@ -1228,6 +1256,19 @@ private:
     bool ensureHostLineBuffers(FrameResources& frame, std::string& error);
     bool uploadHostLineData(SDL_GPUCommandBuffer* command, FrameResources& frame);
     void releaseHostLineBuffers();
+
+    // Sprite batch (M13-01 E1). The texture decode / upload runs at the top of
+    // a drawn frame, the sort + upload before the HDR pass that stores depth
+    // for the sprite pass, and the pass itself after OIT / transmission.
+    bool createSpriteResources(std::string& error);
+    void applyPendingSpriteTexture();
+    void releaseRetiredSpriteTextures();
+    bool ensureSpriteInstanceBuffers(FrameResources& frame, std::uint32_t bytes, std::string& error);
+    bool uploadSpriteInstances(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const glm::vec3& cameraPosition);
+    void releaseSpriteInstanceBuffers();
 
     bool createShadowResources(std::string& error);
     bool createIblResources(std::string& error);
@@ -1500,6 +1541,11 @@ private:
         const shader::SceneFrameVS& frameVS,
         const shader::SceneFramePS& framePS,
         SDL_GPUTexture* depthTexture);
+    void renderSpritePass(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const shader::SpriteFrameVS& frameVS,
+        SDL_GPUTexture* depthTexture);
     // Refracts the copied pre-transmission colour through every transmissive
     // surface and replaces those pixels. Runs between the main pass and OIT.
     void renderTransmissionPass(
@@ -1680,6 +1726,8 @@ private:
     gpu::Shader shadowMapDebugFragmentShader_;
     gpu::Shader overlayLineVertexShader_;
     gpu::Shader overlayLineFragmentShader_;
+    gpu::Shader spriteVertexShader_;
+    gpu::Shader spriteFragmentShader_;
     gpu::Shader skyCubeVertexShader_;
     gpu::Shader skyCubeFragmentShader_;
     gpu::Shader iblFilterVertexShader_;
@@ -1707,6 +1755,7 @@ private:
     std::array<SDL_GPUGraphicsPipeline*, kVertexVariants * 2> prepassPipelines_{};
     gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
+    gpu::GraphicsPipeline spritePipeline_;
     gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
@@ -1738,6 +1787,7 @@ private:
     // the border at the frame edges, where repeat wrapping would sample the
     // opposite edge instead of the edge texel.
     gpu::Sampler postSampler_;
+    gpu::Sampler spriteSampler_;
     glm::mat4 shadowViewProjection_{ 1.0f };
     float shadowWorldTexelSize_ = 1.0f;
     int shadowMapSize_ = 2048;
@@ -2013,6 +2063,27 @@ private:
     std::vector<LineVertex> hostLines_;
     std::uint32_t hostLineGeneration_ = 1;
     std::uint32_t hostLineBytes_ = 0;
+
+    // Sprite batch (M13-01 E1): host order is kept in spriteInstances_; the
+    // per-frame far-to-near copy lives in spriteScratch_. The texture path is
+    // decoded once per generation, and an old texture waits in the retired
+    // list until the frame submissions that could still sample it have landed.
+    struct RetiredSpriteTexture
+    {
+        gpu::Texture texture;
+        std::uint64_t releaseAfterSubmit = 0;
+    };
+
+    std::vector<SpriteInstance> spriteInstances_;
+    std::vector<SpriteInstance> spriteScratch_;
+    std::string spriteTexturePath_;
+    std::uint32_t spriteTextureGeneration_ = 1;
+    std::uint32_t spriteTextureAppliedGeneration_ = 1;
+    gpu::Texture spriteTexture_;
+    std::size_t spriteTextureBytes_ = 0;
+    std::uint32_t spriteInstanceBytes_ = 0;
+    std::vector<RetiredSpriteTexture> retiredSpriteTextures_;
+    std::uint64_t frameSubmits_ = 0;
     std::uint32_t lastLodCulledPrimitives_ = 0;
     std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};
     std::uint64_t lastTrianglesDrawn_ = 0;

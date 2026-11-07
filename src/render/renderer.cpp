@@ -1165,6 +1165,15 @@ void Renderer::logResidentMemory() const
     if (frames_[0].hostLineBuffer) {
         overlays += static_cast<std::size_t>(hostLineBytes_) * kFramesInFlight;
     }
+    // Sprite batch (M13-01 E1): both instance slots and the current texture.
+    // A default path with no sprite state adds nothing, so the historical total
+    // is unchanged.
+    if (frames_[0].spriteInstanceBuffer) {
+        overlays += static_cast<std::size_t>(spriteInstanceBytes_) * kFramesInFlight;
+    }
+    if (spriteTexture_) {
+        overlays += spriteTextureBytes_;
+    }
     const std::size_t shadowMap = shadowMap_
         ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ * kDepthBytes
         : 0;
@@ -1367,6 +1376,8 @@ void Renderer::shutdown()
     bloomDownsamplePipeline_.reset();
     bloomPrefilterPipeline_.reset();
     overlayLinePipeline_.reset();
+    spritePipeline_.reset();
+    spriteSampler_.reset();
     skyPipeline_.reset();
     pipelineCache_.clear();
     scenePipelines_.fill(nullptr);
@@ -1392,6 +1403,8 @@ void Renderer::shutdown()
     skyCubeVertexShader_.reset();
     overlayLineFragmentShader_.reset();
     overlayLineVertexShader_.reset();
+    spriteFragmentShader_.reset();
+    spriteVertexShader_.reset();
     shadowMapDebugFragmentShader_.reset();
     shadowMapDebugVertexShader_.reset();
     tonemapFragmentShader_.reset();
@@ -1431,6 +1444,18 @@ void Renderer::shutdown()
     hostLines_.clear();
     hostLineGeneration_ = 1;
     releaseHostLineBuffers();
+    // Sprite host state goes with the session; the two textures the ledger may
+    // still hold are released through their own owners.
+    spriteInstances_.clear();
+    spriteScratch_.clear();
+    spriteTexture_.reset();
+    retiredSpriteTextures_.clear();
+    spriteTexturePath_.clear();
+    spriteTextureGeneration_ = 1;
+    spriteTextureAppliedGeneration_ = 1;
+    spriteTextureBytes_ = 0;
+    releaseSpriteInstanceBuffers();
+    frameSubmits_ = 0;
     opaqueDraws_.clear();
     transparentDraws_.clear();
     transmissionDraws_.clear();
@@ -3613,6 +3638,10 @@ bool Renderer::loadShaders(std::string& error)
         joinPath(config_.shaderDir, "overlay_line.vert." + extension);
     const std::string overlayLineFragmentPath =
         joinPath(config_.shaderDir, "overlay_line.frag." + extension);
+    const std::string spriteVertexPath =
+        joinPath(config_.shaderDir, "sprite.vert." + extension);
+    const std::string spriteFragmentPath =
+        joinPath(config_.shaderDir, "sprite.frag." + extension);
     const std::string skyCubeVertexPath =
         joinPath(config_.shaderDir, "sky_cube.vert." + extension);
     const std::string skyCubeFragmentPath =
@@ -3702,6 +3731,22 @@ bool Renderer::loadShaders(std::string& error)
             0,
             0,
             overlayLineFragmentShader_,
+            error)
+        && device_->createShader(
+            spriteVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            1,
+            spriteVertexShader_,
+            error)
+        && device_->createShader(
+            spriteFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            0,
+            spriteFragmentShader_,
             error)
         && device_->createShader(
             skyCubeVertexPath,
@@ -4032,12 +4077,13 @@ bool Renderer::createPipelines(std::string& error)
             "fxaa-screenshot",
             fxaaScreenshotPipeline_,
             error)
-        || !createOverlayLinePipeline(error)) {
+        || !createOverlayLinePipeline(error)
+        || !createSpriteResources(error)) {
         return false;
     }
 
     logInfo("Pipelines created: %u scene, %u shadow, sky, 2 tonemap, 2 shadow-map debug, "
-            "3 bloom, 2 fxaa, overlay line",
+            "3 bloom, 2 fxaa, overlay line, sprite",
         scenePipelineCount,
         shadowPipelineCount);
     if (config_.screenAo) {
@@ -4697,6 +4743,128 @@ bool Renderer::createOverlayLinePipeline(std::string& error)
     }
 
     overlayLinePipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
+    return true;
+}
+
+bool Renderer::createSpriteResources(std::string& error)
+{
+    static_assert(sizeof(SpriteInstance) == 56, "SpriteInstance drifted from 56 B");
+    static_assert(
+        offsetof(SpriteInstance, uvRect) == 40,
+        "SpriteInstance.uvRect drifted from offset 40");
+
+    if (!spriteVertexShader_ || !spriteFragmentShader_) {
+        error = "The sprite shaders were not loaded.";
+        return false;
+    }
+
+    SDL_GPUSamplerCreateInfo samplerInfo{};
+    samplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+    samplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    samplerInfo.max_anisotropy = 1.0f;
+    samplerInfo.min_lod = 0.0f;
+    samplerInfo.max_lod = 1000.0f;
+
+    SDL_PropertiesID samplerProperties = SDL_CreateProperties();
+    if (samplerProperties) {
+        SDL_SetStringProperty(
+            samplerProperties,
+            SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING,
+            "sprite-linear");
+        samplerInfo.props = samplerProperties;
+    }
+    SDL_GPUSampler* samplerHandle = SDL_CreateGPUSampler(device_->handle(), &samplerInfo);
+    if (samplerProperties) {
+        SDL_DestroyProperties(samplerProperties);
+    }
+    if (!samplerHandle) {
+        error = "SDL_CreateGPUSampler failed for sprite-linear: " + std::string(SDL_GetError());
+        return false;
+    }
+    spriteSampler_ = gpu::Sampler(device_->handle(), samplerHandle);
+
+    SDL_GPUVertexBufferDescription bufferDescription{};
+    bufferDescription.slot = 0;
+    bufferDescription.pitch = sizeof(SpriteInstance);
+    bufferDescription.input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
+
+    SDL_GPUVertexAttribute attributes[5]{};
+    attributes[0].location = 0;
+    attributes[0].buffer_slot = 0;
+    attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[0].offset = static_cast<Uint32>(offsetof(SpriteInstance, position));
+    attributes[1].location = 1;
+    attributes[1].buffer_slot = 0;
+    attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attributes[1].offset = static_cast<Uint32>(offsetof(SpriteInstance, size));
+    attributes[2].location = 2;
+    attributes[2].buffer_slot = 0;
+    attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT;
+    attributes[2].offset = static_cast<Uint32>(offsetof(SpriteInstance, rotation));
+    attributes[3].location = 3;
+    attributes[3].buffer_slot = 0;
+    attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[3].offset = static_cast<Uint32>(offsetof(SpriteInstance, color));
+    attributes[4].location = 4;
+    attributes[4].buffer_slot = 0;
+    attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[4].offset = static_cast<Uint32>(offsetof(SpriteInstance, uvRect));
+
+    SDL_GPUVertexInputState vertexInputState{};
+    vertexInputState.vertex_buffer_descriptions = &bufferDescription;
+    vertexInputState.num_vertex_buffers = 1;
+    vertexInputState.vertex_attributes = attributes;
+    vertexInputState.num_vertex_attributes = 5;
+
+    SDL_GPUColorTargetDescription colorTarget{};
+    colorTarget.format = kHdrFormat;
+    colorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    colorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    colorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorTarget.blend_state.enable_blend = true;
+
+    SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
+    targetInfo.color_target_descriptions = &colorTarget;
+    targetInfo.num_color_targets = 1;
+    targetInfo.depth_stencil_format = kDepthFormat;
+    targetInfo.has_depth_stencil_target = true;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.vertex_shader = spriteVertexShader_.get();
+    pipelineInfo.fragment_shader = spriteFragmentShader_.get();
+    pipelineInfo.vertex_input_state = vertexInputState;
+    pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipelineInfo.rasterizer_state.enable_depth_clip = true;
+    pipelineInfo.multisample_state.sample_count = sampleCount_;
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+    pipelineInfo.depth_stencil_state.enable_depth_test = true;
+    pipelineInfo.depth_stencil_state.enable_depth_write = false;
+    pipelineInfo.target_info = targetInfo;
+
+    SDL_PropertiesID properties = createPipelineProperties("sprite");
+    pipelineInfo.props = properties;
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    if (properties) {
+        SDL_DestroyProperties(properties);
+    }
+    if (!handle) {
+        error = "SDL_CreateGPUGraphicsPipeline failed for sprite: " +
+            std::string(SDL_GetError());
+        return false;
+    }
+
+    spritePipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
 }
 
@@ -8630,6 +8798,212 @@ void Renderer::releaseHostLineBuffers()
     hostLineBytes_ = 0;
 }
 
+void Renderer::setSpriteTexture(const std::string& path)
+{
+    spriteTexturePath_ = path;
+    ++spriteTextureGeneration_;
+    if (spriteTextureGeneration_ == 0) {
+        spriteTextureGeneration_ = 1;
+    }
+}
+
+void Renderer::setSpriteInstances(const SpriteInstance* instances, std::uint32_t count)
+{
+    if (count == 0) {
+        spriteInstances_.clear();
+        return;
+    }
+    spriteInstances_.assign(instances, instances + count);
+}
+
+void Renderer::releaseRetiredSpriteTextures()
+{
+    retiredSpriteTextures_.erase(
+        std::remove_if(
+            retiredSpriteTextures_.begin(),
+            retiredSpriteTextures_.end(),
+            [this](const RetiredSpriteTexture& retired) {
+                return frameSubmits_ >= retired.releaseAfterSubmit;
+            }),
+        retiredSpriteTextures_.end());
+}
+
+void Renderer::applyPendingSpriteTexture()
+{
+    if (spriteTextureAppliedGeneration_ == spriteTextureGeneration_) {
+        return;
+    }
+    spriteTextureAppliedGeneration_ = spriteTextureGeneration_;
+    if (spriteTexturePath_.empty()) {
+        return;
+    }
+
+    asset::ImageData image;
+    std::string reason;
+    if (!asset::loadImageFile(spriteTexturePath_, image, reason)) {
+        logWarn("Sprite texture '%s': %s.", spriteTexturePath_.c_str(), reason.c_str());
+        return;
+    }
+
+    const std::vector<MipLevel> mips = buildMipChain(image, true, false);
+    std::vector<gpu::Device::TextureMipData> uploads;
+    uploads.reserve(mips.size());
+    for (const MipLevel& mip : mips) {
+        uploads.push_back(gpu::Device::TextureMipData{
+            mip.pixels.data(),
+            mip.width,
+            mip.height,
+            0,
+        });
+    }
+
+    gpu::Texture texture;
+    std::string error;
+    if (!device_->createTextureWithRgba8Mips(
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            uploads.data(),
+            static_cast<Uint32>(uploads.size()),
+            texture,
+            error)) {
+        logWarn("Sprite texture '%s': %s.", spriteTexturePath_.c_str(), error.c_str());
+        return;
+    }
+
+    if (spriteTexture_) {
+        retiredSpriteTextures_.push_back(RetiredSpriteTexture{
+            std::move(spriteTexture_),
+            frameSubmits_ + kFramesInFlight,
+        });
+    }
+    spriteTexture_ = std::move(texture);
+    spriteTextureBytes_ = mipChainBytes(mips);
+    logInfo(
+        "Sprite texture: '%s' | %ux%u | %zu mip(s) | %.2f MiB",
+        spriteTexturePath_.c_str(),
+        image.width,
+        image.height,
+        mips.size(),
+        static_cast<double>(spriteTextureBytes_) / (1024.0 * 1024.0));
+}
+
+bool Renderer::ensureSpriteInstanceBuffers(
+    FrameResources& frame,
+    std::uint32_t bytes,
+    std::string& error)
+{
+    if (frame.spriteInstanceBuffer && spriteInstanceBytes_ >= bytes) {
+        return true;
+    }
+
+    releaseSpriteInstanceBuffers();
+    for (FrameResources& slot : frames_) {
+        SDL_GPUBufferCreateInfo bufferInfo{};
+        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+        bufferInfo.size = bytes;
+        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+        if (!buffer) {
+            error = std::string("SDL_CreateGPUBuffer failed for the sprite batch: ") +
+                SDL_GetError();
+            return false;
+        }
+        slot.spriteInstanceBuffer = gpu::Buffer(device_->handle(), buffer);
+
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = bytes;
+        SDL_GPUTransferBuffer* transfer =
+            SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+        if (!transfer) {
+            error = std::string(
+                "SDL_CreateGPUTransferBuffer failed for the sprite batch: ") +
+                SDL_GetError();
+            return false;
+        }
+        slot.spriteInstanceTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+    }
+    spriteInstanceBytes_ = bytes;
+    logInfo(
+        "Sprite instance buffers: %zu slot(s) x %u B for %u instance(s)",
+        frames_.size(),
+        bytes,
+        static_cast<std::uint32_t>(spriteInstances_.size()));
+    return true;
+}
+
+bool Renderer::uploadSpriteInstances(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const glm::vec3& cameraPosition)
+{
+    if (spriteInstances_.empty()) {
+        return true;
+    }
+
+    const Uint32 byteSize = static_cast<Uint32>(
+        spriteInstances_.size() * sizeof(SpriteInstance));
+    std::string error;
+    if (!ensureSpriteInstanceBuffers(frame, byteSize, error)) {
+        logError("%s", error.empty() ? "The sprite batch buffers could not be created."
+                                     : error.c_str());
+        return false;
+    }
+
+    spriteScratch_ = spriteInstances_;
+    const auto distanceSquared = [&cameraPosition](const SpriteInstance& instance) {
+        const double dx = static_cast<double>(instance.position.x) -
+            static_cast<double>(cameraPosition.x);
+        const double dy = static_cast<double>(instance.position.y) -
+            static_cast<double>(cameraPosition.y);
+        const double dz = static_cast<double>(instance.position.z) -
+            static_cast<double>(cameraPosition.z);
+        return dx * dx + dy * dy + dz * dz;
+    };
+    std::stable_sort(
+        spriteScratch_.begin(),
+        spriteScratch_.end(),
+        [&distanceSquared](const SpriteInstance& left, const SpriteInstance& right) {
+            return distanceSquared(left) > distanceSquared(right);
+        });
+
+    void* mapped = SDL_MapGPUTransferBuffer(
+        device_->handle(),
+        frame.spriteInstanceTransfer.get(),
+        false);
+    if (!mapped) {
+        logError("SDL_MapGPUTransferBuffer failed for the sprite batch: %s", SDL_GetError());
+        return false;
+    }
+    std::memcpy(mapped, spriteScratch_.data(), byteSize);
+    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.spriteInstanceTransfer.get());
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+    if (!copyPass) {
+        logError("SDL_BeginGPUCopyPass failed for the sprite batch: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUTransferBufferLocation source{};
+    source.transfer_buffer = frame.spriteInstanceTransfer.get();
+    source.offset = 0;
+    SDL_GPUBufferRegion destination{};
+    destination.buffer = frame.spriteInstanceBuffer.get();
+    destination.offset = 0;
+    destination.size = byteSize;
+    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    return true;
+}
+
+void Renderer::releaseSpriteInstanceBuffers()
+{
+    for (FrameResources& frame : frames_) {
+        frame.spriteInstanceBuffer.reset();
+        frame.spriteInstanceTransfer.reset();
+    }
+    spriteInstanceBytes_ = 0;
+}
+
 SDL_GPUTexture* Renderer::resolveTexture(
     const asset::TextureRef& reference,
     bool srgbSlot,
@@ -9832,6 +10206,7 @@ bool Renderer::renderFrame(std::string& error)
     lastRecordMs_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - recordStart).count();
     frame.fence = gpu::Fence(device_->handle(), rawFence);
+    ++frameSubmits_;
     if (submitInjected) {
         // The fence the real submit produced is owned by the frame slot before
         // the injected failure is reported, so nothing escapes the ledger.
@@ -9943,6 +10318,7 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
         return false;
     }
     gpu::Fence fence(device_->handle(), rawFence);
+    ++frameSubmits_;
 
     if (!SDL_WaitForGPUFences(device_->handle(), true, &rawFence, 1)) {
         error = std::string("SDL_WaitForGPUFences failed: ") + SDL_GetError();
@@ -10264,6 +10640,7 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
     lastRecordMs_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - recordStart).count();
     hostFence_ = gpu::Fence(device_->handle(), rawFence);
+    ++frameSubmits_;
     return true;
 }
 
@@ -10632,6 +11009,12 @@ void Renderer::renderContent(
     // leaves the override null and keeps the slot's texture.
     SDL_GPUTexture* sceneDepth = depthOverride ? depthOverride : frame.depth.get();
 
+    // Sprite host state (M13-01 E1): the retired textures whose sampling frames
+    // have landed are released here, and a path set since the last draw is
+    // decoded on this frame thread before anything is recorded.
+    releaseRetiredSpriteTextures();
+    applyPendingSpriteTexture();
+
     lastDrawCalls_ = 0;
     lastInstances_ = 0;
     lastBatches_ = 0;
@@ -10660,6 +11043,17 @@ void Renderer::renderContent(
     const glm::vec3 cameraPosition =
         viewOverride ? viewOverride->position : camera_.position();
     const float cameraRadius = viewOverride ? viewOverride->radius : camera_.radius();
+
+    // Sprite batches sort against the view that records this pass, so a viewport
+    // gets its own order. The upload precedes the HDR pass because that pass
+    // has to keep depth for the sprite pass when this batch will draw.
+    bool drawSprites = false;
+    if (!spriteInstances_.empty() && spritePipeline_ && spriteSampler_) {
+        if (!uploadSpriteInstances(command, frame, cameraPosition)) {
+            return;
+        }
+        drawSprites = true;
+    }
 
     shader::SceneFrameVS frameVS{};
     shader::SceneFramePS framePS{};
@@ -10787,7 +11181,7 @@ void Renderer::renderContent(
     depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
     // The accumulation and transmission passes read the opaque depth buffer, so
     // it has to survive this pass when either one runs.
-    depthTarget.store_op = (oitEnabled_ || hasTransmission)
+    depthTarget.store_op = (oitEnabled_ || hasTransmission || drawSprites)
         ? SDL_GPU_STOREOP_STORE
         : SDL_GPU_STOREOP_DONT_CARE;
     depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
@@ -10934,6 +11328,21 @@ void Renderer::renderContent(
         const auto oitStart = std::chrono::steady_clock::now();
         renderOitPass(command, frame, frameVS, framePS, sceneDepth);
         recordPassTiming(PassTimingOit, elapsedMilliseconds(oitStart));
+    }
+
+    if (drawSprites) {
+        // The camera basis is the row pair of this view, so the library frame
+        // and every viewport face their own camera. The pass is recorded last:
+        // sprites sit in HDR ahead of the OIT resolve and bloom / tonemap.
+        shader::SpriteFrameVS spriteVS{};
+        spriteVS.viewProjection = viewProjection;
+        spriteVS.right = glm::vec4(
+            glm::normalize(glm::vec3(view[0][0], view[1][0], view[2][0])),
+            0.0f);
+        spriteVS.up = glm::vec4(
+            glm::normalize(glm::vec3(view[0][1], view[1][1], view[2][1])),
+            0.0f);
+        renderSpritePass(command, frame, spriteVS, sceneDepth);
     }
 }
 
@@ -11143,6 +11552,64 @@ void Renderer::renderOitPass(
     bindSceneResources(command, renderPass, frame, frameVS, framePS);
     drawBatches(command, renderPass, frame, transparentBatches_, BatchPipeline::Oit);
     SDL_EndGPURenderPass(renderPass);
+}
+
+void Renderer::renderSpritePass(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    const shader::SpriteFrameVS& frameVS,
+    SDL_GPUTexture* depthTexture)
+{
+    if (spriteInstances_.empty() || !frame.spriteInstanceBuffer || !spritePipeline_) {
+        return;
+    }
+
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = msaaEnabled() ? frame.msaaColor.get() : frame.hdrColor.get();
+    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
+    if (msaaEnabled()) {
+        colorTarget.store_op = SDL_GPU_STOREOP_RESOLVE;
+        colorTarget.resolve_texture = frame.hdrColor.get();
+    } else {
+        colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+    }
+
+    SDL_GPUDepthStencilTargetInfo depthTarget{};
+    depthTarget.texture = depthTexture;
+    depthTarget.load_op = SDL_GPU_LOADOP_LOAD;
+    // The sprite pass reads the opaque depth it occludes against but never
+    // writes it: a sprite must not hide a later source of transparency.
+    depthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
+    if (!renderPass) {
+        return;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, spritePipeline_.get());
+    SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+
+    SDL_GPUBufferBinding vertexBinding{};
+    vertexBinding.buffer = frame.spriteInstanceBuffer.get();
+    vertexBinding.offset = 0;
+    SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1);
+
+    SDL_GPUTextureSamplerBinding textureBinding{};
+    textureBinding.texture = spriteTexture_ ? spriteTexture_.get() : defaultWhiteSrgb_.get();
+    textureBinding.sampler = spriteSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+
+    SDL_DrawGPUPrimitives(
+        renderPass,
+        6,
+        static_cast<Uint32>(spriteInstances_.size()),
+        0,
+        0);
+    SDL_EndGPURenderPass(renderPass);
+    ++lastDrawCalls_;
 }
 
 void Renderer::renderTransmissionPass(
