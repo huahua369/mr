@@ -58,6 +58,23 @@ public:
     void toggleMode(SDL_Window* window);
     void releaseMouse(SDL_Window* window);
 
+    // Main-camera pose override (M12-01 E1). The read path (view matrix,
+    // position, forward) uses the override while it is set; the orbit / fly
+    // state keeps evolving underneath, so clearing it returns to whatever the
+    // convenience camera holds. up is normalized by the caller.
+    void setPoseOverride(
+        const glm::vec3& position,
+        const glm::vec3& target,
+        const glm::vec3& up);
+    void clearPoseOverride();
+    bool hasPoseOverride() const { return poseOverride_; }
+    void poseOverride(glm::vec3& position, glm::vec3& target, glm::vec3& up) const
+    {
+        position = overridePosition_;
+        target = overrideTarget_;
+        up = overrideUp_;
+    }
+
     glm::mat4 viewMatrix() const;
     glm::mat4 projectionMatrix(float aspect) const;
     glm::vec3 position() const;
@@ -97,6 +114,11 @@ private:
 
     bool externalInput_ = false;
     bool externalKeys_[SDL_SCANCODE_COUNT] = {};
+
+    bool poseOverride_ = false;
+    glm::vec3 overridePosition_{ 0.0f };
+    glm::vec3 overrideTarget_{ 0.0f, 0.0f, -1.0f };
+    glm::vec3 overrideUp_{ 0.0f, 1.0f, 0.0f };
 };
 
 }

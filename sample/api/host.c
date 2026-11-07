@@ -22,7 +22,7 @@ static void usage(void)
         "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
         "                   [--entities] [--introspect] [--material]\n"
         "                   [--pick] [--retain] [--declare BYTES]\n"
-        "                   [--lines]\n",
+        "                   [--lines] [--camera-view]\n",
         stderr);
 }
 
@@ -2420,6 +2420,225 @@ static int lines(MrRenderer* renderer, const char* capture)
 #undef LINES_REFUSE
 #undef LINES_REFUSE_AS
 
+/* The main-camera pose arm (M12-01 batch E1). The gate's hard judgement is
+ * byte-level: the capture after mr_reset_camera_view must equal the capture
+ * taken before any override existed, and the override capture must differ from
+ * both. Everything before that is the argument surface -- six refusals and one
+ * normalized read-back. */
+#define CAMERA_REFUSE(entry, call, want)                                      \
+    do {                                                                      \
+        const MrResult result_ = (call);                                      \
+        if (result_ != MR_ERR_INVALID_ARGUMENT) {                             \
+            fprintf(stderr, "mr_api_host: camera: %s answered %d, wanted %d\n", \
+                (entry), (int)result_, (int)MR_ERR_INVALID_ARGUMENT);         \
+            ++failures;                                                       \
+        } else {                                                              \
+            char text_[192];                                                  \
+            if (mr_get_last_error(text_, (uint32_t)sizeof(text_)) == MR_OK && \
+                strcmp(text_, (want)) != 0) {                                 \
+                fprintf(stderr, "mr_api_host: camera: %s text \"%s\", wanted \"%s\"\n", \
+                    (entry), text_, (want));                                  \
+                ++failures;                                                   \
+            } else {                                                          \
+                ++refusals;                                                   \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
+#define CAMERA_EXPECT(condition, message)                                     \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: camera: %s\n", (message));          \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int sameView(const MrCameraView* first, const MrCameraView* second)
+{
+    int index;
+    for (index = 0; index < 3; ++index) {
+        if (first->position[index] != second->position[index]) {
+            return 0;
+        }
+        if (first->target[index] != second->target[index]) {
+            return 0;
+        }
+        if (first->up[index] != second->up[index]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int camera_view(MrRenderer* renderer, const char* capture)
+{
+    MrCameraView baseline = MR_CAMERA_VIEW_INIT;
+    MrCameraView written = MR_CAMERA_VIEW_INIT;
+    MrCameraView readback = MR_CAMERA_VIEW_INIT;
+    MrCameraView scaled = MR_CAMERA_VIEW_INIT;
+    MrCameraView after = MR_CAMERA_VIEW_INIT;
+    MrCameraView empty = MR_CAMERA_VIEW_INIT;
+    MrCameraView parallel = MR_CAMERA_VIEW_INIT;
+    MrCameraView nonFinite = MR_CAMERA_VIEW_INIT;
+    MrCameraView closed = MR_CAMERA_VIEW_INIT;
+    char basePath[512];
+    char movedPath[512];
+    char resetPath[512];
+    int failures = 0;
+    int refusals = 0;
+
+    CAMERA_REFUSE("mr_set_camera_view",
+        mr_set_camera_view(NULL, &written), "mr_set_camera_view: renderer is null.");
+    CAMERA_REFUSE("mr_get_camera_view",
+        mr_get_camera_view(NULL, &readback), "mr_get_camera_view: renderer is null.");
+    CAMERA_REFUSE("mr_reset_camera_view",
+        mr_reset_camera_view(NULL), "mr_reset_camera_view: renderer is null.");
+
+    if (mr_get_camera_view(renderer, &baseline) != MR_OK) {
+        report("mr_get_camera_view (baseline)");
+        return 1;
+    }
+    CAMERA_EXPECT(baseline.up[0] == 0.0f && baseline.up[1] == 1.0f &&
+            baseline.up[2] == 0.0f, "the convenience camera's up is not world-up");
+    CAMERA_EXPECT(baseline.position[0] != 0.0f || baseline.position[1] != 0.0f ||
+            baseline.position[2] != 0.0f, "the convenience camera sits at the origin");
+
+    written.position[0] = 3.0f;
+    written.position[1] = 2.0f;
+    written.position[2] = 3.0f;
+    written.target[0] = 0.0f;
+    written.target[1] = 0.0f;
+    written.target[2] = 0.0f;
+    written.up[0] = 0.0f;
+    written.up[1] = 1.0f;
+    written.up[2] = 0.0f;
+    if (mr_set_camera_view(renderer, &written) != MR_OK) {
+        report("mr_set_camera_view");
+        return 1;
+    }
+    if (mr_get_camera_view(renderer, &readback) != MR_OK ||
+        !sameView(&readback, &written)) {
+        CAMERA_EXPECT(0, "the pose did not round trip");
+    } else {
+        printf("mr_api_host: camera: eye %.3f %.3f %.3f, target %.3f %.3f %.3f\n",
+            (double)readback.position[0], (double)readback.position[1],
+            (double)readback.position[2], (double)readback.target[0],
+            (double)readback.target[1], (double)readback.target[2]);
+    }
+
+    /* A scaled up is normalized on the way in. */
+    scaled = written;
+    scaled.up[1] = 7.0f;
+    if (mr_set_camera_view(renderer, &scaled) != MR_OK) {
+        CAMERA_EXPECT(0, "the scaled-up write was refused");
+    } else if (mr_get_camera_view(renderer, &after) != MR_OK ||
+        after.up[1] != 1.0f || after.up[0] != 0.0f || after.up[2] != 0.0f) {
+        CAMERA_EXPECT(0, "the stored up is not the unit vector");
+    }
+
+    empty = written;
+    empty.up[0] = 0.0f;
+    empty.up[1] = 0.0f;
+    empty.up[2] = 0.0f;
+    CAMERA_REFUSE("mr_set_camera_view", mr_set_camera_view(renderer, &empty),
+        "mr_set_camera_view: up has zero length.");
+    parallel = written;
+    parallel.target[0] = 3.0f;
+    parallel.target[1] = 2.0f;
+    parallel.target[2] = 3.0f;
+    CAMERA_REFUSE("mr_set_camera_view", mr_set_camera_view(renderer, &parallel),
+        "mr_set_camera_view: target coincides with position.");
+    closed = written;
+    closed.up[0] = 0.0f;
+    closed.up[1] = 0.0f;
+    closed.up[2] = 1.0f;
+    closed.position[0] = 0.0f;
+    closed.position[1] = 0.0f;
+    closed.position[2] = 3.0f;
+    closed.target[0] = 0.0f;
+    closed.target[1] = 0.0f;
+    closed.target[2] = 0.0f;
+    CAMERA_REFUSE("mr_set_camera_view", mr_set_camera_view(renderer, &closed),
+        "mr_set_camera_view: up is parallel to the view direction.");
+    nonFinite = written;
+    nonFinite.position[0] = nanf("");
+    CAMERA_REFUSE("mr_set_camera_view", mr_set_camera_view(renderer, &nonFinite),
+        "mr_set_camera_view: position has a non-finite component.");
+
+    /* A refused write stores nothing: the pose is still the override above. */
+    if (mr_get_camera_view(renderer, &after) != MR_OK ||
+        after.position[0] != 3.0f || after.position[1] != 2.0f ||
+        after.position[2] != 3.0f) {
+        CAMERA_EXPECT(0, "a refused write moved the stored pose");
+    }
+
+    if (!capture) {
+        printf("mr_api_host: camera: no --capture, the draw legs were skipped\n");
+        printf("mr_api_host: camera: guards refused %d call(s)\n", refusals);
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: camera: FAIL (%d problem(s))\n", failures);
+            return 1;
+        }
+        printf("mr_api_host: camera: PASS\n");
+        return 0;
+    }
+
+    /* The baseline is taken after clearing the override, so the three pictures
+     * share one convenience pose. */
+    if (mr_reset_camera_view(renderer) != MR_OK) {
+        report("mr_reset_camera_view (baseline)");
+        ++failures;
+    }
+    if (mr_get_camera_view(renderer, &baseline) != MR_OK) {
+        CAMERA_EXPECT(0, "the reset baseline could not be read");
+    }
+    snprintf(basePath, sizeof(basePath), "%s.camera-base.bmp", capture);
+    snprintf(movedPath, sizeof(movedPath), "%s.camera-moved.bmp", capture);
+    snprintf(resetPath, sizeof(resetPath), "%s.camera-reset.bmp", capture);
+
+    if (!run_frames(renderer, 2, "camera")) {
+        return 1;
+    }
+    if (mr_capture(renderer, basePath) != MR_OK) {
+        report("mr_capture (camera base)");
+        ++failures;
+    }
+    if (mr_set_camera_view(renderer, &written) != MR_OK) {
+        report("mr_set_camera_view (drawing)");
+        ++failures;
+    }
+    if (!run_frames(renderer, 2, "camera")) {
+        return 1;
+    }
+    if (mr_capture(renderer, movedPath) != MR_OK) {
+        report("mr_capture (camera moved)");
+        ++failures;
+    }
+    if (mr_reset_camera_view(renderer) != MR_OK) {
+        report("mr_reset_camera_view (drawing)");
+        ++failures;
+    }
+    if (!run_frames(renderer, 2, "camera")) {
+        return 1;
+    }
+    if (mr_capture(renderer, resetPath) != MR_OK) {
+        report("mr_capture (camera reset)");
+        ++failures;
+    }
+    if (mr_get_camera_view(renderer, &after) != MR_OK ||
+        !sameView(&after, &baseline)) {
+        CAMERA_EXPECT(0, "the reset did not restore the convenience pose");
+    }
+    printf("mr_api_host: camera: baseline, override and reset captured\n");
+    printf("mr_api_host: camera: guards refused %d call(s)\n", refusals);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: camera: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: camera: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -2439,6 +2658,7 @@ int main(int argc, char** argv)
     int want_material = 0;
     int want_pick = 0;
     int want_lines = 0;
+    int want_camera = 0;
     int retained = 0;
     int declare_bytes = 0;
     uint32_t declared = 0u;
@@ -2500,6 +2720,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--lines") == 0) {
             want_lines = 1;
+            continue;
+        }
+        if (strcmp(argument, "--camera-view") == 0) {
+            want_camera = 1;
             continue;
         }
         if (strcmp(argument, "--retain") == 0) {
@@ -2690,6 +2914,11 @@ int main(int argc, char** argv)
     }
 
     if (want_lines && lines(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_camera && camera_view(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

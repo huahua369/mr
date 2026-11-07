@@ -769,6 +769,19 @@ class MrLineVertex(ctypes.Structure):
     ]
 
 
+# The main-camera pose of M12-01 batch E1: size first, then position / target / up.
+MR_CAMERA_VIEW_V0_SIZE = 40
+
+
+class MrCameraView(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("position", ctypes.c_float * 3),
+        ("target", ctypes.c_float * 3),
+        ("up", ctypes.c_float * 3),
+    ]
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -897,6 +910,13 @@ _PLAIN_FUNCTIONS = {
                                                ctypes.POINTER(MrLineVertex),
                                                ctypes.c_uint32]),
     "mr_overlay_clear": (ctypes.c_uint32, [ctypes.c_void_p]),
+    # M12-01 E1: the main-camera pose override. The setter reads the record and
+    # the getter writes it; the reset takes the handle alone.
+    "mr_set_camera_view": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrCameraView)]),
+    "mr_get_camera_view": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrCameraView)]),
+    "mr_reset_camera_view": (ctypes.c_uint32, [ctypes.c_void_p]),
 }
 
 
@@ -2746,6 +2766,223 @@ def run_lines_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_camera_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The main-camera pose override of M12-01 batch E1.
+
+    An FFI host is the only caller that re-derives the 40-byte record instead of
+    including the header, so the layout checks come first. The python arm also
+    owns the one observation a C host cannot make cheaply: the getter's answer
+    before any override is the convenience camera's eye / eye + forward /
+    world-up, and after mr_reset_camera_view the same numbers are back to the
+    bit.
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrCameraView sizeof", ctypes.sizeof(MrCameraView), MR_CAMERA_VIEW_V0_SIZE),
+        ("MrCameraView.size offset", MrCameraView.size.offset, 0),
+        ("MrCameraView.position offset", MrCameraView.position.offset, 4),
+        ("MrCameraView.target offset", MrCameraView.target.offset, 16),
+        ("MrCameraView.up offset", MrCameraView.up.offset, 28),
+        ("MR_CAMERA_VIEW_V0_SIZE", MR_CAMERA_VIEW_V0_SIZE, 40),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def pose(position, target, up):
+        view = MrCameraView()
+        view.size = MR_CAMERA_VIEW_V0_SIZE
+        view.position = position
+        view.target = target
+        view.up = up
+        return view
+
+    def vec(values) -> tuple:
+        """A ctypes float array as a comparable tuple."""
+        return (values[0], values[1], values[2])
+
+    def same_pose(view: MrCameraView, position, target, up) -> bool:
+        return (vec(view.position) == position and vec(view.target) == target
+                and vec(view.up) == up)
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        print(f"abi_ctypes: {entry} refused with the frozen text")
+        return 0
+
+    failures += refuse("mr_set_camera_view",
+        lambda: lib.mr_set_camera_view(None, ctypes.byref(pose((0.0, 0.0, 1.0),
+                                                              (0.0, 0.0, 0.0),
+                                                              (0.0, 1.0, 0.0)))),
+        "mr_set_camera_view: renderer is null.")
+    failures += refuse("mr_get_camera_view",
+        lambda: lib.mr_get_camera_view(None, ctypes.byref(MrCameraView())),
+        "mr_get_camera_view: renderer is null.")
+    failures += refuse("mr_reset_camera_view",
+        lambda: lib.mr_reset_camera_view(None),
+        "mr_reset_camera_view: renderer is null.")
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def shoot(suffix: str) -> Path | None:
+        if not args.capture:
+            return None
+        base = Path(args.capture)
+        target = base.with_name(f"{base.stem}-{suffix}{base.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_capture -> {target}: {last_error(lib)}")
+            return None
+        print(f"abi_ctypes: camera: captured {target} ({target.stat().st_size} bytes)")
+        return target
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "camera")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: camera: the scene arrived after {waited} frame(s)")
+
+        baseline = MrCameraView()
+        baseline.size = MR_CAMERA_VIEW_V0_SIZE
+        if lib.mr_get_camera_view(handle, ctypes.byref(baseline)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_get_camera_view: {last_error(lib)}")
+            return failures + 1
+        # The convenience camera is framed on the cube, so its eye is off the
+        # origin and its up is world-up: a getter that reported a zero pose
+        # would pass every round trip below and still be wrong here.
+        if vec(baseline.up) != (0.0, 1.0, 0.0):
+            print(f"abi_ctypes: FAIL the baseline up is {vec(baseline.up)}, "
+                  f"wanted world-up")
+            failures += 1
+        eye = vec(baseline.position)
+        if eye == (0.0, 0.0, 0.0):
+            print("abi_ctypes: FAIL the baseline eye is the origin, so no framing happened")
+            failures += 1
+        shoot("camera-baseline")
+
+        written = pose((3.0, 2.0, 3.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+        if lib.mr_set_camera_view(handle, ctypes.byref(written)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_set_camera_view: {last_error(lib)}")
+            return failures + 1
+        back = MrCameraView()
+        back.size = MR_CAMERA_VIEW_V0_SIZE
+        if lib.mr_get_camera_view(handle, ctypes.byref(back)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_get_camera_view after the write: "
+                  f"{last_error(lib)}")
+            return failures + 1
+        if not same_pose(back, (3.0, 2.0, 3.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)):
+            print(f"abi_ctypes: FAIL the round trip came back as "
+                  f"{vec(back.position)} {vec(back.target)} {vec(back.up)}")
+            failures += 1
+        if vec(back.position) == eye:
+            print("abi_ctypes: FAIL the override did not move the eye")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("camera-moved")
+
+        # A scaled up is normalized before it is stored: the pose is the same, so
+        # the getter must report the unit vector rather than what was written.
+        scaled = pose((3.0, 2.0, 3.0), (0.0, 0.0, 0.0), (0.0, 7.0, 0.0))
+        if lib.mr_set_camera_view(handle, ctypes.byref(scaled)) != MR_OK:
+            print(f"abi_ctypes: FAIL the scaled-up write: {last_error(lib)}")
+            failures += 1
+        else:
+            unit = MrCameraView()
+            unit.size = MR_CAMERA_VIEW_V0_SIZE
+            if lib.mr_get_camera_view(handle, ctypes.byref(unit)) == MR_OK \
+                    and vec(unit.up) != (0.0, 1.0, 0.0):
+                print(f"abi_ctypes: FAIL the stored up is {vec(unit.up)}, "
+                      f"not normalized")
+                failures += 1
+
+        failures += refuse("mr_set_camera_view",
+            lambda: lib.mr_set_camera_view(handle,
+                                           ctypes.byref(pose((0.0, 0.0, 1.0),
+                                                             (0.0, 0.0, 1.0),
+                                                             (0.0, 1.0, 0.0)))),
+            "mr_set_camera_view: target coincides with position.")
+        failures += refuse("mr_set_camera_view",
+            lambda: lib.mr_set_camera_view(handle,
+                                           ctypes.byref(pose((0.0, 0.0, 1.0),
+                                                             (0.0, 0.0, 0.0),
+                                                             (0.0, 0.0, 0.0)))),
+            "mr_set_camera_view: up has zero length.")
+        failures += refuse("mr_set_camera_view",
+            lambda: lib.mr_set_camera_view(handle,
+                                           ctypes.byref(pose((0.0, 0.0, 1.0),
+                                                             (0.0, 0.0, 0.0),
+                                                             (0.0, 0.0, 1.0)))),
+            "mr_set_camera_view: up is parallel to the view direction.")
+        failures += refuse("mr_set_camera_view",
+            lambda: lib.mr_set_camera_view(handle,
+                                           ctypes.byref(pose((float("nan"), 0.0, 1.0),
+                                                             (0.0, 0.0, 0.0),
+                                                             (0.0, 1.0, 0.0)))),
+            "mr_set_camera_view: position has a non-finite component.")
+
+        # A refused write stores nothing: the pose read here is the scaled-up
+        # one written above, not any of the four the refusals tried.
+        still = MrCameraView()
+        still.size = MR_CAMERA_VIEW_V0_SIZE
+        if lib.mr_get_camera_view(handle, ctypes.byref(still)) == MR_OK \
+                and vec(still.position) != (3.0, 2.0, 3.0):
+            print(f"abi_ctypes: FAIL a refused write moved the eye to "
+                  f"{vec(still.position)}")
+            failures += 1
+
+        if lib.mr_reset_camera_view(handle) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_reset_camera_view: {last_error(lib)}")
+            failures += 1
+        after = MrCameraView()
+        after.size = MR_CAMERA_VIEW_V0_SIZE
+        if lib.mr_get_camera_view(handle, ctypes.byref(after)) != MR_OK:
+            print(f"abi_ctypes: FAIL the read after the reset: {last_error(lib)}")
+            failures += 1
+        elif vec(after.position) != eye:
+            print(f"abi_ctypes: FAIL the reset left the eye at {vec(after.position)}, "
+                  f"the baseline was {eye}")
+            failures += 1
+        else:
+            print("abi_ctypes: camera: the reset returns the convenience eye")
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("camera-reset")
+        # The reset is idempotent: a second call on a cleared override is not a
+        # refusal and changes nothing.
+        if lib.mr_reset_camera_view(handle) != MR_OK:
+            print(f"abi_ctypes: FAIL the second reset: {last_error(lib)}")
+            failures += 1
+    finally:
+        lib.mr_destroy(handle)
+    if not failures:
+        print("abi_ctypes: camera: layout pinned, round trip and reset held, "
+              "7 call(s) refused")
+    return failures
+
+
 def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The nine tier A groups (M8-01 E1) through mirrors, not headers.
 
@@ -3640,7 +3877,7 @@ def main() -> int:
     parser.add_argument(
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
-                 "entities", "viewport", "introspect", "material", "pick", "lines"),
+                 "entities", "viewport", "introspect", "material", "pick", "lines", "camera"),
         default="both")
     args = parser.parse_args()
 
@@ -3693,6 +3930,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "lines":
         failures += run_lines_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "camera":
+        failures += run_camera_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

@@ -479,7 +479,10 @@ set(MR_CAPI_SYMBOLS
   mr_query_ray
   mr_query_box
   mr_overlay_set_lines
-  mr_overlay_clear)
+  mr_overlay_clear
+  mr_set_camera_view
+  mr_get_camera_view
+  mr_reset_camera_view)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

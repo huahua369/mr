@@ -1620,6 +1620,56 @@ extern "C"
      * library's own overlays are untouched. */
     MR_API MrResult mr_overlay_clear(MrRenderer* renderer);
 
+    /* ---------------------------------------------------------------------
+     * Game-runtime backend, batch M12-01 (E1): the main camera's pose.
+     *
+     * The override is pose-only: the projection stays the viewer's frozen
+     * perspective (60 degree vertical field of view, near 0.05, far 1000,
+     * aspect from the render size), because the LOD coverage metric reads the
+     * same field of view. The override wins over orbit / fly input and over
+     * automatic framing, and it survives a model load; mr_reset_camera_view
+     * clears it and returns to the convenience camera's automatic framing.
+     * Without an override, mr_get_camera_view reports the convenience camera's
+     * eye, eye + forward and world-up.
+     * ------------------------------------------------------------------- */
+
+    /* A world-space pose: position, the point looked at, and up. up is
+     * normalized; a zero up or one parallel to the view direction is refused,
+     * as are non-finite components and a target that coincides with the
+     * position. */
+    typedef struct MrCameraView
+    {
+        uint32_t size;
+        float position[3];
+        float target[3];
+        float up[3];
+    } MrCameraView;
+
+/* Span of the layout first published: every field through up. */
+#define MR_CAMERA_VIEW_V0_SIZE MR_FIELD_SPAN(MrCameraView, up)
+
+/* A valid default pose: the origin looking down -Z with world-up. */
+#define MR_CAMERA_VIEW_INIT                                                  \
+    { (uint32_t)sizeof(MrCameraView), { 0.0f, 0.0f, 0.0f },                  \
+      { 0.0f, 0.0f, -1.0f }, { 0.0f, 1.0f, 0.0f } }
+
+    /* Stores the override. Succeeds before any scene is loaded and across a
+     * later load. */
+    MR_API MrResult mr_set_camera_view(
+        MrRenderer* renderer,
+        const MrCameraView* view);
+
+    /* Reports the pose the next frame draws with: the override when one is
+     * set, the convenience camera's eye / eye + forward / world-up otherwise. */
+    MR_API MrResult mr_get_camera_view(
+        MrRenderer* renderer,
+        MrCameraView* out_view);
+
+    /* Clears the override and re-frames the convenience camera from the
+     * loaded scene's bounds. A renderer with no scene simply clears the
+     * override. */
+    MR_API MrResult mr_reset_camera_view(MrRenderer* renderer);
+
 #if defined(__cplusplus)
 }
 #endif
