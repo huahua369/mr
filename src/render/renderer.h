@@ -386,6 +386,19 @@ public:
     // config_.cameraMode, so a host that changed the mode mid-session has to have
     // written that field or the next scene silently restores the original one.
     void setCameraMode(CameraMode mode);
+    // Main-camera pose override (M12-01 E1). The write stores the pose; the
+    // read reports the override when set and the convenience camera's
+    // eye / eye + forward / world-up otherwise. The reset clears the override
+    // and re-frames from the loaded scene's bounds.
+    void setCameraView(
+        const glm::vec3& position,
+        const glm::vec3& target,
+        const glm::vec3& up);
+    void cameraView(
+        glm::vec3& position,
+        glm::vec3& target,
+        glm::vec3& up) const;
+    void resetCameraView();
     const asset::Scene& scene() const { return scene_; }
     // Material factor write (M11-03 E3). The facade replaces factors only, so
     // this exposes the stored record and leaves the bounds decision with the

@@ -2786,6 +2786,41 @@ void Renderer::setCameraMode(CameraMode mode)
     logInfo("Knob: camera mode %s", camera_.modeName());
 }
 
+void Renderer::setCameraView(
+    const glm::vec3& position,
+    const glm::vec3& target,
+    const glm::vec3& up)
+{
+    camera_.setPoseOverride(position, target, up);
+}
+
+void Renderer::cameraView(glm::vec3& position, glm::vec3& target, glm::vec3& up) const
+{
+    if (camera_.hasPoseOverride()) {
+        camera_.poseOverride(position, target, up);
+        return;
+    }
+    position = camera_.position();
+    target = position + camera_.forward();
+    up = glm::vec3(0.0f, 1.0f, 0.0f);
+}
+
+void Renderer::resetCameraView()
+{
+    if (!camera_.hasPoseOverride()) {
+        return;
+    }
+    camera_.clearPoseOverride();
+    if (!sceneReady_) {
+        return;
+    }
+    const float aspect =
+        targetWidth_ > 0 && targetHeight_ > 0
+        ? static_cast<float>(targetWidth_) / static_cast<float>(targetHeight_)
+        : 16.0f / 9.0f;
+    camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, aspect);
+}
+
 void Renderer::setBloomThreshold(float threshold)
 {
     const float stored = std::max(threshold, 0.0f);

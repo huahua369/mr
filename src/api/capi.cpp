@@ -2710,4 +2710,97 @@ MR_API MrResult mr_overlay_clear(MrRenderer* renderer)
     return applyKnob("mr_overlay_clear", [&] { session->renderer.clearHostLines(); });
 }
 
+MR_API MrResult mr_set_camera_view(MrRenderer* renderer, const MrCameraView* view)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_camera_view", renderer, view,
+            MR_CAMERA_VIEW_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(view->position[index])) {
+            remember("mr_set_camera_view: position has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(view->target[index])) {
+            remember("mr_set_camera_view: target has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(view->up[index])) {
+            remember("mr_set_camera_view: up has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    const glm::vec3 position(
+        view->position[0], view->position[1], view->position[2]);
+    const glm::vec3 target(view->target[0], view->target[1], view->target[2]);
+    const glm::vec3 up(view->up[0], view->up[1], view->up[2]);
+    const glm::vec3 direction = target - position;
+    const float directionLength = glm::length(direction);
+    const float upLength = glm::length(up);
+    if (!(directionLength > 1.0e-6f)) {
+        remember("mr_set_camera_view: target coincides with position.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!(upLength > 1.0e-6f)) {
+        remember("mr_set_camera_view: up has zero length.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (glm::length(glm::cross(direction, up)) <= 1.0e-6f * directionLength * upLength) {
+        remember("mr_set_camera_view: up is parallel to the view direction.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_camera_view", [&] {
+        session->renderer.setCameraView(position, target, glm::normalize(up));
+        return MR_OK;
+    });
+}
+
+MR_API MrResult mr_get_camera_view(MrRenderer* renderer, MrCameraView* out_view)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_camera_view", renderer, out_view,
+            MR_CAMERA_VIEW_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_camera_view", [&] {
+        glm::vec3 position(0.0f);
+        glm::vec3 target(0.0f);
+        glm::vec3 up(0.0f, 1.0f, 0.0f);
+        session->renderer.cameraView(position, target, up);
+        out_view->position[0] = position.x;
+        out_view->position[1] = position.y;
+        out_view->position[2] = position.z;
+        out_view->target[0] = target.x;
+        out_view->target[1] = target.y;
+        out_view->target[2] = target.z;
+        out_view->up[0] = up.x;
+        out_view->up[1] = up.y;
+        out_view->up[2] = up.z;
+        return MR_OK;
+    });
+}
+
+MR_API MrResult mr_reset_camera_view(MrRenderer* renderer)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_reset_camera_view", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_reset_camera_view", [&] {
+        session->renderer.resetCameraView();
+        return MR_OK;
+    });
+}
+
 }

@@ -311,6 +311,9 @@ void Camera::setExternalKey(SDL_Scancode scancode, bool down)
 
 glm::mat4 Camera::viewMatrix() const
 {
+    if (poseOverride_) {
+        return glm::lookAtRH(overridePosition_, overrideTarget_, overrideUp_);
+    }
     const glm::vec3 eye = position();
     return glm::lookAtRH(eye, eye + forward(), glm::vec3(0.0f, 1.0f, 0.0f));
 }
@@ -326,6 +329,9 @@ glm::mat4 Camera::projectionMatrix(float aspect) const
 
 glm::vec3 Camera::position() const
 {
+    if (poseOverride_) {
+        return overridePosition_;
+    }
     if (mode_ == CameraMode::Orbit) {
         return target_ - forward() * distance_;
     }
@@ -334,7 +340,26 @@ glm::vec3 Camera::position() const
 
 glm::vec3 Camera::forward() const
 {
+    if (poseOverride_) {
+        return glm::normalize(overrideTarget_ - overridePosition_);
+    }
     return forwardFromAngles(yaw_, pitch_);
+}
+
+void Camera::setPoseOverride(
+    const glm::vec3& position,
+    const glm::vec3& target,
+    const glm::vec3& up)
+{
+    overridePosition_ = position;
+    overrideTarget_ = target;
+    overrideUp_ = glm::normalize(up);
+    poseOverride_ = true;
+}
+
+void Camera::clearPoseOverride()
+{
+    poseOverride_ = false;
 }
 
 const char* Camera::modeName() const

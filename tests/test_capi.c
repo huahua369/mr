@@ -208,6 +208,19 @@ _Static_assert(
     MR_OVERLAY_MAX_VERTICES == 1048576u,
     "MR_OVERLAY_MAX_VERTICES is 1 Mi vertices, 32 MiB at 32 bytes");
 
+/* M12-01 E1: the pose record is 40 bytes with size first and the three vectors
+ * in position / target / up order -- the offsets a second language re-derives. */
+_Static_assert(
+    sizeof(MrCameraView) == 40u &&
+        offsetof(MrCameraView, size) == 0u &&
+        offsetof(MrCameraView, position) == 4u &&
+        offsetof(MrCameraView, target) == 16u &&
+        offsetof(MrCameraView, up) == 28u,
+    "MrCameraView is the frozen 40-byte pose layout");
+_Static_assert(
+    MR_CAMERA_VIEW_V0_SIZE == 40u,
+    "the camera pose v0 span is the whole struct");
+
 /* The three published enum orders. A host writes these numbers into its own
  * structures and switches on the ones the library writes back, so the order
  * inside each enum is part of the ABI and not an implementation detail. */
@@ -598,6 +611,43 @@ static void testOverlayLineGuards(void)
     CHECK(strcmp(text, "mr_overlay_clear: renderer is null.") == 0);
 }
 
+/* M12-01 E1: the pose record and its three entries. The layout is what a host
+ * in another language re-derives, and the _INIT macro is the one pose the
+ * library accepts -- a zero-filled up would be refused as a zero-length up. */
+static void testCameraViewInitialiser(void)
+{
+    MrCameraView view = MR_CAMERA_VIEW_INIT;
+
+    CHECK(view.size == (uint32_t)sizeof(MrCameraView));
+    CHECK(view.position[0] == 0.0f);
+    CHECK(view.position[1] == 0.0f);
+    CHECK(view.position[2] == 0.0f);
+    CHECK(view.target[0] == 0.0f);
+    CHECK(view.target[1] == 0.0f);
+    CHECK(view.target[2] == -1.0f);
+    CHECK(view.up[0] == 0.0f);
+    CHECK(view.up[1] == 1.0f);
+    CHECK(view.up[2] == 0.0f);
+}
+
+static void testCameraViewNullHandles(void)
+{
+    char text[128];
+    MrCameraView view = MR_CAMERA_VIEW_INIT;
+
+    CHECK(mr_set_camera_view(0, &view) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_set_camera_view: renderer is null.") == 0);
+
+    CHECK(mr_get_camera_view(0, &view) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_get_camera_view: renderer is null.") == 0);
+
+    CHECK(mr_reset_camera_view(0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_reset_camera_view: renderer is null.") == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -660,6 +710,8 @@ int main(void)
     testViewportEntryNullHandles();
     testQueryEntryGuards();
     testOverlayLineGuards();
+    testCameraViewInitialiser();
+    testCameraViewNullHandles();
     testCaptureGuards();
     testErrorBufferContract();
 
