@@ -416,6 +416,13 @@ public:
     std::size_t entityCount() const { return scene_.nodes.size(); }
     bool entityTransform(std::size_t entity, EntityTransform& out) const;
     bool setEntityTransform(std::size_t entity, const EntityTransform& transform);
+    // Runtime visibility (M12-02 E2). The write stores the node's own flag; the
+    // read returns the effective answer -- this node and every ancestor. A
+    // hidden primitive leaves the draw, shadow and transmission lists before the
+    // cull test, so it is counted as neither visible nor culled. A write does not
+    // survive a load; the importer leaves every node visible.
+    bool setEntityVisible(std::size_t entity, bool visible);
+    bool entityVisible(std::size_t entity, bool& out) const;
     // Scene introspection (M11-02 E2). The snapshot accepts every slot of the
     // node table, in or out of the selected glTF scene, because the count is an
     // upper bound and the caller is told which slots are not drawn.
@@ -1243,6 +1250,9 @@ private:
     // derived state, scene bounds, and at most one shadow refit. Writes only set
     // the flag, and a skipped frame leaves it set for the next frame that draws.
     void flushEntityTransforms();
+    // The frame's visibility answer for one node (M12-02 E2): its own flag and
+    // every ancestor's. Bounded by the node count so a malformed chain cannot spin.
+    bool nodeVisibleEffective(std::size_t node) const;
     bool createFullscreenPipeline(
         SDL_GPUShader* vertexShader,
         SDL_GPUShader* fragmentShader,
@@ -1882,6 +1892,12 @@ private:
     // flushEntityTransforms. Cleared again at the load tail, so a write never
     // outlives the scene it addressed.
     bool entityTransformsDirty_ = false;
+    // Bumped by a visibility write and by the load tail. buildDrawList asks for
+    // the effective flags only when the stamp moved, so a scene nobody hides pays
+    // one comparison per frame rather than a parent walk per primitive.
+    std::uint64_t visibilityStamp_ = 1;
+    mutable std::uint64_t visibilityCacheStamp_ = 0;
+    mutable std::vector<std::uint8_t> visibilityCache_;
     bool windingChangeWarned_ = false;
     bool singularNormalWarned_ = false;
     bool collapsedLightWarned_ = false;

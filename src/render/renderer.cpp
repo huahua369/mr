@@ -2611,6 +2611,44 @@ bool Renderer::entityTransform(std::size_t entity, EntityTransform& out) const
     return true;
 }
 
+bool Renderer::setEntityVisible(std::size_t entity, bool visible)
+{
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        return false;
+    }
+    scene_.nodes[entity].visible = visible;
+    ++visibilityStamp_;
+    return true;
+}
+
+bool Renderer::entityVisible(std::size_t entity, bool& out) const
+{
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        return false;
+    }
+    out = nodeVisibleEffective(entity);
+    return true;
+}
+
+// The frame's visibility answer: the node's own switch and every ancestor's.
+// The walk is bounded by the node count so a malformed parent chain cannot spin.
+bool Renderer::nodeVisibleEffective(std::size_t node) const
+{
+    std::size_t depth = 0;
+    std::size_t current = node;
+    while (current < scene_.nodes.size() && depth++ <= scene_.nodes.size()) {
+        const asset::SceneNode& entry = scene_.nodes[current];
+        if (!entry.visible) {
+            return false;
+        }
+        if (entry.parent < 0) {
+            break;
+        }
+        current = static_cast<std::size_t>(entry.parent);
+    }
+    return true;
+}
+
 bool Renderer::nodeSnapshot(std::size_t node, NodeSnapshot& out) const
 {
     if (node >= scene_.nodes.size()) {
@@ -6720,6 +6758,10 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     // A write aimed at the scene being replaced dies with it; a pending flush
     // must not land on the incoming pose.
     entityTransformsDirty_ = false;
+    // Visibility is per node and the incoming scene starts all-visible, so the
+    // cache is dropped rather than carried across the swap.
+    ++visibilityStamp_;
+    visibilityCache_.clear();
 
     materialBindings_.clear();
     // The scratch streams are sized from the derived counts of the incoming scene,
@@ -10262,8 +10304,26 @@ void Renderer::buildDrawList(
         cameraPositionOverride ? *cameraPositionOverride : camera_.position();
     updateLodChoices(cameraPosition);
 
+    // Effective visibility is a property of the node chains, not of the camera,
+    // so it is recomputed only after a write or a load moved the stamp.
+    if (visibilityCacheStamp_ != visibilityStamp_ ||
+        visibilityCache_.size() != scene_.nodes.size()) {
+        visibilityCache_.assign(scene_.nodes.size(), 1u);
+        for (std::size_t node = 0; node < scene_.nodes.size(); ++node) {
+            visibilityCache_[node] = nodeVisibleEffective(node) ? 1u : 0u;
+        }
+        visibilityCacheStamp_ = visibilityStamp_;
+    }
+
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         const asset::Primitive& primitive = scene_.primitives[index];
+        // A hidden primitive leaves every list before the cull test runs, so it
+        // counts as neither visible nor culled -- the header says the same.
+        if (primitive.node >= 0 &&
+            static_cast<std::size_t>(primitive.node) < visibilityCache_.size() &&
+            visibilityCache_[static_cast<std::size_t>(primitive.node)] == 0u) {
+            continue;
+        }
         const glm::vec3 center = (primitive.boundsMin + primitive.boundsMax) * 0.5f;
         const glm::vec3 offset = center - cameraPosition;
         const DrawItem item{

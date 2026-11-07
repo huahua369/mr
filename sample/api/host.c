@@ -22,7 +22,8 @@ static void usage(void)
         "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
         "                   [--entities] [--introspect] [--material]\n"
         "                   [--pick] [--retain] [--declare BYTES]\n"
-        "                   [--lines] [--camera-view]\n",
+        "                   [--lines] [--camera-view] [--visibility]\n"
+        "                   [--visibility-gaps]\n",
         stderr);
 }
 
@@ -2639,6 +2640,273 @@ static int camera_view(MrRenderer* renderer, const char* capture)
     return 0;
 }
 
+/* The visibility arm (M12-02 batch E2). pbr_showcase.glb carries a parent with no
+ * mesh and a child with one, so the inheritance claim is measured by hiding the
+ * parent alone and reading the child back. The counting claim -- a hidden
+ * primitive is neither visible nor culled -- is read off mr_scene_stats and
+ * mr_scene_primitive_count, not inferred from the picture. */
+#define VISIBILITY_EXPECT(condition, message)                                 \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: visibility: %s\n", (message));      \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int visibility_arm(MrRenderer* renderer, const char* capture)
+{
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    char basePath[512];
+    char hiddenPath[512];
+    char restoredPath[512];
+    char name[128];
+    uint32_t nodes = 0u;
+    uint32_t primitives = 0u;
+    uint32_t visible = 7u;
+    uint32_t baselineVisible = 0u;
+    uint32_t hiddenVisible = 0u;
+    uint32_t hiddenCulled = 0u;
+    int parent = -1;
+    int child = -1;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    uint32_t entity = 0u;
+
+    /* The arm reads the scene, so it waits for the loader rather than trusting
+     * the frame count the caller passed. */
+    if (!wait_for_scene(renderer, "visibility", &waited)) {
+        return 1;
+    }
+    if (mr_scene_node_count(renderer, &nodes) != MR_OK ||
+        mr_scene_primitive_count(renderer, &primitives) != MR_OK) {
+        report("visibility: the scene counts");
+        return 1;
+    }
+    for (entity = 0u; entity < nodes; ++entity) {
+        name[0] = '\0';
+        if (mr_scene_node_name(renderer, entity, name, (uint32_t)sizeof(name)) != MR_OK) {
+            continue;
+        }
+        if (strcmp(name, "Textured parent") == 0) {
+            parent = (int)entity;
+        } else if (strcmp(name, "Textured child") == 0) {
+            child = (int)entity;
+        }
+    }
+    VISIBILITY_EXPECT(parent >= 0 && child >= 0,
+        "the fixture lost its Textured parent / child pair");
+    if (parent < 0 || child < 0) {
+        return failures;
+    }
+
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, (uint32_t)parent, &visible) == MR_OK &&
+            visible == 1u, "the parent does not start visible");
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, (uint32_t)child, &visible) == MR_OK &&
+            visible == 1u, "the child does not start visible");
+
+    /* Four refusals: past the table once per entry, plus the null out pointer. */
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, nodes, 0u) ==
+            MR_ERR_INVALID_ARGUMENT, "a write past the table was accepted");
+    ++refusals;
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, nodes, &visible) ==
+            MR_ERR_INVALID_ARGUMENT, "a read past the table was accepted");
+    ++refusals;
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, 0u, NULL) ==
+            MR_ERR_INVALID_ARGUMENT, "a read with no out pointer was accepted");
+    ++refusals;
+
+    if (!run_frames(renderer, 2, "visibility")) {
+        return 1;
+    }
+    VISIBILITY_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the baseline stats failed");
+    baselineVisible = stats.visible_primitives;
+    VISIBILITY_EXPECT(baselineVisible > 0u, "the baseline frame drew no primitive");
+
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)parent, 0u) == MR_OK,
+        "hiding the parent failed");
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, (uint32_t)parent, &visible) == MR_OK &&
+            visible == 0u, "the parent still reads visible");
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, (uint32_t)child, &visible) == MR_OK &&
+            visible == 0u, "the child did not inherit the hidden parent");
+    if (!run_frames(renderer, 2, "visibility")) {
+        return 1;
+    }
+    VISIBILITY_EXPECT(mr_scene_stats(renderer, &stats) == MR_OK, "the hidden stats failed");
+    hiddenVisible = stats.visible_primitives;
+    hiddenCulled = stats.culled_primitives;
+    VISIBILITY_EXPECT(hiddenVisible < baselineVisible, "hiding moved no primitive");
+    VISIBILITY_EXPECT(hiddenVisible + hiddenCulled < primitives,
+        "a hidden primitive was counted as culled");
+    printf("mr_api_host: visibility: parent %d, child %d, visible %u -> %u, "
+        "culled %u of %u\n",
+        parent, child, (unsigned)baselineVisible, (unsigned)hiddenVisible,
+        (unsigned)hiddenCulled, (unsigned)primitives);
+
+    /* The child's own switch survives the parent being shown again. */
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)child, 0u) == MR_OK,
+        "hiding the child failed");
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)parent, 1u) == MR_OK,
+        "showing the parent failed");
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, (uint32_t)child, &visible) == MR_OK &&
+            visible == 0u, "showing the parent overrode the child's own flag");
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)child, 1u) == MR_OK,
+        "showing the child failed");
+    VISIBILITY_EXPECT(mr_entity_get_visible(renderer, (uint32_t)child, &visible) == MR_OK &&
+            visible == 1u, "the child stayed hidden after both flags were 1");
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)parent, 9u) == MR_OK &&
+            mr_entity_get_visible(renderer, (uint32_t)parent, &visible) == MR_OK &&
+            visible == 1u, "a non-zero flag did not read back as visible");
+
+    if (!capture) {
+        printf("mr_api_host: visibility: no --capture, the draw legs were skipped\n");
+        printf("mr_api_host: visibility: guards refused %d call(s)\n", refusals);
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: visibility: FAIL (%d problem(s))\n", failures);
+            return 1;
+        }
+        printf("mr_api_host: visibility: PASS\n");
+        return 0;
+    }
+
+    snprintf(basePath, sizeof(basePath), "%s.visibility-base.bmp", capture);
+    snprintf(hiddenPath, sizeof(hiddenPath), "%s.visibility-hidden.bmp", capture);
+    snprintf(restoredPath, sizeof(restoredPath), "%s.visibility-restored.bmp", capture);
+
+    if (!run_frames(renderer, 2, "visibility")) {
+        return 1;
+    }
+    if (mr_capture(renderer, basePath) != MR_OK) {
+        report("mr_capture (visibility base)");
+        ++failures;
+    }
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)parent, 0u) == MR_OK,
+        "hiding the parent for the capture failed");
+    if (!run_frames(renderer, 2, "visibility")) {
+        return 1;
+    }
+    if (mr_capture(renderer, hiddenPath) != MR_OK) {
+        report("mr_capture (visibility hidden)");
+        ++failures;
+    }
+    VISIBILITY_EXPECT(mr_entity_set_visible(renderer, (uint32_t)parent, 1u) == MR_OK,
+        "restoring the parent failed");
+    if (!run_frames(renderer, 2, "visibility")) {
+        return 1;
+    }
+    if (mr_capture(renderer, restoredPath) != MR_OK) {
+        report("mr_capture (visibility restored)");
+        ++failures;
+    }
+    printf("mr_api_host: visibility: baseline, hidden and restored captured\n");
+    printf("mr_api_host: visibility: guards refused %d call(s)\n", refusals);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: visibility: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: visibility: PASS\n");
+    return 0;
+}
+
+/* The not-in-scene leg of M12-02 E2. pbr_showcase has every node in the selected
+ * scene, so the gap case needs a fixture that keeps unreferenced nodes:
+ * lod_showcase.glb has 37 nodes and 13 in the selected scene. The arm finds a
+ * row the library calls "not part of the scene" through the oldest rejecting
+ * entry, then proves both visibility entries refuse it with their own sentence
+ * and that a refused read leaves the output where the caller put it. */
+#define GAPS_EXPECT(condition, message)                                       \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: visibility-gaps: %s\n", (message)); \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int visibility_gaps(MrRenderer* renderer)
+{
+    MrEntityTransform transform = MR_ENTITY_TRANSFORM_INIT;
+    char message[256];
+    uint32_t count = 0u;
+    uint32_t entity = 0u;
+    uint32_t inScene = 0u;
+    uint32_t gap = 0u;
+    uint32_t visible = 7u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    if (!wait_for_scene(renderer, "visibility-gaps", &waited)) {
+        return 1;
+    }
+    if (mr_entity_count(renderer, &count) != MR_OK || count == 0u) {
+        report("visibility-gaps: mr_entity_count");
+        return 1;
+    }
+    gap = count;
+    inScene = count;
+    for (entity = 0u; entity < count; ++entity) {
+        if (mr_entity_get_transform(renderer, entity, &transform) == MR_OK) {
+            if (inScene == count) {
+                inScene = entity;
+            }
+            continue;
+        }
+        if (gap == count &&
+            mr_get_last_error(message, (uint32_t)sizeof(message)) == MR_OK &&
+            strcmp(message,
+                "mr_entity_get_transform: entity is not part of the scene.") == 0) {
+            /* The arm needs one row of each kind, so the first gap ends the scan;
+               every further gap would only repeat the same rejection line. */
+            gap = entity;
+            break;
+        }
+    }
+    GAPS_EXPECT(gap < count, "the fixture has no node outside the selected scene");
+    GAPS_EXPECT(inScene < count, "the fixture has no node inside the selected scene");
+    if (gap >= count || inScene >= count) {
+        return failures;
+    }
+
+    MrResult result = mr_entity_set_visible(renderer, gap, 0u);
+    MrResult copied = mr_get_last_error(message, (uint32_t)sizeof(message));
+    if (result == MR_ERR_INVALID_ARGUMENT && copied == MR_OK &&
+        strcmp(message,
+            "mr_entity_set_visible: entity is not part of the scene.") == 0) {
+        ++refusals;
+    } else {
+        fprintf(stderr,
+            "mr_api_host: visibility-gaps: a write to node %u answered %d / %d '%s'\n",
+            (unsigned)gap, result, copied, message);
+        ++failures;
+    }
+    visible = 7u;
+    result = mr_entity_get_visible(renderer, gap, &visible);
+    copied = mr_get_last_error(message, (uint32_t)sizeof(message));
+    if (result == MR_ERR_INVALID_ARGUMENT && copied == MR_OK &&
+        strcmp(message,
+            "mr_entity_get_visible: entity is not part of the scene.") == 0 &&
+        visible == 7u) {
+        ++refusals;
+    } else {
+        fprintf(stderr,
+            "mr_api_host: visibility-gaps: a read of node %u answered %d / %d '%s', visible %u\n",
+            (unsigned)gap, result, copied, message, (unsigned)visible);
+        ++failures;
+    }
+    /* The refusal is about the row, not the asset: an in-scene row still answers. */
+    GAPS_EXPECT(mr_entity_get_visible(renderer, inScene, &visible) == MR_OK &&
+            visible == 1u, "an in-scene node did not read back visible");
+    printf("mr_api_host: visibility-gaps: gap %u of %u, in-scene %u, output untouched\n",
+        (unsigned)gap, (unsigned)count, (unsigned)inScene);
+    printf("mr_api_host: visibility-gaps: guards refused %d call(s)\n", refusals);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: visibility-gaps: FAIL (%d problem(s))\n", failures);
+        return failures;
+    }
+    printf("mr_api_host: visibility-gaps: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -2659,6 +2927,8 @@ int main(int argc, char** argv)
     int want_pick = 0;
     int want_lines = 0;
     int want_camera = 0;
+    int want_visibility = 0;
+    int want_visibility_gaps = 0;
     int retained = 0;
     int declare_bytes = 0;
     uint32_t declared = 0u;
@@ -2724,6 +2994,14 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--camera-view") == 0) {
             want_camera = 1;
+            continue;
+        }
+        if (strcmp(argument, "--visibility") == 0) {
+            want_visibility = 1;
+            continue;
+        }
+        if (strcmp(argument, "--visibility-gaps") == 0) {
+            want_visibility_gaps = 1;
             continue;
         }
         if (strcmp(argument, "--retain") == 0) {
@@ -2919,6 +3197,16 @@ int main(int argc, char** argv)
     }
 
     if (want_camera && camera_view(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_visibility && visibility_arm(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_visibility_gaps && visibility_gaps(renderer) != 0) {
         mr_destroy(renderer);
         return 1;
     }
