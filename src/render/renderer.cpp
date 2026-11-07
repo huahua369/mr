@@ -2630,6 +2630,21 @@ bool Renderer::entityVisible(std::size_t entity, bool& out) const
     return true;
 }
 
+bool Renderer::setLightParams(std::size_t light, const LightValues& values)
+{
+    if (light >= scene_.lights.size()) {
+        return false;
+    }
+    asset::PunctualLight& target = scene_.lights[light];
+    target.color = values.color;
+    target.intensity = values.intensity;
+    target.range = values.range;
+    target.innerConeCos = values.innerConeCos;
+    target.outerConeCos = values.outerConeCos;
+    lightsDirty_ = true;
+    return true;
+}
+
 // The frame's visibility answer: the node's own switch and every ancestor's.
 // The walk is bounded by the node count so a malformed parent chain cannot spin.
 bool Renderer::nodeVisibleEffective(std::size_t node) const
@@ -6762,6 +6777,9 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     // cache is dropped rather than carried across the swap.
     ++visibilityStamp_;
     visibilityCache_.clear();
+    // Light writes address the incoming table's predecessors: they die with it,
+    // exactly like the entity writes above.
+    lightsDirty_ = false;
 
     materialBindings_.clear();
     // The scratch streams are sized from the derived counts of the incoming scene,
@@ -7883,67 +7901,43 @@ bool Renderer::precomputeIbl(std::string& error)
     return true;
 }
 
-void Renderer::prepareLights()
+// Rebuilds the key uniforms and both pools from scene_.lights. The load calls
+// this with updateActivation=true, which is where the Forward+ decision, the
+// shadow switch and the zero-intensity warning live; a runtime write calls it
+// with false, so pool membership follows the stored values while the activation,
+// the shadow switch and the IBL stay exactly where the load left them.
+void Renderer::resolveLights(bool updateActivation)
 {
-    keyLightDirection_ = kLightDirection;
-    keyLightIntensity_ = kLightIntensity;
-    keyLightColor_ = kLightColor;
     lightsPS_ = shader::SceneLightsPS{};
-    importedLightCount_ = scene_.lights.size();
     selectedLightCount_ = 0;
     droppedLightsByRange_ = 0;
     droppedLightsByLimit_ = 0;
-    keyLightSourceIndex_ = static_cast<std::size_t>(-1);
     selectedLightIndices_.clear();
-    lightScale_ = std::max(config_.lightScale, 0.0f);
-
-    // Forward+ state belongs to the swap like the pools themselves; the early
-    // returns below still leave the diagnostic line with a stable reason.
     clusterLightSourceIndices_.clear();
     nonKeyCandidateCount_ = 0;
     clusterableCandidateCount_ = 0;
     clusteredLightCount_ = 0;
     clusterDroppedByRange_ = 0;
     clusterDroppedByLimit_ = 0;
-    forwardPlusActive_ = false;
-    forwardPlusReason_ = "no imported lights";
 
-    if (scene_.lights.empty()) {
-        return;
-    }
-    if (!config_.gltfLights) {
-        forwardPlusReason_ = "glTF punctual lights disabled";
-        logInfo("glTF punctual lights: %zu imported, disabled by --no-gltf-lights | using the built-in sun",
-            scene_.lights.size());
+    if (scene_.lights.empty() || !config_.gltfLights) {
         return;
     }
 
     const float scale = lightScale_;
 
-    // The first directional in traversal order becomes the key light: it takes
-    // over the built-in sun's intensity slot and owns the only shadow map.
-    std::size_t keyIndex = scene_.lights.size();
-    for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
-        if (scene_.lights[index].type == asset::LightType::Directional) {
-            keyIndex = index;
-            break;
-        }
-    }
-
-    if (keyIndex < scene_.lights.size()) {
-        keyLightSourceIndex_ = keyIndex;
-        const asset::PunctualLight& key = scene_.lights[keyIndex];
-        keyLightDirection_ = glm::normalize(key.direction);
-        keyLightIntensity_ = key.intensity * scale;
+    // The key's color and intensity follow its source record; the direction is
+    // the pose pass's channel and is re-normalized only when it is finite, so a
+    // collapsed animation frame keeps the previous axis exactly as the clip
+    // path already does.
+    if (keyLightSourceIndex_ < scene_.lights.size()) {
+        const asset::PunctualLight& key = scene_.lights[keyLightSourceIndex_];
         keyLightColor_ = key.color;
-        if (keyLightIntensity_ <= 0.0f) {
-            shadowsEnabled_ = false;
-            logWarn("glTF punctual lights: the key directional has zero intensity; shadows are disabled");
+        keyLightIntensity_ = key.intensity * scale;
+        const float lengthSquared = glm::dot(key.direction, key.direction);
+        if (std::isfinite(lengthSquared) && lengthSquared > 1.0e-12f) {
+            keyLightDirection_ = key.direction / std::sqrt(lengthSquared);
         }
-    } else {
-        keyLightIntensity_ = 0.0f;
-        shadowsEnabled_ = false;
-        logWarn("glTF punctual lights: no directional light; the built-in sun is replaced by the imported set and shadows are disabled");
     }
 
     std::vector<asset::PunctualLight> candidates;
@@ -7951,7 +7945,7 @@ void Renderer::prepareLights()
     candidates.reserve(scene_.lights.size());
     candidateSourceIndices.reserve(scene_.lights.size());
     for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
-        if (index == keyIndex) {
+        if (index == keyLightSourceIndex_) {
             continue;
         }
         asset::PunctualLight light = scene_.lights[index];
@@ -7975,13 +7969,15 @@ void Renderer::prepareLights()
     clusterDroppedByRange_ = clustered.droppedByRange;
     clusterDroppedByLimit_ = clustered.droppedByLimit;
 
-    const cluster::Activation activation = cluster::decideForwardPlus(
-        config_.forwardPlus,
-        nonKeyCandidateCount_,
-        clusterableCandidateCount_,
-        clusteredLightCount_);
-    forwardPlusActive_ = activation.active;
-    forwardPlusReason_ = activation.reason;
+    if (updateActivation) {
+        const cluster::Activation activation = cluster::decideForwardPlus(
+            config_.forwardPlus,
+            nonKeyCandidateCount_,
+            clusterableCandidateCount_,
+            clusteredLightCount_);
+        forwardPlusActive_ = activation.active;
+        forwardPlusReason_ = activation.reason;
+    }
 
     light::Selection selection;
     if (forwardPlusActive_) {
@@ -8032,15 +8028,76 @@ void Renderer::prepareLights()
         target.colorIntensity = glm::vec4(source.color, source.intensity);
         target.cone = glm::vec4(source.innerConeCos, source.outerConeCos, 0.0f, 0.0f);
     }
+}
+
+void Renderer::prepareLights()
+{
+    keyLightDirection_ = kLightDirection;
+    keyLightIntensity_ = kLightIntensity;
+    keyLightColor_ = kLightColor;
+    importedLightCount_ = scene_.lights.size();
+    keyLightSourceIndex_ = static_cast<std::size_t>(-1);
+    lightScale_ = std::max(config_.lightScale, 0.0f);
+    forwardPlusActive_ = false;
+    forwardPlusReason_ = "no imported lights";
+
+    if (scene_.lights.empty()) {
+        resolveLights(true);
+        return;
+    }
+    if (!config_.gltfLights) {
+        forwardPlusReason_ = "glTF punctual lights disabled";
+        resolveLights(true);
+        logInfo("glTF punctual lights: %zu imported, disabled by --no-gltf-lights | using the built-in sun",
+            scene_.lights.size());
+        return;
+    }
+
+    // The first directional in traversal order becomes the key light: it takes
+    // over the built-in sun's intensity slot and owns the only shadow map.
+    std::size_t keyIndex = scene_.lights.size();
+    for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
+        if (scene_.lights[index].type == asset::LightType::Directional) {
+            keyIndex = index;
+            break;
+        }
+    }
+
+    if (keyIndex < scene_.lights.size()) {
+        keyLightSourceIndex_ = keyIndex;
+        if (scene_.lights[keyIndex].intensity * lightScale_ <= 0.0f) {
+            shadowsEnabled_ = false;
+            logWarn("glTF punctual lights: the key directional has zero intensity; shadows are disabled");
+        }
+    } else {
+        keyLightIntensity_ = 0.0f;
+        shadowsEnabled_ = false;
+        logWarn("glTF punctual lights: no directional light; the built-in sun is replaced by the imported set and shadows are disabled");
+    }
+
+    resolveLights(true);
 
     logInfo("glTF punctual lights: %zu imported | key directional %.2f (scale %.2f) | %zu punctual selected | %zu dropped (range/zero), %zu over the %zu-light cap",
         importedLightCount_,
         keyLightIntensity_,
-        scale,
+        lightScale_,
         selectedLightCount_,
         droppedLightsByRange_,
         droppedLightsByLimit_,
         light::kMaxPunctualLights);
+}
+
+void Renderer::flushLightWrites()
+{
+    if (!lightsDirty_) {
+        return;
+    }
+    lightsDirty_ = false;
+    if (scene_.lights.empty() || !config_.gltfLights) {
+        return;
+    }
+    resolveLights(false);
+    logForwardPlus();
 }
 
 void Renderer::updateShadowMatrix(bool logDetails)
@@ -10582,6 +10639,9 @@ void Renderer::renderContent(
     // Runtime entity writes are CPU-side and fold into the pose here, once per
     // frame drawn; a minimized or skipped frame leaves the flag pending.
     flushEntityTransforms();
+    // Light writes are the same shape: the key uniforms and both pools take the
+    // stored values on the first drawn frame after the write.
+    flushLightWrites();
 
     // Frames before the first swap have nothing to bind: no vertex or index
     // buffer exists yet, so the pass carries the sky and the tonemap only.

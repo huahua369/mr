@@ -2853,4 +2853,147 @@ MR_API MrResult mr_entity_get_visible(
     return MR_OK;
 }
 
+MR_API MrResult mr_light_count(MrRenderer* renderer, uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_light_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_light_count", [&] {
+        *out_count = static_cast<uint32_t>(session->renderer.lightCount());
+    });
+}
+
+MR_API MrResult mr_light_get_params(
+    MrRenderer* renderer,
+    uint32_t light,
+    MrLightParams* out_params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_light_get_params",
+            renderer,
+            out_params,
+            MR_LIGHT_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (light >= session->renderer.lightCount()) {
+        remember("mr_light_get_params: light is at or past the light table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_light_get_params", [&] {
+        const mr::asset::PunctualLight& source =
+            session->renderer.scene().lights[light];
+        out_params->type = static_cast<uint32_t>(source.type);
+        out_params->node_index = source.node;
+        out_params->color[0] = source.color.x;
+        out_params->color[1] = source.color.y;
+        out_params->color[2] = source.color.z;
+        out_params->intensity = source.intensity;
+        out_params->range = source.range;
+        out_params->inner_cone_cos = source.innerConeCos;
+        out_params->outer_cone_cos = source.outerConeCos;
+    });
+}
+
+MR_API MrResult mr_light_set_params(
+    MrRenderer* renderer,
+    uint32_t light,
+    const MrLightParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_light_set_params",
+            renderer,
+            params,
+            MR_LIGHT_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (light >= session->renderer.lightCount()) {
+        remember("mr_light_set_params: light is at or past the light table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const mr::asset::PunctualLight& source =
+        session->renderer.scene().lights[light];
+    // Identity first: type decides the shading math and the key-light identity,
+    // and the node owns position and direction, so neither is a value write.
+    if (params->type != static_cast<uint32_t>(source.type)) {
+        remember("mr_light_set_params: type does not match the imported light.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->node_index != source.node) {
+        remember("mr_light_set_params: node_index does not match the imported light.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(params->color[index])) {
+            remember("mr_light_set_params: color has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (params->color[index] < 0.0f) {
+            remember("mr_light_set_params: color has a negative component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (!std::isfinite(params->intensity)) {
+        remember("mr_light_set_params: intensity has a non-finite component.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->intensity < 0.0f) {
+        remember("mr_light_set_params: intensity is negative.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(params->range)) {
+        remember("mr_light_set_params: range has a non-finite component.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->range < 0.0f) {
+        remember("mr_light_set_params: range is negative.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // The two cosines are the spot cone in cosine space: outer first, then the
+    // pair order, so a NaN fails the range test it belongs to.
+    if (!(params->outer_cone_cos >= 0.0f && params->outer_cone_cos <= 1.0f)) {
+        remember("mr_light_set_params: outer_cone_cos is outside [0, 1].");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!(params->inner_cone_cos >= 0.0f && params->inner_cone_cos <= 1.0f)) {
+        remember("mr_light_set_params: inner_cone_cos is outside [0, 1].");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->inner_cone_cos < params->outer_cone_cos) {
+        remember("mr_light_set_params: inner_cone_cos is below outer_cone_cos.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::LightValues values;
+    values.color = glm::vec3(
+        params->color[0],
+        params->color[1],
+        params->color[2]);
+    values.intensity = params->intensity;
+    values.range = params->range;
+    values.innerConeCos = params->inner_cone_cos;
+    values.outerConeCos = params->outer_cone_cos;
+    return applyKnob("mr_light_set_params", [&] {
+        session->renderer.setLightParams(static_cast<std::size_t>(light), values);
+    });
+}
+
 }

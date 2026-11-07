@@ -124,6 +124,7 @@ Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pi
 
 import argparse
 import ctypes
+import math
 import sys
 from pathlib import Path
 
@@ -782,6 +783,21 @@ class MrCameraView(ctypes.Structure):
     ]
 
 
+# M12-03 E3: the light record. Identity (type, node_index) and the five writable
+# values, in source units -- the mirror a second language re-derives.
+class MrLightParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("node_index", ctypes.c_int32),
+        ("color", ctypes.c_float * 3),
+        ("intensity", ctypes.c_float),
+        ("range", ctypes.c_float),
+        ("inner_cone_cos", ctypes.c_float),
+        ("outer_cone_cos", ctypes.c_float),
+    ]
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -923,6 +939,14 @@ _PLAIN_FUNCTIONS = {
                                                 ctypes.c_uint32]),
     "mr_entity_get_visible": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                                 ctypes.POINTER(ctypes.c_uint32)]),
+    # M12-03 E3: the imported light table. The count reports into a uint32, the
+    # pair reads / writes the 40-byte record.
+    "mr_light_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                         ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_light_get_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(MrLightParams)]),
+    "mr_light_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(MrLightParams)]),
 }
 
 
@@ -3176,6 +3200,209 @@ def run_visibility_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_lights_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """Imported light parameters of M12-03 batch E3.
+
+    lights_showcase.glb carries four lights in import order: a directional key on
+    node 10, two points on nodes 11 / 12 and a spot on node 13. The arm reads the
+    table through the mirror, refuses the boundaries the header names, and moves
+    one point light's intensity to prove the write lands in the picture and the
+    restore is the baseline again.
+    """
+    failures = 0
+    refusals = 0
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        nonlocal refusals
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        refusals += 1
+        return 0
+
+    failures += refuse("mr_light_count",
+        lambda: lib.mr_light_count(None, ctypes.byref(ctypes.c_uint32(0))),
+        "mr_light_count: renderer is null.")
+    failures += refuse("mr_light_get_params",
+        lambda: lib.mr_light_get_params(None, 0, ctypes.byref(MrLightParams())),
+        "mr_light_get_params: renderer is null.")
+    failures += refuse("mr_light_set_params",
+        lambda: lib.mr_light_set_params(None, 0, ctypes.byref(MrLightParams())),
+        "mr_light_set_params: renderer is null.")
+
+    model = asset_root + b"/assets/models/lights_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def read(index: int):
+        record = blank()
+        if lib.mr_light_get_params(handle, index, ctypes.byref(record)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_light_get_params({index}): {last_error(lib)}")
+            return None
+        return record
+
+    def blank():
+        record = MrLightParams()
+        record.size = ctypes.sizeof(MrLightParams)
+        return record
+
+    def clone(record):
+        copy = MrLightParams()
+        ctypes.memmove(ctypes.byref(copy), ctypes.byref(record),
+                       ctypes.sizeof(record))
+        return copy
+
+    def frames(count: int) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def shoot(suffix: str):
+        if not args.capture:
+            return None
+        base = Path(args.capture)
+        target = base.with_name(f"{base.stem}-{suffix}{base.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_capture -> {target}: {last_error(lib)}")
+            return None
+        print(f"abi_ctypes: lights: captured {target} "
+              f"({target.stat().st_size} bytes)")
+        return target
+
+    def near(first: float, second: float) -> bool:
+        return abs(float(first) - float(second)) < 1.0e-5
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "lights")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: lights: the scene arrived after {waited} frame(s)")
+
+        count = ctypes.c_uint32(0)
+        if lib.mr_light_count(handle, ctypes.byref(count)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_light_count: {last_error(lib)}")
+            return failures + 1
+        if count.value != 4:
+            print(f"abi_ctypes: FAIL the fixture has {count.value} light(s), wanted 4")
+            return failures + 1
+        records = []
+        for index in range(4):
+            record = read(index)
+            if record is None:
+                return failures + 1
+            records.append(record)
+        if [record.type for record in records] != [0, 1, 1, 2]:
+            print(f"abi_ctypes: FAIL the light types are "
+                  f"{[record.type for record in records]}")
+            failures += 1
+        if [record.node_index for record in records] != [10, 11, 12, 13]:
+            print(f"abi_ctypes: FAIL the light nodes are "
+                  f"{[record.node_index for record in records]}")
+            failures += 1
+        if not (near(records[0].intensity, 1.4) and
+                near(records[1].intensity, 26.0) and
+                near(records[2].intensity, 26.0) and
+                near(records[3].intensity, 80.0)):
+            print("abi_ctypes: FAIL the fixture intensities moved")
+            failures += 1
+        if not (near(records[1].range, 8.0) and near(records[2].range, 8.0) and
+                near(records[3].range, 12.0)):
+            print("abi_ctypes: FAIL the fixture ranges moved")
+            failures += 1
+        if not (near(records[3].inner_cone_cos, math.cos(0.28)) and
+                near(records[3].outer_cone_cos, math.cos(0.46))):
+            print("abi_ctypes: FAIL the fixture spot cone moved")
+            failures += 1
+        print(f"abi_ctypes: lights: {count.value} lights, key node "
+              f"{records[0].node_index}")
+
+        shoot("lights-base")
+
+        failures += refuse("mr_light_get_params past the table",
+            lambda: lib.mr_light_get_params(handle, count.value,
+                                            ctypes.byref(blank())),
+            "mr_light_get_params: light is at or past the light table size.")
+        failures += refuse("mr_light_set_params past the table",
+            lambda: lib.mr_light_set_params(handle, count.value,
+                                            ctypes.byref(records[1])),
+            "mr_light_set_params: light is at or past the light table size.")
+
+        written = clone(records[0])
+        written.type = 1
+        failures += refuse("mr_light_set_params type",
+            lambda: lib.mr_light_set_params(handle, 0, ctypes.byref(written)),
+            "mr_light_set_params: type does not match the imported light.")
+        written = clone(records[0])
+        written.node_index += 1
+        failures += refuse("mr_light_set_params node",
+            lambda: lib.mr_light_set_params(handle, 0, ctypes.byref(written)),
+            "mr_light_set_params: node_index does not match the imported light.")
+        written = clone(records[1])
+        written.intensity = -1.0
+        failures += refuse("mr_light_set_params intensity",
+            lambda: lib.mr_light_set_params(handle, 1, ctypes.byref(written)),
+            "mr_light_set_params: intensity is negative.")
+        written = clone(records[3])
+        written.outer_cone_cos = 1.5
+        failures += refuse("mr_light_set_params outer cone",
+            lambda: lib.mr_light_set_params(handle, 3, ctypes.byref(written)),
+            "mr_light_set_params: outer_cone_cos is outside [0, 1].")
+
+        if not same_light(read(1), records[1]):
+            print("abi_ctypes: FAIL a refused write moved the stored light")
+            failures += 1
+
+        written = clone(records[1])
+        written.intensity = 0.0
+        if lib.mr_light_set_params(handle, 1, ctypes.byref(written)) != MR_OK:
+            print(f"abi_ctypes: FAIL zeroing a point intensity: {last_error(lib)}")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        zero = read(1)
+        if zero is None or not near(zero.intensity, 0.0):
+            print("abi_ctypes: FAIL the zero intensity did not read back")
+            failures += 1
+        shoot("lights-zero")
+        written.intensity = 26.0
+        if lib.mr_light_set_params(handle, 1, ctypes.byref(written)) != MR_OK:
+            print(f"abi_ctypes: FAIL restoring a point intensity: {last_error(lib)}")
+            failures += 1
+        if not frames(TIER_FRAMES):
+            failures += 1
+        shoot("lights-restored")
+    finally:
+        lib.mr_destroy(handle)
+    if not failures:
+        print(f"abi_ctypes: lights: the table, the write and the restores held, "
+              f"{refusals} call(s) refused")
+    return failures
+
+
+def same_light(first, second) -> bool:
+    if first is None or second is None:
+        return False
+    return (first.type == second.type and
+            first.node_index == second.node_index and
+            all(abs(first.color[index] - second.color[index]) < 1.0e-6
+                for index in range(3)) and
+            abs(first.intensity - second.intensity) < 1.0e-6 and
+            abs(first.range - second.range) < 1.0e-6 and
+            abs(first.inner_cone_cos - second.inner_cone_cos) < 1.0e-6 and
+            abs(first.outer_cone_cos - second.outer_cone_cos) < 1.0e-6)
+
+
 def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     """The nine tier A groups (M8-01 E1) through mirrors, not headers.
 
@@ -4071,7 +4298,7 @@ def main() -> int:
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "pick", "lines", "camera",
-                 "visibility"),
+                 "visibility", "lights"),
         default="both")
     args = parser.parse_args()
 
@@ -4130,6 +4357,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "visibility":
         failures += run_visibility_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "lights":
+        failures += run_lights_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

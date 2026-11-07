@@ -221,6 +221,23 @@ _Static_assert(
     MR_CAMERA_VIEW_V0_SIZE == 40u,
     "the camera pose v0 span is the whole struct");
 
+/* M12-03 E3: the light record is 40 bytes with size first, the identity pair
+ * next and the five writable values behind them. */
+_Static_assert(
+    sizeof(MrLightParams) == 40u &&
+        offsetof(MrLightParams, size) == 0u &&
+        offsetof(MrLightParams, type) == 4u &&
+        offsetof(MrLightParams, node_index) == 8u &&
+        offsetof(MrLightParams, color) == 12u &&
+        offsetof(MrLightParams, intensity) == 24u &&
+        offsetof(MrLightParams, range) == 28u &&
+        offsetof(MrLightParams, inner_cone_cos) == 32u &&
+        offsetof(MrLightParams, outer_cone_cos) == 36u,
+    "MrLightParams is the frozen 40-byte light layout");
+_Static_assert(
+    MR_LIGHT_PARAMS_V0_SIZE == 40u,
+    "the light v0 span is the whole struct");
+
 /* The three published enum orders. A host writes these numbers into its own
  * structures and switches on the ones the library writes back, so the order
  * inside each enum is part of the ABI and not an implementation detail. */
@@ -665,6 +682,32 @@ static void testVisibilityEntryGuards(void)
     CHECK(visible == 7u);
 }
 
+/* M12-03 E3: the light trio. The count takes a query out pointer, the pair takes
+ * a record; all three gate the renderer before anything else. */
+static void testLightEntryGuards(void)
+{
+    char text[128];
+    uint32_t count = 7u;
+    MrLightParams params = MR_LIGHT_PARAMS_INIT;
+
+    CHECK(mr_light_count(0, &count) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_light_count: renderer is null.") == 0);
+
+    CHECK(mr_light_get_params(0, 0u, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_light_get_params: renderer is null.") == 0);
+
+    CHECK(mr_light_set_params(0, 0u, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_light_set_params: renderer is null.") == 0);
+
+    CHECK(count == 7u);
+    CHECK(params.size == (uint32_t)sizeof(MrLightParams));
+    CHECK(params.type == 0u);
+    CHECK(params.node_index == 0);
+}
+
 /* The buffer contract, measured against a 33 byte message this arm plants
  * itself. Every arm refills the storage and plants a canary one byte past the
  * capacity the library is told about, so an over-write is visible instead of
@@ -730,6 +773,7 @@ int main(void)
     testCameraViewInitialiser();
     testCameraViewNullHandles();
     testVisibilityEntryGuards();
+    testLightEntryGuards();
     testCaptureGuards();
     testErrorBufferContract();
 

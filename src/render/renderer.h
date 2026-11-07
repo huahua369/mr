@@ -189,6 +189,19 @@ struct EntityTransform
     bool hasMatrix = false;
 };
 
+// The writable half of one imported light (M12-03 E3). Identity (type, node) is
+// read from the scene and never written; the five fields are the header's
+// writable set in source units -- light_scale is applied where the frame reads
+// them, not here.
+struct LightValues
+{
+    glm::vec3 color{1.0f};
+    float intensity = 1.0f;
+    float range = 0.0f;
+    float innerConeCos = 1.0f;
+    float outerConeCos = 0.0f;
+};
+
 // The per-node view behind mr_scene_node_info (M11-02 E2). The TRS and world
 // matrix are the pose the frame draws -- the animation pose once a clip has
 // evaluated one, the node's own TRS on a scene that never filled the pose
@@ -423,6 +436,12 @@ public:
     // survive a load; the importer leaves every node visible.
     bool setEntityVisible(std::size_t entity, bool visible);
     bool entityVisible(std::size_t entity, bool& out) const;
+    // Runtime light writes (M12-03 E3). The table is scene_.lights in import
+    // order; the read is the source record (light_scale is not folded in), and
+    // the write stores the five values and marks the pools for a one-frame
+    // fold. Identity fields stay with the importer.
+    std::size_t lightCount() const { return scene_.lights.size(); }
+    bool setLightParams(std::size_t light, const LightValues& values);
     // Scene introspection (M11-02 E2). The snapshot accepts every slot of the
     // node table, in or out of the selected glTF scene, because the count is an
     // upper bound and the caller is told which slots are not drawn.
@@ -1235,6 +1254,15 @@ private:
     bool uploadShadowDebugLines(std::string& error);
     bool createOverlayLinePipeline(std::string& error);
     void prepareLights();
+    // Rebuilds the key uniforms and both Forward+ pools from scene_.lights.
+    // updateActivation is the load-time half: the activation decision, the
+    // shadow switch and the zero-intensity warning only run there. A runtime
+    // range write calls this with false, which re-selects pool membership under
+    // the activation the load froze.
+    void resolveLights(bool updateActivation);
+    // Consumes lightsDirty_ once, at the top of renderContent: the key uniforms
+    // and the pools take the stored values and the activation line is republished.
+    void flushLightWrites();
     void updateShadowMatrix(bool logDetails = false);
     bool initializeAnimation(std::string& error);
     void applyAnimationTime(float time);
@@ -1892,6 +1920,9 @@ private:
     // flushEntityTransforms. Cleared again at the load tail, so a write never
     // outlives the scene it addressed.
     bool entityTransformsDirty_ = false;
+    // Set by a runtime light write (M12-03 E3); consumed at most once per drawn
+    // frame, and a skipped frame leaves it pending.
+    bool lightsDirty_ = false;
     // Bumped by a visibility write and by the load tail. buildDrawList asks for
     // the effective flags only when the stamp moved, so a scene nobody hides pays
     // one comparison per frame rather than a parent walk per primitive.
