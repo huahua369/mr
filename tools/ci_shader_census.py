@@ -7,12 +7,12 @@ build dir also holds four retired ibl_env.* products with no .slang source
 (architecture section 12, item 34 note 3). Unregistered files are reported as
 extras and do not fail the census; a fresh CI checkout has none.
 
-Checks: 106 registered products, 53 .dxil + 53 .spv, every variant has both
+Checks: 110 registered products, 55 .dxil + 55 .spv, every variant has both
 formats, every product exists and is non-empty, and dxil-validated.stamp is not
 older than any .dxil container. The stamp depends only on the DXIL outputs, so
 a .spv compiled later in the same mr_shaders target is allowed to be newer.
 
-Linux builds register 53 SPIR-V products and no DXIL at all (slangc writes no
+Linux builds register 55 SPIR-V products and no DXIL at all (slangc writes no
 DXIL container off Windows, so mr_dxil_validate and its stamp are WIN32-only).
 --no-stamp selects that shape: it requires --expect-dxil 0, skips the
 both-formats pairing check and skips the stamp, and still requires every
@@ -49,9 +49,9 @@ def read_manifest(path):
 def inspect(
     manifest_path,
     shader_dir,
-    expect_products=106,
-    expect_dxil=53,
-    expect_spv=53,
+    expect_products=110,
+    expect_dxil=55,
+    expect_spv=55,
     expect_metallib=0,
     stamp_name=STAMP_NAME,
     require_stamp=True,
@@ -173,7 +173,7 @@ def print_report(stats, problems, extras):
 
 def selftest():
     names = []
-    for index in range(53):
+    for index in range(55):
         names.append(f"v{index:02d}.vert.dxil")
         names.append(f"v{index:02d}.vert.spv")
 
@@ -199,7 +199,7 @@ def selftest():
         manifest, shaders, stamp = build_fixture(root / "good")
         stats, problems, extras = inspect(manifest, shaders)
         expect(not problems and not extras, "clean fixture must pass")
-        expect(stats["manifest"] == 106 and stats["dxil"] == 53 and stats["spv"] == 53, "clean fixture counts")
+        expect(stats["manifest"] == 110 and stats["dxil"] == 55 and stats["spv"] == 55, "clean fixture counts")
 
         (shaders / names[0]).unlink()
         _, problems, _ = inspect(manifest, shaders)
@@ -233,7 +233,7 @@ def selftest():
         _, problems, extras = inspect(manifest, shaders)
         expect(not problems and extras == ["retired.frag.dxil"], "unregistered extra must be reported, not fatal")
 
-        # Linux shape: 53 SPIR-V products, no DXIL, no stamp.
+        # Linux shape: 55 SPIR-V products, no DXIL, no stamp.
         spv_only = [n for n in names if n.endswith(".spv")]
         linux_shaders = root / "linux" / "shaders"
         linux_shaders.mkdir(parents=True)
@@ -243,19 +243,19 @@ def selftest():
         linux_manifest.write_text("\n".join(spv_only) + "\n", encoding="utf-8")
         stats, problems, _ = inspect(
             linux_manifest, linux_shaders,
-            expect_products=53, expect_dxil=0, expect_spv=53, require_stamp=False,
+            expect_products=55, expect_dxil=0, expect_spv=55, require_stamp=False,
         )
         expect(not problems, "spv-only fixture passes with --no-stamp")
-        expect(stats["variants"] == 53 and stats["stale"] == 0, "spv-only fixture counts")
+        expect(stats["variants"] == 55 and stats["stale"] == 0, "spv-only fixture counts")
         (linux_shaders / spv_only[0]).unlink()
         _, problems, _ = inspect(
             linux_manifest, linux_shaders,
-            expect_products=53, expect_dxil=0, expect_spv=53, require_stamp=False,
+            expect_products=55, expect_dxil=0, expect_spv=55, require_stamp=False,
         )
         expect(problems, "spv-only fixture still fails on a missing product")
 
-        # macOS shape: 53 metallib products, no DXIL and no SPIR-V.
-        metal_only = [f"v{index:02d}.vert.metallib" for index in range(53)]
+        # macOS shape: 55 metallib products, no DXIL and no SPIR-V.
+        metal_only = [f"v{index:02d}.vert.metallib" for index in range(55)]
         mac_shaders = root / "mac" / "shaders"
         mac_shaders.mkdir(parents=True)
         for name in metal_only:
@@ -264,14 +264,14 @@ def selftest():
         mac_manifest.write_text("\n".join(metal_only) + "\n", encoding="utf-8")
         stats, problems, _ = inspect(
             mac_manifest, mac_shaders,
-            expect_products=53, expect_dxil=0, expect_spv=0, expect_metallib=53, require_stamp=False,
+            expect_products=55, expect_dxil=0, expect_spv=0, expect_metallib=55, require_stamp=False,
         )
         expect(not problems, "metallib-only fixture passes with --no-stamp")
-        expect(stats["metallib"] == 53 and stats["variants"] == 53, "metallib-only fixture counts")
+        expect(stats["metallib"] == 55 and stats["variants"] == 55, "metallib-only fixture counts")
         (mac_shaders / metal_only[0]).unlink()
         _, problems, _ = inspect(
             mac_manifest, mac_shaders,
-            expect_products=53, expect_dxil=0, expect_spv=0, expect_metallib=53, require_stamp=False,
+            expect_products=55, expect_dxil=0, expect_spv=0, expect_metallib=55, require_stamp=False,
         )
         expect(problems, "metallib-only fixture still fails on a missing product")
 
@@ -284,9 +284,9 @@ def main():
     parser.add_argument("--manifest", help="shader-manifest.txt written by CMake at configure time")
     parser.add_argument("--shaders", help="build shader directory")
     parser.add_argument("--stamp", default=STAMP_NAME, help=f"validation stamp name (default: {STAMP_NAME})")
-    parser.add_argument("--expect-products", type=int, default=106)
-    parser.add_argument("--expect-dxil", type=int, default=53)
-    parser.add_argument("--expect-spv", type=int, default=53)
+    parser.add_argument("--expect-products", type=int, default=110)
+    parser.add_argument("--expect-dxil", type=int, default=55)
+    parser.add_argument("--expect-spv", type=int, default=55)
     parser.add_argument("--expect-metallib", type=int, default=0)
     parser.add_argument(
         "--no-stamp",
