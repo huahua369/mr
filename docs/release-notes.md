@@ -36,6 +36,8 @@ mr-0.1.0-windows-x64/
 
 **2026-11-07 口径注（M13-01 E1）**：精灵批次已落地：源码树公开面 **86 → 89**、`include/mr/mr.h` **86,540 B**、着色器 **110 = 55 + 55**（变体 53 → 55），`out/m13-01-verify.sh` 末行 `M13-01 verify: PASS`（`.exit` 0）。发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮**没有重新打包**；按今天活树的新包算术仍是 **178 份**，重新打包必须重跑 `out/m4-04-package.sh`、`out/m4-04-zip.py` 与打包门禁。完整门禁因单条命令 10 分钟上限拆成 clean 两配置 + 12 条像素臂 + 收口三段（日志 `out/m13-01-build-clean-*.log`、`out/m13-01-verify-pixels.log`、`out/m13-01-verify.log`）；32 份历史门禁已重钉到 89 / 110 / 114 / 57 / 406 / 593，但整跑只完成 M12-04 静态收口，其余历史门禁与 M13-02 收口仍未做。逐条见[实施清单](implementation-checklist.md)「M13-01 E1 实施快照」与[架构](architecture.md) §5.56 的 E1 落地注、§12 第 81 条。
 
+**2026-11-08 口径注（M13-02 E2 收口）**：M13 收口门禁 `out/m13-02-verify.sh` 四段末行 `M13-02 verify: PASS`（`out/m13-02-verify.log.exit` = `0`），静态收口 `closure: 89 names, CMake 406 / 593, mr.h 86540 bytes; M13-01 recorded PASS`、`shader records: 114 md5 rows (110 live + 4 retired), 57 SPIR-V rows`，自跑 12 条历史像素臂全部 `identical`。**产品代码零改动**：公开面仍 89、产物仍 `110 = 55 + 55`、`add_test(` 6、CLI 79；发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮没有重新打包，按活树的新包算术仍是 178 份。仍未做：M4-03 的 macOS / Metal 真机、其余 31 份历史门禁的整跑。见[实施清单](implementation-checklist.md)「M13-02 E2 实施快照」与[架构](architecture.md) §5.56 的 E2 收口注、§12 第 82 条。
+
 ## 运行要求
 
 - Windows 10/11 x64，显卡驱动提供 Vulkan 1.x 或 D3D12。
