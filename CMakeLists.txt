@@ -679,3 +679,17 @@ set_target_properties(mr_capi_tests PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/abi")
 target_link_libraries(mr_capi_tests PRIVATE libmr)
 add_test(NAME mr_capi COMMAND mr_capi_tests)
+
+# libmr.so links this archive on Linux; its objects must be position independent
+# or the shared link dies on the first thread-local reference:
+# `relocation R_X86_64_TPOFF32 against stbi__g_failure_reason ... recompile with
+# -fPIC`. MSVC has no such switch, so the Windows artifacts are unchanged. The
+# property is set at the end of the file on purpose: the historical gates pin
+# CMakeLists.txt line numbers, and no earlier line may move.
+set_target_properties(mr_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# The C spike host calls sqrtf/fabsf itself; glibc keeps libm out of the default
+# link, so Linux has to name it. Windows has no separate math library.
+if(NOT WIN32)
+  target_link_libraries(mr_api_host PRIVATE m)
+endif()
