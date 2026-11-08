@@ -3924,7 +3924,7 @@ M13 是游戏运行时的第二条线：**精灵批次**（billboard / 2D 面片
 
 **收口三检查器（2026-11-05，状态面定稿后独立复跑）**：三份日志与各自 `.exit` 归档在 `out/m12-00-check-docs.log`、`out/m12-00-check-licenses.log`、`out/m12-00-check-ci.log`，全部从仓库根跑，退出码 `0/0/0`。`tools/check_docs.py` 全 `ok`：**相对链接 302 条 / 7 份文档 / 0 broken**（M11-00 收口时 296 条，本轮新增本节、架构 §5.54 与三份状态面的互指）、CLI 表 79 个旗标全部在 `mr.exe --help` 里、发布包 `mr-0.1.0-windows-x64.zip` 134 文件 / 8,989,220 B / sha256 相符、包体 `1 exe + 1 map + 74 shaders + 27 assets + 30 licenses + 1 declaration`、禁用串（7 份文档、无未完稿标记、5 条机器路径按记录钉住），`m4-08 docs check: 0 failure(s)`。`tools/check_licenses.py`：14 端口 / 30 份许可文本 493,986 B / 156 份资产 21,145,612 B，`m4-06 license census check: 0 failure(s)`。`tools/check_ci_workflow.py`：`checks=81/81`、`eol_rules=12/12`、`workflow: PASS`。
 
-**这三个读数证明的只是文档口径没动**——符号面仍是 53、着色器产物仍是 106、`add_test(` 仍是 6 条、FROZEN 包仍是 134 文件；**「已冻结」不等于「已实施」**：E1 的第一个符号 `mr_set_camera_view` 还不存在，`CMakeLists.txt` 的 `MR_CAPI_SYMBOLS` 一字未加，`include/mr/mr.h` 一字未动。本轮改动面只有 5 份 Markdown——本清单（本节、路线表、边界评估指针）、架构 §5.54 与 §12 第 71 条、根 README 与 docs/README 的状态字、release-notes 的一条；零代码、零构建、零门禁。下一批（M12-01 E1）动手那天，第一件事仍是把 `out/m4-09-pin-check.py` 的前缀元组补上 `"m12-"`（表 4 已登记）。
+**这三个读数证明的只是文档口径没动**——符号面仍是 53、着色器产物仍是 106、`add_test(` 仍是 6 条、FROZEN 包仍是 134 文件；**「已冻结」不等于「已实施」**：E1 的第一个符号 `mr_set_camera_view` 还不存在，`CMakeLists.txt` 的 `MR_CAPI_SYMBOLS` 一字未加，`include/mr/mr.h` 一字未动。本轮改动面只有 5 份 Markdown——本清单（本节、路线表、边界评估指针）、架构 §5.54 与 §12 第 71 条、根 README 与 docs/README 的状态字、release-notes 的一条；零代码、零构建、零门禁。下一批（M12-01 E1）动手那天，第一件事仍是把 `out/m4-09-pin-check.py` 的前缀元组补上 `"m12-"`（表 4 已登记）。（**2026-11-08 后续落地注**：上面「符号面仍是 53」等读数是 2026-11-05 当时的实况、保留原样；M13 已按后面的「M13-00 精灵批次」冻结与「M13-01 E1」「M13-02 E2」两批落地，公开面现在是 **89**、产物 `110 = 55 + 55`、`mr.h` 86,540 B、FROZEN 仍 134。逐条读数见那两节；`mr_world_*`、`MrSystem` / `MrWorldView`、物理 `step`、M7-04…M7-07 与 M4-03 真机照旧。）
 
 ## M13-00 精灵批次（2026-11-07，实施前冻结；作者指令「继续」；**只冻结、未实施**）
 
@@ -4024,6 +4024,16 @@ M13 是 M12 之后的第二条游戏运行时线：**精灵批次**（view-plane
 - **执行偏离**：完整 `out/m13-01-verify.sh`（含两配置 clean build 与 12 条像素臂）超过单条命令 10 分钟上限，因此最终 PASS 的那次带 `M13_SKIP_BUILD=1 M13_SKIP_PIXELS=1`；clean Release / Debug 分别在 `out/m13-01-build-clean-release.log`（`warning C` 0、`error C` 0）与 `out/m13-01-build-clean-debug.log`（同）跑完，12 条像素臂的证据在 `out/m13-01-verify-pixels.log`（逐条 `identical`，该次在 Vulkan sprite 腿后被 10 分钟上限截断，没有自己的末行 PASS）。门禁脚本的 `FAIL at line` 诊断是排查期留下的，只在失败时打印。
 - **实施期偏离与更正**：① `_Static_assert(` 仍是 **50**、没有按冻结计划加到 54——四条新断言写在 `src/api/capi.cpp` 的 C++ `static_assert` 拼写里，不移动 C 测试的 `_Static_assert(` 计数；② 纹理首次尝试 `stbi_info_from_memory` 对仓库的 `checker.bmp` 返回不支持，`loadImageFile` 因此对 BMP 加了一次 `SDL_LoadBMP` 兜底（PNG/JPEG 仍走 stb），四类失败文案不变；③ 宿主的便利相机对 `minimal_cube.glb` 取景过紧（eye-target 约 1 单位），按冻结的 `front = target - forward*2` 会把四边形放到相机后面，所以 `--sprites` 臂先把相机钉在 `(3,2,3)` 并重跑两帧，这是臂的编排、不是 API 语义；④ 冻结表写「每次 set_texture 至多各记一次」的四类文案里，本次实际触发的是「读不到」与「不是支持的图片」两类，共 2 条，不是 3 条。
 - **没证明的**：按实例的 GPU 剔除、图集动画 / KTX2 / GPU mip、精灵与 OIT 的逐片元次序（v1 语义仍是 OIT 合成盖在精灵上）、排序毫秒 / 解码毫秒 / 上传带宽的预算、非 Windows 后端与托管 CI、多视口各自的精灵排序（只有单视口臂）、`set_texture` 在 HDR 之外的色彩管理。逐条机制见架构 §5.56 的 E1 落地注，登记见 §12 第 81 条。
+
+### M13-02 E2 实施快照（2026-11-08，收口，0 符号）
+
+E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shaders/`、`include/`、`sample/`、`tests/`、`assets/`、`CMakeLists.txt` 与三份检查器一字未动；公开面仍是 **89**、`mr.h` 仍是 **86,540 B**、变体仍是 **55**、产物仍是 **110 = 55 + 55**、`add_test(` 仍 6、CLI 仍 79、FROZEN 仍 134、许可仍 14 / 30 / 156、CI 仍 81 + 12。
+
+- **门禁**：新增 `out/m13-02-verify.sh` 四段——① 静态收口（89 名且 `names[86:]` 是精灵三入口、声明顺序与名单逐名相等、CMake 406 / 593、`mr.h` 86,540 B 纯 ASCII、`add_test(` 6、两个实例宏各一次、M13-01 的 `.log.exit` = 0 且末行 `M13-01 verify: PASS`、12 张 3,686,538 B 基线、md5 快照 114 行 / SPV 表 57 行）；② 同一棵树上整跑 M13-01；③ 12 条历史像素臂再跑一遍；④ 三检查器。末行 **`M13-02 verify: PASS`**、`out/m13-02-verify.log.exit` 内容 **0**。
+- **读数**：静态收口打印 `closure: 89 names, CMake 406 / 593, mr.h 86540 bytes; M13-01 recorded PASS`、`m13-01: M13-01 verify: PASS`、`shader records: 114 md5 rows (110 live + 4 retired), 57 SPIR-V rows`、`baselines: 6 D3D12 + 6 Vulkan bitmaps of 3,686,538 bytes each`；第 ② 段 M13-01 重跑 `exit=0`、末行 `M13-01 verify: PASS`，`release capi census: manifest=89 header=89 exported=89`、`release shader census: manifest=110 dxil=55 spv=55 variants=55`；第 ③ 段 12 条 `baseline ...: identical`、`identical baseline lines: 12`；第 ④ 段 `check_docs` 0 failure、`check_licenses` 0 failure、`check_ci_workflow` `workflow: PASS` 且 `checks=81/81`、`eol_rules=12/12`。
+- **执行偏离**：第 ② 段的重跑带 `M13_SKIP_BUILD=1 M13_SKIP_PIXELS=1`（与 E1 同因：单条命令 10 分钟上限），所以日志里 `2-3` 段是「out of band」注记，clean 两配置的证据在 `out/m13-01-build-clean-*.log`、M13-01 自身的 12 条像素证据在 `out/m13-01-verify-pixels.log`；本门禁第 ③ 段自己又跑了 12 条并全部 `identical`，因此像素证据在本轮是两处独立读数，不是同一份日志的复述。门禁脚本对这一点是显式分支（`M13_SKIP_PIXELS=1` 时打印「section 3 below is the evidence」而不是假装看到 12 条）。
+- **M13 收口**：E1 + E2 两批兑现冻结的 3 个符号，`MrSpriteInstance` / `MR_SPRITE_INSTANCE_STRIDE` / `MR_SPRITE_MAX_INSTANCES` 与三条入口全部在 ABI 上；`out/m13-01-verify.sh` 与 `out/m13-02-verify.sh` 各自的 PASS 与 `.exit` 0 是本轮的结项证据。**仍未做**：M4-03 的 macOS / Metal 真机、其余 31 份历史门禁的整跑（只重钉了分母，没有逐份重跑）、FROZEN 重新打包（仍是 M4-04 的 134 份 / 74 着色器 / sha256 `345552fd…`）。
+- **登记**：机制见架构 §5.56 的 E2 落地注，§12 第 82 条。
 
 ## M7-02 装载期组合（2026-11-07，实施前冻结；作者指令「继续」+ 2026-11-03 形态 A 拍板）
 
