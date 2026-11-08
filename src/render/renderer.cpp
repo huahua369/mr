@@ -8104,7 +8104,11 @@ void Renderer::resolveLights(bool updateActivation)
         keyLightIntensity_ = key.intensity * scale;
         const float lengthSquared = glm::dot(key.direction, key.direction);
         if (std::isfinite(lengthSquared) && lengthSquared > 1.0e-12f) {
-            keyLightDirection_ = key.direction / std::sqrt(lengthSquared);
+            // M13-03: glm::normalize multiplies by inversesqrt(dot) while the
+            // M12-03 form divided by sqrt(dot); the two differ by up to one ULP,
+            // which moved 26 channels of the M3-10 stress frame. Keeping the
+            // glm form restores the frozen M3-08 reference byte for byte.
+            keyLightDirection_ = glm::normalize(key.direction);
         }
     }
 
