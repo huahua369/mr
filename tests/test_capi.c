@@ -138,6 +138,12 @@ _Static_assert(
         MR_VIEWPORT_TEXTURE_V0_SIZE == 24u,
     "MrViewportTexture is the frozen 24-byte v0 layout");
 
+/* M7-04 publishes one new bit on MrPrimitiveInfo.flags: the runtime material
+ * override. It must sit above the two import-time bits and below no other
+ * field, because the struct layout is unchanged. */
+_Static_assert(MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE == 4u,
+    "the material-override flag is the third MrPrimitiveInfo flag bit");
+
 /* The writable factor record of M11-03 batch E3. MrMaterialInfo's factor
  * fields with the four header words removed: 4 + 42 floats = 172 bytes, all
  * four-byte aligned, so the span is the whole struct. */

@@ -1235,11 +1235,13 @@ extern "C"
       { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
 
     /* One entry per drawable primitive. material is the effective material
-     * index after KHR_materials_variants was resolved at load. node_index is
-     * the owning SceneNode slot and UINT32_MAX when the primitive names none;
+     * index after KHR_materials_variants was resolved at load and after any
+     * runtime override (M7-04); node_index is the
+     * owning SceneNode slot and UINT32_MAX when the primitive names none;
      * node_id carries the same statement in id form (MR_ENTITY_ID_NONE).
      *
-     * flags: bit0 skinned, bit1 morphed; every other bit is zero.
+     * flags: bit0 skinned, bit1 morphed, bit2 material overridden; every other
+     * bit is zero.
      *
      * world_aabb is the box the last pose pass produced, which for a skinned
      * primitive is rebuilt from the joint palette. */
@@ -1263,6 +1265,10 @@ extern "C"
 #define MR_PRIMITIVE_INFO_INIT                                                   \
     { (uint32_t)sizeof(MrPrimitiveInfo), 0, MR_ENTITY_ID_NONE, UINT32_MAX, 0,    \
       0, 0, 0, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } }
+
+/* mr_scene_primitive_info flags bit: a runtime material override is active
+ * (M7-04). */
+#define MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE (1u << 2)
 
     /* One entry per material. alpha_mode publishes the internal AlphaMode
      * numbers: 0 opaque, 1 mask, 2 blend.
@@ -1805,6 +1811,23 @@ extern "C"
 
     /* Empties the batch and keeps the texture. */
     MR_API MrResult mr_sprite_clear(MrRenderer* renderer);
+
+    /* Replaces one primitive's material reference with another index in the
+     * same loaded material table (M7-04). The load-time index is stored the
+     * first time, so mr_scene_primitive_reset_material restores it; the
+     * primitive's alpha mode and sidedness follow the target. Passing the
+     * load-time index is the same as reset. A target that needs a transmission
+     * pass this load did not create is refused with MR_ERR_UNAVAILABLE before
+     * anything is written. A write does not survive a reload. */
+    MR_API MrResult mr_scene_primitive_set_material(
+        MrRenderer* renderer,
+        uint32_t primitive,
+        uint32_t material);
+
+    /* Restores one primitive's load-time material reference (M7-04). */
+    MR_API MrResult mr_scene_primitive_reset_material(
+        MrRenderer* renderer,
+        uint32_t primitive);
 
 #if defined(__cplusplus)
 }

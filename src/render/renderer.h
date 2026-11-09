@@ -465,6 +465,17 @@ public:
     // fold. Identity fields stay with the importer.
     std::size_t lightCount() const { return scene_.lights.size(); }
     bool setLightParams(std::size_t light, const LightValues& values);
+    // Runtime material reference override (M7-04). A primitive already carries
+    // a material index; the write stores the load-time index once and points it
+    // at another index in the same loaded table, copying the target's alpha
+    // mode and sidedness into the two caches the frame path reads. The reset
+    // restores all three. A target that would need a transmission pass this
+    // load did not create is the facade's one refusal, asked here before any
+    // write. Overrides do not survive a reload.
+    bool setPrimitiveMaterial(std::size_t primitive, std::size_t material);
+    bool resetPrimitiveMaterial(std::size_t primitive);
+    bool primitiveMaterialOverridden(std::size_t primitive) const;
+    bool primitiveMaterialNeedsMissingTransmission(std::size_t material) const;
     // Scene introspection (M11-02 E2). The snapshot accepts every slot of the
     // node table, in or out of the selected glTF scene, because the count is an
     // upper bound and the caller is told which slots are not drawn.
@@ -1142,6 +1153,9 @@ private:
     struct PendingScene;
 
     bool loadScene(std::string& error);
+    // Rebuilds the load-time material index table after a scene install and
+    // clears it on shutdown (M7-04).
+    void syncPrimitiveMaterialBaseline();
     void selectVertexVariants();
     // A scene needs the transmission pipelines only while the channel is on and
     // some material actually refracts.
@@ -1626,6 +1640,11 @@ private:
     bool windowMinimized_ = false;
     RendererConfig config_;
     asset::Scene scene_;
+    // Load-time material index of every primitive (M7-04). Only the index is
+    // stored: alphaMode and doubleSided are re-read from `scene_.materials` on
+    // restore because M11-03 factor writes cannot change them. Sized with the
+    // scene, cleared by shutdown.
+    std::vector<std::uint32_t> primitiveLoadMaterial_;
     // Per-primitive pick hierarchies over the CPU copies of `scene_` (M11-04 E4),
     // built with each install and empty while retention is off. Indexed the same
     // way as Scene::primitives, so an entry is empty for a primitive whose

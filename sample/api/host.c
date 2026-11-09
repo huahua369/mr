@@ -21,6 +21,7 @@ static void usage(void)
         "                   [--hidden] [--tier-a] [--selftest]\n"
         "                   [--read-only] [--reload] [--tier-b] [--tier-c]\n"
         "                   [--entities] [--introspect] [--material]\n"
+        "                   [--material-override]\n"
         "                   [--pick] [--retain] [--declare BYTES]\n"
         "                   [--lines] [--camera-view] [--visibility]\n"
         "                   [--visibility-gaps]\n"
@@ -1874,6 +1875,168 @@ static int material(MrRenderer* renderer, const char* capture)
 
 #undef MATERIAL_EXPECT
 #undef MATERIAL_REFUSE
+
+#define PRIMITIVE_MATERIAL_EXPECT(condition, text) \
+    ARM_EXPECT("material-override", condition, text)
+#define PRIMITIVE_MATERIAL_REFUSE(entry, call) \
+    ARM_REFUSE("material-override", entry, call, refusals)
+
+/* The runtime material reference override (M7-04). The fixture must carry at
+ * least two materials and at least one drawable primitive. The arm picks the
+ * first target whose base color differs from the primitive's load-time one, so
+ * the overridden frame has one visible knob; it then reads back the effective
+ * material and the new flags bit, restores the load-time reference and reads
+ * back again. Pixel equality is the gate's job: this arm only proves the
+ * reported state and that the three captures exist.
+ *
+ * A refusal must leave the primitive alone, which is why the info records
+ * around the five refusals are compared whole. */
+static int material_override(MrRenderer* renderer, const char* capture)
+{
+    MrPrimitiveInfo primitiveBefore = MR_PRIMITIVE_INFO_INIT;
+    MrPrimitiveInfo primitiveAfter = MR_PRIMITIVE_INFO_INIT;
+    MrMaterialInfo baselineInfo = MR_MATERIAL_INFO_INIT;
+    char plainCapture[512];
+    char overriddenCapture[512];
+    char restoredCapture[512];
+    uint32_t primitives = 0u;
+    uint32_t materials = 0u;
+    uint32_t baseline = 0u;
+    uint32_t target = UINT32_MAX;
+    int failures = 0;
+    int refusals = 0;
+
+    if (mr_scene_primitive_count(renderer, &primitives) != MR_OK ||
+        mr_material_count(renderer, &materials) != MR_OK) {
+        report("mr_scene_primitive_count or mr_material_count");
+        return 1;
+    }
+    PRIMITIVE_MATERIAL_EXPECT(primitives >= 1u,
+        "the fixture needs at least one drawable primitive");
+    PRIMITIVE_MATERIAL_EXPECT(materials >= 2u,
+        "the fixture needs at least two materials");
+    if (primitives == 0u || materials < 2u) {
+        fprintf(stderr,
+            "mr_api_host: material-override: the fixture is too small (%u primitive(s), %u material(s))\n",
+            primitives, materials);
+        return 1;
+    }
+
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_info(renderer, 0u, &primitiveBefore) == MR_OK,
+        "the baseline primitive read failed");
+    baseline = primitiveBefore.material;
+    PRIMITIVE_MATERIAL_EXPECT((primitiveBefore.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0u,
+        "the baseline primitive already reports an override");
+    PRIMITIVE_MATERIAL_EXPECT(mr_material_info(renderer, baseline, &baselineInfo) == MR_OK,
+        "the baseline material read failed");
+
+    for (uint32_t index = 0u; index < materials; ++index) {
+        MrMaterialInfo candidate = MR_MATERIAL_INFO_INIT;
+        if (index == baseline || mr_material_info(renderer, index, &candidate) != MR_OK) {
+            continue;
+        }
+        if (!same_float(candidate.base_color_factor[0], baselineInfo.base_color_factor[0]) ||
+            !same_float(candidate.base_color_factor[1], baselineInfo.base_color_factor[1]) ||
+            !same_float(candidate.base_color_factor[2], baselineInfo.base_color_factor[2]) ||
+            !same_float(candidate.base_color_factor[3], baselineInfo.base_color_factor[3])) {
+            target = index;
+            break;
+        }
+    }
+    PRIMITIVE_MATERIAL_EXPECT(target != UINT32_MAX,
+        "no material with a visibly different base color");
+    if (target == UINT32_MAX) {
+        return 1;
+    }
+    printf("mr_api_host: material-override: primitive 0 material %u -> %u\n", baseline, target);
+
+    if (!run_frames(renderer, 2, "material-override")) {
+        return 1;
+    }
+    if (capture) {
+        snprintf(plainCapture, sizeof(plainCapture), "%s.material-override.plain.bmp", capture);
+        if (mr_capture(renderer, plainCapture) != MR_OK) {
+            report("mr_capture (material-override plain)");
+            return 1;
+        }
+        printf("mr_api_host: material-override: captured %s\n", plainCapture);
+    }
+
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_set_material(renderer, 0u, target) == MR_OK,
+        "the override write was refused");
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_info(renderer, 0u, &primitiveAfter) == MR_OK,
+        "the overridden primitive read failed");
+    PRIMITIVE_MATERIAL_EXPECT(primitiveAfter.material == target,
+        "the overridden primitive does not report the target material");
+    PRIMITIVE_MATERIAL_EXPECT((primitiveAfter.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) != 0u,
+        "the overridden primitive does not report the override bit");
+    if (!run_frames(renderer, 2, "material-override")) {
+        return 1;
+    }
+    if (capture) {
+        snprintf(overriddenCapture, sizeof(overriddenCapture), "%s.material-override.overridden.bmp", capture);
+        if (mr_capture(renderer, overriddenCapture) != MR_OK) {
+            report("mr_capture (material-override overridden)");
+            return 1;
+        }
+        printf("mr_api_host: material-override: captured %s\n", overriddenCapture);
+    }
+
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_reset_material(renderer, 0u) == MR_OK,
+        "the reset write was refused");
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_info(renderer, 0u, &primitiveAfter) == MR_OK,
+        "the restored primitive read failed");
+    PRIMITIVE_MATERIAL_EXPECT(primitiveAfter.material == baseline,
+        "the restored primitive does not report the load-time material");
+    PRIMITIVE_MATERIAL_EXPECT((primitiveAfter.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0u,
+        "the restored primitive still reports the override bit");
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_set_material(renderer, 0u, baseline) == MR_OK,
+        "setting the load-time material was refused");
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_info(renderer, 0u, &primitiveAfter) == MR_OK,
+        "the load-time material read failed");
+    PRIMITIVE_MATERIAL_EXPECT((primitiveAfter.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0u,
+        "setting the load-time material left the override bit on");
+    if (!run_frames(renderer, 2, "material-override")) {
+        return 1;
+    }
+    if (capture) {
+        snprintf(restoredCapture, sizeof(restoredCapture), "%s.material-override.restored.bmp", capture);
+        if (mr_capture(renderer, restoredCapture) != MR_OK) {
+            report("mr_capture (material-override restored)");
+            return 1;
+        }
+        printf("mr_api_host: material-override: captured %s\n", restoredCapture);
+    }
+    printf("mr_api_host: material-override: overridden then restored, flags follow the target\n");
+
+    PRIMITIVE_MATERIAL_REFUSE("mr_scene_primitive_set_material null renderer",
+        mr_scene_primitive_set_material(NULL, 0u, target));
+    PRIMITIVE_MATERIAL_REFUSE("mr_scene_primitive_reset_material null renderer",
+        mr_scene_primitive_reset_material(NULL, 0u));
+    PRIMITIVE_MATERIAL_REFUSE("mr_scene_primitive_set_material primitive past the table",
+        mr_scene_primitive_set_material(renderer, primitives, target));
+    PRIMITIVE_MATERIAL_REFUSE("mr_scene_primitive_reset_material primitive past the table",
+        mr_scene_primitive_reset_material(renderer, primitives));
+    PRIMITIVE_MATERIAL_REFUSE("mr_scene_primitive_set_material material past the table",
+        mr_scene_primitive_set_material(renderer, 0u, materials));
+
+    PRIMITIVE_MATERIAL_EXPECT(mr_scene_primitive_info(renderer, 0u, &primitiveAfter) == MR_OK,
+        "the post-refusal primitive read failed");
+    PRIMITIVE_MATERIAL_EXPECT(primitiveAfter.material == baseline &&
+            (primitiveAfter.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0u,
+        "a refused write moved the effective material or the override bit");
+    printf("mr_api_host: material-override: guards refused %d call(s)\n", refusals);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: material-override: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: material-override: PASS\n");
+    return 0;
+}
+
+#undef PRIMITIVE_MATERIAL_EXPECT
+#undef PRIMITIVE_MATERIAL_REFUSE
 
 #define PICK_EXPECT(condition, text) ARM_EXPECT("pick", condition, text)
 #define PICK_REFUSE(entry, call) ARM_REFUSE("pick", entry, call, refusals)
@@ -3770,6 +3933,7 @@ int main(int argc, char** argv)
     int want_entities = 0;
     int want_introspect = 0;
     int want_material = 0;
+    int want_material_override = 0;
     int want_pick = 0;
     int want_lines = 0;
     int want_camera = 0;
@@ -3831,6 +3995,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--material") == 0) {
             want_material = 1;
+            continue;
+        }
+        if (strcmp(argument, "--material-override") == 0) {
+            want_material_override = 1;
             continue;
         }
         if (strcmp(argument, "--pick") == 0) {
@@ -4076,6 +4244,11 @@ int main(int argc, char** argv)
     }
 
     if (want_material && material(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_material_override && material_override(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

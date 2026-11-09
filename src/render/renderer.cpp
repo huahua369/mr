@@ -1485,6 +1485,7 @@ void Renderer::shutdown()
     morphDrawCount_ = 0;
     morphTargetTotal_ = 0;
     scene_ = {};
+    primitiveLoadMaterial_.clear();
     pickGeometry_.clear();
     pickGeometryBytes_ = 0;
     worldGeneration_ = 0;
@@ -1665,6 +1666,7 @@ bool Renderer::loadScene(std::string& error)
     modelName_ = separator == std::string::npos
         ? scene_.path
         : scene_.path.substr(separator + 1);
+    syncPrimitiveMaterialBaseline();
     return true;
 }
 
@@ -2771,6 +2773,70 @@ bool Renderer::setEntityTransform(std::size_t entity, const EntityTransform& tra
     node.hasMatrix = false;
     entityTransformsDirty_ = true;
     return true;
+}
+
+void Renderer::syncPrimitiveMaterialBaseline()
+{
+    primitiveLoadMaterial_.resize(scene_.primitives.size());
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        primitiveLoadMaterial_[index] = scene_.primitives[index].material;
+    }
+}
+
+bool Renderer::setPrimitiveMaterial(std::size_t primitive, std::size_t material)
+{
+    if (primitive >= scene_.primitives.size() || material >= scene_.materials.size() ||
+        primitiveLoadMaterial_.size() != scene_.primitives.size()) {
+        return false;
+    }
+    if (material == primitiveLoadMaterial_[primitive]) {
+        return resetPrimitiveMaterial(primitive);
+    }
+    asset::Primitive& entry = scene_.primitives[primitive];
+    const asset::Material& target = scene_.materials[material];
+    entry.material = static_cast<std::uint32_t>(material);
+    entry.alphaMode = target.alphaMode;
+    entry.doubleSided = target.doubleSided;
+    return true;
+}
+
+bool Renderer::resetPrimitiveMaterial(std::size_t primitive)
+{
+    if (primitive >= scene_.primitives.size() ||
+        primitiveLoadMaterial_.size() != scene_.primitives.size()) {
+        return false;
+    }
+    const std::uint32_t load = primitiveLoadMaterial_[primitive];
+    if (static_cast<std::size_t>(load) >= scene_.materials.size()) {
+        return false;
+    }
+    asset::Primitive& entry = scene_.primitives[primitive];
+    const asset::Material& source = scene_.materials[load];
+    entry.material = load;
+    entry.alphaMode = source.alphaMode;
+    entry.doubleSided = source.doubleSided;
+    return true;
+}
+
+bool Renderer::primitiveMaterialOverridden(std::size_t primitive) const
+{
+    return primitive < scene_.primitives.size() &&
+        primitiveLoadMaterial_.size() == scene_.primitives.size() &&
+        scene_.primitives[primitive].material != primitiveLoadMaterial_[primitive];
+}
+
+bool Renderer::primitiveMaterialNeedsMissingTransmission(std::size_t material) const
+{
+    if (material >= scene_.materials.size()) {
+        return false;
+    }
+    const asset::Material& target = scene_.materials[material];
+    const bool needs = materialTransmissive(target) || materialDiffuseTransmissive(target);
+    // The load builds the transmission family only when the channel is on and
+    // some material was effectively transmissive at install time. A factor
+    // write can turn a zero into an effective one without building it, so the
+    // question is asked at the write, not inferred from the target alone.
+    return needs && !(transmissionEnabled_ && transmissionNeeded_);
 }
 
 void Renderer::setAnimationPaused(bool paused)
@@ -6904,6 +6970,7 @@ bool Renderer::activatePending(std::string& error)
     // from `scene_.images`, so borrowing the handles before that would bind an
     // empty table and leave every material on the default white texture.
     scene_ = std::move(slot.scene);
+    syncPrimitiveMaterialBaseline();
     installDisplay(entryId);
     displayedKey_ = key;
     uploadedBytes_ += uploadedBytes;
@@ -7111,6 +7178,7 @@ bool Renderer::activateRegistryHit(const asset::AssetKey& key, std::string& erro
     // the per-frame writes to node transforms, bounds and morph weights from
     // reaching the entry a future hit will install.
     scene_ = record->metadata.scene;
+    syncPrimitiveMaterialBaseline();
     const double metadataCopyMs = elapsedMilliseconds(copyStart);
 
     RetainedScene& entry = retained->second;

@@ -585,6 +585,7 @@ class MrViewportTexture(ctypes.Structure):
 # declares in the size field.
 MR_NODE_INFO_V0_SIZE = 152
 MR_PRIMITIVE_INFO_V0_SIZE = 60
+MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE = 1 << 2
 MR_MATERIAL_INFO_V0_SIZE = 184
 MR_MATERIAL_PARAMS_V0_SIZE = 172
 MR_ENTITY_ID_NONE = (1 << 64) - 1
@@ -929,6 +930,13 @@ _PLAIN_FUNCTIONS = {
                                                  ctypes.POINTER(MrMaterialParams)]),
     "mr_material_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                                  ctypes.POINTER(MrMaterialParams)]),
+    # M7-04: the primitive material reference. The setter takes two plain
+    # uint32 indices; the reset takes the primitive index alone.
+    "mr_scene_primitive_set_material": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                          ctypes.c_uint32,
+                                                          ctypes.c_uint32]),
+    "mr_scene_primitive_reset_material": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                            ctypes.c_uint32]),
     # M11-04 E4: the picking face. Each entry takes one input POD and writes one
     # output POD; the box list is in/out rather than out, because the host owns
     # the array the ids land in and its capacity is what the query is told.
@@ -2305,6 +2313,180 @@ def round_trip(lib, handle, name, span, struct, changes, setter, getter, require
             failures += 1
     print(f"abi_ctypes: {name}: {baseline} -> {', '.join(read_back)}")
     return failures, 1
+
+
+def run_material_override_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The runtime material reference override (M7-04), one renderer lifetime.
+
+    The fixture carries nine materials; primitive 0 is retargeted to the first
+    material whose base color differs from its load-time one, then restored.
+    The arm checks the effective index and the new flags bit at each step, then
+    five refusals with the frozen sentences, and finally that a refused write
+    left the primitive where it was.
+    """
+    failures = 0
+
+    def expect(condition, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL material-override: {text}")
+            failures += 1
+
+    for label, got, want in (
+        ("MrPrimitiveInfo sizeof", ctypes.sizeof(MrPrimitiveInfo), 64),
+        ("MrPrimitiveInfo.flags offset", MrPrimitiveInfo.flags.offset, 4),
+        ("MrPrimitiveInfo.material offset", MrPrimitiveInfo.material.offset, 20),
+        ("MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE", MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE, 4),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    model = asset_root + b"/assets/models/material_layers_showcase.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return 1
+
+    def read_primitive(entry: str):
+        info = MrPrimitiveInfo()
+        info.size = ctypes.sizeof(info)
+        if lib.mr_scene_primitive_info(handle, 0, ctypes.byref(info)) != MR_OK:
+            print(f"abi_ctypes: FAIL {entry}: {last_error(lib)}")
+            return None
+        return info
+
+    def read_material(index: int):
+        info = MrMaterialInfo()
+        info.size = ctypes.sizeof(info)
+        if lib.mr_material_info(handle, index, ctypes.byref(info)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_material_info({index}): {last_error(lib)}")
+            return None
+        return info
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "material-override")
+        if not ok:
+            return 1
+        print(f"abi_ctypes: material-override: scene ready after {waited} frame(s)")
+
+        primitives = ctypes.c_uint32(0)
+        materials = ctypes.c_uint32(0)
+        if lib.mr_scene_primitive_count(handle, ctypes.byref(primitives)) != MR_OK or \
+                lib.mr_material_count(handle, ctypes.byref(materials)) != MR_OK:
+            print(f"abi_ctypes: FAIL the two counts: {last_error(lib)}")
+            return 1
+        expect(primitives.value >= 1 and materials.value >= 2,
+               "the fixture needs one primitive and two materials")
+        if primitives.value < 1 or materials.value < 2:
+            return 1
+
+        before = read_primitive("the baseline primitive read")
+        if before is None:
+            return 1
+        baseline = before.material
+        expect((before.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0,
+               "the baseline primitive already reports an override")
+        base_info = read_material(baseline)
+        if base_info is None:
+            return 1
+
+        target = None
+        for index in range(materials.value):
+            if index == baseline:
+                continue
+            info = read_material(index)
+            if info is None:
+                continue
+            if any(abs(info.base_color_factor[channel] -
+                       base_info.base_color_factor[channel]) > 1e-6
+                   for channel in range(4)):
+                target = index
+                break
+        expect(target is not None, "no material with a visibly different base color")
+        if target is None:
+            return 1
+        print(f"abi_ctypes: material-override: primitive 0 material {baseline} -> {target}")
+
+        if lib.mr_scene_primitive_set_material(handle, 0, target) != MR_OK:
+            print(f"abi_ctypes: FAIL the override write: {last_error(lib)}")
+            return 1
+        overridden = read_primitive("the overridden primitive read")
+        if overridden is None:
+            return 1
+        expect(overridden.material == target, "the effective material is not the target")
+        expect((overridden.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) != 0,
+               "the override bit is not set")
+
+        if lib.mr_scene_primitive_reset_material(handle, 0) != MR_OK:
+            print(f"abi_ctypes: FAIL the reset write: {last_error(lib)}")
+            return 1
+        restored = read_primitive("the restored primitive read")
+        if restored is None:
+            return 1
+        expect(restored.material == baseline,
+               "the restored primitive is not on the load-time material")
+        expect((restored.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0,
+               "the restored primitive still reports the override bit")
+
+        if lib.mr_scene_primitive_set_material(handle, 0, baseline) != MR_OK:
+            print(f"abi_ctypes: FAIL setting the load-time index: {last_error(lib)}")
+            return 1
+        same = read_primitive("the load-time index read")
+        if same is None:
+            return 1
+        expect(same.material == baseline and
+               (same.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0,
+               "setting the load-time index is not reset")
+
+        def refuse(entry: str, code: int, text_want: str) -> int:
+            message = last_error(lib)
+            if code != MR_INVALID_ARGUMENT or message != text_want:
+                print(f"abi_ctypes: FAIL {entry} answered {code} {message!r}, "
+                      f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+                return 1
+            print(f"abi_ctypes: {entry} refused with the frozen text")
+            return 0
+
+        failures += refuse(
+            "mr_scene_primitive_set_material null renderer",
+            lib.mr_scene_primitive_set_material(None, 0, target),
+            "mr_scene_primitive_set_material: renderer is null.")
+        failures += refuse(
+            "mr_scene_primitive_reset_material null renderer",
+            lib.mr_scene_primitive_reset_material(None, 0),
+            "mr_scene_primitive_reset_material: renderer is null.")
+        failures += refuse(
+            "mr_scene_primitive_set_material primitive past the table",
+            lib.mr_scene_primitive_set_material(handle, primitives.value, target),
+            "mr_scene_primitive_set_material: primitive is at or past the primitive table size.")
+        failures += refuse(
+            "mr_scene_primitive_reset_material primitive past the table",
+            lib.mr_scene_primitive_reset_material(handle, primitives.value),
+            "mr_scene_primitive_reset_material: primitive is at or past the primitive table size.")
+        failures += refuse(
+            "mr_scene_primitive_set_material material past the table",
+            lib.mr_scene_primitive_set_material(handle, 0, materials.value),
+            "mr_scene_primitive_set_material: material is at or past the material table size.")
+
+        after = read_primitive("the post-refusal primitive read")
+        if after is None:
+            return 1
+        expect(after.material == baseline and
+               (after.flags & MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE) == 0,
+               "a refused write moved the effective material or the override bit")
+
+        if failures:
+            print(f"abi_ctypes: FAIL material-override ({failures} problem(s))")
+            return failures
+        print("abi_ctypes: material-override: PASS")
+        return 0
+    finally:
+        lib.mr_destroy(handle)
 
 
 def run_pick_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
@@ -4488,8 +4670,8 @@ def main() -> int:
     parser.add_argument(
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
-                 "entities", "viewport", "introspect", "material", "pick", "lines", "camera",
-                 "visibility", "lights", "sprites"),
+                 "entities", "viewport", "introspect", "material", "material-override", "pick",
+                 "lines", "camera", "visibility", "lights", "sprites"),
         default="both")
     args = parser.parse_args()
 
@@ -4536,6 +4718,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "material":
         failures += run_material_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "material-override":
+        failures += run_material_override_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "pick":
         failures += run_pick_arm(

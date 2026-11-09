@@ -2220,7 +2220,10 @@ MR_API MrResult mr_scene_primitive_info(
         session->renderer.scene().primitives[primitive];
     const int node = entry.node;
     return applyKnob("mr_scene_primitive_info", [&] {
-        out_info->flags = (entry.skin >= 0 ? 1u : 0u) | (entry.morph >= 0 ? 2u : 0u);
+        out_info->flags = (entry.skin >= 0 ? 1u : 0u) | (entry.morph >= 0 ? 2u : 0u) |
+            (session->renderer.primitiveMaterialOverridden(primitive)
+                ? MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE
+                : 0u);
         out_info->node_id = node < 0
             ? MR_ENTITY_ID_NONE
             : entityIdOf(session->renderer.scene(), static_cast<std::size_t>(node));
@@ -2236,6 +2239,56 @@ MR_API MrResult mr_scene_primitive_info(
         out_info->world_aabb_max[1] = entry.boundsMax.y;
         out_info->world_aabb_max[2] = entry.boundsMax.z;
     });
+}
+
+MR_API MrResult mr_scene_primitive_set_material(
+    MrRenderer* renderer,
+    uint32_t primitive,
+    uint32_t material)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_scene_primitive_set_material", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (primitive >= session->renderer.scene().primitives.size()) {
+        remember("mr_scene_primitive_set_material: primitive is at or past the primitive table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (material >= session->renderer.scene().materials.size()) {
+        remember("mr_scene_primitive_set_material: material is at or past the material table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->renderer.primitiveMaterialNeedsMissingTransmission(material)) {
+        remember("mr_scene_primitive_set_material: the target material needs the transmission pass this load did not create.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    // Every refusal above runs before the renderer is touched, so a rejected
+    // call leaves the primitive's material, alpha mode and sidedness exactly
+    // where they were.
+    return session->renderer.setPrimitiveMaterial(primitive, material)
+        ? MR_OK
+        : MR_ERR_INTERNAL;
+}
+
+MR_API MrResult mr_scene_primitive_reset_material(
+    MrRenderer* renderer,
+    uint32_t primitive)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_scene_primitive_reset_material", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (primitive >= session->renderer.scene().primitives.size()) {
+        remember("mr_scene_primitive_reset_material: primitive is at or past the primitive table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return session->renderer.resetPrimitiveMaterial(primitive)
+        ? MR_OK
+        : MR_ERR_INTERNAL;
 }
 
 MR_API MrResult mr_material_count(MrRenderer* renderer, uint32_t* out_count)
