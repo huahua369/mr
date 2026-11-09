@@ -2672,6 +2672,56 @@ bool Renderer::setLightParams(std::size_t light, const LightValues& values)
     return true;
 }
 
+// Runtime light add (M7-05). The node owns position and direction, exactly like
+// an imported light: the pose table is the source when the scene has one, the
+// node's loaded world matrix otherwise. The facade has already checked the node,
+// the type, the values and the table cap; false here means the node transform
+// collapses the -Z axis.
+bool Renderer::addLight(std::size_t node, asset::LightType type, const LightValues& values)
+{
+    if (node >= scene_.nodes.size() || !scene_.nodes[node].inScene ||
+        scene_.lights.size() >= kMaxLightTable) {
+        return false;
+    }
+    glm::mat4 world = scene_.nodes[node].worldTransform;
+    if (node < animationPose_.world.size()) {
+        world = animationPose_.world[node];
+    }
+    const glm::vec3 position(world[3]);
+    const glm::vec3 axis(world[2]);
+    const float axisLength = glm::length(axis);
+    if (!std::isfinite(axisLength) || axisLength < 1.0e-8f) {
+        return false;
+    }
+    asset::PunctualLight light;
+    light.type = type;
+    light.color = values.color;
+    light.intensity = values.intensity;
+    light.range = values.range;
+    light.innerConeCos = values.innerConeCos;
+    light.outerConeCos = values.outerConeCos;
+    light.position = position;
+    light.direction = -axis / axisLength;
+    light.node = static_cast<int>(node);
+    scene_.lights.push_back(light);
+    lightsDirty_ = true;
+    return true;
+}
+
+// Runtime light remove (M7-05). The imported prefix is read-only, so the key
+// light (and with it the shadow map and the environment) always has an owner.
+// The runtime suffix compacts: an index above the removed one shifts down one,
+// which is why the header tells the host to re-read the table.
+bool Renderer::removeLight(std::size_t light)
+{
+    if (light >= scene_.lights.size() || light < importedLightCount_) {
+        return false;
+    }
+    scene_.lights.erase(scene_.lights.begin() + static_cast<std::ptrdiff_t>(light));
+    lightsDirty_ = true;
+    return true;
+}
+
 // The frame's visibility answer: the node's own switch and every ancestor's.
 // The walk is bounded by the node count so a malformed parent chain cannot spin.
 bool Renderer::nodeVisibleEffective(std::size_t node) const
@@ -8280,6 +8330,9 @@ void Renderer::prepareLights()
     lightScale_ = std::max(config_.lightScale, 0.0f);
     forwardPlusActive_ = false;
     forwardPlusReason_ = "no imported lights";
+    forwardPlusPending_ = false;
+    forwardPlusPendingActive_ = false;
+    forwardPlusPendingReason_ = "";
 
     if (scene_.lights.empty()) {
         resolveLights(true);
@@ -8333,9 +8386,63 @@ void Renderer::flushLightWrites()
         return;
     }
     lightsDirty_ = false;
-    if (scene_.lights.empty() || !config_.gltfLights) {
+    if (!config_.gltfLights) {
         return;
     }
+    resolveLights(false);
+    // M7-05: every light-table mutation re-runs the Auto rule with the counts the
+    // resolve just produced. A different answer is recorded, not applied: this
+    // frame keeps the family it started on, and the switch is committed before
+    // the next draw entry takes its command buffer.
+    if (config_.forwardPlus == cluster::ForwardPlusMode::Auto) {
+        const cluster::Activation desired = cluster::decideForwardPlus(
+            config_.forwardPlus,
+            nonKeyCandidateCount_,
+            clusterableCandidateCount_,
+            clusteredLightCount_);
+        if (desired.active != forwardPlusActive_) {
+            forwardPlusPending_ = true;
+            forwardPlusPendingActive_ = desired.active;
+            forwardPlusPendingReason_ = desired.reason;
+        }
+    }
+    logForwardPlus();
+}
+
+// Commits the deferred family switch (M7-05). The old family's shaders and
+// pipeline slots stay cached, so flipping back costs only the cluster buffers,
+// which retire when a scene leaves the family.
+void Renderer::applyPendingForwardPlusSwitch()
+{
+    if (!forwardPlusPending_) {
+        return;
+    }
+    forwardPlusPending_ = false;
+    if (forwardPlusPendingActive_ == forwardPlusActive_) {
+        return;
+    }
+
+    const bool previous = forwardPlusActive_;
+    forwardPlusActive_ = forwardPlusPendingActive_;
+    std::string error;
+    Uint32 createdScene = 0;
+    Uint32 createdShadow = 0;
+    Uint32 createdPrepass = 0;
+    if (!ensureSceneShaders(error) ||
+        !ensureVariantPipelines(
+            error, &createdScene, &createdShadow, &createdPrepass) ||
+        !ensureClusterPipeline(error) ||
+        !ensureClusterBuffers(targetWidth_, targetHeight_, error)) {
+        forwardPlusActive_ = previous;
+        logError("Forward+ switch: %s", error.c_str());
+        return;
+    }
+    // The second family's slots come out of the same variant cache the load
+    // filled, so a flip back into a family already built reports 0 here.
+    logInfo("Forward+ switch: %s | %u scene pipeline(s) built for the new family",
+        forwardPlusActive_ ? "on" : "off",
+        createdScene);
+    forwardPlusReason_ = forwardPlusPendingReason_;
     resolveLights(false);
     logForwardPlus();
 }
@@ -10181,6 +10288,7 @@ bool Renderer::renderFrame(std::string& error)
         return false;
     }
 
+    applyPendingForwardPlusSwitch();
     SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
     if (!command) {
         error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
@@ -10325,6 +10433,7 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
         return false;
     }
 
+    applyPendingForwardPlusSwitch();
     SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
     if (!command) {
         error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
@@ -10662,6 +10771,7 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
         view.radius = glm::length(viewport.view.target - viewport.view.position);
     }
 
+    applyPendingForwardPlusSwitch();
     const auto recordStart = std::chrono::steady_clock::now();
     SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
     if (!command) {

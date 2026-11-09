@@ -20,7 +20,10 @@
  *   - All mr_* calls run on one thread. The asset loader's worker never touches
  *     the GPU, and the library never calls back into the host.
  *   - Pipeline variants are created synchronously by the driver, so the set of
- *     drawable variants changes only while loading, never inside a frame.
+ *     drawable variants changes only while loading, never inside a frame. One
+ *     exception (M7-05): a runtime light add or remove may switch the Forward+
+ *     family once, between frames, before the next command buffer is acquired.
+ *     It never happens inside a recorded frame.
  *
  * The tier A parameter groups below carry the knobs the frame path reads every
  * frame: a write lands on the next mr_begin_frame and needs no rebuild. Each
@@ -1828,6 +1831,28 @@ extern "C"
     MR_API MrResult mr_scene_primitive_reset_material(
         MrRenderer* renderer,
         uint32_t primitive);
+
+    /* Adds one runtime light attached to a loaded scene node (M7-05). The node
+     * owns position and direction, so the new light follows that node's pose;
+     * node_index must name a node that is part of the scene. The five writable
+     * values are validated like mr_light_set_params and type is 0, 1 or 2. The
+     * new index is written to out_light. The table is capped at 1024 entries.
+     * Lights imported by the load occupy the prefix [0, imported count) and can
+     * never be removed, so the key light, the shadow map and the environment
+     * keep their owner. A runtime light does not survive a reload; a session
+     * that loaded with glTF punctual lights disabled refuses the call. */
+    MR_API MrResult mr_light_add(
+        MrRenderer* renderer,
+        const MrLightParams* params,
+        uint32_t* out_light);
+
+    /* Removes one runtime light (M7-05). Only indices at or past the imported
+     * count are removable; removing one compacts the runtime suffix, so every
+     * later runtime index shifts down one and the host must re-read the table.
+     * An index is not a handle. */
+    MR_API MrResult mr_light_remove(
+        MrRenderer* renderer,
+        uint32_t light);
 
 #if defined(__cplusplus)
 }

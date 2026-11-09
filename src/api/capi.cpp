@@ -2291,6 +2291,157 @@ MR_API MrResult mr_scene_primitive_reset_material(
         : MR_ERR_INTERNAL;
 }
 
+// Runtime light add (M7-05). The refusals run in their frozen order before the
+// renderer is touched: scene, glTF-lights switch, node identity, type, the nine
+// value checks, the table cap, and finally the node's collapsed -Z axis.
+MR_API MrResult mr_light_add(
+    MrRenderer* renderer,
+    const MrLightParams* params,
+    uint32_t* out_light)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_light_add",
+            renderer,
+            params,
+            MR_LIGHT_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (out_light == nullptr) {
+        remember("mr_light_add: out_light is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady()) {
+        remember("mr_light_add: there is no imported scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (!session->renderer.gltfLightsRequested()) {
+        remember("mr_light_add: glTF punctual lights are disabled for this session.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    const mr::asset::Scene& scene = session->renderer.scene();
+    if (params->node_index < 0 ||
+        static_cast<std::size_t>(params->node_index) >= scene.nodes.size()) {
+        remember("mr_light_add: node_index is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const std::size_t node = static_cast<std::size_t>(params->node_index);
+    if (!scene.nodes[node].inScene) {
+        remember("mr_light_add: node is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->type > 2u) {
+        remember("mr_light_add: type is not a light type.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(params->color[index])) {
+            remember("mr_light_add: color has a non-finite component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (params->color[index] < 0.0f) {
+            remember("mr_light_add: color has a negative component.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (!std::isfinite(params->intensity)) {
+        remember("mr_light_add: intensity has a non-finite component.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->intensity < 0.0f) {
+        remember("mr_light_add: intensity is negative.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(params->range)) {
+        remember("mr_light_add: range has a non-finite component.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->range < 0.0f) {
+        remember("mr_light_add: range is negative.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!(params->outer_cone_cos >= 0.0f && params->outer_cone_cos <= 1.0f)) {
+        remember("mr_light_add: outer_cone_cos is outside [0, 1].");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!(params->inner_cone_cos >= 0.0f && params->inner_cone_cos <= 1.0f)) {
+        remember("mr_light_add: inner_cone_cos is outside [0, 1].");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->inner_cone_cos < params->outer_cone_cos) {
+        remember("mr_light_add: inner_cone_cos is below outer_cone_cos.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->renderer.lightCount() >= mr::Renderer::kMaxLightTable) {
+        remember("mr_light_add: the light table is full (1024 entries).");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::LightValues values;
+    values.color = glm::vec3(
+        params->color[0],
+        params->color[1],
+        params->color[2]);
+    values.intensity = params->intensity;
+    values.range = params->range;
+    values.innerConeCos = params->inner_cone_cos;
+    values.outerConeCos = params->outer_cone_cos;
+    if (!session->renderer.addLight(
+            node,
+            static_cast<mr::asset::LightType>(params->type),
+            values)) {
+        remember("mr_light_add: the node transform collapses the -Z light axis.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_light = static_cast<uint32_t>(session->renderer.lightCount() - 1);
+    return MR_OK;
+}
+
+// Runtime light remove (M7-05). The imported prefix is read-only, so the key
+// light, its shadow map and the environment can never lose their owner.
+MR_API MrResult mr_light_remove(MrRenderer* renderer, uint32_t light)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_light_remove", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.gltfLightsRequested()) {
+        remember("mr_light_remove: glTF punctual lights are disabled for this session.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (light >= session->renderer.lightCount()) {
+        remember("mr_light_remove: light is at or past the light table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (light < session->renderer.importedLightCount()) {
+        remember("mr_light_remove: light was imported by the load and cannot be removed.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return session->renderer.removeLight(light) ? MR_OK : MR_ERR_INTERNAL;
+}
+
 MR_API MrResult mr_material_count(MrRenderer* renderer, uint32_t* out_count)
 {
     Session* session = nullptr;
