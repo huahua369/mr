@@ -2372,7 +2372,7 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 | 里程碑 | 内容 | 为什么在这个位置 |
 | --- | --- | --- |
 | M7-00 | ABI 契约冻结 + 3 函数 spike（本节） | 便宜、零像素风险，先把 DLL/CMake/checker/迁移链路验证通。 |
-| M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。**`M7-01 的「三选一摊开」已交付（2026-11-03）**：本清单末「M7-01 场景形态三选一评估」一节给出 19 处单源钉点（逐条 `file:line`）、三形态各自改动面、九条不变量矩阵、七项门禁影响、五个 P0 探针与八个必须由作者回答的问题；**冻结动作没做，该行上面那句「未拍板」照旧成立**。同轮核出这一行的 `renderer.cpp:4721` 是 2026-11-01 冻结时的行号、2026-11-03 实测在 `:5077`（原句按「就地标注、不重写历史记录」保留，其余七处同类漂移见该节表 6）。（**同日 2026-11-03 补跑追加**：五个 P0 探针里不碰产品源码的两条已跑——P0-c 给 C 的出路 ① 定价（31 源 CPU 几何 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB），P0-b 把「不重编号会静默合批」从论证升级为实测（八条断言全 PASS，并测出 `InstanceKey` 里没有源这一维）；P0-a / P0-d / P0-e 仍未跑。数字与判据在该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；这一轮仍未构建、未跑门禁、未拍板。）（**同日 2026-11-03 拍板追加**：这一行上面那句「形态 A/B/C 未拍板」与前面两处「未拍板」到此作废——**作者选定 A（多源在装载窗口合并进单个 `Scene`），去重口径「只合并材质与纹理、几何不去重」**，登记在开放项 10 与该节「表 7 答复登记」。右侧那一列 `M7-02`…`M7-07` 的档位与范围**一字未改**：拍板只是让 `M7-02`「装载期组合」第一次有了可冻结的形状，本轮没有冻结它，缺的两件输入（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问）已写进该节。产品树仍零改动。）（**2026-11-05 M7-03 落地追加**：这一行右侧列里的 `M7-03` 运行期变换与阴影 AABB refit **已落地**——符号 50 → 53（`mr_entity_count` / `mr_entity_get_transform` / `mr_entity_set_transform`）、门禁 `out/m7-03-verify.sh` 八段末行 `M7-03 verify: PASS`（`.exit` 0），机制见架构 §5.52 的落地注、逐条读数见本节末「M7-03 实施快照」。这一行上面两处「产品树仍零改动」是 M7-01 那两轮的实况、保留原样；**M7 从此有了第一格代码**，但同列其余各格一字未动：`M7-02` 仍只有拍板没有冻结，`M7-04`…`M7-07` 的范围与硬约束（单模型臂逐字节不变）照旧，`mr_world_*` 仍未进 ABI。）（**2026-11-07 M7-02 冻结追加**：同列 `M7-02` 那一格从「只有拍板没有冻结」变成**设计已冻结**——本节末「M7-02 装载期组合」给出九条决定、逐字段重编号表、装载 / 注册表路径、三条判据与门禁计划；`M7-02` 本身仍零代码，右侧硬约束「单模型臂逐字节不变」被写成结构性旁路（路径数 = 1 时不调用合并器）。E7 的前置因此解除，但 E7 也是本轮之后的事；`M7-04`…`M7-07` 与 `mr_world_*` 的档位一字未改。）（**2026-11-07 同日落地注**：这一格里的「`M7-02` 本身仍零代码」在同日 a / b / c 三步后作废、原句保留作冻结轮实况——合并器、装载器 vector 请求、渲染器重载、注册表键、可重复 `--model`、`entityIdOf` 与单测已进树，`out/m7-02-verify.sh` 十段末行 `M7-02 verify: PASS`、`.exit` 0；`M7-04`…`M7-07` 与 `mr_world_*` 仍一字未改。逐条见本节末「M7-02 实施快照」。） |
+| M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。**`M7-01 的「三选一摊开」已交付（2026-11-03）**：本清单末「M7-01 场景形态三选一评估」一节给出 19 处单源钉点（逐条 `file:line`）、三形态各自改动面、九条不变量矩阵、七项门禁影响、五个 P0 探针与八个必须由作者回答的问题；**冻结动作没做，该行上面那句「未拍板」照旧成立**。同轮核出这一行的 `renderer.cpp:4721` 是 2026-11-01 冻结时的行号、2026-11-03 实测在 `:5077`（原句按「就地标注、不重写历史记录」保留，其余七处同类漂移见该节表 6）。（**同日 2026-11-03 补跑追加**：五个 P0 探针里不碰产品源码的两条已跑——P0-c 给 C 的出路 ① 定价（31 源 CPU 几何 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB），P0-b 把「不重编号会静默合批」从论证升级为实测（八条断言全 PASS，并测出 `InstanceKey` 里没有源这一维）；P0-a / P0-d / P0-e 仍未跑。数字与判据在该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；这一轮仍未构建、未跑门禁、未拍板。）（**同日 2026-11-03 拍板追加**：这一行上面那句「形态 A/B/C 未拍板」与前面两处「未拍板」到此作废——**作者选定 A（多源在装载窗口合并进单个 `Scene`），去重口径「只合并材质与纹理、几何不去重」**，登记在开放项 10 与该节「表 7 答复登记」。右侧那一列 `M7-02`…`M7-07` 的档位与范围**一字未改**：拍板只是让 `M7-02`「装载期组合」第一次有了可冻结的形状，本轮没有冻结它，缺的两件输入（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问）已写进该节。产品树仍零改动。）（**2026-11-05 M7-03 落地追加**：这一行右侧列里的 `M7-03` 运行期变换与阴影 AABB refit **已落地**——符号 50 → 53（`mr_entity_count` / `mr_entity_get_transform` / `mr_entity_set_transform`）、门禁 `out/m7-03-verify.sh` 八段末行 `M7-03 verify: PASS`（`.exit` 0），机制见架构 §5.52 的落地注、逐条读数见本节末「M7-03 实施快照」。这一行上面两处「产品树仍零改动」是 M7-01 那两轮的实况、保留原样；**M7 从此有了第一格代码**，但同列其余各格一字未动：`M7-02` 仍只有拍板没有冻结，`M7-04`…`M7-07` 的范围与硬约束（单模型臂逐字节不变）照旧，`mr_world_*` 仍未进 ABI。）（**2026-11-07 M7-02 冻结追加**：同列 `M7-02` 那一格从「只有拍板没有冻结」变成**设计已冻结**——本节末「M7-02 装载期组合」给出九条决定、逐字段重编号表、装载 / 注册表路径、三条判据与门禁计划；`M7-02` 本身仍零代码，右侧硬约束「单模型臂逐字节不变」被写成结构性旁路（路径数 = 1 时不调用合并器）。E7 的前置因此解除，但 E7 也是本轮之后的事；`M7-04`…`M7-07` 与 `mr_world_*` 的档位一字未改。）（**2026-11-07 同日落地注**：这一格里的「`M7-02` 本身仍零代码」在同日 a / b / c 三步后作废、原句保留作冻结轮实况——合并器、装载器 vector 请求、渲染器重载、注册表键、可重复 `--model`、`entityIdOf` 与单测已进树，`out/m7-02-verify.sh` 十段末行 `M7-02 verify: PASS`、`.exit` 0；`M7-04`…`M7-07` 与 `mr_world_*` 仍一字未改。逐条见本节末「M7-02 实施快照」。）（**2026-11-09 M7-05 冻结注**：本行 `M7-05` 那一格已由本节新增的「M7-05 灯与 Forward+ 运行期」收敛到可实施——两个新入口 `mr_light_add` / `mr_light_remove`、93 名计划、导入前缀只读、运行期段索引语义、Auto 激活重判与两段家族重建；本轮零代码，`mr_world_*` 与 `M7-06` / `M7-07` 的范围一字未改。） |
 | M8 | libmr C ABI v0 全表面（表 4） | 在「多源 + 每实体」的内容模型上切第一版，避免 API 被 M7 打断重来（决策 4）。（**2026-11-03 边界追加，档位与范围一字未改**：作者指令把窗口、输入、交互、UI 全判归宿主之后，本行的第一优先变成表 4 的 attached 路径与事件注入——现役 `src/api/capi.cpp:130-138` 库自建窗口与 `src/render/camera.cpp:220` 库内读键盘都在违约侧；而新开放项 13 / 14 / 15 是它的三条新判据。逐条与判定见「渲染 / 物理封装边界与编辑器 / 运行时能力评估」一节） |
 | M9 | 固定步长 tick、更新顺序契约、seed 化确定性 | 物理与脚本绑定的前置，也给 M8 门禁提供可复现输入。 |
 | M10 | 物理作为 `step` 系统落地：Jolt 与自研最小 AABB/球/胶囊两套都做成可选构建参数（决策 6） | 验证 `MrSystem` 扩展点足够，不动渲染器 ABI。启用 Jolt 会改依赖与许可普查（`tools/collect_licenses.py` → `docs/third-party-licenses.md` → `check_licenses.py`）。**依赖声明已预置**（2026-11-02）：`vcpkg.json` 的 `features.jolt` → `joltphysics` 5.6.0#1，非默认、`builtin-baseline` 不动、默认安装计划逐字节不变；CMake 开关命名与 `find_package(Jolt)` 接线仍是 M10-01 的事，见开放项 12。**开关与消费者已落地**（同日 M10-00，2026-11-02）：`MR_PHYSICS_JOLT`（默认 OFF，`CMakeLists.txt:452-471`）+ `find_package(Jolt CONFIG QUIET)` + `sample/physics/probe.cpp` 三条断言；那句「启用 Jolt 会改许可普查」被绕开而不是偿还——ON 臂把包装在隔离的 classic 根 `out/vcpkg_installed_jolt`、只经 `-DCMAKE_PREFIX_PATH` 喂进配置，默认根的 `status` 恒 0 行，所以 30 份文本 / 14 端口 / FROZEN 包表一条未动；真正的账在「物理进 `MrSystem`」那天到期（那需要 M8 表面）。机制见架构 §5.47、偏离见 §12 第 56 条、验收见本节末「M10-00 实施快照」。**决策 6 的另一半也已落地**（同日 M10-01，2026-11-02）：`MR_PHYSICS_NARROW`（默认 OFF，`CMakeLists.txt:473-487`）+ 本仓库自己写的 `sample/physics/narrow_probe.cpp`（408 行、九条 CPU 断言、AABB/球/胶囊且胶囊轴钉死世界 Y、目标 `mr_narrow_probe` 仍不是第 7 个 CTest 项）。它与 Jolt 档的形状差别只有一条且代价为零：**不引入任何第三方依赖**，所以 ON 臂直接用默认安装根、不需要 `-DCMAKE_PREFIX_PATH` 也不需要隔离根，`out/vcpkg_installed/vcpkg/status` 的 `joltphysics` 行在这条 ON 臂前后都实测 0——许可普查、FROZEN 包表、M4-04 白名单与 CI 缓存键是被**绕开**而不是被偿还的那笔账照旧挂在 M10-00 表 3。两个开关互不联动也互不排斥（红臂把两个一起打开、一个前缀都不给，仍停在 `CMakeLists.txt:464`）。数值上两条臂刻意共用同一套积分约定（速度先行、`h = 1/60`、无阻尼 ⇒ 落体都打印 `15.013252`），而接触模型不同（自研一次修正到零穿透、停在几何值 `0.500000` / `1.000000`；Jolt 求解器停在 `0.480000` 的接触皮深），门禁第 12 段因此同时要求落体相等与静止不相等。自研档还能给一条 Jolt 档给不了的证据：Debug 与 Release 两次独立构建的探针 stdout `cmp` 逐字节相同（Jolt 档的 ON 臂只冻了 Release）。仍没做的是「物理进 `MrSystem`」——那是 M8 表面，且卡开放项 10；本轮既没有宽相、也没有求解器 / 摩擦 / 休眠 / 关节 / 旋转。机制见架构 §5.48、偏离见 §12 第 57 条、验收见本节末「M10-01 实施快照」 |
@@ -4063,6 +4063,100 @@ E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shader
 - **`m4-01` 重测重冻（作者 2026-11-09 拍板「重测并重冻」）**：首跑除跨后端分布外全绿（Vulkan 41 臂 0 非零、33/33 逐字节、D3D12 41 臂、md5 两半 55+55 对 m6-03 0 changed、`m1-08` 链 PASS、`m3-09` 直接跑 PASS）。旧分布 `out/m4-01-cross-backend-thresholds.txt`（2026-10-28，D3D12 驱动 `32.0.16.2101`、Vulkan `621.1.0.0`）先归档为 `out/m4-01-cross-backend-thresholds-2026-10-28.txt`，再按脚本口径重测并用 `--freeze` 写入新分布（2026-11-09，D3D12 `32.0.16.2114`、Vulkan `621.14.0.0`，34 臂）；整跑 `out/m13-03-m401-refreeze.log` 末行 `M4-01 verify: PASS`、`.exit` 0（内嵌 `m1-08` 与直接跑的 `m3-09` 均 PASS）。新旧比对 **6 行**微动、均为像素计数 ±1/±2 且 max/mean 不变：`anim` 1831→1832、`ktx2` 2058→2059、`morph` 1901→1900、`scaleblock` 66694→66696、`street` 321016→321015（over-2 通道 301303→301304），`street-frozen` 随 `street` 同动；前一晚同一驱动下只报 `anim`/`ktx2` 两行，说明跨后端计数在当前驱动上本身有 ±1/±2 像素的逐跑抖动。精确匹配判据保留（未放宽阈值）：新分布是这次显式重冻的记录，未来再漂移仍按「重测」处理，不静默重冻。
 - **并发纪律（实测）**：两份门禁并行会共享 `out/build` 与同一日志路径，曾出现嵌套链把日志当脚本执行的怪错（串行重跑即过）；**同一时刻只允许一份门禁**。另记两次非门禁原因的中断/抖动：`m4-09` 首跑唯一红灯是 Debug 链接 `bin/mr_asset_tests.exe` 的 `permission denied`（两配置其余全绿）；第二次整跑在 22:46 被会话中断（日志停在 M3-09 段、`.exit` 仍是首跑的 1），第三次 `out/m13-03-m409-run3.log` 整份 **PASS**（`.exit` 0）。
 
+
+## M7-05 灯与 Forward+ 运行期（2026-11-09，实施前冻结；作者指令「继续」+ 问答答复「M7-05 冻结（推荐）」；**只冻结、未实施**）
+
+M7-05 是 M7 运行期变更的第四格。路线行只写了「灯与 Forward+ 运行期」；M12-03 E3 已于 2026-11-07 把**灯参数值写**落成 `mr_light_count` / `mr_light_get_params` / `mr_light_set_params`，并冻结了「运行期写不重判 Forward+ 激活、不切阴影、不重滤 IBL」。M7-05 交的是**运行期增删灯**与**激活重判**：灯表可以增长/收缩，Auto 在灯表变更后的下一个绘制帧重跑 `decideForwardPlus`，代价是**一次受控的管线家族重建**。**本轮只写文档**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；公开面仍是 **91**、`mr.h` 87,620 B、着色器 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12。
+
+**现役取证（为什么这个形状成立、代价在哪）**
+
+- **灯表是可变的导入表**：`asset::PunctualLight` 十格（`src/asset/gltf.h:88-99`：`type` / `color` / `position` / `direction` / `intensity` / `range` / `innerConeCos` / `outerConeCos` / `node`），`Scene::lights` 是 `std::vector`（`:392`）；导入点逐条 append（`src/asset/gltf.cpp:3794-3886`），位置与方向由节点世界矩阵的平移与 −Z 轴得到（`:3877-3885`），`node` 记来源。导入**不设灯数上限**，`kMaxPunctualLights = 8` 是渲染策略而不是导入约束（`src/render/punctual_light.h:14-17`）。
+- **节点附着的灯每帧跟着姿态走**：姿态合成的尾段对 `light.node >= 0` 的条目按 `animationPose_.world` 重算位置与方向（`src/render/renderer.cpp:2507-2528`），塌缩轴保留上一帧并 warning 一次。`refreshSelectedLights` 再把池内条目逐帧重写进 `lightsPS_` 的 8 个槽（`:2533-2568`），`selectedLightIndices_` 是池到源表的映射（`renderer.h:1826-1830`）。
+- **选池与激活的输入是一组计数**：key 是遍历序第一条 directional（`renderer.cpp:8298-8316`），零强度即 `shadowsEnabled_ = false`；非 key 候选与可聚簇候选在 `resolveLights` 里数出来（`:8187-8207`），`decideForwardPlus` 按「Auto = 非 key 候选 > 8 且至少一条有限 range 的点/聚光」判定（`:8212-8220` 调 `src/render/cluster.cpp:128-153`），两池互斥（`:8222-8254`）。运行期值写只走 `resolveLights(false)`（`:8330-8341`，唯一调用点 `:11099`），所以 M12-03 的「激活钉在装载期」是一条刻意冻结的决定，不是结构限制。
+- **家族只建激活的那一半**：`ensureVariantPipelines` 里 `if (forwardPlus != forwardPlusActive_) continue;`（`:3968-3975`），三条 Forward+ 片元只在激活时创建（`:3545-3578`），cluster compute 管线懒建（`:9645-9666`），四张每帧簇缓冲**离开家族即退役**（`:9516-9535`）。`Forward+:` 诊断行是 `:1095-1112`。这就是「运行期切激活」必须付的一次重建。
+- **阴影与 IBL 是装载期所有权**：唯一 shadow map 由 key 持有（`updateShadowMatrix` `:8343` 起、`createShadowResources` `:7432`），`environmentLight*` 只在装载尾从 key 取（`renderer.h:1869-1873`、`prepareLights` `:8273-8328`）。M12-03 已把值写的这三格全部钉死。
+- **C 面现状**：三个入口在 `src/api/capi.cpp:2926-3067`；`MrLightParams` 40 B（`include/mr/mr.h:1722-1740`，无 `position` / `direction`），identity = (`type`, `node_index`)（`:2994-3003`），值域拒绝 12 条。`mr_light_count` 报表长。
+- **帧入口三条**：`renderFrame` 在 `renderer.cpp:10184` 取 command buffer、`renderCapture` 在 `:10328`、`renderViewport` 在 `:10666`；`renderContent`（`:11069`）拿到的已经是命中的 command buffer，所以家族重建不能放在 `flushLightWrites` 里。
+- **公开不变量**：`include/mr/mr.h:22-23`「Pipeline variants are created synchronously by the driver, so the set of drawable variants changes only while loading, never inside a frame.」M7-05 是第一次给它加例外，见 表 0 第 6 条。
+
+**表 0：十条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | C 表面 | **2 个新符号（91 → 93）**：`mr_light_add(MrRenderer*, const MrLightParams*, uint32_t* out_light)` 追加在 `mr_scene_primitive_reset_material` 之后；`mr_light_remove(MrRenderer*, uint32_t light)` 紧随其后。复用 40 B 的 `MrLightParams`，**不新增结构体、不改任何 `*_V0_SIZE`**。两个入口都**不套 `applyKnob`**（自答拒绝，`Knob:` 行不增）。 | 新增灯需要的数据全部已在 `MrLightParams` 里（颜色 / 强度 / range / cone），缺的位置与方向由 第 2 条 从节点补；为此另造一个带 `position` / `direction` 的 `MrLightDesc` 会把「灯挂节点」这条 glTF 语义拆成两套。`applyKnob` 只属于配置旋钮，增删灯是数据写入，M7-04 的两条入口已有先例。 |
+| 2 | 新灯的位置与方向 | **必须挂节点**：`node_index ∈ [0, nodeCount)` 且 `nodes[node].inScene`；位置取节点当前世界矩阵的平移、方向取其 −Z 轴并归一化（与导入同一条规则，`gltf.cpp:3877-3885`），此后随动画与 `mr_entity_set_transform` 每帧更新（`renderer.cpp:2507-2528` 的既有循环）。`node_index = -1` 拒绝；节点变换塌缩 −Z 轴也拒绝。 | 不挂节点的灯需要一个库内世界位姿字段，那是新语义；挂节点则「谁动灯就跟着动」与 glTF 一致，且复用现成的姿态通道，零新代码路径。 |
+| 3 | 导入前缀只读 | `[0, importedCount)` 的灯**不能删**，`mr_light_remove` 一律拒绝。因此 key（遍历序第一条 directional）永不消失，`shadowsEnabled_`、shadow map、天空 / IBL 仍归装载期。 | 删掉 key 会让唯一 shadow map 失去所有者，而阴影资源、天空立方图与 IBL 都是装载期建的（`renderer.cpp:7432`、`8273-8328`）——放开它就等于把 M7-05 扩成「运行期重建阴影与 IBL」。想让某条导入灯不亮，把它强度写 0（M12-03 已支持，且零强度不切阴影这条边界一并保留）。 |
+| 4 | 索引语义 | `mr_light_add` 追加在表尾并回新索引；`mr_light_remove` 只压紧 `[importedCount, size)` 段——导入前缀的索引永远不动，运行期段被删条目之后的灯前移一位。宿主在 remove 之后必须重读 `mr_light_count` / 表；**旧索引不是句柄**，删后继续用可能命中另一条运行期灯。 | 全表稳定需要 tombstone 或句柄，两者都要新字段/新类型；M7 的实体与灯都用索引寻址，压紧运行期段是唯一不新增身份类型又保住导入前缀的折中。这条边界写进 表 3 的臂与 表 4 的风险，不假装它是安全的。 |
+| 5 | 激活重判 | **任何灯表变更都重判**：`mr_light_set_params` 的值写、`mr_light_add`、`mr_light_remove` 之后，Auto 在**下一个绘制帧**用同一组输入重跑 `decideForwardPlus`；强制 On / Off 不看计数。这一条**取代** M12-03「运行期写不改激活」的冻结句——旧句保留原样，作为那一轮的实况。 | 灯表变了而 `Forward+:` 行还报旧结论，诊断行就在说谎；M6-01 的 Auto 规则本来就是「计数 > 8 且存在可聚簇灯」，把它在运行期重跑不需要新规则，只需要付重建代价。值写也纳入，是因为 `range` 从正数写 0 会改变「可聚簇候选」计数。 |
+| 6 | 家族受控重建 | **决策与提交分两段**。① `flushLightWrites`（`renderContent` 顶部，`:11099`）只算「目标激活」：与 `forwardPlusActive_` 不同就记 `forwardPlusPending_`，并**照旧家族**重算两池，这一帧不变。② 换家族发生在**下一条绘制入口取 command buffer 之前**（`renderFrame` `:10184` 之前、`renderCapture` `:10328` 之前、`renderViewport` `:10666` 之前）：建缺失的片元 / 管线（`ensureVariantPipelines` `:3934`）、cluster compute 管线与簇缓冲，成功后提交激活、重算池、打 `Forward+:` 行；失败保留旧家族、记错误、清 pending，帧继续。旧家族的槽位与着色器**不销毁**（变体缓存），第二次翻回不建管线（簇缓冲例外：离开家族即退役、回来重分配）。`mr.h:22-23` 的不变量注释加一句带日期的例外（注释，不改 ABI）。 | 这是唯一同时满足「不在录制中的帧里建管线」与「诊断行不说谎」的顺序：决策在帧内、重建在帧前。把重建放进 `flushLightWrites` 会在已取 command buffer 的帧里创建管线，直接撞 `mr.h:22-23`；把激活永远钉在装载期则是 M12-03 的现状，M7-05 就没有可交付的东西。 |
+| 7 | 阴影 / IBL 不随运行期变 | 值写与增删都**不切** `shadowsEnabled_`、不重烘 shadow map、不重滤天空 / IBL；运行期新增的 directional 只进 global 池，永远不当 key、不拥有阴影。关阴影仍要装载时没有 directional 或 `--no-gltf-lights`。 | 与第 3 条同一笔账：阴影与 IBL 的生命周期绑在装载窗口，运行期只动灯池而不动它们的资源。M12-03 的「零强度不切阴影」保持。 |
+| 8 | `--no-gltf-lights` 会话 | 两个入口都 `MR_ERR_UNAVAILABLE`，文案见 表 1。 | 灯被关掉时表里没有可竞争的条目，接受增删只会让宿主以为写成功了；拒绝比静默无效诚实。 |
+| 9 | 表上限 | 命名常量 `kMaxLightTable = 1024`（`src/render/renderer.h`），满时 `mr_light_add` 拒绝。CPU 侧每条约 56 B（`PunctualLight`），1024 条约 56 KiB，**零 GPU 对象**；global 仍 8 槽、clustered 仍 256 槽，池选不变。 | 上限的作用是给「宿主循环加灯」一个可判定的边界，而不是改渲染策略；1024 远高于任何现役夹具（最多 256 灯 showcase），又不需要新的 GPU 资源。 |
+| 10 | 生命周期与不变项 | 运行期增删**不跨装载**（换载整表来自新场景）；不 COW、不持久化；`mr_light_count` 语义不变（= 表长 = 导入 + 运行期存活）。不新增 CLI、着色器、变体、产物、CTest、资产或许可。 | 与 M7-04 / M12-03 的运行期写同一条边界：写得进当前场景，装载即重置；零新产物才能让 12 条历史像素臂与 110 份产物继续成立。 |
+
+**表 1：拒绝文案（逐字冻结，全部发生在写之前）**
+
+`mr_light_add`：
+
+- `mr_light_add: there is no imported scene.`（`sceneReady()` 为假）
+- `mr_light_add: node_index is at or past the node table size.`
+- `mr_light_add: node is not part of the scene.`
+- `mr_light_add: type is not a light type.`
+- `mr_light_add: the node transform collapses the -Z light axis.`
+- `mr_light_add: glTF punctual lights are disabled for this session.`
+- `mr_light_add: the light table is full (1024 entries).`
+- 值域八条与 `mr_light_set_params` 同序同判，前缀换成 `mr_light_add: `（颜色非有限 / 负分量、强度非有限 / 负、range 非有限 / 负、outer 越界、inner 越界、inner < outer）。
+
+`mr_light_remove`：
+
+- `mr_light_remove: light is at or past the light table size.`
+- `mr_light_remove: light was imported by the load and cannot be removed.`
+- `mr_light_remove: glTF punctual lights are disabled for this session.`
+
+**表 2：分母（计划值；实施时按实测重钉）**
+
+公开符号 91 → **93**、守卫 `5 + 48 + 13 + 25` → **`5 + 49 + 13 + 26`**（span 站点 49 → 50 覆盖名字 48 → 49，query 13 不变，handle 25 → 26）、`applyKnob` **67 保持**（93 − 26）、`_Static_assert` **51 保持**（无新结构）、ctypes plain 61 → **63**、`--arm` **20 保持**（`lights` 臂扩展，不新增元组）、`mr.h` 计划 +2 条声明（字节数实施时实测，冻结不写假数）、`message(FATAL_ERROR` 595 → **597**、`MR_CAPI_SYMBOLS` 块首 **406 不变**。**不变**：着色器 `110 = 55 + 55`、变体 55、SPV 表 57 行、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、`abi/` 8、`bin/` 0 DLL、`Knob: ` 38、`imports=11`。
+
+**表 3：门禁计划（新 `out/m7-05-verify.sh`，九段，无 `--freeze`）**
+
+| 段 | 判据 |
+| --- | --- |
+| 1 | 静态：93 名且末两名为 `mr_light_add` / `mr_light_remove`、声明与名单逐名相等、CMake 块首 406 / 物理 `FATAL_ERROR` 597、`add_test(` 6、`mr.h` 实测字节数 + 纯 ASCII、`applyKnob` 67、`_Static_assert` 51、ctypes 63、`--arm` 20、`kMaxLightTable == 1024`、两个入口的拒绝次序（add：scene → node → type → 值域 → 表满；remove：表界 → 导入前缀 → gltfLights）、19 条冻结文案逐条（7 条 add 专属 + 9 条值域 + 3 条 remove 专属）、`mr.h:22-23` 的例外注释在场。 |
+| 2 | Release 干净构建、`warning lines=0`、`bin/` 0 份 DLL、`abi/` 8 项。 |
+| 3 | Debug 干净构建、`warning lines=0`、`bin/` 0 份 DLL。 |
+| 4 | CTest `6/6` ×2、普查两配置 `manifest=93 header=93 exported=93 missing=0 extra=0 ordinal-only=0 decorated=0 sdl=0 imports=11 non-ascii=0`、`mr.exp` 逐名相等、公开头纯 ASCII。 |
+| 5 | 产物 `110 = 55 + 55` 对 114 行快照 `ok=110`；12 条历史像素臂逐条 `identical`（Vulkan 6 对 `out/m4-09-pixel-baseline`、D3D12 6 对 `out/m3-06-baseline`）。 |
+| 6 | 宿主 `--lights-runtime` 臂（`lights_showcase.glb`，两后端）：`count 4 → 6`、新灯读回 identity 与值逐字段相等、零强度新灯截图 == baseline、有强度新灯截图 != baseline、两条都删后 == baseline；删导入灯拒绝、`--no-gltf-lights` 两会话拒绝、`kMaxLightTable` 臂（循环加到 1024 后下一条拒绝）；`^Knob: ` 0、账本 0 live。 |
+| 7 | Forward+ 翻转臂（`lights_showcase.glb`，两后端）：4 条灯下 `Forward+: off (at most 8 non-key lights)`；加 6 条有限 range 点光后下一帧 `on (more than 8 non-key lights)`，`Pipelines created:` 增出 FP 家族行，翻转帧截图 != baseline；删回 4 条后下一帧 `off`，第二循环 `Pipelines created:` 不增（变体缓存），截图逐字节 == baseline；账本 0 live、0 条 Validation Error。 |
+| 8 | ctypes 扩展 `--arm lights`（两后端）：93 名绑定集、63 条 plain binding、`mr_light_add/remove` 的镜像断言与 11 条拒绝、add → 读回 → remove → 计数复原。 |
+| 9 | `out/m7-04-verify.sh`、`out/m11-03-verify.sh`、`out/m12-03-verify.sh` 三份历史门禁在重钉 93 / 597 / 63 后整跑，三检查器 `exit=0`。 |
+
+**历史门禁重钉**：受影响面与前两轮相同——93 名、`FATAL_ERROR` 597、ctypes 63、`applyKnob` 67（家常数 −26）、`mr.h` 字节数、`--arm` 元组不变；预计 24 份脚本，逐份在本批整跑（上一批的教训：改完再跑，不在脚本运行中编辑）。
+
+**表 4：风险与已知后果**
+
+| # | 风险 / 后果 | 处置 |
+| --- | --- | --- |
+| 1 | **首次翻转有一次性卡顿**：要建三条 FP 片元、若干家族管线与 cluster compute 管线。 | 只在第一次翻转付；`Pipelines created:` 与 `Forward+:` 行是证据。门禁记录墙钟，不设预算（与 M6-01 预热评估同口径）。 |
+| 2 | **阈值附近来回翻会逐帧切家族**：v1 不设滞后；第二次起管线免费，但簇缓冲每次离开家族就退役、回来重分配。 | 写进 表 5 的不承诺；门禁只测两个完整循环，要求第二循环管线增量 0、像素回到 baseline。宿主若需稳定，应把灯数一次加到阈值之外而不是逐帧增删。 |
+| 3 | **remove 之后旧索引可能命中另一条运行期灯**。 | 表 0 第 4 条已冻结索引语义；门禁第 6 段显式断言「删中间一条后剩余条目的索引前移」；文档与 `mr.h` 注释写明「索引不是句柄」。 |
+| 4 | 门禁里钉 `Pipelines created:` 整行的段可能因翻转臂而变。 | 翻转只发生在新臂；12 条历史像素臂与 M11-03 的「管线行相同」比较都不加灯，读数不动。新臂自己按「off 段 == 现役行、on 段 == 现役行 + FP 家族」判。 |
+| 5 | 运行期增删的灯不跨装载，宿主可能误以为持久。 | 与 M7-04 / M12-03 同一条已登记边界；`mr.h` 注释与清单两处写明。 |
+| 6 | 阴影不能靠运行期关掉。 | 表 0 第 3 / 7 条；关阴影要装载时无 directional 或 `--no-gltf-lights`，这是 M7-05 刻意不扩的一格。 |
+| 7 | 1024 条灯的全量排序每帧都要跑（`selectClusteredLights` 稳定排序）。 | CPU 成本，1024 条量级可忽略；门禁第 6 段记录一次满表帧的墙钟，不设预算。 |
+
+**表 5：明确不承诺（M7-05 不做）**
+
+- 删除导入灯、改 key、运行期切阴影、重烘 shadow map、重滤天空 / IBL。
+- 不挂节点的灯、运行期改灯挂载节点、灯级 `enabled` 开关、逐灯阴影。
+- 稳定句柄 / tombstone 索引、跨装载存活、灯表持久化。
+- 多源 / 世界表面的灯增删（M7-06 的 `mr_world_load_add/remove` 语义），源级灯池。
+- 新 CLI、新着色器、新变体、新产物、新 CTest、新资产 / 新许可、FROZEN 重新打包。
+- Metal / Linux / 托管 CI、并发臂、与多视口组合的激活翻转臂。
+
+**这一轮证不了的事**：全部是读码与 2026-11-09 的现场行号，没有一行代码落地——翻转卡顿没有毫秒、1024 条满表没有读数、索引前移的臂没有跑、`Pipelines created:` 的增行形状没有实测、`mr.h` 的字节增量没有实测；`mr.h:22-23` 的例外是否会被宿主误读为「帧内可变」也只在注释里防。所有数字要么是现役实测（91 / 110 / 134 / 14 / 30 / 156 / 81 / 12），要么标了「计划」。
+
+**检查器**：本轮按 docs-only 轮次复跑三个检查器并归档到 `out/m7-05-freeze/`（`check_docs.log` / `check_licenses.log` / `check_ci.log` 与同名 `.exit`）。**收口读数**：三个 `.exit` 全 0（`m4-08 docs check: 0 failure(s)`、`m4-06 license census check: 0 failure(s)`、`workflow: PASS` 81/81 + 12/12）；文档链接 **409** 个相对目标 / 7 份文档 / 0 断链（M7-04 收口时是 405），新增 4 条正好是 README 与 release-notes 各两条。
 
 ## M7-04 材质运行期覆盖（2026-11-09，实施前冻结；作者指令「继续」；**只冻结、未实施**）
 
