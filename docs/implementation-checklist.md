@@ -4064,6 +4064,74 @@ E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shader
 - **并发纪律（实测）**：两份门禁并行会共享 `out/build` 与同一日志路径，曾出现嵌套链把日志当脚本执行的怪错（串行重跑即过）；**同一时刻只允许一份门禁**。另记两次非门禁原因的中断/抖动：`m4-09` 首跑唯一红灯是 Debug 链接 `bin/mr_asset_tests.exe` 的 `permission denied`（两配置其余全绿）；第二次整跑在 22:46 被会话中断（日志停在 M3-09 段、`.exit` 仍是首跑的 1），第三次 `out/m13-03-m409-run3.log` 整份 **PASS**（`.exit` 0）。
 
 
+## M7-04 材质运行期覆盖（2026-11-09，实施前冻结；作者指令「继续」；**只冻结、未实施**）
+
+M7-04 是 M7 运行期变更的第三格。2026-11-01 的路线行只写了「材质运行期覆盖（**不加槽位**，16 采样器已用满）」；M11-03 E3 已于 2026-11-05 把「材质因子写」落成 `mr_material_get_params` / `mr_material_set_params`。本轮先把 M7-04 的剩余语义钉死：**它交的是「一个已经装载的图元改用它读哪一条已装载材质」的引用覆盖**，不是第二套因子写，也不是运行期建材质 / 建纹理 / 建采样器。**本轮只写文档**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；公开面仍是 **89**、`mr.h` 86,540 B、着色器 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12。
+
+**现役取证（为什么这个形状可行）**
+
+- 每个图元的材质已经是**一个可变的表索引**：`asset::Primitive::material`（`src/asset/gltf.h:308`），`alphaMode` / `doubleSided` 是装载时从材质表抄下来的两格缓存（`:341-342`，抄写点 `src/asset/gltf.cpp:2818-2819`）。帧路径每帧现读这三格：分桶（`renderer.cpp:10807-10819`）、不透明排序（`:10833-10835`）、`InstanceKey`（`:10892-10898` 与 `src/render/instance_batch.h:17-28`）、绑定与 uniform（`:9923` / `:11447` / `:11767` / `:11860`）。没有第二份「已提交材质」快照。
+- 材质表在装载后只有一个写口，且只写因子：`Renderer::materialForWrite`（`renderer.h:442-445`）返回 `scene_.materials[i]`，M11-03 E3 的 `mr_material_set_params` 只写 42 个 float；`alphaMode` / `doubleSided` / `unlit` 与 19 张贴图都不在写结构体里。所以**目标材质的管线相关属性在一个会话里不会变**。
+- 每一条材质在装载时都建好一整组 16 槽绑定：`createMaterialBindings`（`renderer.cpp:5583` 起）对 `scene_.materials` 逐条填 `MaterialBinding`（`renderer.h:775-784`，`slots[16]` + `tier`），纹理来自 `resolveTexture`、采样器来自 `resolveSampler`。把图元指向另一条已装载材质**不新建纹理、不新建采样器、不占新槽**——「不加槽位」就是这条结构事实。
+- 管线在装载窗口按**变体 × 批次 × 双面性 × tier × AO × 家族**预建（`renderer.cpp:3881-3950`）：四条批次里只有「装载期没有任何有效透射材质」时的 Transmission 一条不建（`:3899`），两条双面性都建（`:3926`），tier 在 `--material-tier` 打开时三档全建（`:3913-3919`）；变体由图元自己的几何决定（`primitiveVariant`，`:2205-2217`），不随材质变。所以材质覆盖**不需要运行期建管线**。
+- 唯一会「指到一条没建的管线」的组合是透射：分桶在 E3 之后已要求 `transmissionEnabled_ && transmissionNeeded_` 合取（`:10809`），而 `transmissionNeeded_` 是装载期对整张材质表的一次判定（`selectTransmissionNeed`，`:2220-2232`）。目标材质如果在装载时不是「有效透射」、之后又被 E3 的因子写把 `transmissionFactor` 从 0 写成正值，这一格仍没有透射管线——M7-04 必须在**写入口**拒绝它，而不是让分桶把它静默降级成不透明。
+
+**表 0：八条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | 范围边界 | **只覆盖材质引用**：把一个已装载图元的有效材质改成另一条**已装载**材质，或恢复装载值。因子写（M11-03 E3）保持原样、不重开；不新建材质、不改材质表、不改纹理 / 采样器 / 槽位 / 着色器 / 变体集合。 | 路线行只说「材质运行期覆盖（不加槽位）」，而 M11-03 已经把「因子」那半交掉；把剩下这半读成「引用覆盖」才既不重复也不越界。材质表与 16 槽绑定都是装载期产物，运行期能变的只有索引。 |
+| 2 | C 表面 | **两个符号**，追加在 89 之后：`mr_scene_primitive_set_material(MrRenderer*, uint32_t primitive, uint32_t material)` 与 `mr_scene_primitive_reset_material(MrRenderer*, uint32_t primitive)`。两个都走 `beginHandle`（无 out 参数），成功返回 `MR_OK`。 | 一对 set / reset 比「一个 setter + `UINT32_MAX` 哨兵」更符合现役 `mr_entity_set_transform` / `mr_entity_set_visible` 的写口形状，也不用给合法材质索引定义一个不可能值；`mr_scene_primitive_info` 已经是这条表的读口，名字同族。 |
+| 3 | 目标空间 | 只接受 `material < mr_material_count` 的**已装载材质索引**；不提供「按名字找材质」，也不接受「新建一条只用于该图元的材质」。 | 名字查找是宿主的编辑语义（重名、locale、重命名），不是渲染器的；而「每条图元一份材质副本」会把材质表从共享语义变成 COW，直接改掉 M11-03 E3「写因子影响所有使用者」的契约。 |
+| 4 | 写后状态 | `set` 先保存该图元的装载材质索引（每个图元一格，首次覆盖时写、重复覆盖不覆盖），然后把 `primitive.material` 改成目标，并把 `primitive.alphaMode` / `primitive.doubleSided` 从**目标材质**重新抄一份；`reset` 抄回装载值并清覆盖标记。`set` 到与装载值相同的索引等于 `reset`。 | 三格缓存是帧路径的现读输入，必须与 `material` 同步；否则会出现「索引是新材质、分桶 / 管线 / 排序仍是旧材质」的分裂状态。保存装载值而不是靠材质表反推，是因为覆盖可以链式发生（A→B→C，`reset` 必须回 A）。 |
+| 5 | 管线与槽位保证 | **不建任何 GPU 对象**：目标材质的 16 槽绑定与 tier 是装载期建好的；四批次、两双面性、tier 三档与当前家族所需的管线都已在装载窗口预建。覆盖只改索引与两格缓存，不触发 `createScenePipeline` / `createMaterialBindings`。 | 预建循环 `renderer.cpp:3881-3950` 把「当前家族、当前 tier 档、两双面性、除未需要的 Transmission 外四批次」全建了；图元变体不随材质变，所以目标组合一定已在表里。把这条写成不变量，门禁才能用「`Pipelines created:` 行不变」判。 |
+| 6 | 透射目标的拒绝 | 目标在写时是 `materialTransmissive(...)` 或 `materialDiffuseTransmissive(...)`（`renderer.cpp:297-311`），而 `transmissionEnabled_ && transmissionNeeded_` 不成立，则整次 `set` 拒绝：`MR_ERR_UNAVAILABLE`，文案冻结为 `mr_scene_primitive_set_material: the target material needs the transmission pass this load did not create.`；拒绝发生在任何写之前。BLEND + transmission 不算透射（两个谓词都排除 Blend），照常进 OIT / 透明桶。 | 分桶的合取会让这种绘制落到不透明桶、用不透明着色器读一条透射材质，画面语义静默错误；「没有这条通道」是 `MR_ERR_UNAVAILABLE` 的既有含义（M11-04 拾取默认臂同值），比 `MR_ERR_INVALID_ARGUMENT` 更准确。 |
+| 7 | 读回与标志 | `mr_scene_primitive_info.material` 报**有效材质**（覆盖生效时是目标索引，不是装载值）；`flags` 增加 bit2 = 覆盖生效，公开宏 `MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE (1u << 2)`，其余位仍为 0。`mr_scene_node_info` / `mr_material_*` 一概不动。 | 读口已经叫 `material` 且注释写的是「装载期解析后的有效索引」；运行期覆盖之后，「有效」就是覆盖值，再报装载值会让宿主的编辑状态与实际画面分叉。bit2 让宿主重建 UI 时不用自己记一份影子表。 |
+| 8 | 生命周期与共享 | 覆盖**不跨装载存活**：任何成功装载（同步 / 异步安装尾）把覆盖表整表清空，`reset` 后的图元回到新场景的装载值；`mr_destroy` 随会话消失。覆盖不改材质表：对目标材质的因子写会影响**所有**指向它的图元（包括覆盖进来的那条），这是共享材质语义而不是缺陷。 | 与 M7-03 的变换、M12 的可见性 / 灯写同一条「写不跨装载存活」纪律；COW 是另一个特性，不在本档。 |
+
+**表 1：分母与重钉计划（实施时以实测为准）**
+
+| 面 | 89 → 91 | 说明 |
+| --- | --- | --- |
+| 公开符号 | 89 → **91** | 两个入口追加在末尾；`MR_CAPI_SYMBOLS` 块 `CMakeLists.txt:406` 起，块尾 +2 行，物理 `message(FATAL_ERROR` 593 → **595**。 |
+| 守卫家族 | `89 = 5 + 48 + 13 + 23` → **`91 = 5 + 48 + 13 + 25`** | 两个写口都走 `beginHandle`，span 与 query 不动，handle 23 → 25。 |
+| `applyKnob` | 67 保持 | 豁免名单 22 → 24；`91 − 24 = 67`，两个写口都不套旋钮（旋钮会 clamp 并记 `Knob:`，而索引只有「合法 / 越界」两态）。 |
+| `_Static_assert` | 50 → **51**（计划） | `tests/test_capi.c` 加一条钉 `MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE == 4u` 与 `MrPrimitiveInfo.material` 偏移；实施以实测重钉。 |
+| ctypes | `_PLAIN_FUNCTIONS` 59 → **61**；`--arm` 19 → **20** | 两个绑定 + 新臂 `material-override`（不并进 `introspect`，避免搅乱内省臂的拒绝计数）。 |
+| `mr.h` | 86,540 B → 实测 | 两个声明 + 一个 flags 宏 + 注释；纯 ASCII 保持。 |
+| 不变 | 着色器 `110 = 55 + 55`、变体 55、SPIR-V 期望表 57 行、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、`abi/` 8、`bin/` 0 DLL、`Knob:` 38、`imports=11` | 本档零着色器、零资产、零依赖、零 CTest、零 CLI。 |
+
+**表 2：门禁计划（`out/m7-04-verify.sh`，八段；实施时写）**
+
+1. 静态：91 名（末两个新名）、守卫 `5 + 48 + 13 + 25 = 91`、`applyKnob` 67 = 91 − 24、`mr.h` 字节数 / 纯 ASCII、`MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE == 4u`、CMake 块 406 / FATAL 595 / `add_test(` 6、ctypes 61 / 20 臂。
+2. 两配置干净构建零 `warning C`、`bin/` 零 DLL、`abi/` 八项。
+3. CTest `6/6` ×2、普查 `91/91/91`、`mr.exp` == `api-manifest.txt` == 注册表。
+4. 产物 `110 = 55 + 55` 对 m6-03 快照 0 changed / 4 retired；SPIR-V 期望表 57 行。
+5. 12 条历史像素臂逐条 `identical`。
+6. **新功能臂**（D3D12 与 Vulkan 各一遍；夹具取 `assets/models/material_layers_showcase.glb` 或同级的 9 材质夹具）：
+   a. **同一性**：`set` 到图元自己的装载材质 → 截图与基线逐字节相同、`material` 不变、bit2 = 0；
+   b. **可见覆盖**：换到一条 baseColor 明显不同的材质 → 截图必须变、`material` 报目标、bit2 = 1；
+   c. **恢复**：`reset` → 截图与基线逐字节相同、`material` 回报装载值、bit2 = 0；
+   d. **共享因子**：先 `mr_material_set_params` 涂目标材质的 baseColor、以涂色后的帧为新参考；再 `set` 到它，覆盖帧必须吃这份涂色；`reset` 并把因子写回后，帧回到原基线（证明共享而不是 COW）；
+   e. **拒绝**：`primitive` / `material` 越界各一条；`--no-transmission` 装载下把图元覆盖到一条有效透射材质 → `MR_ERR_UNAVAILABLE` 与冻结文案；三次拒绝前后截图逐字节相同、`material` / bit2 未动；
+   f. **换载清空**：覆盖后 `mr_load_model` 换载 → `material` 回到新装载值、bit2 = 0、截图等于新场景基线；
+   g. 每帧 `Pipelines created:` 行与不带覆盖的运行逐字相同；`GPU resource ledger: 0 live` 恰一行。
+7. ctypes `--arm material-override`：两后端各一遍，布局 / 偏移 / 两条守卫 / 拒绝文案 / 91 个绑名与注册表一致。
+8. 三检查器 `exit=0`；历史门禁按 91 / 595 / 61 / 20 重钉后复跑（逐份 `.exit` 0）。
+
+**表 3：风险与不承诺**
+
+- 不做「每条图元独立的因子副本」（COW）；要它就得先改「材质是共享的」这条 M11-03 契约。
+- 不做运行期材质创建、纹理 / 采样器替换、alpha mode / 双面性 / unlit / 18 张贴图的写；它们仍归装载窗口。
+- 不做实体级便利入口（`mr_entity_set_material`）；宿主可遍历 `mr_scene_primitive_info` 的 `node_id` 自行实现。
+- 透射目标在 `--no-transmission` 或「装载时无有效透射」的会话里被拒绝；本档不给「运行期打开透射通道」的入口。
+- 覆盖只改画面语义，不改 `Scene summary` / 资产普查等装载期日志行；启动期那一行（`renderer.cpp:1001`）仍报装载时的 shadow instance 上界。
+- `mr_scene_primitive_info.material` 的语义由「装载期有效」扩成「当前有效」，M11-02 的公开注释与 E2 快照里的「after KHR_materials_variants was resolved at load」要同批加日期注；历史记录不改写。
+- 单线程 API 契约照旧：写与帧之间没有锁 / 原子臂。
+- 两后端仍只有 Windows D3D12 / Vulkan；Metal 随 M4-03 欠着。不承诺跨后端逐字节相同：判据是每后端自己的基线与覆盖前后关系。
+
+**结论一句话**：M7-04 是「把一条图元的材质指针从装载值改到另一条同表材质」的一格；它复用的全部是装载期已经付过的代价（材质表、16 槽绑定、四批次 × 两双面性 × tier × 家族的管线），新增的只有两个写口、一格装载值备份与一个 flags 位。实施后公开面 **89 → 91**，产物 / 包体 / 许可 / CTest / CLI 一律不动。
+
 ## M7-02 装载期组合（2026-11-07，实施前冻结；作者指令「继续」+ 2026-11-03 形态 A 拍板）
 
 **这一节把 E7 的前置从「三件未答判据」变成一张可实施的表**：材质 / 纹理「相同」的判据、LOD 链可否跨源、跨源蒙皮 / 动画要不要，外加 C 表面与装载 / 注册表路径。作者 2026-11-03 已拍板「形态 A + 只合并材质与纹理、几何不去重」，本轮按「继续」把 A 之下的实现口径写死。**这一轮只写文档**：`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`sample/`、`CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；E7 仍不开工，符号面仍是 78。（**2026-11-07 同日后续落地注**：上面这句「这一轮只写文档」是冻结轮 10:14 前后的实况、保留原样；同日 a / b / c 三步已落地——`src/asset/merge.{h,cpp}`、装载器 vector 请求与 worker 合并、渲染器 vector 重载与 `modelPaths`、合并注册表键、可重复 `--model`、`entityIdOf` 接源表、合并单测与十段门禁 `out/m7-02-verify.sh`（末行 `M7-02 verify: PASS`、`.exit` 0）全部进树，逐条读数与偏离见本节末「M7-02 实施快照」。）
