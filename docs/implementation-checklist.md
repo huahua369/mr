@@ -3809,6 +3809,8 @@ MR_API MrResult mr_entity_set_transform(MrRenderer* renderer, uint32_t entity, c
 
 **没有证明的**：灯写与动画通道驱动的灯位置组合、灯写跨装载存活（明确不存活）、`light_scale` 非 1 时 get 仍报源值以外的读数（只按读码结论）、多视口共用一盏灯的帧内一致性、灯写的帧时 / 带宽、Metal / Linux / 托管 CI。
 
+**2026-11-09 M7-05 复跑注**：M7-05 扩展了与本批共用的 `tools/abi_ctypes.py::run_lights_arm`（末尾追加 add → 读回 → remove → 计数复原与三条拒绝），所以上面「ctypes `--arm lights` … 9 次拒绝」在当前树上已是 **12 次拒绝**；`out/m12-03-verify.sh` 第 7 段的判据随之重钉为 `12 call(s) refused`（首轮整跑曾红在这一条），`out/m705-repin.py` 记录该替换。重钉后 `m12-03` 在 `out/m7-05-verify.sh` 第 9 段复跑 `exit=0`、末行 `M12-03 verify: PASS`；`93 symbol(s) bound` 与本节其余读数不变。上面 2026-11-07 的原句保留不改写。
+
 ### M12-04 E4 实施快照（2026-11-07，收口 + 0 符号）
 
 **交付物**：`out/m12-04-verify.sh`——M12 的收口门禁，四段（静态收口 → M12-03 门禁整跑 → 12 条历史像素臂逐条 → 三检查器）。**产品代码零改动**：E4 不加符号、不加 CTest、不加着色器、不改 `mr.h`；公开面停在 **86**、产物 `106 = 53 + 53`、`add_test(` 6、CLI 79、`abi/` 8、`bin/` 0 份 DLL。
