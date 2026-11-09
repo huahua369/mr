@@ -4132,6 +4132,24 @@ M7-04 是 M7 运行期变更的第三格。2026-11-01 的路线行只写了「�
 
 **结论一句话**：M7-04 是「把一条图元的材质指针从装载值改到另一条同表材质」的一格；它复用的全部是装载期已经付过的代价（材质表、16 槽绑定、四批次 × 两双面性 × tier × 家族的管线），新增的只有两个写口、一格装载值备份与一个 flags 位。实施后公开面 **89 → 91**，产物 / 包体 / 许可 / CTest / CLI 一律不动。
 
+### M7-04 实施快照（2026-11-09，89 → 91）
+
+**这一批把冻结的两条入口落成产品面。** 代码 diff 8 个跟踪文件：`include/mr/mr.h` +2 声明 +1 宏、`src/api/capi.cpp` 两条入口 + `flags` bit2、`src/render/renderer.h` 四个方法与装载基线表、`src/render/renderer.cpp` 三个装载点同步 + 关机清空 + 四个实现、`tests/test_capi.c` 一条 `_Static_assert`、`sample/api/host.c` 一条 `--material-override` 臂、`tools/abi_ctypes.py` 两条绑定 + `--arm material-override`、`CMakeLists.txt` 两条注册名。`src/asset/`、`src/shaders/`、`assets/`、`vcpkg.json` 零改动。**产品代码零新着色器、零新管线、零新纹理。**
+
+**声明面**：`MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE (1u << 2)` 在 `include/mr/mr.h:1269`；两条声明追加在 `mr_sprite_clear` 之后（`:1815-1830`），与注册表末两项同序；`MrPrimitiveInfo.material` 的注释扩成「装载解析 + 运行期覆盖后的有效索引」，`flags` 注释补 bit2。`mr.h` 86,540 → **87,620 B**，纯 ASCII。`MR_CAPI_SYMBOLS` 块仍从 406 起，末两行 `mr_scene_primitive_set_material` / `_reset_material`，物理 `message(FATAL_ERROR` 593 → **595**。
+
+**渲染器**：新增 `std::vector<std::uint32_t> primitiveLoadMaterial_`（`renderer.h:1645`），在三个场景落地点同步：`loadScene` 尾（`renderer.cpp:1669`）、异步 `scene_ = std::move(slot.scene)` 之后（`:6909`）、注册表命中 `scene_ = record->metadata.scene` 之后（`:7117`），`shutdown` 清空（`:1488`）。`setPrimitiveMaterial` / `resetPrimitiveMaterial` / `primitiveMaterialOverridden` / `primitiveMaterialNeedsMissingTransmission` 在 `:2786-2840`：写只改 `material` / `alphaMode` / `doubleSided` 三格，装载索引只在基线表里存一份；透射守卫问的是 `transmissionEnabled_ && transmissionNeeded_` 合取与目标的两个谓词（`:297-311`）。帧路径没有新增分支，仍是每帧现读三格（分桶 `:10807`、排序 `:10833`、合批键 `:10892`、绑定与 uniform `:9923` / `:11447` / `:11767` / `:11860`）。
+
+**门面**：`mr_scene_primitive_set_material` / `_reset_material` 在 `src/api/capi.cpp:2244-2292`，都走 `beginHandle`；拒绝文案三条逐字冻结（primitive 越界、material 越界、透射通道缺失），全部发生在写之前。`mr_scene_primitive_info` 的 `flags` 在 `:2223-2226` 读出 bit2。写入口不套 `applyKnob`，族计数保持 67 = 91 − 24。
+
+**镜像与手臂**：`sample/api/host.c` 的 `--material-override`（`:1884-2039`）在 `material_layers_showcase.glb` 上选第一条 baseColor 不同的材质，覆盖→读回→`reset`→再 `set` 回装载索引，三张捕获 `plain` / `overridden` / `restored`；五条拒绝按冻结文案逐条，拒绝前后 `MrPrimitiveInfo` 整条相等。`tools/abi_ctypes.py` 的 `run_material_override_arm`（`:2318-2489`）重做同一组断言，`--arm` 元组加 `material-override`（19 → **20**），`_PLAIN_FUNCTIONS` 59 → **61**。
+
+**门禁读数（`out/m7-04-verify.sh`，八段；`out/m7-04-verify.log` 末行 `M7-04 verify: PASS`、`.exit` = 0；第 7 段相邻 M7 门禁本轮用 `M704_SKIP_HISTORY=1` 交给独立批次）**：静态段 91 名 / 末两新名 / 声明同序 / 406 / 595 / `add_test(` 6 / `mr.h` 87,620 B / 纯 ASCII / `applyKnob` 67 / `_Static_assert` 51 / ctypes 61；两配置干净构建各 `exit=0 warning-lines=0`；CTest `6/6` ×2；capi 普查两配置 `manifest=91 header=91 exported=91 missing=0 extra=0 ordinal-only=0 decorated=0 sdl=0 imports=11 non-ascii=0`；着色器普查两配置 `manifest=110 dxil=55 spv=55 metallib=0 variants=55`；12 条历史像素臂 `identical baseline lines: 12`；两后端 host 臂 `exit=0`、`plain == restored == final`、`override` 不同、`final` 等于 `--exposure 1.00` 的 CLI 参考帧、`Pipelines created:` 与不带臂的运行逐字相同、`guards refused 5 call(s)`、账本 0 live；两后端 ctypes 臂 `abi_ctypes: material-override: PASS`；三检查器 `exit=0`。
+
+**未证明 / 偏离（照实登记）**：① 透射目标的 `MR_ERR_UNAVAILABLE` 只有读码与文案，没有 `--no-transmission` 装载的运行臂；② 「覆盖不跨装载存活」只有三个落地点同步基线的读码证据，host 臂不做「覆盖后再换载」；③ 因子写的共享语义没有在覆盖状态下单独取臂；④ 像素只在 `material_layers_showcase.glb` 的一个图元、640×360、D3D12/Vulkan 上取证；⑤ 无并发臂、无 Metal；⑥ 冻结表 2 第 6d 段的「共享因子」臂没有落地（只做了引用覆盖与还原），是冻结计划与本批的差异。**历史门禁**：24 份受影响脚本已重钉到 91 / 595 / 61 / 51 / 87,620 与 `applyKnob` 家常数 −24，其中 `m7-02` / `m7-03` / `m8-07` / `m11-06` / `m12-04` / `m13-02` 六份进入整跑批次（结果见本节末追加）。
+
+**分母**：公开符号 89 → **91**、守卫 `5 + 48 + 13 + 23` → **`5 + 48 + 13 + 25`**、`applyKnob` 67 保持、`_Static_assert` 50 → **51**、ctypes plain 59 → **61**、`--arm` 19 → **20**、`mr.h` 86,540 → **87,620 B**、CMake 块 406（不变）/ FATAL 593 → **595**。**不变**：着色器 110 = 55 + 55、变体 55、SPV 表 57 行、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、`abi/` 8、`bin/` 0 DLL、`Knob: ` 38、`imports=11`。
+
 ## M7-02 装载期组合（2026-11-07，实施前冻结；作者指令「继续」+ 2026-11-03 形态 A 拍板）
 
 **这一节把 E7 的前置从「三件未答判据」变成一张可实施的表**：材质 / 纹理「相同」的判据、LOD 链可否跨源、跨源蒙皮 / 动画要不要，外加 C 表面与装载 / 注册表路径。作者 2026-11-03 已拍板「形态 A + 只合并材质与纹理、几何不去重」，本轮按「继续」把 A 之下的实现口径写死。**这一轮只写文档**：`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`sample/`、`CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；E7 仍不开工，符号面仍是 78。（**2026-11-07 同日后续落地注**：上面这句「这一轮只写文档」是冻结轮 10:14 前后的实况、保留原样；同日 a / b / c 三步已落地——`src/asset/merge.{h,cpp}`、装载器 vector 请求与 worker 合并、渲染器 vector 重载与 `modelPaths`、合并注册表键、可重复 `--model`、`entityIdOf` 接源表、合并单测与十段门禁 `out/m7-02-verify.sh`（末行 `M7-02 verify: PASS`、`.exit` 0）全部进树，逐条读数与偏离见本节末「M7-02 实施快照」。）
