@@ -25,7 +25,7 @@ static void usage(void)
         "                   [--pick] [--retain] [--declare BYTES]\n"
         "                   [--lines] [--camera-view] [--visibility]\n"
         "                   [--visibility-gaps]\n"
-        "                   [--lights] [--lights-force-forward-plus] [--lights-disabled]\n"
+        "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--sprites]\n",
         stderr);
 }
@@ -3511,6 +3511,249 @@ static int lights_arm(MrRenderer* renderer, int mode, const char* capture)
     return 0;
 }
 
+/* Runtime light add/remove arm (M7-05), on lights_showcase.glb: four imported
+ * lights, key node 10, the rest on nodes 11..13. Two zero-intensity additions
+ * grow the table without moving the picture, lighting them up moves it, four
+ * more push Auto over the eight-slot cap so the next drawn frame switches the
+ * Forward+ family, and removing every runtime light returns the picture to the
+ * imported baseline. Captures are <capture>.lights-runtime-<leg>.bmp. */
+#define RUNTIME_EXPECT(condition, message)                                    \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: lights-runtime: %s\n", (message));  \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+#define RUNTIME_UNAVAILABLE(entry, call, want)                                \
+    do {                                                                      \
+        char text_[192];                                                      \
+        if ((call) != MR_ERR_UNAVAILABLE) {                                   \
+            fprintf(stderr, "mr_api_host: lights-runtime: %s did not refuse\n", \
+                (entry));                                                     \
+            ++failures;                                                       \
+        } else if (mr_get_last_error(text_, (uint32_t)sizeof(text_)) != MR_OK || \
+            strcmp(text_, (want)) != 0) {                                     \
+            fprintf(stderr, "mr_api_host: lights-runtime: %s text \"%s\"\n",  \
+                (entry), text_);                                              \
+            ++failures;                                                       \
+        } else {                                                              \
+            ++refusals;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int lights_runtime_arm(MrRenderer* renderer, int disabled, const char* capture)
+{
+    MrLightParams params = MR_LIGHT_PARAMS_INIT;
+    MrLightParams readback = MR_LIGHT_PARAMS_INIT;
+    MrLightParams shifted = MR_LIGHT_PARAMS_INIT;
+    char path[512];
+    uint32_t count = 0u;
+    uint32_t index = 0u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int step;
+
+    if (!wait_for_scene(renderer, "lights-runtime", &waited)) {
+        return 1;
+    }
+    if (mr_light_count(renderer, &count) != MR_OK) {
+        report("mr_light_count (lights-runtime)");
+        return 1;
+    }
+    RUNTIME_EXPECT(count == 4u, "the fixture lost its four imported lights");
+    if (count != 4u) {
+        return failures;
+    }
+
+    params.type = 1u;
+    params.node_index = 11;
+    params.intensity = 0.0f;
+    params.range = 8.0f;
+    params.inner_cone_cos = 1.0f;
+    params.outer_cone_cos = 0.0f;
+
+    if (disabled) {
+        RUNTIME_UNAVAILABLE("mr_light_add disabled",
+            mr_light_add(renderer, &params, &index),
+            "mr_light_add: glTF punctual lights are disabled for this session.");
+        RUNTIME_UNAVAILABLE("mr_light_remove disabled",
+            mr_light_remove(renderer, 4u),
+            "mr_light_remove: glTF punctual lights are disabled for this session.");
+        printf("mr_api_host: lights-runtime: disabled session refused %d call(s)\n",
+            refusals);
+        if (failures != 0) {
+            fprintf(stderr, "mr_api_host: lights-runtime: FAIL (%d problem(s))\n",
+                failures);
+            return failures;
+        }
+        printf("mr_api_host: lights-runtime: PASS\n");
+        return 0;
+    }
+
+    if (!capture) {
+        printf("mr_api_host: lights-runtime: no --capture, the draw legs were skipped\n");
+        printf("mr_api_host: lights-runtime: PASS\n");
+        return 0;
+    }
+
+    if (!run_frames(renderer, 2, "lights-runtime")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-runtime-base.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights-runtime base)");
+        return 1;
+    }
+
+    /* Two zero-intensity additions: the table grows, the picture must not. */
+    params.color[0] = 1.0f;
+    params.color[1] = 0.2f;
+    params.color[2] = 0.2f;
+    for (step = 0; step < 2; ++step) {
+        if (mr_light_add(renderer, &params, &index) != MR_OK) {
+            report("mr_light_add (zero intensity)");
+            return 1;
+        }
+        RUNTIME_EXPECT(index == count,
+            "the added light did not land on the table tail");
+        ++count;
+    }
+    if (!run_frames(renderer, 2, "lights-runtime")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-runtime-zero.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights-runtime zero)");
+        return 1;
+    }
+    if (!lights_take(renderer, 4u, &readback)) {
+        return 1;
+    }
+    RUNTIME_EXPECT(readback.type == 1u && readback.node_index == 11 &&
+            same_float(readback.intensity, 0.0f) &&
+            same_float(readback.range, 8.0f) &&
+            same_float(readback.color[1], 0.2f),
+        "the added light did not round-trip its identity and values");
+
+    /* Lighting the two runtime lights moves the picture without changing count. */
+    params.intensity = 25.0f;
+    if (mr_light_set_params(renderer, 4u, &params) != MR_OK ||
+        mr_light_set_params(renderer, 5u, &params) != MR_OK) {
+        report("mr_light_set_params (runtime lights)");
+        return 1;
+    }
+    if (!run_frames(renderer, 2, "lights-runtime")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-runtime-lit.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights-runtime lit)");
+        return 1;
+    }
+
+    /* Four more runtime lights: nine non-key candidates, so Auto has to leave
+     * the eight-slot global pool and the family switch lands on the next frame. */
+    for (step = 0; step < 4; ++step) {
+        params.color[0] = 0.1f;
+        params.color[1] = 1.0f;
+        params.color[2] = 0.1f;
+        params.intensity = 10.0f + (float)step;
+        if (mr_light_add(renderer, &params, &index) != MR_OK) {
+            report("mr_light_add (flip)");
+            return 1;
+        }
+        ++count;
+    }
+    if (!run_frames(renderer, 2, "lights-runtime")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-runtime-flipped.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights-runtime flipped)");
+        return 1;
+    }
+
+    /* Removal compacts only the runtime suffix: after removing index 5 the old
+     * index 6 record sits at 5. */
+    if (!lights_take(renderer, 6u, &shifted)) {
+        return 1;
+    }
+    if (mr_light_remove(renderer, 5u) != MR_OK) {
+        report("mr_light_remove (middle)");
+        return 1;
+    }
+    if (!lights_take(renderer, 5u, &readback)) {
+        return 1;
+    }
+    RUNTIME_EXPECT(sameLight(&readback, &shifted),
+        "the runtime suffix did not shift down after a removal");
+    --count;
+
+    /* Restore: drop every runtime light and the picture returns to the imported
+     * baseline; Auto drops back to the legacy family on the next frame. */
+    while (count > 4u) {
+        if (mr_light_remove(renderer, 4u) != MR_OK) {
+            report("mr_light_remove (restore)");
+            return 1;
+        }
+        --count;
+    }
+    if (!run_frames(renderer, 2, "lights-runtime")) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s.lights-runtime-restored.bmp", capture);
+    if (mr_capture(renderer, path) != MR_OK) {
+        report("mr_capture (lights-runtime restored)");
+        return 1;
+    }
+
+    /* Argument surface. None of these lands; the count above is the evidence. */
+    LIGHTS_REFUSE("mr_light_remove imported",
+        mr_light_remove(renderer, 0u),
+        "mr_light_remove: light was imported by the load and cannot be removed.");
+    LIGHTS_REFUSE("mr_light_remove past the table",
+        mr_light_remove(renderer, count),
+        "mr_light_remove: light is at or past the light table size.");
+    params = readback;
+    params.node_index = -1;
+    LIGHTS_REFUSE("mr_light_add node -1",
+        mr_light_add(renderer, &params, &index),
+        "mr_light_add: node_index is at or past the node table size.");
+    params.node_index = 9999;
+    LIGHTS_REFUSE("mr_light_add node past the table",
+        mr_light_add(renderer, &params, &index),
+        "mr_light_add: node_index is at or past the node table size.");
+    params.node_index = 11;
+    params.type = 3u;
+    LIGHTS_REFUSE("mr_light_add type",
+        mr_light_add(renderer, &params, &index),
+        "mr_light_add: type is not a light type.");
+    params.type = 1u;
+    params.intensity = -1.0f;
+    LIGHTS_REFUSE("mr_light_add negative intensity",
+        mr_light_add(renderer, &params, &index),
+        "mr_light_add: intensity is negative.");
+    params.intensity = 1.0f;
+    LIGHTS_REFUSE("mr_light_add null out",
+        mr_light_add(renderer, &params, NULL),
+        "mr_light_add: out_light is null.");
+
+    printf("mr_api_host: lights-runtime: count 4 -> 10 -> %u, %d refusal(s)\n",
+        (unsigned)count, refusals);
+    printf("mr_api_host: lights-runtime: zero, lit, flipped and restored captured\n");
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: lights-runtime: FAIL (%d problem(s))\n",
+            failures);
+        return failures;
+    }
+    printf("mr_api_host: lights-runtime: PASS\n");
+    return 0;
+}
+
+#undef RUNTIME_EXPECT
+#undef RUNTIME_UNAVAILABLE
 #undef LIGHTS_EXPECT
 #undef LIGHTS_REFUSE
 
@@ -3940,6 +4183,7 @@ int main(int argc, char** argv)
     int want_visibility = 0;
     int want_visibility_gaps = 0;
     int want_lights = 0;
+    int want_lights_runtime = 0;
     int want_sprites = 0;
     int lights_mode = 0;
     int retained = 0;
@@ -4023,6 +4267,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--lights") == 0) {
             want_lights = 1;
+            continue;
+        }
+        if (strcmp(argument, "--lights-runtime") == 0) {
+            want_lights_runtime = 1;
             continue;
         }
         if (strcmp(argument, "--lights-force-forward-plus") == 0) {
@@ -4177,7 +4425,7 @@ int main(int argc, char** argv)
     /* The two light-arm modes are pipeline-family switches: they have to be in
      * place before the first load decides the stage set, which is the load
      * window the C setter is allowed in. */
-    if (want_lights && lights_mode != 0) {
+    if ((want_lights || want_lights_runtime) && lights_mode != 0) {
         MrPipelineParams pipeline = MR_PIPELINE_PARAMS_INIT;
         if (mr_get_pipeline_params(renderer, &pipeline) != MR_OK) {
             report("mr_get_pipeline_params before the light arm");
@@ -4279,6 +4527,12 @@ int main(int argc, char** argv)
     }
 
     if (want_lights && lights_arm(renderer, lights_mode, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_lights_runtime &&
+        lights_runtime_arm(renderer, lights_mode == 2, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

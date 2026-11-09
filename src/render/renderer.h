@@ -465,6 +465,18 @@ public:
     // fold. Identity fields stay with the importer.
     std::size_t lightCount() const { return scene_.lights.size(); }
     bool setLightParams(std::size_t light, const LightValues& values);
+    // Runtime light add/remove (M7-05). An added light must attach to a loaded
+    // node: its position and direction are read from that node's pose and follow
+    // it every frame. The imported prefix [0, importedLightCount) cannot be
+    // removed, so the key light, the shadow map and the environment keep their
+    // owner; a removal compacts only the runtime suffix. Both writes mark the
+    // light table dirty, and Auto Forward+ activation is re-decided on the next
+    // drawn frame. A family change is deferred: flushLightWrites records it and
+    // applyPendingForwardPlusSwitch commits it before the next command buffer.
+    static constexpr std::size_t kMaxLightTable = 1024;
+    std::size_t importedLightCount() const { return importedLightCount_; }
+    bool addLight(std::size_t node, asset::LightType type, const LightValues& values);
+    bool removeLight(std::size_t light);
     // Runtime material reference override (M7-04). A primitive already carries
     // a material index; the write stores the load-time index once and points it
     // at another index in the same loaded table, copying the target's alpha
@@ -1317,7 +1329,14 @@ private:
     void resolveLights(bool updateActivation);
     // Consumes lightsDirty_ once, at the top of renderContent: the key uniforms
     // and the pools take the stored values and the activation line is republished.
+    // In Auto mode the same pass re-decides the Forward+ activation and records
+    // a deferred family switch when the answer moved.
     void flushLightWrites();
+    // Commits the deferred Forward+ family switch (M7-05). Runs before a draw
+    // entry acquires its command buffer, never inside a recorded frame; builds
+    // the stages, pipelines and cluster resources the new family needs and keeps
+    // the current family if any of them fails.
+    void applyPendingForwardPlusSwitch();
     void updateShadowMatrix(bool logDetails = false);
     bool initializeAnimation(std::string& error);
     void applyAnimationTime(float time);
@@ -1842,6 +1861,12 @@ private:
     std::size_t clusterDroppedByLimit_ = 0;
     bool forwardPlusActive_ = false;
     const char* forwardPlusReason_ = "no imported lights";
+    // Deferred Forward+ family switch (M7-05): flushLightWrites records the
+    // answer Auto moved to, and the next draw entry commits it before taking a
+    // command buffer. Both are cleared by a load.
+    bool forwardPlusPending_ = false;
+    bool forwardPlusPendingActive_ = false;
+    const char* forwardPlusPendingReason_ = "";
     std::uint32_t clusterTilesX_ = 0;
     std::uint32_t clusterTilesY_ = 0;
     gpu::ComputePipeline clusterBuildPipeline_;

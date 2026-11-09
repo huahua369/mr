@@ -972,6 +972,12 @@ _PLAIN_FUNCTIONS = {
                                               ctypes.POINTER(MrLightParams)]),
     "mr_light_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                               ctypes.POINTER(MrLightParams)]),
+    # M7-05: the runtime add/remove pair. Add takes the same 40-byte record and
+    # reports the new index; remove takes the index.
+    "mr_light_add": (ctypes.c_uint32, [ctypes.c_void_p,
+                                       ctypes.POINTER(MrLightParams),
+                                       ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_light_remove": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
     # M13-01 E1: the sprite batch. The texture entry takes a path, the instance
     # entry a record array plus its length, and the clear takes the handle.
     "mr_sprite_set_texture": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p]),
@@ -3755,6 +3761,55 @@ def run_lights_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         if not frames(TIER_FRAMES):
             failures += 1
         shoot("lights-restored")
+
+        # M7-05: the runtime pair, mirrored. The imported prefix never moves, the
+        # table tail grows by one and shrinks back.
+        before_add = count.value
+        runtime = clone(records[1])
+        runtime.node_index = 11
+        runtime.intensity = 0.0
+        runtime.range = 8.0
+        added = ctypes.c_uint32(0xFFFFFFFF)
+        if lib.mr_light_add(handle, ctypes.byref(runtime),
+                            ctypes.byref(added)) != MR_OK:
+            print(f"abi_ctypes: FAIL runtime add: {last_error(lib)}")
+            failures += 1
+        else:
+            after_add = ctypes.c_uint32(0)
+            lib.mr_light_count(handle, ctypes.byref(after_add))
+            if after_add.value != before_add + 1 or added.value != before_add:
+                print("abi_ctypes: FAIL the runtime add did not extend the tail")
+                failures += 1
+            read_back = read(added.value)
+            if read_back is None or not same_light(read_back, runtime):
+                print("abi_ctypes: FAIL the runtime light did not round-trip")
+                failures += 1
+            failures += refuse("mr_light_remove imported",
+                lambda: lib.mr_light_remove(handle, 0),
+                "mr_light_remove: light was imported by the load and cannot be "
+                "removed.")
+            if lib.mr_light_remove(handle, added.value) != MR_OK:
+                print(f"abi_ctypes: FAIL runtime remove: {last_error(lib)}")
+                failures += 1
+            else:
+                after_remove = ctypes.c_uint32(0)
+                lib.mr_light_count(handle, ctypes.byref(after_remove))
+                if after_remove.value != before_add:
+                    print("abi_ctypes: FAIL the runtime remove did not restore "
+                          "the count")
+                    failures += 1
+        bad = clone(runtime)
+        bad.node_index = -1
+        failures += refuse("mr_light_add node",
+            lambda: lib.mr_light_add(handle, ctypes.byref(bad),
+                                     ctypes.byref(added)),
+            "mr_light_add: node_index is at or past the node table size.")
+        bad = clone(runtime)
+        bad.type = 3
+        failures += refuse("mr_light_add type",
+            lambda: lib.mr_light_add(handle, ctypes.byref(bad),
+                                     ctypes.byref(added)),
+            "mr_light_add: type is not a light type.")
     finally:
         lib.mr_destroy(handle)
     if not failures:
