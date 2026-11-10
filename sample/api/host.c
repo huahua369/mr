@@ -26,6 +26,7 @@ static void usage(void)
         "                   [--lines] [--camera-view] [--visibility]\n"
         "                   [--visibility-gaps]\n"
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
+        "                   [--world-sources]\n"
         "                   [--sprites]\n",
         stderr);
 }
@@ -3754,6 +3755,224 @@ static int lights_runtime_arm(MrRenderer* renderer, int disabled, const char* ca
 
 #undef RUNTIME_EXPECT
 #undef RUNTIME_UNAVAILABLE
+
+/* Runtime world source add/remove arm (M7-06). The session starts on one
+ * source; a second GLB is merged in, removed again, and the same path is added
+ * until the 64-source cap refuses the next one. Captures are
+ * <capture>.world-sources-<leg>.bmp. */
+#define WORLD_EXPECT(condition, message)                                      \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: world-sources: %s\n", (message));   \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+#define WORLD_REFUSE(entry, call, code, want)                                 \
+    do {                                                                      \
+        char text_[192];                                                      \
+        if ((call) != (code)) {                                               \
+            fprintf(stderr, "mr_api_host: world-sources: %s did not refuse\n", \
+                (entry));                                                     \
+            ++failures;                                                       \
+        } else if (mr_get_last_error(text_, (uint32_t)sizeof(text_)) != MR_OK || \
+            strcmp(text_, (want)) != 0) {                                     \
+            fprintf(stderr, "mr_api_host: world-sources: %s text \"%s\"\n",   \
+                (entry), text_);                                              \
+            ++failures;                                                       \
+        } else {                                                              \
+            ++refusals;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int wait_for_world_generation(MrRenderer* renderer, uint64_t before)
+{
+    int frame;
+    for (frame = 0; frame < 600; ++frame) {
+        uint64_t now = 0u;
+        int ready = 0;
+        int pending = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            return 0;
+        }
+        if (mr_world_generation(renderer, &now) != MR_OK ||
+            mr_is_scene_ready(renderer, &ready) != MR_OK ||
+            mr_is_pending_load(renderer, &pending) != MR_OK) {
+            return 0;
+        }
+        if (ready == 1 && pending == 0 && now != before) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int world_sources_arm(MrRenderer* renderer, const char* capture)
+{
+    MrWorldSourceInfo info = MR_WORLD_SOURCE_INFO_INIT;
+    char path[512];
+    uint32_t count = 0u;
+    uint32_t added = 0u;
+    uint32_t first_count = 0u;
+    uint64_t generation = 0u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int index;
+
+    if (!wait_for_scene(renderer, "world-sources", &waited)) {
+        return 1;
+    }
+    if (mr_world_generation(renderer, &generation) != MR_OK) {
+        report("mr_world_generation (world-sources)");
+        return 1;
+    }
+    if (mr_world_source_count(renderer, &count) != MR_OK || count != 1u) {
+        fprintf(stderr, "mr_api_host: world-sources: the world starts on %u source(s)\n",
+            (unsigned)count);
+        return 1;
+    }
+    if (mr_world_source_info(renderer, 0u, &info) != MR_OK ||
+        info.id != 0u || info.first_node != 0u || info.node_count == 0u) {
+        report("mr_world_source_info (first source)");
+        return 1;
+    }
+    first_count = info.node_count;
+
+    if (capture) {
+        snprintf(path, sizeof(path), "%s.world-sources-base.bmp", capture);
+        if (mr_capture(renderer, path) != MR_OK) {
+            report("mr_capture (world-sources base)");
+            return 1;
+        }
+    }
+
+    WORLD_REFUSE("mr_world_load_add null path",
+        mr_world_load_add(renderer, NULL, &added),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_load_add: path is null or empty.");
+    WORLD_REFUSE("mr_world_load_add empty path",
+        mr_world_load_add(renderer, "", &added),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_load_add: path is null or empty.");
+    WORLD_REFUSE("mr_world_load_add null out",
+        mr_world_load_add(renderer, "assets/models/lights_showcase.glb", NULL),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_load_add: out_source_id is null.");
+    WORLD_REFUSE("mr_world_source_count null out",
+        mr_world_source_count(renderer, NULL),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_source_count: out is null.");
+    WORLD_REFUSE("mr_world_source_info null",
+        mr_world_source_info(renderer, 0u, NULL),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_source_info: params is null.");
+    {
+        MrWorldSourceInfo short_info = MR_WORLD_SOURCE_INFO_INIT;
+        short_info.size = 4u;
+        WORLD_REFUSE("mr_world_source_info short",
+            mr_world_source_info(renderer, 0u, &short_info),
+            MR_ERR_INVALID_ARGUMENT,
+            "mr_world_source_info: struct size is below the v0 layout size.");
+    }
+
+    WORLD_EXPECT(mr_world_load_add(renderer, "assets/models/lights_showcase.glb",
+                     &added) == MR_OK,
+        "adding the second source");
+    WORLD_EXPECT(added == 1u, "the second source id is not 1");
+    WORLD_REFUSE("mr_world_load_add pending",
+        mr_world_load_add(renderer, "assets/models/lights_showcase.glb", &added),
+        MR_ERR_UNAVAILABLE,
+        "mr_world_load_add: the scene is not ready or a load is pending.");
+    WORLD_EXPECT(wait_for_world_generation(renderer, generation),
+        "the added source did not adopt");
+    if (mr_world_generation(renderer, &generation) != MR_OK ||
+        mr_world_source_count(renderer, &count) != MR_OK || count != 2u) {
+        fprintf(stderr, "mr_api_host: world-sources: the added world reports "
+            "%u source(s)\n", (unsigned)count);
+        ++failures;
+    }
+    info = (MrWorldSourceInfo)MR_WORLD_SOURCE_INFO_INIT;
+    if (mr_world_source_info(renderer, 1u, &info) != MR_OK ||
+        info.id != 1u || info.first_node != first_count || info.node_count == 0u) {
+        fprintf(stderr, "mr_api_host: world-sources: the second record is wrong\n");
+        ++failures;
+    }
+    if (capture) {
+        snprintf(path, sizeof(path), "%s.world-sources-added.bmp", capture);
+        if (mr_capture(renderer, path) != MR_OK) {
+            report("mr_capture (world-sources added)");
+            return 1;
+        }
+    }
+
+    WORLD_REFUSE("mr_world_source_info unknown",
+        mr_world_source_info(renderer, 99u, &info),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_source_info: source is not in the world.");
+    WORLD_REFUSE("mr_world_load_remove unknown",
+        mr_world_load_remove(renderer, 99u),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_load_remove: source is not in the world.");
+
+    WORLD_EXPECT(mr_world_load_remove(renderer, 1u) == MR_OK,
+        "removing the second source");
+    WORLD_REFUSE("mr_world_load_remove pending",
+        mr_world_load_remove(renderer, 0u),
+        MR_ERR_UNAVAILABLE,
+        "mr_world_load_remove: the scene is not ready or a load is pending.");
+    WORLD_EXPECT(wait_for_world_generation(renderer, generation),
+        "the removed source did not adopt");
+    if (mr_world_generation(renderer, &generation) != MR_OK ||
+        mr_world_source_count(renderer, &count) != MR_OK || count != 1u) {
+        fprintf(stderr, "mr_api_host: world-sources: the restored world reports "
+            "%u source(s)\n", (unsigned)count);
+        ++failures;
+    }
+    if (capture) {
+        snprintf(path, sizeof(path), "%s.world-sources-restored.bmp", capture);
+        if (mr_capture(renderer, path) != MR_OK) {
+            report("mr_capture (world-sources restored)");
+            return 1;
+        }
+    }
+
+    WORLD_REFUSE("mr_world_load_remove last",
+        mr_world_load_remove(renderer, 0u),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_load_remove: the last source cannot be removed.");
+
+    for (index = 0; count < 64u && index < 80; ++index) {
+        if (mr_world_load_add(renderer, "assets/models/minimal_cube.glb",
+                &added) != MR_OK) {
+            break;
+        }
+        if (!wait_for_world_generation(renderer, generation) ||
+            mr_world_generation(renderer, &generation) != MR_OK ||
+            mr_world_source_count(renderer, &count) != MR_OK) {
+            break;
+        }
+    }
+    WORLD_EXPECT(count == 64u, "the world did not reach the 64-source cap");
+    WORLD_REFUSE("mr_world_load_add cap",
+        mr_world_load_add(renderer, "assets/models/minimal_cube.glb", &added),
+        MR_ERR_INVALID_ARGUMENT,
+        "mr_world_load_add: the world already holds the maximum of 64 sources.");
+
+    printf("mr_api_host: world-sources: 1 -> 2 -> 1, cap %u, %d refusal(s)\n",
+        (unsigned)count, refusals);
+    printf("mr_api_host: world-sources: base, added and restored captured\n");
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: world-sources: FAIL (%d problem(s))\n",
+            failures);
+        return failures;
+    }
+    printf("mr_api_host: world-sources: PASS\n");
+    return 0;
+}
+
+#undef WORLD_EXPECT
+#undef WORLD_REFUSE
 #undef LIGHTS_EXPECT
 #undef LIGHTS_REFUSE
 
@@ -4184,6 +4403,7 @@ int main(int argc, char** argv)
     int want_visibility_gaps = 0;
     int want_lights = 0;
     int want_lights_runtime = 0;
+    int want_world_sources = 0;
     int want_sprites = 0;
     int lights_mode = 0;
     int retained = 0;
@@ -4283,6 +4503,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--sprites") == 0) {
             want_sprites = 1;
+            continue;
+        }
+        if (strcmp(argument, "--world-sources") == 0) {
+            want_world_sources = 1;
             continue;
         }
         if (strcmp(argument, "--retain") == 0) {
@@ -4538,6 +4762,11 @@ int main(int argc, char** argv)
     }
 
     if (want_sprites && sprites_arm(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_world_sources && world_sources_arm(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

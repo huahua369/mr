@@ -799,6 +799,7 @@ bool Renderer::initialize(
                     asset::LoadOptions{ ktx2, draco, variant });
             });
         const std::vector<std::string> paths = requestedPaths();
+        resetWorldSources(paths);
         const std::string requestLabel = asset::joinSourcePaths(paths);
         const std::uint64_t requestId =
             loader_->request(paths, config_.sceneIndex);
@@ -1489,6 +1490,12 @@ void Renderer::shutdown()
     pickGeometry_.clear();
     pickGeometryBytes_ = 0;
     worldGeneration_ = 0;
+    worldSources_.clear();
+    pendingWorldSources_.clear();
+    pendingWorldEdit_ = false;
+    nextWorldSourceId_ = 0;
+    worldEditRequestId_ = 0;
+    lastLoadRequestId_ = 0;
     modelName_.clear();
     config_ = {};
     exposure_ = 1.0f;
@@ -1666,6 +1673,7 @@ bool Renderer::loadScene(std::string& error)
     modelName_ = separator == std::string::npos
         ? scene_.path
         : scene_.path.substr(separator + 1);
+    resetWorldSources(std::vector<std::string>{ config_.modelPath });
     syncPrimitiveMaterialBaseline();
     return true;
 }
@@ -6156,6 +6164,14 @@ bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
 
 bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int sceneIndex)
 {
+    return requestModelLoadInternal(paths, sceneIndex, true);
+}
+
+bool Renderer::requestModelLoadInternal(
+    const std::vector<std::string>& paths,
+    int sceneIndex,
+    bool resetSources)
+{
     if (!loader_ || paths.empty()) {
         return false;
     }
@@ -6163,6 +6179,9 @@ bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int scene
         if (path.empty()) {
             return false;
         }
+    }
+    if (resetSources) {
+        resetWorldSources(paths);
     }
     const asset::AssetKey key = makeSceneKey(paths, sceneIndex);
     // Retained picking needs the CPU copies, which a snapshot does not keep, so a
@@ -6177,6 +6196,7 @@ bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int scene
             loader_->cancel(request.first);
         }
         pendingHit_ = key;
+        lastLoadRequestId_ = 0;
         loadRequestAt_ = std::chrono::steady_clock::now();
         return true;
     }
@@ -6185,8 +6205,135 @@ bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int scene
     if (id == 0) {
         return false;
     }
+    lastLoadRequestId_ = id;
     trackRequest(id, std::move(key));
     loadRequestAt_ = std::chrono::steady_clock::now();
+    return true;
+}
+
+void Renderer::resetWorldSources(const std::vector<std::string>& paths)
+{
+    worldSources_.clear();
+    worldSources_.reserve(paths.size());
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        worldSources_.push_back(WorldSource{
+            static_cast<std::uint32_t>(index), paths[index] });
+    }
+    nextWorldSourceId_ = static_cast<std::uint32_t>(worldSources_.size());
+    pendingWorldSources_ = worldSources_;
+    pendingWorldEdit_ = false;
+    worldEditRequestId_ = 0;
+}
+
+void Renderer::commitWorldSources()
+{
+    const std::size_t count =
+        std::min(scene_.sources.size(), pendingWorldSources_.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        scene_.sources[index].id = pendingWorldSources_[index].id;
+    }
+    worldSources_ = pendingWorldSources_;
+    pendingWorldEdit_ = false;
+    worldEditRequestId_ = 0;
+}
+
+void Renderer::discardPendingWorldSources()
+{
+    pendingWorldEdit_ = false;
+    pendingWorldSources_ = worldSources_;
+    worldEditRequestId_ = 0;
+}
+
+bool Renderer::worldSourceInfo(
+    std::uint32_t id,
+    std::uint32_t& firstNode,
+    std::uint32_t& nodeCount) const
+{
+    bool found = false;
+    for (const WorldSource& source : worldSources_) {
+        if (source.id == id) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    if (scene_.sources.empty()) {
+        // A single-source load keeps the pre-M7-02 identity: id 0 over the whole
+        // node table, with no SceneSource record.
+        if (worldSources_.size() != 1) {
+            return false;
+        }
+        firstNode = 0;
+        nodeCount = static_cast<std::uint32_t>(scene_.nodes.size());
+        return true;
+    }
+    for (const asset::SceneSource& range : scene_.sources) {
+        if (range.id == id) {
+            firstNode = range.firstNode;
+            nodeCount = range.nodeCount;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Renderer::addWorldSource(const std::string& path, std::uint32_t& outId)
+{
+    if (!config_.asyncLoad || path.empty() ||
+        worldSources_.size() >= asset::kMaxMergedSources) {
+        return false;
+    }
+    std::vector<WorldSource> next = worldSources_;
+    const std::uint32_t id = nextWorldSourceId_++;
+    next.push_back(WorldSource{ id, path });
+    std::vector<std::string> paths;
+    paths.reserve(next.size());
+    for (const WorldSource& source : next) {
+        paths.push_back(source.path);
+    }
+    pendingWorldSources_ = std::move(next);
+    pendingWorldEdit_ = true;
+    if (!requestModelLoadInternal(paths, config_.sceneIndex, false)) {
+        discardPendingWorldSources();
+        return false;
+    }
+    worldEditRequestId_ = lastLoadRequestId_;
+    outId = id;
+    return true;
+}
+
+bool Renderer::removeWorldSource(std::uint32_t id)
+{
+    if (!config_.asyncLoad || worldSources_.size() <= 1) {
+        return false;
+    }
+    std::vector<WorldSource> next;
+    next.reserve(worldSources_.size() - 1);
+    bool found = false;
+    for (const WorldSource& source : worldSources_) {
+        if (source.id == id) {
+            found = true;
+            continue;
+        }
+        next.push_back(source);
+    }
+    if (!found) {
+        return false;
+    }
+    std::vector<std::string> paths;
+    paths.reserve(next.size());
+    for (const WorldSource& source : next) {
+        paths.push_back(source.path);
+    }
+    pendingWorldSources_ = std::move(next);
+    pendingWorldEdit_ = true;
+    if (!requestModelLoadInternal(paths, config_.sceneIndex, false)) {
+        discardPendingWorldSources();
+        return false;
+    }
+    worldEditRequestId_ = lastLoadRequestId_;
     return true;
 }
 
@@ -6203,6 +6350,9 @@ void Renderer::pumpAsyncLoad()
             logError("Registry swap failed: %s | %s",
                 key.label().c_str(),
                 hitError.c_str());
+            if (pendingWorldEdit_) {
+                discardPendingWorldSources();
+            }
             if (!sceneReady_) {
                 loadFailed_ = true;
             }
@@ -6250,10 +6400,19 @@ void Renderer::pumpAsyncLoad()
             if (!sceneReady_) {
                 loadFailed_ = true;
             }
+            if (pendingWorldEdit_ &&
+                (worldEditRequestId_ == 0 || result.id == worldEditRequestId_)) {
+                discardPendingWorldSources();
+            }
             continue;
         }
-        // Cancelled and Discarded records are already nobody's business.
+        // Cancelled and Discarded records are already nobody's business. A
+        // cancelled world edit is the one exception: its pending table must not
+        // outlive the request, because a newer full load has already replaced it.
         if (result.state != asset::LoadState::Ready) {
+            if (pendingWorldEdit_ && result.id == worldEditRequestId_) {
+                discardPendingWorldSources();
+            }
             continue;
         }
         // Latest wins: a result that arrived after an earlier one was still
@@ -7054,6 +7213,10 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     modelName_ = separator == std::string::npos
         ? scene_.path
         : scene_.path.substr(separator + 1);
+
+    // The new scene is drawable from here on: publish the source table the
+    // request was merging and stamp each range with its stable id (M7-06).
+    commitWorldSources();
 
     // A write aimed at the scene being replaced dies with it; a pending flush
     // must not land on the incoming pose.

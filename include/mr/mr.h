@@ -1854,6 +1854,56 @@ extern "C"
         MrRenderer* renderer,
         uint32_t light);
 
+    /* One source of the current world (M7-06). id is the stable source id the
+     * session assigned; it is not a table index and is never reused. A
+     * single-source load keeps id 0 and leaves Scene::sources empty, so entity
+     * ids from that load are unchanged. first_node / node_count locate the
+     * source's slice of the current merged node table. */
+    typedef struct MrWorldSourceInfo
+    {
+        uint32_t size;
+        uint32_t id;
+        uint32_t first_node;
+        uint32_t node_count;
+    } MrWorldSourceInfo;
+
+#define MR_WORLD_SOURCE_INFO_V0_SIZE \
+    MR_FIELD_SPAN(MrWorldSourceInfo, node_count)
+
+#define MR_WORLD_SOURCE_INFO_INIT \
+    { (uint32_t)sizeof(MrWorldSourceInfo), 0, 0, 0 }
+
+    /* Appends one source to the current world (M7-06). The request merges the
+     * whole source list and installs like a load: writes do not survive it,
+     * mr_world_generation increments, and entity ids must be re-read. The
+     * stable id is written to out_source_id immediately. Refused with
+     * MR_ERR_UNAVAILABLE while the scene is not ready, a load is pending, or
+     * the session runs the synchronous load path; refused with
+     * MR_ERR_INVALID_ARGUMENT for an empty path or when the world already
+     * holds the 64-source cap. */
+    MR_API MrResult mr_world_load_add(
+        MrRenderer* renderer,
+        const char* path,
+        uint32_t* out_source_id);
+
+    /* Removes one source by its stable id (M7-06). The remaining sources are
+     * re-merged; the last source cannot be removed. */
+    MR_API MrResult mr_world_load_remove(
+        MrRenderer* renderer,
+        uint32_t source_id);
+
+    /* Writes the number of sources in the current world (M7-06). */
+    MR_API MrResult mr_world_source_count(
+        MrRenderer* renderer,
+        uint32_t* out_count);
+
+    /* Fills one source record (M7-06). size must be at least
+     * MR_WORLD_SOURCE_INFO_V0_SIZE. */
+    MR_API MrResult mr_world_source_info(
+        MrRenderer* renderer,
+        uint32_t source_id,
+        MrWorldSourceInfo* out_info);
+
 #if defined(__cplusplus)
 }
 #endif

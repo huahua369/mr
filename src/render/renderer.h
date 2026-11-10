@@ -399,6 +399,25 @@ public:
     // single-source request unchanged.
     bool requestModelLoad(const std::vector<std::string>& paths, int sceneIndex);
     bool requestModelLoad(const std::string& path, int sceneIndex);
+    // Runtime world sources (M7-06). The committed table is what the current
+    // scene was merged from; add/remove edit a pending copy and request one
+    // whole-list merge. A source id is stable for the session and never reused;
+    // a single-source load keeps id 0 and leaves Scene::sources empty.
+    bool asyncLoadEnabled() const { return config_.asyncLoad; }
+    // True while any load request is still on its way, including one just queued
+    // by a world edit. pendingLoad() only sees the upload slot, which is created
+    // on the next pump, so the add/remove window gate needs this wider test.
+    bool worldRequestPending() const
+    {
+        return pendingWorldEdit_ || !requestKeys_.empty() || pendingHit_.valid();
+    }
+    std::size_t worldSourceCount() const { return worldSources_.size(); }
+    bool worldSourceInfo(
+        std::uint32_t id,
+        std::uint32_t& firstNode,
+        std::uint32_t& nodeCount) const;
+    bool addWorldSource(const std::string& path, std::uint32_t& outId);
+    bool removeWorldSource(std::uint32_t id);
     // False until the first scene has been adopted; frames before that render
     // the sky only.
     bool sceneReady() const { return sceneReady_; }
@@ -1428,6 +1447,28 @@ private:
     // partially reusable.
     asset::AssetKey makeSceneKey(const std::vector<std::string>& paths, int sceneIndex) const;
     asset::AssetKey makeSceneKey(const std::string& path, int sceneIndex) const;
+
+    // M7-06. One entry of the session's source table. The path is the request
+    // input; the id is the stable identity the public surface reports.
+    struct WorldSource
+    {
+        std::uint32_t id = 0;
+        std::string path;
+    };
+    // The shared body of every load request. `resetSources` is true for a full
+    // load (mr_load_model / the initial queue), which rebuilds the source table
+    // with ids 0..N-1; runtime add/remove pass false and supply their own table.
+    bool requestModelLoadInternal(
+        const std::vector<std::string>& paths,
+        int sceneIndex,
+        bool resetSources);
+    void resetWorldSources(const std::vector<std::string>& paths);
+    // Publishes the pending table after a successful install and stamps the
+    // merged node ranges with their stable ids. Runs inside the load tail, the
+    // only point where the new scene is known to be drawable.
+    void commitWorldSources();
+    // A failed or cancelled world edit leaves the committed table untouched.
+    void discardPendingWorldSources();
     // One identity per loader request, kept until the result that reports the id
     // is polled. Every request produces exactly one result, so nothing piles up.
     void trackRequest(std::uint64_t id, asset::AssetKey key);
@@ -1719,6 +1760,16 @@ private:
     std::optional<std::chrono::steady_clock::time_point> loadRequestAt_;
     // Identity of each loader request, consumed by the result that reports it.
     std::unordered_map<std::uint64_t, asset::AssetKey> requestKeys_;
+    // M7-06: the committed source table of the current scene, the pending copy
+    // an add/remove request is merging, and the session-monotonic id counter.
+    std::vector<WorldSource> worldSources_;
+    std::vector<WorldSource> pendingWorldSources_;
+    bool pendingWorldEdit_ = false;
+    std::uint32_t nextWorldSourceId_ = 0;
+    // The loader request a world edit is waiting on, so a failure can tell its
+    // own result from a newer load's. Zero for a registry hit.
+    std::uint64_t worldEditRequestId_ = 0;
+    std::uint64_t lastLoadRequestId_ = 0;
     // LRU clock: one tick per swap, which is the only moment usage changes.
     std::uint64_t registryClock_ = 0;
     // Suffix that makes every bypass view token unique while the registry is off.
