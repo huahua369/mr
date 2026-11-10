@@ -376,6 +376,10 @@ struct SceneSource
     std::string path;
     std::uint32_t firstNode = 0;
     std::uint32_t nodeCount = 0;
+    // The session-stable source id (M7-06). The merge cannot assign it because
+    // only the renderer knows which request produced the table; a source added
+    // at runtime keeps the id it was given even after other sources leave.
+    std::uint32_t id = 0;
 };
 
 struct Scene

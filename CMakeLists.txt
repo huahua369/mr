@@ -496,7 +496,11 @@ set(MR_CAPI_SYMBOLS
   mr_scene_primitive_set_material
   mr_scene_primitive_reset_material
   mr_light_add
-  mr_light_remove)
+  mr_light_remove
+  mr_world_load_add
+  mr_world_load_remove
+  mr_world_source_count
+  mr_world_source_info)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

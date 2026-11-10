@@ -4066,6 +4066,94 @@ E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shader
 - **并发纪律（实测）**：两份门禁并行会共享 `out/build` 与同一日志路径，曾出现嵌套链把日志当脚本执行的怪错（串行重跑即过）；**同一时刻只允许一份门禁**。另记两次非门禁原因的中断/抖动：`m4-09` 首跑唯一红灯是 Debug 链接 `bin/mr_asset_tests.exe` 的 `permission denied`（两配置其余全绿）；第二次整跑在 22:46 被会话中断（日志停在 M3-09 段、`.exit` 仍是首跑的 1），第三次 `out/m13-03-m409-run3.log` 整份 **PASS**（`.exit` 0）。
 
 
+## M7-06 运行期增删与资源生命周期（2026-11-10，实施前冻结；作者指令「继续」；**只冻结、未实施**）
+
+M7-06 是 M7 运行期变更的第五格、M7-07 收口前的最后一格产品面。路线行只写「运行期增删与资源生命周期」，M7-02 的冻结注把它具体化为 **`mr_world_load_add/remove` 的语义**。本轮把它钉成一张可实施的表：**操作单位是源**（`--model` 列表的一项），不是节点 / 图元 / 实体；每次增删都是**整表重合并 + 完整装载尾**，复用 M7-02 的合并器与 M7-03…M7-05 的装载尾，**不做增量 GPU 手术**。**本轮零代码**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json` 与三份检查器一字未动；公开面仍 **93**、`mr.h` 89,042 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12 全部未动。
+
+**现役取证（为什么这个形状可行）**
+
+- **一次请求本来就是一张路径表**。`Renderer::requestModelLoad(const std::vector<std::string>&, int)`（`src/render/renderer.cpp:6157`）已接受多路径，复合键由 `makeSceneKey`（`:5817`）按「`merge|N|len:key…`」拼成，单源在 `paths.size() <= 1` 时结构性旁路合并器并保持旧键（`:5819-5823`）；注册表命中走 `pendingHit_`（`:6171-6181`），未命中走 worker 解码（`:6184`）。所以「运行期加一个源」可以复用同一条请求通道，只是路径表来自渲染器自己维护的源表而不是 CLI。
+- **装载尾已经是全量重建**。`installSceneTail`（`:7049`）清写（`:7060-7067`）、重设 stream（`:7074-7089`）、重算 skin / morph / animation / LOD（`:7092-7099`）、`prepareLights`（`:7101`）、重取环境（`:7102`）、重建管线与材质绑定（`:7128-7140`）、`++worldGeneration_`（`:7155`）、释放 CPU 几何（`:7160`）。增删源只要把「新源表」交给同一个装载尾，所有派生状态自然重算，不需要第二套生命周期代码。
+- **源的身份今天只是下标**。`SceneSource` 只有 `path / firstNode / nodeCount`（`src/asset/gltf.h:374-379`），`entityIdOf` 把**源下标**放进 `MrEntityId` 高 32 位（`src/api/capi.cpp:2047-2057`），`include/mr/mr.h:1191-1196` 的公开注释也写着「v1 packs the source code into the high 32 bits」。下标在删除后会移动，所以 M7-06 必须先把「源身份」从下标升级成稳定 id。
+- **上限与单源恒等已经存在**。`kMaxMergedSources = 64`（`src/asset/merge.h:13`）是现役合并器的硬上限；单源场景的 `Scene::sources` 为空（`gltf.h:370-373`），因此单源的实体 id、注册表键与装载日志在 M7-06 后必须逐字节不变。
+- **统计面没有源数**。`MrSceneStats`（`include/mr/mr.h:402-432`）只有绘制 / 剔除 / 阴影 / 退组计数，没有源数或源表，所以宿主今天无法枚举「世界里有哪些源」——这正是新查询入口要补的洞。
+
+**表 0：十条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | 操作单位 | **源**：`--model` 列表的一项。重复路径是不同源，顺序即合并顺序；不做节点 / 图元 / 实体的运行期增删，也不做场景图层级。 | 路线行是「运行期增删与资源生命周期」，而现役只有一个合并后的 `Scene`；节点级增删会把 M7-02 的合并器变成编辑器场景图，属另一档。 |
+| 2 | C 表面 | **4 个符号，93 → 97**：`mr_world_load_add(MrRenderer*, const char* path, uint32_t* out_source_id)`、`mr_world_load_remove(MrRenderer*, uint32_t source_id)`、`mr_world_source_count(MrRenderer*, uint32_t* out_count)`、`mr_world_source_info(MrRenderer*, uint32_t source_id, MrWorldSourceInfo* out_info)`；`MrWorldSourceInfo` 是 16 B size-first POD `{size, id, first_node, node_count}`，路径不回读（宿主记自己的路径表）。 | 没有 `source_count` / `source_info`，宿主无法知道「删哪个 id」、也无法在换载后重建 UI；只加 add/remove 会把 id 变成不可枚举的魔数。路径不回读是为了不引入字符串缓冲契约，宿主本来就持有它传入的路径。 |
+| 3 | 源身份 | `source_id` **会话内单调递增、永不复用**；`SceneSource` 加 `uint32_t id`；**单源场景 id = 0 且 `Scene::sources` 仍为空**（M7-02 的单源恒等不变），合并源的 id 从 1 起；`entityIdOf` 高 32 位改读 `source.id`，低 32 位仍是**全局节点下标**。 | 源下标会在删除后移动，只有稳定 id 才能让宿主在增删之间保留「我加的是哪一项」。单源 id = 0 保证既有实体 id 逐位不变；低 32 位继续用全局下标，是为了不重定义 `mr_entity_*` 的索引寻址。 |
+| 4 | 地址、边界与空世界 | `remove` 只按 `source_id`；未知 / 已删除的 id → `MR_ERR_INVALID_ARGUMENT`；**不允许删到 0 个源**（最后一源拒绝，世界至少一源）；`add` 超过 `kMaxMergedSources = 64` 拒绝（`MR_ERR_INVALID_ARGUMENT`）；空路径拒绝。 | 空场景会让 `sceneReady_` / 自动取景 / 阴影 / IBL 的所有「至少一源」前提失效，也让「换载清空」失去对照；把空世界留给未来的 clear 通道而不是本档。 |
+| 5 | 窗口与异步 | `add` / `remove` 只在 `sceneReady() && !pendingLoad()` 时接受，否则 `MR_ERR_UNAVAILABLE`；`--no-async-load` 同样拒绝（同步路径没有合并 worker）；两者**不做 latest-wins 取消**（不做「后一个增删覆盖前一个」）。 | 与 M8-01 E4 的档 C「装载窗口」同一条边界；静默取消会丢掉调用方以为已经排上的编辑。拒绝是显式的，宿主下一帧重试即可。 |
+| 6 | 原子性 | 请求排队 → worker 按新路径表**整表重合并** → 装载尾；失败保持旧场景、`Merge rejected: source[i] '<path>': <error>` 文案原样；adopt 前旧场景继续可画。 | 现役 `pumpAsyncLoad` 的失败路径（`:6234-6253`）已经是「失败不动旧场景」；M7-06 不引入第二套回滚语义。 |
+| 7 | 写与代际 | 任何成功的 add/remove **等价一次装载**：变换、可见性、材质覆盖、灯写全部清空；运行期增删的灯随导入表重算消失；`worldGeneration_` +1，所有 `MrEntityId` 代际失效。 | 与 M7-03 / M7-04 / M7-05 同一条「写不跨装载」纪律；id 的低 32 位是全局节点下标，重合并会移动它，代际是唯一的正确判据。 |
+| 8 | 源表与重合并 | 渲染器维护会话内 `std::vector<SourceEntry>{id, path}`；每次成功 add/remove 后用新路径表请求一次合并；`SceneSource.id` 由渲染器源表回填；`makeSceneKey` 的复合键随路径表变化。**v1 不做逐源复用**：未命中的新组合整表重解码，命中只按复合键。 | 复用 M7-02 的注册表键规则（`:5829-5837`）与 M7-03…M7-05 的装载尾；逐源缓存是性能优化，属后续档，不改变语义。 |
+| 9 | 与 M7-05 的关系 | 重合并后 `importedLightCount_` 重算，`resolveLights` 走装载侧，Auto 重新决定 Forward+ 家族；家族若变化走 M7-05 的两段提交（`flushLightWrites` 记 pending、下一条绘制入口取 command buffer 前重建）；永不在已录制帧里发生。 | M7-05 已经把「灯表变更 → 激活重判」做成受控路径；M7-06 只是多了一个灯表变更来源，不需要第三条路径。 |
+| 10 | 日志、统计与不变项 | 新增一行 `World sources: N -> M (+'<path>' | -<id>)`（在 `Scene swap:` 之前）；`MrSceneStats` 不加字段；源数只经 `mr_world_source_count`；不新增 CLI / 着色器 / 变体 / 产物 / CTest。 | 单源历史日志一字节不改；源表是编辑器语义，不该塞进每帧统计。 |
+
+**表 1：分母与重钉计划（实施时以实测为准）**
+
+| 面 | 93 → 97 | 说明 |
+| --- | --- | --- |
+| 公开符号 | 93 → **97** | 四个入口追加在末尾；`MR_CAPI_SYMBOLS` 块仍从 406 起，块尾 +4 行，物理 `message(FATAL_ERROR` 597 → **601**。 |
+| 守卫家族 | `5 + 49 + 13 + 26 = 93` → **`5 + 50 + 14 + 28 = 97`** | `source_info` 进 span（站点 50 → 51、名字 49 → 50），`source_count` 进 query（13 → 14），`load_add` / `load_remove` 进 handle（26 → 28）。 |
+| `applyKnob` | 67 保持 | 豁免 26 → 30；`97 − 30 = 67`，四个入口都不是旋钮。 |
+| `_Static_assert` | 51 → **52**（计划） | `MrWorldSourceInfo` 的 16 B 与四个字段偏移。 |
+| ctypes | `_PLAIN_FUNCTIONS` 63 → **66**；`--arm` 20 → **21** | 三条 plain（add / remove / count）+ 一个结构组（info）+ 新臂 `world-sources`。 |
+| `mr.h` | 89,042 B → 实测 | 四个声明 + 一个 POD + 注释；纯 ASCII 保持。 |
+| 不变 | 着色器 `110 = 55 + 55`、变体 55、SPV 表 57 行、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、`abi/` 8、`bin/` 0 DLL、`Knob: ` 38、`imports=11` | 本档零着色器、零资产、零依赖、零 CTest、零 CLI。 |
+
+**表 2：门禁计划（`out/m7-06-verify.sh`，九段；实施时写）**
+
+1. 静态：97 名（末四个新名）、守卫 `5 + 50 + 14 + 28`、`applyKnob` 67、`MrWorldSourceInfo` 16 B、`SceneSource.id`、`entityIdOf` 高半读 id、`kMaxMergedSources` 64、CMake 406 / FATAL 601 / `add_test(` 6、`mr.h` 字节数与 ASCII、ctypes 66 / 21。
+2. 两配置干净构建零 `warning C`、`bin/` 零 DLL、`abi/` 8 项。
+3. CTest `6/6` ×2、普查 `97/97/97`、`mr.exp` == `api-manifest.txt` == 注册表、公开头 ASCII。
+4. 产物 `110 = 55 + 55` 对 m6-03 快照 0 changed、SPIR-V 期望表 57 行、12 条历史像素臂逐条 `identical`。
+5. **新功能臂**（D3D12 与 Vulkan 各一遍，夹具取两份现有 GLB）：
+   a. 单源基线 → `mr_world_load_add` 第二源 → adopt → 截图必变、`source_count = 2`、源 id 单调；
+   b. `remove` 第二源 → 截图逐字节回到单源基线、`source_count = 1`、第一源 id 不变；
+   c. 三源下删中间源 → 两侧 id 都不变、节点下标前移、截图等于「只装两侧」的参考；
+   d. 重复路径加两次 → 两个不同 id、截图与单源不同（叠两次）；
+   e. 拒绝：未知 id、已删除 id、删最后一源、第 65 源、pending 期间 add、`--no-async-load` 下 add —— 六条文案逐条，拒绝前后截图逐字节相同；
+   f. 写不存活：add 前写变换 / 可见性 / 材质 / 灯 → add 后读回装载值、bit2 = 0、灯表回到导入值、`mr_world_generation` 已递增；
+   g. 每帧 `Pipelines created:` 与不带臂的运行逐字相同、`GPU resource ledger: 0 live` 恰一行。
+6. ctypes `--arm world-sources`：两后端各一遍，布局 / 四个入口 / 拒绝文案 / 97 个绑名与注册表一致。
+7. 三检查器 `exit=0`。
+8. 历史门禁按 97 / 601 / 66 / 21 重钉后复跑（24 份；逐份 `.exit` 0）。
+9. 单源像素中性：`--world-sources` 不加源时 12 条历史臂与冻结基线逐字节相同。
+
+**表 3：风险与不承诺**
+
+- 每次 add/remove **整表重解码 + 全量重上传**；没有增量缓冲、没有逐源 registry 复用。性能读数与预算留给 M7-07。
+- 实体 id 代际失效；低 32 位全局节点下标会移动。宿主必须在 `mr_world_generation` 变化后重读。
+- 不做节点 / 图元级增删、不做场景图 / 父子重挂、不做源级灯池、不做跨源蒙皮 / 动画语义变化。
+- 不做空世界（删到 0 源被拒绝）；不做按路径删除（重复路径有歧义）；不做运行期改单源选项（`--variant` / `--ktx2` 仍是装载期全局）。
+- `--no-async-load` 下 add/remove 拒绝；pending 期间拒绝；单线程契约照旧。
+- 两后端仍只有 Windows D3D12 / Vulkan；Metal 随 M4-03 欠着；无并发臂。
+- 源数上限 64 是现役合并器的硬上限；复合键长度随源数增长，`add` 到 64 后必须显式拒绝而不是截断。
+
+**结论一句话**：M7-06 是「把 M7-02 的路径表从 CLI 一次性输入变成会话内可增删的源表」，每次变更都走同一条合并 + 装载尾；新增的只有四个入口、一个稳定源 id、一个 16 B 的源信息 POD 与一行日志。实施后公开面 **93 → 97**，产物 / 包体 / 许可 / CTest / CLI 一律不动。
+
+### M7-06 实施快照（2026-11-10，93 → 97）
+
+**这一批把冻结的四个入口落成产品面。** 代码 diff 8 个跟踪文件：`include/mr/mr.h` 四个声明 + 16 B `MrWorldSourceInfo`、`src/api/capi.cpp` 四条入口与 12 条 host 拒绝文案、`src/render/renderer.h` 源表 / 待定源表 / 四个成员与五个方法、`src/render/renderer.cpp` 请求分流 + 提交 / 丢弃 + 五条查询、`src/asset/gltf.h` `SceneSource.id`、`CMakeLists.txt` 四个注册名、`tests/test_capi.c` 两条 `_Static_assert`、`sample/api/host.c` `--world-sources` 臂、`tools/abi_ctypes.py` 四条绑定 + `--arm world-sources`。`src/shaders/`、`assets/`、`vcpkg.json` 零改动。**零新着色器、零新管线、零新产物。**
+
+**声明面**：`MrWorldSourceInfo`（`size` / `id` / `first_node` / `node_count`，16 B，`MR_WORLD_SOURCE_INFO_V0_SIZE` 锚 `node_count`）与四个入口追加在 `mr_light_remove` 之后；`mr.h` 89,042 → **91,092 B**、纯 ASCII；`MR_CAPI_SYMBOLS` 块仍从 406 起，物理 `message(FATAL_ERROR` 597 → **601**；`_Static_assert` 51 → **53**。
+
+**渲染器**：`WorldSource{id, path}` 的提交表与待定表、`nextWorldSourceId_`、`worldEditRequestId_`（`renderer.h` 私有段）；`requestModelLoad` 拆成公开入口 + `requestModelLoadInternal(paths, index, resetSources)`，装载请求时 `resetSources` 重建 0..N-1 的 id；`addWorldSource` / `removeWorldSource` 编辑待定表并请求整表合并；`commitWorldSources` 在 `installSceneTail` 里回填 `SceneSource.id` 并发布源表，`discardPendingWorldSources` 在失败 / 取消时保持旧表；`worldRequestPending()` 把「刚入队、尚未进上传槽」的请求也算进窗口门（`pendingLoad()` 看不到它）。`entityIdOf` 高 32 位改读 `range.id`，单源仍返回裸节点下标。`loadScene` 同步路径与初始异步队列都经 `resetWorldSources`。
+
+**门面与镜像**：`mr_world_load_add` 的拒绝次序是 renderer → out → path（null / 空）→ scene / pending → async → 64 源上限；`mr_world_load_remove` 是 scene / pending → async → 最后一源 → 未知 id；`mr_world_source_count` / `_info` 先要求 `sceneReady`，未知 id 再拒。`sample/api/host.c` 的 `--world-sources` 臂两后端各跑一遍：单源基线 → 加 `lights_showcase.glb`（id 1）→ 拒 pending 的第二次 add → adopt 后 `count 2`、第二源 `first_node == 1` → 删回单源（id 0 不变）→ 拒最后一源 → 连加 63 份 `minimal_cube.glb` 到 64 源并拒第 65 份；12 条拒绝、账本 0 live。`tools/abi_ctypes.py` 的 `world-sources` 臂重做同一组断言（17 条拒绝），`_PLAIN_FUNCTIONS` 63 → **67**（四条都是单入口，没有 set/get 组），`--arm` 20 → **21**。
+
+**门禁读数（`out/m7-06-verify.sh`，九段全跑；`out/m7-06-verify.log` 末行 `M7-06 verify: PASS`、`out/m7-06-verify.exit` = 0）**：静态段 97 名 / 末四个新名 / span 51 站点覆盖 50 名 / query 14 / handle 28 / `5 + 50 + 14 + 28 = 97` / `applyKnob` 67 = 97 − 30 / `_Static_assert` 53 / `MrWorldSourceInfo` 16 B / `SceneSource.id` / `kMaxMergedSources` 64 / 406 / 601 / `mr.h` 91,092 B / ctypes 67；两配置干净构建各 `exit=0 warning lines=0`、`bin/` 零 DLL、`abi/` 8 项；CTest `6/6` ×2、`mr_capi_tests` 两配置 `all capi checks passed`、普查两配置 `manifest=97 header=97 exported=97`、`mr.exp` == `api-manifest.txt` == 注册表（末四个为 M7-06 新入口）；着色器 `110 = 55 + 55`、`md5sum -c ok=110`、12 条历史像素臂全 `identical`；两后端 host 臂 `exit=0`、`1 -> 2 -> 1, cap 64, 12 refusal(s)`、`restored == baseline`、`added != baseline`、账本 `0 live` 恰一行；两后端 ctypes 臂 `97 symbol(s) bound`、`17 call(s) refused`、三张捕获 `base == restored != added`；三检查器 `exit=0`；第 9 段 `m7-05` / `m11-03` / `m12-03` 均 PASS。
+
+**历史门禁收口（2026-11-10）**：其余 21 份重钉脚本按序整跑（`out/m7-06-hist21.exit`）：**18 份首跑 PASS**；3 份先红后绿——`m11-07` 是嵌套构建的瞬时抖动（单跑 `M11-07 verify: PASS`），`m13-01` 红在漏钉的 shell 字面量 `_Static_assert(` 51（当前 53），`m13-02` 只是内嵌 `m13-01` 复跑失败带红；修后复跑 `out/m7-06-rerun3.exit` 三份全 PASS。**24 份历史门禁至此全部整跑**（3 份在主门禁第 9 段 + 21 份本批），全部按 97 / 601 / 67 / 28 / 53 / 21 重钉。
+
+**偏离（照实登记）**：① 冻结表 1 写 ctypes `_PLAIN_FUNCTIONS` 63 → 66（把 `source_info` 当 set/get 组），实测四条都是单入口，实为 **67**；② 冻结表 1 写 `_Static_assert` 51 → 52，按 `MrLightParams` 的先例布局与跨度各一条，实为 **53**；③ 冻结表 2 第 5e 段的「`--no-async-load` 下 add 拒绝」**没有运行臂**——`config_.asyncLoad` 不在 `MrDesc` 里，C 会话恒为异步，该拒绝只有读码；④ 冻结表 2 第 5c 段的「三源删中间源」**没有落地**，host / ctypes 只删了第二源（末尾源）；⑤ 门禁包装器补 `COMSPEC` 与 `M704_SKIP_HISTORY`：嵌套 bash 丢失 `COMSPEC` 时 Git 的 `/usr/bin/cmd` 包装器让 `cmd //c build-*.bat` 变成 `exit=127`，批次里 `m7-02` / `m7-03` 曾因此红，m7-06 主门禁与批次包装器都已钉死；⑥ `m13-01` 的 shell 侧 `_Static_assert` 字面量是重钉漏项，已补并记入 `out/m706-repin*.py`。
+
+**未证明 / 欠账**：每次 add/remove 整表重解码 + 全量重上传，无逐源 registry 复用；64 源复合键的注册表行为只有「第 65 源拒绝」，没有命中 / 驱逐读数；三源删中间源、删后再加同路径的 id 不复用、跨 add/remove 的实体 id 稳定性都无臂；空世界、节点级增删、场景图、运行期 `variant` / `ktx2` 仍不做；无并发、Metal / Linux。**分母**：公开符号 93 → **97**、守卫 `5 + 49 + 13 + 26` → **`5 + 50 + 14 + 28`**、`applyKnob` 67 保持、`_Static_assert` 51 → **53**、ctypes plain 63 → **67**、`--arm` 20 → **21**、`mr.h` 89,042 → **91,092 B**、CMake 块 406（不变）/ FATAL 597 → **601**。**不变**：着色器 `110 = 55 + 55`、变体 55、SPV 表 57 行、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、`abi/` 8、`bin/` 0 DLL、`Knob: ` 38、`imports=11`。
+
 ## M7-05 灯与 Forward+ 运行期（2026-11-09，实施前冻结；作者指令「继续」+ 问答答复「M7-05 冻结（推荐）」；**只冻结、未实施**）
 
 M7-05 是 M7 运行期变更的第四格。路线行只写了「灯与 Forward+ 运行期」；M12-03 E3 已于 2026-11-07 把**灯参数值写**落成 `mr_light_count` / `mr_light_get_params` / `mr_light_set_params`，并冻结了「运行期写不重判 Forward+ 激活、不切阴影、不重滤 IBL」。M7-05 交的是**运行期增删灯**与**激活重判**：灯表可以增长/收缩，Auto 在灯表变更后的下一个绘制帧重跑 `decideForwardPlus`，代价是**一次受控的管线家族重建**。**本轮只写文档**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json`、三份 `tools/check_*.py` 与全部历史快照 / 日志一字未动；公开面仍是 **91**、`mr.h` 87,620 B、着色器 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12。

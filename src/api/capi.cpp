@@ -3,6 +3,7 @@
 
 #include "core/failure.h"
 #include "core/log.h"
+#include "asset/merge.h"
 #include "gpu/device.h"
 #include "platform/window.h"
 #include "render/renderer.h"
@@ -2049,7 +2050,7 @@ MrEntityId entityIdOf(const mr::asset::Scene& scene, std::size_t node)
     for (std::size_t source = 0; source < scene.sources.size(); ++source) {
         const mr::asset::SceneSource& range = scene.sources[source];
         if (node >= range.firstNode && node - range.firstNode < range.nodeCount) {
-            return (static_cast<MrEntityId>(source) << 32) |
+            return (static_cast<MrEntityId>(range.id) << 32) |
                 static_cast<MrEntityId>(node);
         }
     }
@@ -2440,6 +2441,126 @@ MR_API MrResult mr_light_remove(MrRenderer* renderer, uint32_t light)
         return MR_ERR_INVALID_ARGUMENT;
     }
     return session->renderer.removeLight(light) ? MR_OK : MR_ERR_INTERNAL;
+}
+
+MR_API MrResult mr_world_load_add(
+    MrRenderer* renderer,
+    const char* path,
+    uint32_t* out_source_id)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_world_load_add", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_source_id) {
+        remember("mr_world_load_add: out_source_id is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!path || path[0] == '\0') {
+        remember("mr_world_load_add: path is null or empty.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady() || session->renderer.worldRequestPending()) {
+        remember("mr_world_load_add: the scene is not ready or a load is pending.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (!session->renderer.asyncLoadEnabled()) {
+        remember("mr_world_load_add: the synchronous load path has no merge worker.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (session->renderer.worldSourceCount() >= mr::asset::kMaxMergedSources) {
+        remember("mr_world_load_add: the world already holds the maximum of 64 sources.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t sourceId = 0;
+    if (!session->renderer.addWorldSource(path, sourceId)) {
+        remember("mr_world_load_add: the request was not accepted.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+    *out_source_id = sourceId;
+    return MR_OK;
+}
+
+MR_API MrResult mr_world_load_remove(MrRenderer* renderer, uint32_t source_id)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_world_load_remove", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady() || session->renderer.worldRequestPending()) {
+        remember("mr_world_load_remove: the scene is not ready or a load is pending.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (!session->renderer.asyncLoadEnabled()) {
+        remember("mr_world_load_remove: the synchronous load path has no merge worker.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (session->renderer.worldSourceCount() <= 1) {
+        remember("mr_world_load_remove: the last source cannot be removed.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.removeWorldSource(source_id)) {
+        remember("mr_world_load_remove: source is not in the world.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_world_source_count(MrRenderer* renderer, uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_world_source_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady()) {
+        remember("mr_world_source_count: the scene is not ready.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    *out_count = static_cast<uint32_t>(session->renderer.worldSourceCount());
+    return MR_OK;
+}
+
+MR_API MrResult mr_world_source_info(
+    MrRenderer* renderer,
+    uint32_t source_id,
+    MrWorldSourceInfo* out_info)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_world_source_info",
+            renderer,
+            out_info,
+            MR_WORLD_SOURCE_INFO_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady()) {
+        remember("mr_world_source_info: the scene is not ready.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    uint32_t firstNode = 0;
+    uint32_t nodeCount = 0;
+    if (!session->renderer.worldSourceInfo(source_id, firstNode, nodeCount)) {
+        remember("mr_world_source_info: source is not in the world.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    out_info->id = source_id;
+    out_info->first_node = firstNode;
+    out_info->node_count = nodeCount;
+    return MR_OK;
 }
 
 MR_API MrResult mr_material_count(MrRenderer* renderer, uint32_t* out_count)

@@ -799,6 +799,20 @@ class MrLightParams(ctypes.Structure):
     ]
 
 
+# M7-06: the world-source record. Size first, then the stable id and the node
+# range; the path is deliberately absent, so the mirror is four words.
+MR_WORLD_SOURCE_INFO_V0_SIZE = 16
+
+
+class MrWorldSourceInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("id", ctypes.c_uint32),
+        ("first_node", ctypes.c_uint32),
+        ("node_count", ctypes.c_uint32),
+    ]
+
+
 # M13-01 E1: the sprite instance. Like MrLineVertex it is an array element with
 # no size preamble, so the whole layout is the mirror and the stride / ceiling
 # below restate the header's two macros.
@@ -978,6 +992,16 @@ _PLAIN_FUNCTIONS = {
                                        ctypes.POINTER(MrLightParams),
                                        ctypes.POINTER(ctypes.c_uint32)]),
     "mr_light_remove": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    # M7-06: the runtime world source table. Add takes a path and reports the
+    # stable id; remove takes that id; the two read entries report into a host
+    # integer / the 16-byte record above.
+    "mr_world_load_add": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p,
+                                             ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_world_load_remove": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_world_source_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_world_source_info": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                               ctypes.POINTER(MrWorldSourceInfo)]),
     # M13-01 E1: the sprite batch. The texture entry takes a path, the instance
     # entry a record array plus its length, and the clear takes the handle.
     "mr_sprite_set_texture": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_char_p]),
@@ -4703,6 +4727,252 @@ def run_full_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_world_sources_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """Runtime world sources of M7-06.
+
+    minimal_cube.glb is the single-source baseline; lights_showcase.glb is added
+    as the second source. The arm checks the stable ids, the node ranges, the
+    generation bump, the refusals, and -- when a capture path is given -- that
+    the add moves the picture and the remove restores it byte for byte.
+    """
+    failures = 0
+    refusals = 0
+
+    def refuse(entry: str, call, want: int, text_want: str) -> int:
+        nonlocal refusals
+        got = call()
+        message = last_error(lib)
+        if got != want or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {want} {text_want!r}")
+            return 1
+        refusals += 1
+        return 0
+
+    failures += refuse(
+        "mr_world_load_add",
+        lambda: lib.mr_world_load_add(None, b"x", ctypes.byref(ctypes.c_uint32(0))),
+        MR_INVALID_ARGUMENT, "mr_world_load_add: renderer is null.")
+    failures += refuse(
+        "mr_world_load_remove",
+        lambda: lib.mr_world_load_remove(None, 0),
+        MR_INVALID_ARGUMENT, "mr_world_load_remove: renderer is null.")
+    failures += refuse(
+        "mr_world_source_count",
+        lambda: lib.mr_world_source_count(None, ctypes.byref(ctypes.c_uint32(0))),
+        MR_INVALID_ARGUMENT, "mr_world_source_count: renderer is null.")
+    failures += refuse(
+        "mr_world_source_info",
+        lambda: lib.mr_world_source_info(None, 0, ctypes.byref(MrWorldSourceInfo())),
+        MR_INVALID_ARGUMENT, "mr_world_source_info: renderer is null.")
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def generation():
+        value = ctypes.c_uint64(0)
+        if lib.mr_world_generation(handle, ctypes.byref(value)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_generation: {last_error(lib)}")
+            return None
+        return value.value
+
+    def source_count():
+        value = ctypes.c_uint32(0)
+        if lib.mr_world_source_count(handle, ctypes.byref(value)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_source_count: {last_error(lib)}")
+            return None
+        return value.value
+
+    def source_info(source_id: int):
+        record = MrWorldSourceInfo()
+        record.size = ctypes.sizeof(MrWorldSourceInfo)
+        if lib.mr_world_source_info(handle, source_id, ctypes.byref(record)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_source_info({source_id}): "
+                  f"{last_error(lib)}")
+            return None
+        return record
+
+    def blank_info():
+        record = MrWorldSourceInfo()
+        record.size = ctypes.sizeof(MrWorldSourceInfo)
+        return record
+
+    def wait_generation(before: int):
+        for index in range(WAIT_FRAMES):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return None
+            ready = query_one(lib, "mr_is_scene_ready", handle)
+            pending = query_one(lib, "mr_is_pending_load", handle)
+            if ready == 1 and pending == 0:
+                current = generation()
+                if current is not None and current != before:
+                    return current
+        print(f"abi_ctypes: FAIL the world edit did not adopt within "
+              f"{WAIT_FRAMES} frame(s)")
+        return None
+
+    def shoot(suffix: str):
+        if not args.capture:
+            return None
+        base = Path(args.capture)
+        target = base.with_name(f"{base.stem}-{suffix}{base.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_capture -> {target}: {last_error(lib)}")
+            return None
+        print(f"abi_ctypes: world-sources: captured {target} "
+              f"({target.stat().st_size} bytes)")
+        return target
+
+    try:
+        # Before the first adopt the two reads refuse with the window text.
+        failures += refuse(
+            "mr_world_source_count",
+            lambda: lib.mr_world_source_count(
+                handle, ctypes.byref(ctypes.c_uint32(0))),
+            MR_UNAVAILABLE, "mr_world_source_count: the scene is not ready.")
+        failures += refuse(
+            "mr_world_source_info",
+            lambda: lib.mr_world_source_info(
+                handle, 0, ctypes.byref(blank_info())),
+            MR_UNAVAILABLE, "mr_world_source_info: the scene is not ready.")
+
+        ok, waited = wait_for_scene(lib, handle, "world-sources")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: world-sources: the scene arrived after {waited} frame(s)")
+
+        first_generation = generation()
+        if first_generation is None:
+            return failures + 1
+        if source_count() != 1:
+            print(f"abi_ctypes: FAIL the single-source world reports "
+                  f"{source_count()} source(s)")
+            failures += 1
+        first = source_info(0)
+        if first is None or first.id != 0 or first.first_node != 0 or first.node_count == 0:
+            print(f"abi_ctypes: FAIL the first source record is wrong")
+            failures += 1
+        elif first.node_count != 1:
+            print(f"abi_ctypes: FAIL minimal_cube reports {first.node_count} node(s)")
+            failures += 1
+        baseline = shoot("base")
+
+        failures += refuse(
+            "mr_world_load_add?out",
+            lambda: lib.mr_world_load_add(handle, model, None),
+            MR_INVALID_ARGUMENT, "mr_world_load_add: out_source_id is null.")
+        failures += refuse(
+            "mr_world_load_add?null",
+            lambda: lib.mr_world_load_add(handle, None, ctypes.byref(ctypes.c_uint32(0))),
+            MR_INVALID_ARGUMENT, "mr_world_load_add: path is null or empty.")
+        failures += refuse(
+            "mr_world_load_add?empty",
+            lambda: lib.mr_world_load_add(handle, b"", ctypes.byref(ctypes.c_uint32(0))),
+            MR_INVALID_ARGUMENT, "mr_world_load_add: path is null or empty.")
+        failures += refuse(
+            "mr_world_source_info?null",
+            lambda: lib.mr_world_source_info(handle, 0, None),
+            MR_INVALID_ARGUMENT, "mr_world_source_info: params is null.")
+        short = MrWorldSourceInfo()
+        short.size = 4
+        failures += refuse(
+            "mr_world_source_info?size",
+            lambda: lib.mr_world_source_info(handle, 0, ctypes.byref(short)),
+            MR_INVALID_ARGUMENT,
+            "mr_world_source_info: struct size is below the v0 layout size.")
+        failures += refuse(
+            "mr_world_source_count?out",
+            lambda: lib.mr_world_source_count(handle, None),
+            MR_INVALID_ARGUMENT, "mr_world_source_count: out is null.")
+
+        second = ctypes.c_uint32(0)
+        addedPath = asset_root + b"/assets/models/lights_showcase.glb"
+        if lib.mr_world_load_add(handle, addedPath, ctypes.byref(second)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_load_add: {last_error(lib)}")
+            return failures + 1
+        if second.value != 1:
+            print(f"abi_ctypes: FAIL the second source id is {second.value}, wanted 1")
+            failures += 1
+        failures += refuse(
+            "mr_world_load_add?pending",
+            lambda: lib.mr_world_load_add(
+                handle, addedPath, ctypes.byref(ctypes.c_uint32(0))),
+            MR_UNAVAILABLE,
+            "mr_world_load_add: the scene is not ready or a load is pending.")
+
+        second_generation = wait_generation(first_generation)
+        if second_generation is None:
+            return failures + 1
+        if source_count() != 2:
+            print(f"abi_ctypes: FAIL the two-source world reports "
+                  f"{source_count()} source(s)")
+            failures += 1
+        second_info = source_info(1)
+        if (second_info is None or second_info.id != 1 or
+                second_info.first_node != first.node_count or
+                second_info.node_count == 0):
+            print("abi_ctypes: FAIL the second source record is wrong")
+            failures += 1
+        grown = shoot("added")
+
+        failures += refuse(
+            "mr_world_source_info?unknown",
+            lambda: lib.mr_world_source_info(
+                handle, 99, ctypes.byref(blank_info())),
+            MR_INVALID_ARGUMENT,
+            "mr_world_source_info: source is not in the world.")
+        failures += refuse(
+            "mr_world_load_remove?unknown",
+            lambda: lib.mr_world_load_remove(handle, 99),
+            MR_INVALID_ARGUMENT,
+            "mr_world_load_remove: source is not in the world.")
+
+        if lib.mr_world_load_remove(handle, 1) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_load_remove(1): {last_error(lib)}")
+            return failures + 1
+        failures += refuse(
+            "mr_world_load_remove?pending",
+            lambda: lib.mr_world_load_remove(handle, 0),
+            MR_UNAVAILABLE,
+            "mr_world_load_remove: the scene is not ready or a load is pending.")
+        third_generation = wait_generation(second_generation)
+        if third_generation is None:
+            return failures + 1
+        if source_count() != 1:
+            print(f"abi_ctypes: FAIL the restored world reports "
+                  f"{source_count()} source(s)")
+            failures += 1
+        restored = shoot("restored")
+
+        failures += refuse(
+            "mr_world_load_remove?last",
+            lambda: lib.mr_world_load_remove(handle, 0),
+            MR_INVALID_ARGUMENT,
+            "mr_world_load_remove: the last source cannot be removed.")
+
+        if baseline is not None and grown is not None and restored is not None:
+            if baseline.read_bytes() == grown.read_bytes():
+                print("abi_ctypes: FAIL adding a source did not move the picture")
+                failures += 1
+            if baseline.read_bytes() != restored.read_bytes():
+                print("abi_ctypes: FAIL removing it did not restore the baseline")
+                failures += 1
+    finally:
+        lib.mr_destroy(handle)
+
+    print(f"abi_ctypes: world-sources: the ids, ranges and generation held, "
+          f"{refusals} call(s) refused")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -4726,7 +4996,8 @@ def main() -> int:
         "--arm",
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
-                 "lines", "camera", "visibility", "lights", "sprites"),
+                 "lines", "camera", "visibility", "lights", "sprites",
+                 "world-sources"),
         default="both")
     args = parser.parse_args()
 
@@ -4794,6 +5065,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "sprites":
         failures += run_sprites_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "world-sources":
+        failures += run_world_sources_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

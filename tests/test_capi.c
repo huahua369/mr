@@ -244,6 +244,19 @@ _Static_assert(
     MR_LIGHT_PARAMS_V0_SIZE == 40u,
     "the light v0 span is the whole struct");
 
+/* M7-06: the source record is 16 bytes, size first, then the stable id and the
+ * two node-range fields. The path is not part of the record on purpose. */
+_Static_assert(
+    sizeof(MrWorldSourceInfo) == 16u &&
+        offsetof(MrWorldSourceInfo, size) == 0u &&
+        offsetof(MrWorldSourceInfo, id) == 4u &&
+        offsetof(MrWorldSourceInfo, first_node) == 8u &&
+        offsetof(MrWorldSourceInfo, node_count) == 12u,
+    "MrWorldSourceInfo is the frozen 16-byte source record");
+_Static_assert(
+    MR_WORLD_SOURCE_INFO_V0_SIZE == 16u,
+    "the source record v0 span is the whole struct");
+
 /* The three published enum orders. A host writes these numbers into its own
  * structures and switches on the ones the library writes back, so the order
  * inside each enum is part of the ABI and not an implementation detail. */
