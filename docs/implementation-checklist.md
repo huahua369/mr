@@ -4066,6 +4066,23 @@ E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shader
 - **并发纪律（实测）**：两份门禁并行会共享 `out/build` 与同一日志路径，曾出现嵌套链把日志当脚本执行的怪错（串行重跑即过）；**同一时刻只允许一份门禁**。另记两次非门禁原因的中断/抖动：`m4-09` 首跑唯一红灯是 Debug 链接 `bin/mr_asset_tests.exe` 的 `permission denied`（两配置其余全绿）；第二次整跑在 22:46 被会话中断（日志停在 M3-09 段、`.exit` 仍是首跑的 1），第三次 `out/m13-03-m409-run3.log` 整份 **PASS**（`.exit` 0）。
 
 
+## M9-02 M9 收口（2026-11-11，0 符号；M9 第二格落地，M9 收口）
+
+M9 的两格（M9-00 冻结、M9-01 落地）全部完成后，M9-02 是**收口批次**：产品代码零 diff（`git diff 8f500ac -- src include sample tests shaders assets CMakeLists.txt vcpkg.json` 为空），公开面停在 **102**，`mr.h` 95,194 B，产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、Release `abi/` 8、`bin/` 0 份 DLL 全部不动。本轮唯一新增物是门禁 `out/m9-02-verify.sh`（`out/` 不入库）与四份文档的收口记录。
+
+**门禁六段**（`out/m9-02-verify.sh`）：
+
+1. **静态收口**：102 名、CMake 块 406 / 物理 `FATAL_ERROR` 606、`mr.h` 95,194 B ASCII、`_Static_assert` 59、守卫 `5 + 52 + 16 + 29`（53 span sites / 52 names、16 query、29 handle）、`return applyKnob(` 68、ctypes plain 70 / group 16 / `--arm` 22、两份基线各 6 张 3,686,538 B；并列断言产品路径对 M9-01 提交 `8f500ac` 零 diff。
+2. **12 条历史像素臂**：Vulkan 六条对 `out/m4-09-pixel-baseline`、D3D12 六条对 `out/m3-06-baseline`，统一 `--no-async-load`，逐条 `identical`、`identical baseline lines: 12`。
+3. **`--ticks` 双后端与 ctypes 镜像**：默认臂 `tick lines=0`；D3D12 与 Vulkan 各 `exit=0`，钉住 `fixed step 0.010000 s / cap 8 / seed 0x0123456789abcdef`、五个上下文字段、`sequence 0xdefd56fd081765a8 twice`、`order ABABACAC`、10 条拒绝、ledger 0 live；ctypes `--arm ticks` 两跑同文、`17 call(s) refused`。
+4. **M9-01 证据读回**：`out/m9-01-verify/final.log` 末行 `M9-01 verify: PASS`、`out/m9-01-verify.exit` = 0，并逐条读回静态、12 条 `identical` 与 PASS 行；`out/m9-01-history.exit` **24 行 / 24 个 `exit=0`**，逐份 `out/m9-01-history-<gate>.log` 的末行与记录一致。
+5. **固定步长墙钟**：`--ticks` D3D12 臂 **2077 ms**（M9-01 记录 1561 ms），只记录、不设预算。
+6. **三检查器**：`check_docs` / `check_licenses` / `check_ci_workflow` 全 `exit=0`。
+
+**终轮读数**：`out/m9-02-verify.sh` 末行 **`M9-02 verify: PASS`**、`out/m9-02-verify.exit` = **0**（`out/m9-02-verify.log`）。六段全跑，像素与 ticks 腿没有跳过；静态段与读回段同时成立。
+
+**替代与未证明**：本批不在门禁内重跑两配置干净构建、CTest、普查与 24 份历史门禁——前者由第 1b 段的产品零 diff 加第 4 段读回 M9-01 的构建 / CTest / 普查读数替代，后者是约 2 小时的历史批、已归档在 `out/m9-01-history.exit`；单条命令 10 分钟上限是这条选择的原因。M9-01 快照列出的未证明项（tick 间 BMP 同序对比、动画时间逐帧相等、跨平台逐位确定性、系统异常 / 优先级 / 并发）一条未变，M9-02 不新增承诺。
+
 ## M9-01 固定步长 tick 实施（2026-11-11，97 → 102；M9 第一格落地）
 
 M9-00 的十二条冻结决定同日落成代码。产品面只动五个文件：`include/mr/mr.h`（三个结构体、五个声明、三条跨度宏与两条 `_INIT`）、`CMakeLists.txt`（注册表追加五名）、`src/render/renderer.h` 与 `src/render/renderer.cpp`（新增一个公开折叠）与 `src/api/capi.cpp`（`Session` 状态、tick 循环、五条入口）；`sample/api/host.c`、`tests/test_capi.c` 与 `tools/abi_ctypes.py` 是同批镜像，`shaders/`、`assets/`、`vcpkg.json` 与三份检查器一字未动。
