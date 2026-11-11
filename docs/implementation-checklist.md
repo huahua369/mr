@@ -2374,7 +2374,7 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 | M7-00 | ABI 契约冻结 + 3 函数 spike（本节） | 便宜、零像素风险，先把 DLL/CMake/checker/迁移链路验证通。 |
 | M7 | 场景组合与运行期变更：`M7-01` 形态三选一冻结（A 多源合并进单个 `Scene`、B Entity/SceneGraph 层持有多份 `Scene`、C CPU 侧多源 + 提交前扁平化成现有 `Scene` 载荷）；`M7-02` 装载期组合；`M7-03` 运行期变换与阴影 AABB refit；`M7-04` 材质运行期覆盖（**不加槽位**，16 采样器已用满）；`M7-05` 灯与 Forward+ 运行期；`M7-06` 运行期增删与资源生命周期；`M7-07` 门禁收口 | 现在只支持整场景替换（`requestModelLoad` 最新请求胜出，`renderer.cpp:4721`），没有 append/merge；`mr_world_*` 与 `mr_entity_set_transform` 的真实语义都在这里。硬约束：单模型臂逐字节不变。形态 A/B/C 未拍板，登记为开放项 10。**`M7-01 的「三选一摊开」已交付（2026-11-03）**：本清单末「M7-01 场景形态三选一评估」一节给出 19 处单源钉点（逐条 `file:line`）、三形态各自改动面、九条不变量矩阵、七项门禁影响、五个 P0 探针与八个必须由作者回答的问题；**冻结动作没做，该行上面那句「未拍板」照旧成立**。同轮核出这一行的 `renderer.cpp:4721` 是 2026-11-01 冻结时的行号、2026-11-03 实测在 `:5077`（原句按「就地标注、不重写历史记录」保留，其余七处同类漂移见该节表 6）。（**同日 2026-11-03 补跑追加**：五个 P0 探针里不碰产品源码的两条已跑——P0-c 给 C 的出路 ① 定价（31 源 CPU 几何 45.22 MiB、八源 3.83 MiB、最贵单源 23.31 MiB），P0-b 把「不重编号会静默合批」从论证升级为实测（八条断言全 PASS，并测出 `InstanceKey` 里没有源这一维）；P0-a / P0-d / P0-e 仍未跑。数字与判据在该节「P0 取证快照」表 8/表 9，证据在 `out/m7-01-eval/`；这一轮仍未构建、未跑门禁、未拍板。）（**同日 2026-11-03 拍板追加**：这一行上面那句「形态 A/B/C 未拍板」与前面两处「未拍板」到此作废——**作者选定 A（多源在装载窗口合并进单个 `Scene`），去重口径「只合并材质与纹理、几何不去重」**，登记在开放项 10 与该节「表 7 答复登记」。右侧那一列 `M7-02`…`M7-07` 的档位与范围**一字未改**：拍板只是让 `M7-02`「装载期组合」第一次有了可冻结的形状，本轮没有冻结它，缺的两件输入（材质 / 纹理「相同」的判据、表 7 第 4 与第 5 问）已写进该节。产品树仍零改动。）（**2026-11-05 M7-03 落地追加**：这一行右侧列里的 `M7-03` 运行期变换与阴影 AABB refit **已落地**——符号 50 → 53（`mr_entity_count` / `mr_entity_get_transform` / `mr_entity_set_transform`）、门禁 `out/m7-03-verify.sh` 八段末行 `M7-03 verify: PASS`（`.exit` 0），机制见架构 §5.52 的落地注、逐条读数见本节末「M7-03 实施快照」。这一行上面两处「产品树仍零改动」是 M7-01 那两轮的实况、保留原样；**M7 从此有了第一格代码**，但同列其余各格一字未动：`M7-02` 仍只有拍板没有冻结，`M7-04`…`M7-07` 的范围与硬约束（单模型臂逐字节不变）照旧，`mr_world_*` 仍未进 ABI。）（**2026-11-07 M7-02 冻结追加**：同列 `M7-02` 那一格从「只有拍板没有冻结」变成**设计已冻结**——本节末「M7-02 装载期组合」给出九条决定、逐字段重编号表、装载 / 注册表路径、三条判据与门禁计划；`M7-02` 本身仍零代码，右侧硬约束「单模型臂逐字节不变」被写成结构性旁路（路径数 = 1 时不调用合并器）。E7 的前置因此解除，但 E7 也是本轮之后的事；`M7-04`…`M7-07` 与 `mr_world_*` 的档位一字未改。）（**2026-11-07 同日落地注**：这一格里的「`M7-02` 本身仍零代码」在同日 a / b / c 三步后作废、原句保留作冻结轮实况——合并器、装载器 vector 请求、渲染器重载、注册表键、可重复 `--model`、`entityIdOf` 与单测已进树，`out/m7-02-verify.sh` 十段末行 `M7-02 verify: PASS`、`.exit` 0；`M7-04`…`M7-07` 与 `mr_world_*` 仍一字未改。逐条见本节末「M7-02 实施快照」。）（**2026-11-09 M7-05 冻结注**：本行 `M7-05` 那一格已由本节新增的「M7-05 灯与 Forward+ 运行期」收敛到可实施——两个新入口 `mr_light_add` / `mr_light_remove`、93 名计划、导入前缀只读、运行期段索引语义、Auto 激活重判与两段家族重建；本轮零代码，`mr_world_*` 与 `M7-06` / `M7-07` 的范围一字未改。）（**2026-11-10 M7-07 收口注**：本行右侧的「`M7-07` 门禁收口」已落地——`out/m7-07-verify.sh` 七段末行 `M7-07 verify: PASS`（`.exit` 0），0 个新符号，公开面停在 **97**；M7 五格全部落地，M7-06 的未证明项照旧登记。见本节末「M7-07 M7 门禁收口」。） |
 | M8 | libmr C ABI v0 全表面（表 4） | 在「多源 + 每实体」的内容模型上切第一版，避免 API 被 M7 打断重来（决策 4）。（**2026-11-03 边界追加，档位与范围一字未改**：作者指令把窗口、输入、交互、UI 全判归宿主之后，本行的第一优先变成表 4 的 attached 路径与事件注入——现役 `src/api/capi.cpp:130-138` 库自建窗口与 `src/render/camera.cpp:220` 库内读键盘都在违约侧；而新开放项 13 / 14 / 15 是它的三条新判据。逐条与判定见「渲染 / 物理封装边界与编辑器 / 运行时能力评估」一节） |
-| M9 | 固定步长 tick、更新顺序契约、seed 化确定性 | 物理与脚本绑定的前置，也给 M8 门禁提供可复现输入。 |
+| M9 | 固定步长 tick、更新顺序契约、seed 化确定性 | 物理与脚本绑定的前置，也给 M8 门禁提供可复现输入。（**2026-11-11 M9-00 冻结注**：本行已由本节新增的「M9-00 固定步长 tick、更新顺序契约与 seed 化确定性」收敛到可实施——opt-in 固定步长、tick 内四步次序、`MrSystem` 注册 / 注销（64 上限、id 不复用、帧尾延迟生效）、`MrTickContext` 透传 seed、装载只在 tick 之间发生；公开面计划 97 → **102**。本轮零代码，`M10` 与 `M12+` 的范围一字未改。） |
 | M10 | 物理作为 `step` 系统落地：Jolt 与自研最小 AABB/球/胶囊两套都做成可选构建参数（决策 6） | 验证 `MrSystem` 扩展点足够，不动渲染器 ABI。启用 Jolt 会改依赖与许可普查（`tools/collect_licenses.py` → `docs/third-party-licenses.md` → `check_licenses.py`）。**依赖声明已预置**（2026-11-02）：`vcpkg.json` 的 `features.jolt` → `joltphysics` 5.6.0#1，非默认、`builtin-baseline` 不动、默认安装计划逐字节不变；CMake 开关命名与 `find_package(Jolt)` 接线仍是 M10-01 的事，见开放项 12。**开关与消费者已落地**（同日 M10-00，2026-11-02）：`MR_PHYSICS_JOLT`（默认 OFF，`CMakeLists.txt:452-471`）+ `find_package(Jolt CONFIG QUIET)` + `sample/physics/probe.cpp` 三条断言；那句「启用 Jolt 会改许可普查」被绕开而不是偿还——ON 臂把包装在隔离的 classic 根 `out/vcpkg_installed_jolt`、只经 `-DCMAKE_PREFIX_PATH` 喂进配置，默认根的 `status` 恒 0 行，所以 30 份文本 / 14 端口 / FROZEN 包表一条未动；真正的账在「物理进 `MrSystem`」那天到期（那需要 M8 表面）。机制见架构 §5.47、偏离见 §12 第 56 条、验收见本节末「M10-00 实施快照」。**决策 6 的另一半也已落地**（同日 M10-01，2026-11-02）：`MR_PHYSICS_NARROW`（默认 OFF，`CMakeLists.txt:473-487`）+ 本仓库自己写的 `sample/physics/narrow_probe.cpp`（408 行、九条 CPU 断言、AABB/球/胶囊且胶囊轴钉死世界 Y、目标 `mr_narrow_probe` 仍不是第 7 个 CTest 项）。它与 Jolt 档的形状差别只有一条且代价为零：**不引入任何第三方依赖**，所以 ON 臂直接用默认安装根、不需要 `-DCMAKE_PREFIX_PATH` 也不需要隔离根，`out/vcpkg_installed/vcpkg/status` 的 `joltphysics` 行在这条 ON 臂前后都实测 0——许可普查、FROZEN 包表、M4-04 白名单与 CI 缓存键是被**绕开**而不是被偿还的那笔账照旧挂在 M10-00 表 3。两个开关互不联动也互不排斥（红臂把两个一起打开、一个前缀都不给，仍停在 `CMakeLists.txt:464`）。数值上两条臂刻意共用同一套积分约定（速度先行、`h = 1/60`、无阻尼 ⇒ 落体都打印 `15.013252`），而接触模型不同（自研一次修正到零穿透、停在几何值 `0.500000` / `1.000000`；Jolt 求解器停在 `0.480000` 的接触皮深），门禁第 12 段因此同时要求落体相等与静止不相等。自研档还能给一条 Jolt 档给不了的证据：Debug 与 Release 两次独立构建的探针 stdout `cmp` 逐字节相同（Jolt 档的 ON 臂只冻了 Release）。仍没做的是「物理进 `MrSystem`」——那是 M8 表面，且卡开放项 10；本轮既没有宽相、也没有求解器 / 摩擦 / 休眠 / 关节 / 旋转。机制见架构 §5.48、偏离见 §12 第 57 条、验收见本节末「M10-01 实施快照」 |
 | M11 | 场景编辑器渲染后端接口：宿主呈现 + 离屏视口、场景内省、材质因子写、拾取、宿主线列表（25 个符号，53 → 78） | 边界（2026-11-03）把窗口、输入、交互、UI 判归宿主之后，编辑器真正欠的五条通道。**2026-11-05 冻结（零代码）**：三条架构决策（呈现归属 / 拾取数据源 opt-in / 64 位实体身份）、三条伴随规则（材质只写因子 / 叠加一律最上层 / 多视口至多 4 个同场景）、八个批次（E1 视口与呈现 → E2 内省 → E3 材质因子 → E4 拾取 → E5 线列表 → E6 多视口 → E7 依赖 M7-02 的多源与样例 → E8 收口）。`M8` / `M9` / `M10` 的档位与范围一字未改；E7 的前置仍是 M7-02 那三件未答判据。见本节末「M11-00 场景编辑器渲染后端接口」。（**2026-11-07 收口**：E1–E8 全部落地，公开面 **78**（25 个符号预算全部兑现）、E7 的编辑器臂与 E8 的收口门禁各 PASS；`mr_world_*`、`MrSystem` / `MrWorldView`、物理 `step`、M7-04…M7-07 与 M12 / M13 未被代答。） |
 | M12 | 游戏运行时渲染面：主相机位姿覆盖、实体可见性继承、灯参数写（8 个符号；独立 53 → 61，若 M11 先落地则 78 → 86） | 边界之后第二条产品线。**2026-11-05 冻结（零代码）**：三条决策——主相机用 40 B 的 `MrCameraView` 只写位姿（**不复用** `MrViewParams`：主相机 FOV 被 LOD 覆盖率按 60° 钉死，见 `camera.h:38`、`lod.h:32`、`renderer.cpp:1675`）、可见性逐节点继承且不碰灯 / 包围盒 / overlay、灯只写 color / intensity / range / cone 且 Forward+ 激活在装载期钉死。四个批次 E1 相机 → E2 可见性 → E3 灯 → E4 收口；产物 106、FROZEN 134、`add_test(` 6、许可 14 / 30 / 156、CI 81 + 12 全不动。M12 与 M11 无共享类型，两档可任意顺序落地；`M7-05` 的灯增删与 Forward+ 激活切换仍不在 M12。见本节末「M12-00 游戏运行时渲染面」 |
@@ -4065,6 +4065,86 @@ E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shader
 - **`m4-01` 重测重冻（作者 2026-11-09 拍板「重测并重冻」）**：首跑除跨后端分布外全绿（Vulkan 41 臂 0 非零、33/33 逐字节、D3D12 41 臂、md5 两半 55+55 对 m6-03 0 changed、`m1-08` 链 PASS、`m3-09` 直接跑 PASS）。旧分布 `out/m4-01-cross-backend-thresholds.txt`（2026-10-28，D3D12 驱动 `32.0.16.2101`、Vulkan `621.1.0.0`）先归档为 `out/m4-01-cross-backend-thresholds-2026-10-28.txt`，再按脚本口径重测并用 `--freeze` 写入新分布（2026-11-09，D3D12 `32.0.16.2114`、Vulkan `621.14.0.0`，34 臂）；整跑 `out/m13-03-m401-refreeze.log` 末行 `M4-01 verify: PASS`、`.exit` 0（内嵌 `m1-08` 与直接跑的 `m3-09` 均 PASS）。新旧比对 **6 行**微动、均为像素计数 ±1/±2 且 max/mean 不变：`anim` 1831→1832、`ktx2` 2058→2059、`morph` 1901→1900、`scaleblock` 66694→66696、`street` 321016→321015（over-2 通道 301303→301304），`street-frozen` 随 `street` 同动；前一晚同一驱动下只报 `anim`/`ktx2` 两行，说明跨后端计数在当前驱动上本身有 ±1/±2 像素的逐跑抖动。精确匹配判据保留（未放宽阈值）：新分布是这次显式重冻的记录，未来再漂移仍按「重测」处理，不静默重冻。
 - **并发纪律（实测）**：两份门禁并行会共享 `out/build` 与同一日志路径，曾出现嵌套链把日志当脚本执行的怪错（串行重跑即过）；**同一时刻只允许一份门禁**。另记两次非门禁原因的中断/抖动：`m4-09` 首跑唯一红灯是 Debug 链接 `bin/mr_asset_tests.exe` 的 `permission denied`（两配置其余全绿）；第二次整跑在 22:46 被会话中断（日志停在 M3-09 段、`.exit` 仍是首跑的 1），第三次 `out/m13-03-m409-run3.log` 整份 **PASS**（`.exit` 0）。
 
+
+## M9-00 固定步长 tick、更新顺序契约与 seed 化确定性（2026-11-11，实施前冻结；作者问答选「M9-00 冻结（推荐）」；**只冻结、未实施**）
+
+M9 是路线行「固定步长 tick、更新顺序契约、seed 化确定性」的第一格。现役只有一种时间语义：`mr_begin_frame(dt_seconds)` 把宿主给的 dt 钳到 0..0.1，直接推进相机与动画，然后画一帧（`src/api/capi.cpp:492-525`、`include/mr/mr.h:617-620`）；便利循环自己用 `SDL_GetTicksNS` 算 dt 并同样钳 0.1（`sample/app/main.cpp:1408-1413`）。动画时间是浮点累加 + 环绕（`src/render/renderer.cpp:2952-2969`、`src/asset/animation.cpp:81-106`），飞行相机按 dt 积分（`src/render/camera.cpp:214-261`），实体与灯的运行期写在绘制入口一次折叠（`renderer.cpp:11360-11372`、`:2578-2634`、`:8546`）。**没有 `MrSystem` / `MrWorldView` 的代码**（全树只有 `sample/physics/probe.cpp:2` 与 `narrow_probe.cpp:3` 两句注释提到它），**也没有任何 RNG**（`mt19937` / `rand` / `srand` 在 `src/` 零命中，只有 `pipeline_cache.h:55-72` 的哈希与 `registry.cpp:35` 的字符串哈希）。所以 M9-00 不是给现有模拟加一个开关，而是第一次定义「谁在什么时刻被调用」。
+
+**本轮零代码**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json` 与三份检查器一字未动；公开面仍 **97**、`mr.h` 91,092 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、Release `abi/` 8、`bin/` 0 份 DLL。
+
+**表 0：十二条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | 形状 | **opt-in**：`MrTickParams.fixed_dt_seconds = 0` 表示「legacy」，完全走现役 `camera.update(dt)` → `advanceAnimation(dt)` → 绘制；`> 0` 才启用库内累加器与系统回调。默认 0。 | 12 条历史像素臂与所有现役行为必须逐字节不变；把固定步长做成默认会把动画相位、飞行相机积分和 `--frames` 的含义一起改掉，代价与收益都不在这档。 |
+| 2 | 时间源 | 唯一输入仍是 `mr_begin_frame(dt_seconds)` 的宿主 dt；先按现役规则钳到 `[0, 0.1]`（`capi.cpp:511-514`）。库内模拟**不读墙钟**；`SDL_GetTicksNS` 只继续服务异步上传预算与截止期（`renderer.cpp:10421`、`:6612` 等），不进入 tick 状态。 | 宿主已经拥有事件循环；库再读一次墙钟会造出第二时间源，且与「dt 由宿主给」的既有契约冲突。 |
+| 3 | 累加器与上限 | 库内 `double` 累加器：`acc += dt`；每帧最多执行 `max_ticks_per_frame` 次（默认 8，范围 1..64）；`while (acc >= fixed_dt && n < max)` 执行并 `acc -= fixed_dt`；达到上限后**丢弃**剩余 `acc`（不记账、不追赶）。`fixed_dt` 范围 `[0.001, 0.1]`。 | 丢弃而不是追赶是固定步长的标准防螺旋；`double` 只减小重复减法的误差，不承诺「同一总时长换一种切分后 tick 数相同」——那不是本档的判据（见表 4 风险②）。 |
+| 4 | tick 内次序 | 每个 tick 固定四步：**① 已注册系统按注册顺序 step → ② `advanceAnimation(fixed_dt)` → ③ 飞行相机 `camera.update(fixed_dt)` → ④ 世界折叠（`flushEntityTransforms()` 与 `flushLightWrites()`）**。轨道相机的鼠标 / 滚轮仍在事件到达时改状态，不按 tick 量化。 | 系统先跑，才能让同一 tick 的动画与相机看到系统写下的值；折叠放在 tick 尾，使下一个 tick 的 `mr_entity_get_transform` / 灯读回看到上一 tick 的结果。轨道相机是事件驱动、没有 dt 积分，强行 tick 化只会把拖拽量化。 |
+| 5 | tick 折叠 | tick 尾调用与绘制入口**同一对折叠函数**（`flushEntityTransforms` 在 `renderer.cpp:2578-2634`，`flushLightWrites` 在 `:8546`）；绘制入口的调用保留，但脏标记已被清掉时它们立即返回，所以一帧 N tick 只多付 N−1 次折叠。 | 不新增第二套「模拟状态」；tick 与帧看到的是同一份场景。代价按 tick 数计，上限 8，读数进 M9-01 门禁（表 4 风险③）。 |
+| 6 | 系统面 | `MrSystemDesc`（24 B：`size`、`step` 函数指针、`user`）与 `mr_system_register` / `mr_system_unregister`；上限 `kMaxSystems = 64`，id 会话内单调递增、永不复用；`step` 为 `void (*)(void*, const MrTickContext*)`，系统不得抛出（跨 ABI 的异常是宿主违约，库不翻译）。 | 这是 M7-00 表 4 的 `MrSystem` 注册 / 注销第一次有可执行形状；id 不复用与 M7-06 的 `source_id` 同一口径，注销后继续用旧 id 必须被拒而不是命中另一条系统。 |
+| 7 | 注册 / 注销时序 | 在 `mr_begin_frame` 内（含系统 step 期间）调用时**一律延迟到本帧结束生效**；tick 循环开始时对系统表做快照，因此一帧内的注册不会在同一个 tick 循环里被调用，注销也不会把正在迭代的槽抽走。帧外调用立即生效。 | 迭代中改容器是最容易写出未定义行为的地方；延迟一帧的语义可由 `mr_tick_count` 与系统日志逐帧验证。 |
+| 8 | 上下文与 seed | `MrTickContext`（32 B：`size`、`world_generation`、`tick_index`、`seed`、`fixed_dt_seconds`）每 tick 传一次；`seed` 来自 `MrTickParams`，库**原样透传**、自己不用。确定性口径：同一二进制、同一 dt 序列、同一 seed，系统看到完全相同的 `(tick_index, seed, fixed_dt, world_generation)` 序列；跨平台逐位不承诺。 | 库没有 RNG，也不该凭空造一个；把 seed 交给系统、把 tick 序号钉成单调量，才是「seed 化确定性」最小且可判定的实现。 |
+| 9 | tick 计数 | `mr_tick_count` 报**会话内已执行的 tick 总数**（`uint64_t`）；不因装载重置；`fixed_dt` 改变只清累加器，不清计数；seed 改变不清计数。 | 计数是宿主判断「这一帧有没有跑过模拟」的唯一读数；装载是外部事件，重置计数会让跨装载的序列失去可比性。 |
+| 10 | 装载语义 | 异步装载只在帧起点 `pumpAsyncLoad()` 采纳（`renderer.cpp:10421`，HOST 模式在 `:10749`）；tick 循环先于它运行，所以一次装载**永远发生在两个 tick 之间**，不在一帧的 tick 序列中间。装载成功照旧重置动画时间、清空实体 / 灯 / 材质覆盖写（现役规则），但**不清系统表、不清 tick 计数、不改 seed**；`world_generation` 在上下文里递增，系统据此重读实体下标。 | 装载发生在 tick 中间会让同一帧的前后 tick 看到不同世界；把它钉在帧边界，系统只需要处理「generation 变了」这一种情况。 |
+| 11 | 插值 | v1 **不做** tick 间插值：渲染看到的是最后一个 tick 边界的姿态、相机与灯；不导出 `alpha`，也不在 `mr_begin_frame` 里多画一张中间帧。 | 插值会把「固定步长」扩成「固定步长 + 渲染插值」两件事，还要定义相机与动画各自的插值语义；先交付可判定的 tick 契约，插值另立一档。 |
+| 12 | 默认值与拒绝 | 默认 `fixed_dt = 0`、`max_ticks_per_frame = 8`、`seed = 0`；`fixed_dt` 非有限 / 落在 `(0, 0.001)` 或 `> 0.1`、`max_ticks_per_frame` 为 0 或 `> 64`、`step == NULL`、第 65 个系统、未知 id、重复注销全部拒绝，文案在实施时冻结。 | 拒绝条件全部落在「写之前」，与 M7-04…M7-06 的入口同形；默认 0 保证不显式启用就零行为变化。 |
+
+**表 1：公开面（计划 97 → 102）**
+
+| 名字 | 形状 | 守卫家族 | `applyKnob` |
+| --- | --- | --- | --- |
+| `mr_set_tick_params` | `(MrRenderer*, const MrTickParams*)` | span | 是（写配置） |
+| `mr_get_tick_params` | `(MrRenderer*, MrTickParams*)` | query | 否 |
+| `mr_system_register` | `(MrRenderer*, const MrSystemDesc*, uint32_t* out_system)` | span | 否 |
+| `mr_system_unregister` | `(MrRenderer*, uint32_t system)` | handle | 否 |
+| `mr_tick_count` | `(MrRenderer*, uint64_t* out_ticks)` | query | 否 |
+
+三个新结构体（布局在实施时逐字段 `_Static_assert` 钉死）：`MrTickParams` **24 B**（`size` 0、`fixed_dt_seconds` 4、`max_ticks_per_frame` 8、`seed` 16，跨度 24）；`MrSystemDesc` **24 B**（`size` 0、`step` 8、`user` 16，跨度 24）；`MrTickContext` **32 B**（`size` 0、`world_generation` 4、`tick_index` 8、`seed` 16、`fixed_dt_seconds` 24，跨度 **28**——尾填充 4 B，沿用 `MrPrimitiveInfo` / `MrDesc` 的「跨度可短于 `sizeof`」先例）。三个 `*_INIT` 宏只填 `size` 与各自的非零默认（`max_ticks_per_frame = 8`，其余 0）。
+
+**表 2：分母计划（实施时按实测重钉）**
+
+| 项 | 冻结计划 |
+| --- | --- |
+| 公开符号 | 97 → **102**（五个新名追加在 `mr_world_source_info` 之后） |
+| 守卫家族 | `5 + 50 + 14 + 28 = 97` → **`5 + 52 + 16 + 29 = 102`**（span 站点 51 → 53、名字 50 → 52；query 14 → 16；handle 28 → 29） |
+| `applyKnob` | 67 → **68**（只有 `set_tick_params`；`102 − 34 = 68`） |
+| `_Static_assert` | 53 → **59**（三个结构体各「大小 + 跨度」两条） |
+| ctypes | plain 67 → **70**（register / unregister / tick_count）；`_GROUP_TYPES` 15 → **16** 对（tick params）；`--arm` 21 → **22**（新 `ticks` 臂） |
+| `mr.h` | 计划 +5 声明 + 3 结构体 + 3 `_V0_SIZE` + 3 `_INIT`（字节数实施时实测） |
+| CMake | 块首 406 不变；物理 `message(FATAL_ERROR` 601 → **606** |
+| 不变 | 着色器 `110 = 55 + 55`、变体 55、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、Release `abi/` 8、`bin/` 0 DLL、`Knob: ` 38（新入口不新增日志行）、`imports=11` |
+
+**表 3：M9-01 门禁计划（`out/m9-01-verify.sh`，九段）**
+
+1. 静态：102 名（末五个新名）、守卫 `5 + 52 + 16 + 29`、`applyKnob` 68、三个结构体布局与跨度、`_Static_assert` 59、CMake 406 / FATAL 606、`mr.h` 字节数与 ASCII、ctypes 70 / 22。
+2. 两配置干净构建零 `warning C`、`bin/` 零 DLL、Release `abi/` 8 项。
+3. CTest `6/6` ×2、普查 `102/102/102`、`mr.exp` == `api-manifest.txt` == 注册表、着色器 `110 = 55 + 55`。
+4. 12 条历史像素臂（不带任何新旗标、`fixed_dt = 0`）逐条与冻结基线相同——opt-in 中性的直接证据。
+5. 新 `--ticks` 宿主臂（两后端各一遍，夹具 `minimal_cube.glb` 加一份带头像的动画夹具）：
+   a. **默认臂**：不传 `--fixed-dt` 时 `mr_tick_count = 0`、系统 step 计数 0、动画时间与现役 `advanceAnimation(dt)` 逐帧相加相同；
+   b. **固定步长**：`--fixed-dt 0.0166667` 的脚本化 dt 序列下 `tick_count == floor(总 dt / fixed_dt)`、余数留在累加器、`max_ticks` 上限帧的 tick 数恰好等于上限；
+   c. **同序列可复现**：同一二进制、同一 dt 序列跑两遍，`mr_tick_count`、系统日志（`system_id / tick_index / fixed_dt / seed / world_generation`）、动画时间行与末帧 BMP 逐字节相同；
+   d. **seed**：系统用 `splitmix64(seed ^ tick_index)` 记一行派生值；同一 seed 两遍相同，换 seed 后同一 tick 序号的值不同（证明 seed 原样透传且与 tick 序号绑定）；
+   e. **次序与上下文**：三个系统按注册顺序各记一行、`tick_index` 严格单调、`fixed_dt` 与写入值逐位相等、装载后 `world_generation` 递增而系统表与 `tick_count` 不变；
+   f. **注册 / 注销**：第 65 个系统拒绝、未知 id 拒绝、重复注销拒绝、step 中注销延迟到帧尾（本帧不生效、下一帧不出现）、step 中注册下一帧才出现；
+   g. **拒绝与读数**：非有限 / 越界 `fixed_dt`、0 / 65 的 `max_ticks`、`step == NULL`、空输出指针逐条文案，`^Knob: ` 为 0，`GPU resource ledger: 0 live` 恰一行。
+6. ctypes `--arm ticks`（两后端）：三个结构体布局 / 跨度、五条入口、拒绝文案、102 个绑名与注册表一致。
+7. 历史门禁按 102 / 606 / 70 / 59 / 22 重钉后复跑（24 份；逐份 `.exit` 0）。
+8. 性能只记录不设新预算：`--pass-timings` 的 tick 段与 64 个空系统下的每 tick 开销（CPU 侧），与不带 tick 的同场景对照。
+9. 三检查器 `exit=0`。
+
+**表 4：风险与不承诺**
+
+- ① **浮点时间**：`0.01f` 与 `0.02f` 的重复累加在 `double` 里也不保证「同一总时长的不同切分得到同一 tick 数」；判据是**同一 dt 序列**可复现，不是切分不变。
+- ② **确定性范围**：同一二进制、同一机器、同一 dt 序列、同一 seed。跨平台逐位、跨驱动浮点差异、宿主事件时序都不承诺；异步装载的完成时机是外部事件，不进入确定性口径。
+- ③ **tick 折叠成本**：N tick 多付 N−1 次位姿 / 包围盒 / 阴影拟合；上限 8，读数在 M9-01 第 8 段，不设新预算。
+- ④ **系统是宿主代码**：不得抛出、不得在 step 内销毁 renderer、不得依赖「注册即刻被调用」；库不翻译异常，也不为系统提供内部状态。
+- ⑤ **无插值、无 alpha、无子 tick 渲染**：末 tick 的姿态直接出图；相机与动画都不插值。
+- ⑥ **轨道相机不 tick 化**：鼠标 / 滚轮事件仍按到达时刻生效；固定步长只覆盖系统、动画与飞行相机。
+- ⑦ **不做**：物理 `step`（M10）、脚本 VM、系统间显式依赖图 / 优先级、逐系统启停、并发系统、`mr_end_frame`、跨装载保留实体下标、跨平台确定性。
+- ⑧ **默认路径零变化**：不显式设置 `fixed_dt > 0` 时，`mr_begin_frame` 的调用序列与今天逐条相同（相机 → 动画 → 绘制），12 条历史臂因此不需要任何重钉；M9 的确定性是一个模式，不是全局承诺。
+
+**结论一句话**：M9-00 把「时间从哪来、每帧跑几步、谁按什么顺序被调用、seed 怎么传」钉成一张可实施的表；默认关闭，固定步长、`MrSystem` 注册与 seed 透传只在显式启用时生效，公开面计划 **97 → 102**，产物 / 包体 / 许可 / CTest / CLI 一律不动。
 
 ## M7-07 M7 门禁收口（2026-11-10，0 符号；M7 最后一格）
 
