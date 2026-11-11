@@ -1904,6 +1904,99 @@ extern "C"
         uint32_t source_id,
         MrWorldSourceInfo* out_info);
 
+    /* Fixed-step tick parameters (M9-01). fixed_dt_seconds 0 keeps the
+     * per-frame path every earlier batch had. A value in [0.001, 0.1] turns the
+     * library's own accumulator on: each mr_begin_frame divides its clamped
+     * delta into steps of that length, runs at most max_ticks_per_frame of them
+     * (1..64, default 8) and drops whatever is left instead of catching up.
+     * seed is passed to every system unchanged; the library keeps no generator
+     * of its own. A rejected write leaves the stored parameters untouched. */
+    typedef struct MrTickParams
+    {
+        uint32_t size;
+        float fixed_dt_seconds;
+        uint32_t max_ticks_per_frame;
+        uint32_t reserved;
+        uint64_t seed;
+    } MrTickParams;
+
+#define MR_TICK_PARAMS_V0_SIZE MR_FIELD_SPAN(MrTickParams, seed)
+
+#define MR_TICK_PARAMS_INIT \
+    { (uint32_t)sizeof(MrTickParams), 0.0f, 8u, 0u, 0u }
+
+    /* What one fixed step reports to a system (M9-01). size is sizeof this
+     * struct, world_generation is the low 32 bits of the load generation
+     * mr_world_generation reports, tick_index is 0-based and counts every
+     * executed tick of the session, seed is the value the tick parameters held
+     * for that step, and fixed_dt_seconds is the step length. A system must not
+     * write through this pointer; every system of one tick sees the same
+     * values. */
+    typedef struct MrTickContext
+    {
+        uint32_t size;
+        uint32_t world_generation;
+        uint64_t tick_index;
+        uint64_t seed;
+        float fixed_dt_seconds;
+    } MrTickContext;
+
+#define MR_TICK_CONTEXT_V0_SIZE MR_FIELD_SPAN(MrTickContext, fixed_dt_seconds)
+
+    /* One fixed-step system (M9-01). step and user are stored as given; the
+     * library calls step(user, &context) once per tick in registration order
+     * and never keeps the descriptor. The table holds at most 64 systems.
+     * Registering or unregistering from inside a step is deferred to the end
+     * of the frame: the table a tick loop started with does not change while
+     * it runs. step must not throw or unwind. */
+    typedef struct MrSystemDesc
+    {
+        uint32_t size;
+        void (*step)(void* user, const MrTickContext* context);
+        void* user;
+    } MrSystemDesc;
+
+#define MR_SYSTEM_DESC_V0_SIZE MR_FIELD_SPAN(MrSystemDesc, user)
+
+#define MR_SYSTEM_DESC_INIT { (uint32_t)sizeof(MrSystemDesc), NULL, NULL }
+
+    /* Stores the tick parameters (M9-01). fixed_dt_seconds must be 0 or within
+     * [0.001, 0.1], max_ticks_per_frame within 1..64, and size at least
+     * MR_TICK_PARAMS_V0_SIZE; anything else is refused and the stored values
+     * stay. A change of fixed_dt_seconds starts from an empty accumulator. */
+    MR_API MrResult mr_set_tick_params(
+        MrRenderer* renderer,
+        const MrTickParams* params);
+
+    /* Reports the stored tick parameters (M9-01). */
+    MR_API MrResult mr_get_tick_params(
+        MrRenderer* renderer,
+        MrTickParams* params);
+
+    /* Appends one fixed-step system (M9-01). step must not be null; the table
+     * holds at most 64 entries. The id is written immediately and is unique for
+     * the session: ids are monotonic from 1 and never reused. Called from
+     * inside a step, the registration lands at the end of the frame, so the
+     * system first runs on the next frame's tick loop. */
+    MR_API MrResult mr_system_register(
+        MrRenderer* renderer,
+        const MrSystemDesc* desc,
+        uint32_t* out_id);
+
+    /* Removes one fixed-step system (M9-01). An id the session never handed out
+     * is refused. Called from inside a step, the removal lands at the end of
+     * the frame: the running tick loop still visits that system. */
+    MR_API MrResult mr_system_unregister(
+        MrRenderer* renderer,
+        uint32_t system);
+
+    /* Reports the number of fixed steps executed since create (M9-01). It is 0
+     * while fixed_dt_seconds is 0 and is neither cleared by a load nor by
+     * writing the tick parameters. */
+    MR_API MrResult mr_tick_count(
+        MrRenderer* renderer,
+        uint64_t* out_count);
+
 #if defined(__cplusplus)
 }
 #endif

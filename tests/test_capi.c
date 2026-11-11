@@ -257,6 +257,48 @@ _Static_assert(
     MR_WORLD_SOURCE_INFO_V0_SIZE == 16u,
     "the source record v0 span is the whole struct");
 
+/* M9-01: the tick parameter record is 24 bytes with size first, the two
+ * acceptance-checked values, the reserved word and the 64-bit seed. The span is
+ * the whole struct, so a host built against this header declares all of it. */
+_Static_assert(
+    sizeof(MrTickParams) == 24u &&
+        offsetof(MrTickParams, size) == 0u &&
+        offsetof(MrTickParams, fixed_dt_seconds) == 4u &&
+        offsetof(MrTickParams, max_ticks_per_frame) == 8u &&
+        offsetof(MrTickParams, reserved) == 12u &&
+        offsetof(MrTickParams, seed) == 16u,
+    "MrTickParams is the frozen 24-byte tick layout");
+_Static_assert(
+    MR_TICK_PARAMS_V0_SIZE == 24u,
+    "the tick parameter v0 span is the whole struct");
+
+/* The system record is 24 bytes: size, four bytes of alignment padding, the
+ * step pointer at 8 and the user pointer at 16. */
+_Static_assert(
+    sizeof(MrSystemDesc) == 24u &&
+        offsetof(MrSystemDesc, size) == 0u &&
+        offsetof(MrSystemDesc, step) == 8u &&
+        offsetof(MrSystemDesc, user) == 16u,
+    "MrSystemDesc is the frozen 24-byte system layout");
+_Static_assert(
+    MR_SYSTEM_DESC_V0_SIZE == 24u,
+    "the system record v0 span is the whole struct");
+
+/* The context is 32 bytes: size, the truncated generation, the 0-based tick
+ * index, the seed and the step length, then four bytes of tail padding. The v0
+ * span stops at the last field, which is what a host may read. */
+_Static_assert(
+    sizeof(MrTickContext) == 32u &&
+        offsetof(MrTickContext, size) == 0u &&
+        offsetof(MrTickContext, world_generation) == 4u &&
+        offsetof(MrTickContext, tick_index) == 8u &&
+        offsetof(MrTickContext, seed) == 16u &&
+        offsetof(MrTickContext, fixed_dt_seconds) == 24u,
+    "MrTickContext is the frozen 32-byte tick context");
+_Static_assert(
+    MR_TICK_CONTEXT_V0_SIZE == 28u,
+    "the tick context v0 span ends at fixed_dt_seconds");
+
 /* The three published enum orders. A host writes these numbers into its own
  * structures and switches on the ones the library writes back, so the order
  * inside each enum is part of the ABI and not an implementation detail. */

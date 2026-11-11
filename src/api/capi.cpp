@@ -18,6 +18,7 @@
 #include <exception>
 #include <new>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -69,6 +70,29 @@ struct Session
     // Set by the first mr_begin_frame that returned MR_OK (M11-01 E1). The
     // present mode may only change on the near side of that line.
     bool frameBegun = false;
+    // Fixed-step ticks (M9-01). The parameters, the system table, the
+    // accumulator and the counter are session state, not scene state: a load
+    // replaces the scene and leaves all four alone. A pending operation is one
+    // a step requested; it lands when the frame's tick loop ends, so the table
+    // a loop started with never changes while that loop runs.
+    struct SystemEntry
+    {
+        uint32_t id;
+        MrSystemDesc desc;
+    };
+    struct PendingSystemOp
+    {
+        bool isRegister;
+        uint32_t id;
+        MrSystemDesc desc;
+    };
+    MrTickParams tickParams = MR_TICK_PARAMS_INIT;
+    std::vector<SystemEntry> systems;
+    std::vector<PendingSystemOp> pendingSystemOps;
+    double tickAccumulator = 0.0;
+    uint64_t tickCount = 0;
+    uint32_t nextSystemId = 1;
+    bool ticking = false;
 };
 
 void releaseSession(Session& session)
@@ -188,6 +212,117 @@ MrResult applyKnob(const char* entry, const Action& action)
         remember(std::string(entry) + ": unknown exception at the ABI boundary.");
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INTERNAL;
+    }
+}
+
+// The fixed-step acceptance rule (M9-01). Zero is the documented "keep the
+// per-frame path" value; anything else has to be a step the accumulator can
+// divide into, and the cap stays inside 1..64. Written so a NaN step fails the
+// range test rather than slipping through as "not zero".
+bool tickParamsValid(const MrTickParams& params)
+{
+    const float step = params.fixed_dt_seconds;
+    if (step != 0.0f && !(step >= 0.001f && step <= 0.1f)) {
+        return false;
+    }
+    return params.max_ticks_per_frame >= 1u && params.max_ticks_per_frame <= 64u;
+}
+
+// The table as the pending operations would leave it: replaying them in request
+// order is what makes a register-then-unregister inside one tick count as gone
+// and an unregister-then-register of a new id count as present.
+std::size_t liveSystemCount(const Session& session)
+{
+    std::size_t live = session.systems.size();
+    for (const Session::PendingSystemOp& op : session.pendingSystemOps) {
+        if (op.isRegister) {
+            ++live;
+        } else {
+            --live;
+        }
+    }
+    return live;
+}
+
+bool systemIsLive(const Session& session, uint32_t id)
+{
+    bool live = false;
+    for (const Session::SystemEntry& entry : session.systems) {
+        if (entry.id == id) {
+            live = true;
+            break;
+        }
+    }
+    for (const Session::PendingSystemOp& op : session.pendingSystemOps) {
+        if (op.id == id) {
+            live = op.isRegister;
+        }
+    }
+    return live;
+}
+
+void eraseSystem(Session& session, uint32_t id)
+{
+    for (std::size_t index = 0; index < session.systems.size(); ++index) {
+        if (session.systems[index].id == id) {
+            session.systems.erase(session.systems.begin() +
+                static_cast<std::ptrdiff_t>(index));
+            break;
+        }
+    }
+}
+
+void applyPendingSystemOps(Session& session)
+{
+    for (const Session::PendingSystemOp& op : session.pendingSystemOps) {
+        if (op.isRegister) {
+            session.systems.push_back(Session::SystemEntry{op.id, op.desc});
+            continue;
+        }
+        eraseSystem(session, op.id);
+    }
+    session.pendingSystemOps.clear();
+}
+
+// One frame's fixed-step loop (M9-01): systems in registration order, then the
+// animation clock, then the fly camera, then the fold that publishes the pose
+// and light writes the steps asked for. The incoming delta is already clamped;
+// the accumulator is a double so a float step does not drift over a long run.
+// Time beyond the frame's cap is dropped rather than carried: a stall must not
+// become a burst the next frame pays for as well.
+void runFixedTicks(Session& session, float delta)
+{
+    const double step = static_cast<double>(session.tickParams.fixed_dt_seconds);
+    session.tickAccumulator += static_cast<double>(delta);
+    session.ticking = true;
+
+    uint32_t executed = 0;
+    while (session.tickAccumulator >= step &&
+        executed < session.tickParams.max_ticks_per_frame) {
+        MrTickContext context;
+        context.size = static_cast<uint32_t>(sizeof(MrTickContext));
+        context.world_generation =
+            static_cast<uint32_t>(session.renderer.worldGeneration());
+        context.tick_index = session.tickCount;
+        context.seed = session.tickParams.seed;
+        context.fixed_dt_seconds = session.tickParams.fixed_dt_seconds;
+        for (const Session::SystemEntry& entry : session.systems) {
+            entry.desc.step(entry.desc.user, &context);
+        }
+        session.renderer.advanceAnimation(session.tickParams.fixed_dt_seconds);
+        session.renderer.camera().update(session.tickParams.fixed_dt_seconds);
+        session.renderer.flushRuntimeWrites();
+        session.tickAccumulator -= step;
+        ++session.tickCount;
+        ++executed;
+    }
+
+    session.ticking = false;
+    if (session.tickAccumulator >= step) {
+        session.tickAccumulator = 0.0;
+    }
+    if (!session.pendingSystemOps.empty()) {
+        applyPendingSystemOps(session);
     }
 }
 
@@ -512,8 +647,15 @@ MR_API MrResult mr_begin_frame(MrRenderer* handle, float dt_seconds)
         if (delta > 0.1f) {
             delta = 0.1f;
         }
-        session->renderer.camera().update(delta);
-        session->renderer.advanceAnimation(delta);
+        // M9-01: a positive fixed step takes the whole clock over, so the frame
+        // advance happens inside the tick loop instead of here. Zero is the
+        // per-frame path every earlier batch had, byte for byte.
+        if (session->tickParams.fixed_dt_seconds > 0.0f) {
+            runFixedTicks(*session, delta);
+        } else {
+            session->renderer.camera().update(delta);
+            session->renderer.advanceAnimation(delta);
+        }
 
         std::string error;
         // HOST mode (M11-01 E1) keeps the swapchain out of this entry: the
@@ -3453,6 +3595,143 @@ MR_API MrResult mr_sprite_clear(MrRenderer* renderer)
         return MR_ERR_INVALID_ARGUMENT;
     }
     return applyKnob("mr_sprite_clear", [&] { session->renderer.clearSprites(); });
+}
+
+MR_API MrResult mr_set_tick_params(MrRenderer* renderer, const MrTickParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_tick_params",
+            renderer,
+            params,
+            MR_TICK_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!tickParamsValid(*params)) {
+        remember("mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+                 "and max_ticks_per_frame within 1..64.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_set_tick_params", [&] {
+        // A different step length starts from an empty accumulator: time
+        // gathered under the old one must not be spent under the new one.
+        if (session->tickParams.fixed_dt_seconds != params->fixed_dt_seconds) {
+            session->tickAccumulator = 0.0;
+        }
+        session->tickParams.fixed_dt_seconds = params->fixed_dt_seconds;
+        session->tickParams.max_ticks_per_frame = params->max_ticks_per_frame;
+        session->tickParams.reserved = params->reserved;
+        session->tickParams.seed = params->seed;
+        if (params->fixed_dt_seconds > 0.0f) {
+            mr::logInfo("Tick: fixed step %.6f s, at most %u tick(s) per frame, seed 0x%016llx",
+                params->fixed_dt_seconds,
+                params->max_ticks_per_frame,
+                static_cast<unsigned long long>(params->seed));
+        } else {
+            mr::logInfo("Tick: per-frame path (fixed_dt_seconds 0)");
+        }
+    });
+}
+
+MR_API MrResult mr_get_tick_params(MrRenderer* renderer, MrTickParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_tick_params",
+            renderer,
+            params,
+            MR_TICK_PARAMS_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    params->fixed_dt_seconds = session->tickParams.fixed_dt_seconds;
+    params->max_ticks_per_frame = session->tickParams.max_ticks_per_frame;
+    params->reserved = session->tickParams.reserved;
+    params->seed = session->tickParams.seed;
+    return MR_OK;
+}
+
+MR_API MrResult mr_system_register(
+    MrRenderer* renderer,
+    const MrSystemDesc* desc,
+    uint32_t* out_id)
+{
+    Session* session = nullptr;
+    // The out word is the host-owned result, so this entry takes the query
+    // guard; the descriptor span is checked here rather than through a second
+    // guard because register is one call with one refusal family.
+    if (!beginQuery("mr_system_register", renderer, out_id, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!desc) {
+        remember("mr_system_register: params is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t declared = 0;
+    std::memcpy(&declared, desc, sizeof(declared));
+    if (declared < MR_SYSTEM_DESC_V0_SIZE) {
+        remember("mr_system_register: struct size is below the v0 layout size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!desc->step) {
+        remember("mr_system_register: step is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (liveSystemCount(*session) >= 64u) {
+        remember("mr_system_register: the system table already holds the maximum of 64 systems.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->nextSystemId == 0u) {
+        remember("mr_system_register: the session has no system id left.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // The id is the call's answer even when the entry lands later: a step that
+    // registers must be able to unregister what it just asked for.
+    const uint32_t id = session->nextSystemId++;
+    *out_id = id;
+    if (session->ticking) {
+        session->pendingSystemOps.push_back(Session::PendingSystemOp{true, id, *desc});
+        return MR_OK;
+    }
+    session->systems.push_back(Session::SystemEntry{id, *desc});
+    return MR_OK;
+}
+
+MR_API MrResult mr_system_unregister(MrRenderer* renderer, uint32_t system)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_system_unregister", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!systemIsLive(*session, system)) {
+        remember("mr_system_unregister: system is not registered.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->ticking) {
+        MrSystemDesc empty = MR_SYSTEM_DESC_INIT;
+        session->pendingSystemOps.push_back(Session::PendingSystemOp{false, system, empty});
+        return MR_OK;
+    }
+    eraseSystem(*session, system);
+    return MR_OK;
+}
+
+MR_API MrResult mr_tick_count(MrRenderer* renderer, uint64_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_tick_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_count = session->tickCount;
+    return MR_OK;
 }
 
 }

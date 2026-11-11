@@ -710,6 +710,11 @@ public:
     void seekAnimation(float time);
     void resetAnimation();
     void advanceAnimation(float deltaSeconds);
+    // Fixed-step fold (M9-01): consumes the entity and light write flags the
+    // same way the top of renderContent does, so a step that wrote either table
+    // is applied before the next system of the same tick runs. A frame driven
+    // by ticks reaches renderContent with both flags already clear.
+    void flushRuntimeWrites();
 
     double lastRecordMilliseconds() const { return lastRecordMs_; }
     int msaaSamples() const { return msaaSamples_; }

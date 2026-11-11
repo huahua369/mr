@@ -4066,6 +4066,47 @@ E2 按冻结的表 1 只做收口，**产品代码零改动**：`src/`、`shader
 - **并发纪律（实测）**：两份门禁并行会共享 `out/build` 与同一日志路径，曾出现嵌套链把日志当脚本执行的怪错（串行重跑即过）；**同一时刻只允许一份门禁**。另记两次非门禁原因的中断/抖动：`m4-09` 首跑唯一红灯是 Debug 链接 `bin/mr_asset_tests.exe` 的 `permission denied`（两配置其余全绿）；第二次整跑在 22:46 被会话中断（日志停在 M3-09 段、`.exit` 仍是首跑的 1），第三次 `out/m13-03-m409-run3.log` 整份 **PASS**（`.exit` 0）。
 
 
+## M9-01 固定步长 tick 实施（2026-11-11，97 → 102；M9 第一格落地）
+
+M9-00 的十二条冻结决定同日落成代码。产品面只动五个文件：`include/mr/mr.h`（三个结构体、五个声明、三条跨度宏与两条 `_INIT`）、`CMakeLists.txt`（注册表追加五名）、`src/render/renderer.h` 与 `src/render/renderer.cpp`（新增一个公开折叠）与 `src/api/capi.cpp`（`Session` 状态、tick 循环、五条入口）；`sample/api/host.c`、`tests/test_capi.c` 与 `tools/abi_ctypes.py` 是同批镜像，`shaders/`、`assets/`、`vcpkg.json` 与三份检查器一字未动。
+
+**公开面与布局**
+
+- `MrTickParams` 24 B：`size` 0 / `fixed_dt_seconds` 4 / `max_ticks_per_frame` 8 / `reserved` 12 / `seed` 16，`MR_TICK_PARAMS_V0_SIZE` 24，`MR_TICK_PARAMS_INIT` = `{ sizeof, 0.0f, 8u, 0u, 0u }`。
+- `MrTickContext` 32 B：`size` 0 / `world_generation` 4 / `tick_index` 8 / `seed` 16 / `fixed_dt_seconds` 24，跨度 **28**（尾填充 4）；库每 tick 填 `size = 32`，`world_generation` 是 `mr_world_generation` 的低 32 位，`tick_index` 0 基。
+- `MrSystemDesc` 24 B：`size` 0 / `step` 8 / `user` 16，跨度 24；`MR_SYSTEM_DESC_INIT` 清空两个指针。
+- 五个入口追加在 `mr_world_source_info` 之后：`mr_set_tick_params` / `mr_get_tick_params` / `mr_system_register` / `mr_system_unregister` / `mr_tick_count`。公开面 **102**、`mr.h` **95,194 B**、物理 `FATAL_ERROR` **606**、`_Static_assert` **59**（test_capi 三段各两条）、守卫 `5 + 52 + 16 + 29`（53 span sites / 52 names、16 query、29 handle）、`return applyKnob(` **68**、ctypes plain **70** / group **16** / `--arm` **22**。
+
+**时间与顺序**
+
+- `mr_begin_frame` 保留原有 dt 钳制（`[0, 0.1]`）与 `fixed_dt_seconds == 0` 的原两句 `camera.update(delta)` / `advanceAnimation(delta)`；`fixed_dt > 0` 时改走 `runFixedTicks`，不再在循环外推进相机 / 动画。
+- `runFixedTicks`：`double` 累加宿主 dt；每帧最多 `max_ticks_per_frame` 步；每步按注册顺序调用系统 → `advanceAnimation(fixed_dt)` → 飞行相机 `camera.update(fixed_dt)` → `flushRuntimeWrites()`；超出上限的剩余时间清零，不追赶。步长变化（含改为 0）时清空累加器，tick 计数与系统表不动。
+- `Renderer::flushRuntimeWrites()` 只是 `flushEntityTransforms()` + `flushLightWrites()` 的顺序调用；绘制入口的两个原调用保留，脏标记已清时立即返回。
+- 系统表 / 参数 / 队列 / 计数都在 `Session`：装载只换场景，不清系统表、tick 计数与 seed；`world_generation` 每 tick 读取。
+
+**注册、注销与拒绝**
+
+- id 从 1 起单调递增、不复用、0 无效；上限 64；`step == NULL`、短描述符、空 `out_id`、未知 id 均以 `MR_ERR_INVALID_ARGUMENT` 拒绝并留下冻结文案。
+- tick 循环内注册 / 注销只入 `pendingSystemOps`，循环结束后按请求顺序回放；因此本帧后续系统仍执行，新系统下一帧才出现，注销在自己的 tick 内不改变正在遍历的表。
+- `mr_set_tick_params` 接受 `fixed_dt == 0` 或 `[0.001, 0.1]`、`max_ticks_per_frame` 1..64；越界 / NaN 拒绝且不改已存值。日志前缀 `Tick:`（不是 `Knob:`），`fixed_dt = 0` 打「per-frame path」。
+- `mr_system_register` 走 query 守卫（空句柄 / 空 out），描述符跨度用 `memcpy` 读 `size` 后手工比较；只有 `mr_set_tick_params` 走 `applyKnob`，其余三条新入口直接返回，`return applyKnob(` 因此恰为 68。
+
+**宿主与镜像**
+
+- `sample/api/host.c` 新增 `--ticks`：默认参数下 `mr_tick_count == 0`；写 0.01 s / cap 8 / seed `0x0123456789ABCDEF` 后 50 ms 帧恰 5 tick；系统日志带 id / tick_index / fixed_dt / seed / generation / size；三系统顺序 `ABABACAC`（首帧内注册第三、注销第二均延迟）；同一 seed 的两段 splitmix64 序列逐字节相同；64 系统上限与 10 条拒绝；最后写回 `fixed_dt = 0` 并确认计数停住。
+- `tools/abi_ctypes.py` 新增三个镜像、`_GROUPS_TICKS`、三条 plain 绑定与 `--arm ticks`；该臂先断言 16 个布局偏移，再验证默认、5 tick、延迟、cap 与同一 17 条拒绝，并跑两遍确认输出一致。
+- `tests/test_capi.c` 追加 6 条静态断言：三个结构体的 `sizeof` 与字段偏移各一条、三条跨度宏各一条。
+
+**门禁与历史重钉**
+
+`out/m9-01-verify.sh` 九段：静态收口、两配置干净构建、CTest / 普查 / 着色器、12 条历史像素臂、两后端 `--ticks`、ctypes 两跑、24 份历史门禁重钉整跑、性能只记录、三检查器。24 份历史门禁的副本在 `out/m9-01-repin/`，原脚本在 `out/m9-01-repin-before/` 备份后同批重钉（嵌套复跑按 `out/<gate>-verify.sh` 取名，只改副本会让 m7-05 / m7-06 的内嵌链读到旧分母），重钉项是 `102 / 606 / 68 / 59 / 70 / 53 + 16 + 29 / 95,194`；另外几类结构断言同步改写：`mr.h` 字节数、`"$lines" = "102"`、`applyKnob == len(names) - 34`、query 名单补 `mr_system_register` / `mr_tick_count`、公开结构体名单补三个新记录、`flushEntityTransforms();` 计数 1 → 2、尾部切片 `names[93:97]` 与 `names[-15:-13]`、两处硬编码的 `abi_ctypes: 97 symbol(s) bound`。m13-01（不在 24 份名单里，但被 m13-02 嵌套复跑）另按同样的 7 项重钉。
+
+24 份历史门禁在 `out/m9-01-history.exit` 记录为 **24 行、24 个 `exit=0`**，逐份日志是 `out/m9-01-history-<gate>.log`（m7-02 / m7-03 / m7-04 先跑，随后 m7-05…m13-02；最后一轮只补跑了 m13-02）。本轮没有产品回归导致的重钉：m7-05 与 m7-06 各有一处 97 符号的硬编码 grep，m13-01 有 7 处旧分母，都是门禁侧口径。
+
+**终轮读数**：`out/m9-01-verify.sh` 末行 **`M9-01 verify: PASS`**、`out/m9-01-verify.exit` = **0**（`out/m9-01-verify/final.log`）。该轮带 `M901_SKIP_HISTORY=1`，第 7 段读的是 `out/m9-01-history.exit` 的 24 行 / 24 个 `exit=0`，其余八段都在门禁里实跑：① 静态 `closure: 102 names, CMake 406 / 606, mr.h 95194 bytes`、守卫 `5 + 52 + 16 + 29`、`applyKnob 68`、`59 static assertions`、`70 plain bindings / 16 group pairs / 22 --arm choices`；② release 与 debug 干净构建 `exit=0 warning lines=0`、`bin/` 各 0 份 DLL、release `abi/` 8 项、debug 16 项；③ CTest `6/6` ×2、普查两配置 `manifest=102 header=102 exported=102 missing=0 extra=0`、着色器 `110 = 55 + 55`、selftest PASS；④ 12 条历史像素臂逐条 `identical`、`identical baseline lines: 12`；⑤ 默认臂 `tick lines=0`，D3D12 与 Vulkan `--ticks` 各 `exit=0`（系统日志三行、`sequence 0xdefd56fd081765a8 twice`、`ABABACAC`、10 条拒绝、ledger 0 live）；⑥ ctypes 两跑各 `exit=0`，同一行 `5 steps per 50 ms, deferral and cap held, 17 call(s) refused`；⑧ `ticks arm wall time: 1561 ms`（只记录）；⑨ 三检查器 `exit=0`。M9-00 的九段计划到此全部有读数；唯一替代是第 7 段用已记录的历史批次而不是在门禁内再跑一次（单条命令 10 分钟上限，历史批约 2 小时，逐份日志已归档）。
+
+**未证明 / 不承诺**：tick 间插值 / alpha、物理 `step`、跨平台逐位确定性、跨装载保留实体下标、`mr_end_frame`、系统异常翻译、系统优先级 / 启停 / 并发；这些与 M9-00 的八条风险一致。`--ticks` 的「同序列两跑」以 64 位 splitmix64 派生值流相等证明，**没有比对末帧 BMP**；默认臂的 `tick_count == 0` 与 5 tick / 50 ms 已验，**动画时间与现役 `advanceAnimation(dt)` 的逐帧相等没有单独取数**（夹具 `minimal_cube.glb` 无 clip）。
+
 ## M9-00 固定步长 tick、更新顺序契约与 seed 化确定性（2026-11-11，实施前冻结；作者问答选「M9-00 冻结（推荐）」；**只冻结、未实施**）
 
 M9 是路线行「固定步长 tick、更新顺序契约、seed 化确定性」的第一格。现役只有一种时间语义：`mr_begin_frame(dt_seconds)` 把宿主给的 dt 钳到 0..0.1，直接推进相机与动画，然后画一帧（`src/api/capi.cpp:492-525`、`include/mr/mr.h:617-620`）；便利循环自己用 `SDL_GetTicksNS` 算 dt 并同样钳 0.1（`sample/app/main.cpp:1408-1413`）。动画时间是浮点累加 + 环绕（`src/render/renderer.cpp:2952-2969`、`src/asset/animation.cpp:81-106`），飞行相机按 dt 积分（`src/render/camera.cpp:214-261`），实体与灯的运行期写在绘制入口一次折叠（`renderer.cpp:11360-11372`、`:2578-2634`、`:8546`）。**没有 `MrSystem` / `MrWorldView` 的代码**（全树只有 `sample/physics/probe.cpp:2` 与 `narrow_probe.cpp:3` 两句注释提到它），**也没有任何 RNG**（`mt19937` / `rand` / `srand` 在 `src/` 零命中，只有 `pipeline_cache.h:55-72` 的哈希与 `registry.cpp:35` 的字符串哈希）。所以 M9-00 不是给现有模拟加一个开关，而是第一次定义「谁在什么时刻被调用」。
