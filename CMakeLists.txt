@@ -599,7 +599,7 @@ add_custom_command(TARGET mr_interop_host POST_BUILD
 # whitelist and CTest all read the tree that a default build produces. The
 # vcpkg side is the non-default feature "jolt", which is why the failure text
 # names the second variable instead of guessing that one implies the other.
-option(MR_PHYSICS_JOLT "Build the Jolt-backed physics probe (needs the vcpkg feature 'jolt')" OFF)
+option(MR_PHYSICS_JOLT "Build the Jolt-backed physics probe and step host (needs the vcpkg feature 'jolt')" OFF)
 if(MR_PHYSICS_JOLT)
   find_package(Jolt CONFIG QUIET)
   if(NOT Jolt_FOUND)
@@ -610,6 +610,12 @@ if(MR_PHYSICS_JOLT)
   message(STATUS "mr: Jolt config = ${Jolt_CONFIG}")
   add_executable(mr_jolt_probe sample/physics/probe.cpp)
   target_link_libraries(mr_jolt_probe PRIVATE Jolt::Jolt mr_build_options)
+
+  # M10-03: the step host is the first consumer that links the product facade and
+  # Jolt in one process. It is a host-side MrSystem, not a renderer entry.
+  add_executable(mr_physics_step sample/physics/step_host.cpp)
+  target_link_libraries(mr_physics_step PRIVATE libmr_static Jolt::Jolt mr_build_options)
+  add_dependencies(mr_physics_step mr_shaders mr_runtime_assets)
 endif()
 
 # ---------------------------------------------------------------------------
