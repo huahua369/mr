@@ -2664,6 +2664,65 @@ M6-01 把着色器变体从 38 抬到 42、现役产物从 76 抬到 84、SPIR-V
 
 **文档收口与复跑（2026-11-02，同一日）**。快照写完后又改了 6 份 Markdown（`docs/architecture.md`、本清单、`docs/build-and-toolchain.md`、`docs/release-notes.md`、`docs/README.md` 与根 `README.md`），产品面一字未动：`CMakeLists.txt`、`sample/physics/probe.cpp`、`vcpkg.json`、`src/`、`shaders/`、`include/`、`tests/`、`assets/`、`CMakePresets.json` 与三个检查器都不在收口 diff 里。落点分别是：架构新增 §5.47 与 §12 第 56 条、本节末尾这一块快照、M10 路线行与开放项 12 的「开关命名」那半闭合、构建文档 §2 两条、发布说明「构建」段一条加「未做 / 下一步」一条、`docs/README.md` 的状态段 / 依赖入口行 / 物理行 / M7+ 段、根 README 的状态段与「引擎化能力」条。**收口时改正三处此前写歪的话**：① `CMakeLists.txt` 的开关块区间从「455-471 共 17 行」改成实测的 **452-471 共 20 行**（`git diff` 报 +21 行，多的那行是尾随空行），② `docs/README.md` 那句「当前既没有物理代码，也没有任何导出的 C 符号」自 M7-00 S1/S2/S4 起就是错的，改成「5 个导出符号已在构建树里、物理代码仍不存在」，③ 所有「墙钟 2m42s」的引证就地补上复跑那一次，免得文档指的日志与 `out/m10-00-verify.log` 的实际内容错位。**复跑判据**：`bash out/m10-00-verify.sh` 十四段末行 `M10-00 verify: PASS`、`out/m10-00-verify.exit` = 0，在收口后的同一棵树上连跑两次——`2m37.743s`（归档 `out/m10-00-verify-run2-docs.log` / `.exit` / 同名目录）与最终 `2m35.563s`（`out/m10-00-verify.log`），十四段的数字与改前那次（`2m42s`，完整保留为 `out/m10-00-verify-run1-preclosure.log` / `.exit` / `out/m10-00-verify-run1-preclosure/`）逐条相同——两配置 `exit=0 warning lines=0`、CTest `6/6` ×2、`106 = 53 .dxil + 53 .spv` 对 110 行快照 `0 changed`、`OFF bin/mr_jolt_probe.exe: 0`、两份 `status` 的 `joltphysics` 行 `0` / `1`、探针三行 `15.013252` / `0.480000` / `bit-identical`、两份 `mr.exe` 与冻结 pbr 基线逐字节相同、红臂仍在 `CMakeLists.txt:464` 失败、三个检查器各 0 失败、普查两配置 `manifest=5 header=5 exported=5`。三次跑顺带把「同一棵树复跑数字相同」从断言变成实测。**一次自己的失误与恢复（照实登记）**：插入本段所用的补丁脚本里有一句写坏的截断（`s = s[:j] + ""` 之后照样写盘），把末节「需尽早拍板的开放项」整节 14 行连同开放项 12 一起删掉了。当场用 `git show HEAD:docs/implementation-checklist.md` 取出那一段原文逐字节接回（临时取证件 `out/m10-00-docs/checklist-head.md` 与 `out/m10-00-docs/lost-tail.md`），并重放本轮对开放项 12 的闭合追加，`git diff --numstat` 回到预期的 **60 插入 / 2 删除**、开放项 1–12 齐、文件以换行结尾。教训升格成规矩：`docs/*.md` 是被跟踪的产品文件，脚本改它们只能做「整串 replace + assert 命中数」，写盘前必须断言新内容不比旧内容短——这与 §12 第 53 条那条「取证教训」同族，都属于门禁期自己踩的坑而不是产品回归。**本段晚于最终那次门禁**，所以它的判据是单独跑的 `tools/check_docs.py`、`tools/check_licenses.py`、`tools/check_ci_workflow.py`（`out/m10-00-docs/check-docs.log` / `check-licenses.log` / `check-ci-workflow.log`，三份 exit 0、docs 检查 0 failure、许可普查 0 failure、workflow 81/81），没有为这段文字再开第四次整门禁；门禁第 13 段本身也在最终那次里跑过同样的三个检查器并全绿。**仍未跑**：`out/m4-04-verify.sh`（按登记不重打包，钉着的 sha256 不能碰）与那七份仍按 M6-01 时代分母的历史门禁；本轮没有动它们，也没有动任何历史日志与历史快照。
 
+## M10-02 物理 step 接线冻结（2026-11-11，实施前冻结、零代码；物理作为 M9 系统表的第一条真实消费者）
+
+M9-02 收口后，树里第一次同时具备「固定步长 tick + 系统表」与「两套默认关闭的物理构建参数」：`MrSystemDesc` / `MrTickContext` 已在 `include/mr/mr.h`（公开面 **102**、`mr.h` 95,194 B），`MR_PHYSICS_JOLT` 与 `MR_PHYSICS_NARROW` 已各自有探针（M10-00 / M10-01），而 M10-00 表 3 与 §5.50 的边界清单都把「物理 `step` 与变换回写」登记为 M9 之后仍欠的一条通道。M10-02 冻结的就是这条通道的接线契约。**本轮零代码**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json` 与三份检查器一字未动；公开面仍 **102**、`mr.h` 95,194 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、Release `abi/` 8、`bin/` 0 份 DLL。实施批是 M10-03，八段门禁计划在表 2。
+
+**表 0：十二条冻结决定**
+
+| # | 事项 | 冻结答案 | 为什么是这个答案 |
+| --- | --- | --- | --- |
+| 1 | 层次 | **物理世界归宿主**：宿主自建 Jolt `PhysicsSystem`，用 `mr_system_register` 注册一条 `MrSystem`；库只提供 tick 回调与 `mr_entity_set_transform` 写通道。`mr.dll` 不新增物理符号、不新增物理头。 | M10-00 表 3 已写「物理进不了渲染器 ABI，也不该进」；M9 的两条通道刚好够用。现在加 ABI 会把所有权、生命周期与许可 / 包体三笔账一起提前。 |
+| 2 | 后端 | v1 step **只用 Jolt**；`MR_PHYSICS_NARROW` 保持探针身份，不接系统表。 | M10-01 已登记窄相没有宽相、迭代求解、多接触、摩擦、休眠、关节与旋转惯量，胶囊只平行世界 Y——拿它接 step 只能演示单体数学，不能证明物理步进。Jolt 是唯一能承载多体的后端，窄相的跨配置逐位证据仍独立成立。 |
+| 3 | 构建形状 | **不新增第三个开关**：`MR_PHYSICS_JOLT=ON` 时在现有块内加 `mr_physics_step`（源 `sample/physics/step_host.cpp`），与 `mr_jolt_probe` 并列；默认 OFF 树零新目标。 | 开关已经存在，门禁与文档口径齐全；第三个开关只增加组合，不增加依赖。 |
+| 4 | 体与节点 | **一体一节点**，只允许根节点（`MrNodeInfo.parent == MR_ENTITY_ID_NONE`）与单位缩放；子节点、复合形状、非单位缩放在 v1 拒绝。 | `mr_entity_set_transform` 写的是局部 TRS；根节点局部即世界，不需要父逆矩阵。子节点要在每 tick 乘父世界逆，父节点被动画驱动时会静默错位；Jolt 形状烘半长，不编码节点缩放。 |
+| 5 | 形状来源 | 样例侧描述符逐体给出（盒 / 球 / 胶囊 Y）；不做网格碰撞体，不自动拿 AABB 当碰撞体。 | 现役树没有三角形碰撞与 BVH；自动 AABB 会把视觉包围盒偷换成碰撞语义，宿主没有选择权；M10-01 的形状集是本仓库唯一拥有的几何数学。 |
+| 6 | 时间 | **只用 `MrTickContext.fixed_dt_seconds`**；样例 `0.01 s`、cap 8、seed 0、15 帧 × 0.1 s = **120 tick**；`mr_begin_frame` 的帧 dt 不进 Jolt。 | M9 的时钟是唯一真源；用帧 dt 会把变步长请回来，确定性口径立刻失效。0.01 s / 0.1 s 帧的组合在 M9-01 已被实测为每帧 8 tick。 |
+| 7 | 顺序与动画 | 物理按普通系统注册；M9 的「系统 → 动画 → 飞行相机 → 折叠」不动；物理**只允许写不被当前 clip 驱动的节点**，样例断言无动画选择并使用无 clip 夹具。 | 系统在动画之前跑；被 clip 驱动的节点会在同一 tick 被动画覆盖，宿主会看到「写了但没动」。公开面没有「这个节点被哪条通道驱动」的查询，所以只能写成契约并用样例证支持面。 |
+| 8 | 回写 | `PhysicsSystem::Update` 成功后逐动态体读位置 + 归一化四元数，经 `mr_entity_set_transform` 写回，缩放保留；拒绝计数，任何拒绝让臂失败；同帧多 tick 时最后一次写生效，折叠在 `flushRuntimeWrites`。 | 这是现役唯一写通道；它存局部基线并在下一次绘制折叠一次。N tick 付 N 次写是真实成本，不装作有插值。 |
+| 9 | 装载 | 每 tick 比较 `context->world_generation`；变化即销毁全部体并按新场景重建；实体下标不跨装载，系统表 / tick 计数 / 参数按 M9 存活。 | M7-03 / M11-02 已冻结「id 不跨装载」；重建是唯一正确路径，缓存下标就是悬垂写。 |
+| 10 | 确定性 | 单线程 `JobSystemSingleThreaded`、`Update(dt, 1, ...)`；承诺**同二进制 + 同配置 + 同场景 + 同 dt 序列 + 同 seed → 变换字节相同**；不承诺跨平台或跨配置。 | Jolt 端口硬写 `CROSS_PLATFORM_DETERMINISTIC=OFF`；窄相的跨配置逐字节不能转交给 Jolt。 |
+| 11 | 失败语义 | `EPhysicsUpdateError != None` → 记录并跳过该 tick 的全部回写、停止继续步进；异常不得穿过 C 回调；变换写被拒同样让臂失败。 | M9-00 风险④要求系统不得抛出；物理错误必须可见，且不能留下「体走了一半、节点只写了一半」的场景。 |
+| 12 | 分母 | 公开面 **102**、`mr.h` **95,194 B**、`FATAL_ERROR` **606**、`_Static_assert` 59、守卫 `5 + 52 + 16 + 29`、`applyKnob` 68、ctypes 70 / 16 / 22、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12；本轮零代码，M10-03 也计划零新增符号。 | 物理不进 ABI 的直接后果；样例目标不是导出面，也不进 CTest 与安装白名单。 |
+
+**表 1：范围（本轮 / M10-03 / 不动）**
+
+| 面 | 本轮 M10-02 | M10-03 实施（计划） |
+| --- | --- | --- |
+| 文档 | 本节 + 架构 §5.61 + §12 第 93 条 + 根 README 状态行 + release-notes 口径注 | 同左补实施快照与逐条读数 |
+| 产品 | 一字不动 | 新建 `sample/physics/step_host.cpp`；`CMakeLists.txt` 在 `MR_PHYSICS_JOLT` 块内加 `mr_physics_step` 并把开关描述从「probe」扩成「probe and step host」；`out/m10-03-verify.sh` 与臂脚本 |
+| 门禁 | 无新门禁；三检查器复跑并归档 | 八段，见表 2 |
+| 不动 | `src/`、`include/mr/mr.h`、`tests/`、`shaders/`、`assets/`、`vcpkg.json`、`CMakePresets.json`、`add_test(`、`LICENSES/`、`docs/third-party-licenses.md`、`.github/workflows/ci.yml`、全部历史快照与历史日志 | 同左；Jolt 的 14 → 15 端口 / 30 → 31 份文本 / FROZEN 134 那笔欠账仍按 M10-00 表 3 挂账，M10-03 不偿还 |
+
+**表 2：M10-03 门禁计划（八段）**
+
+| # | 段 | 判据 |
+| --- | --- | --- |
+| 1 | 静态收口 | 102 名、CMake 406 / 606、`mr.h` 95,194 B ASCII、`_Static_assert` 59、守卫 `5 + 52 + 16 + 29`、`applyKnob` 68、ctypes 70 / 16 / 22；`MR_CAPI_SYMBOLS` 不新增任何物理名；`MR_PHYSICS_JOLT` / `MR_PHYSICS_NARROW` 仍是仅有的两个物理 `option(`；12 张冻结基线在位 |
+| 2 | OFF 默认臂 | 两配置干净构建零警告、CTest `6/6` ×2、普查 `102/102/102`、着色器 `110 = 55 + 55`、Release `abi/` 8、`bin/` 0 份 DLL；`bin/mr_physics_step.exe` **0** 份、构建日志 `mr: Jolt config` **0** 行；12 条历史像素臂逐条 `identical` |
+| 3 | ON Jolt 臂 | 隔离安装根 + `-DVCPKG_MANIFEST_FEATURES=jolt -DMR_PHYSICS_JOLT=ON` 配置构建，零警告；`mr_jolt_probe` 三条断言 PASS；`mr_physics_step` exit 0；默认根 `status` 的 `joltphysics` 行仍 0 |
+| 4 | step 臂 | 一个动态盒 + 静态地面，120 tick：`mr_tick_count == 120`、每 tick 的 `fixed_dt_seconds == 0.010000`、`tick_index` 0..119、`world_generation` 稳定；静止高度落在 `[0.45, 0.50]`（Jolt 接触皮深约 2 cm）；`mr_entity_get_transform` 与体位置 / 四元数在 1e-6 内一致；拒绝 0、`^Knob:` 0、`^ERROR:` 0、`GPU resource ledger: 0 live` |
+| 5 | 回写证明 | 物理前后的 `mr_entity_get_transform` 不同；同一帧物理开 / 关两张截图不同；把原变换写回后截图与关物理的参考逐字节相同；`Validation Error` 0 |
+| 6 | 装载代 | 第二次 `mr_load_model` 后 `mr_world_generation` 加 1，体全部重建，拒绝 0，tick 计数继续；对旧实体下标写变换必须被拒，且不留下待折叠写 |
+| 7 | 确定性 | 同一二进制、同一场景、同一 dt 序列、同一 seed 的两趟进程跑出**同一个 64 位变换哈希**；不跑 Debug / Release 对照，也不做跨平台比较 |
+| 8 | 检查器与历史臂 | `check_docs` / `check_licenses` / `check_ci_workflow` 各 exit 0；12 条历史像素臂在 OFF 树上 `identical baseline lines: 12`；门禁末行 `M10-03 verify: PASS`、`.exit` 0 |
+
+**表 3：风险与不承诺**
+
+- ① **不是宿主可用的物理 API**：形状描述符与体表都在样例内，`mr.dll` 一个物理符号都没有；宿主要做自己的物理，只能照这条样例自己接 Jolt。
+- ② **只支持根节点、单位缩放、三种基元**：子节点、复合形状、网格碰撞体、非单位缩放都不在 v1；这不是遗漏，是表 0 第 4 / 5 行为了「局部即世界」与「形状不烘缩放」付的代价。
+- ③ **物理与动画的时序限制**：系统在动画之前跑，被 clip 驱动的节点会被动画覆盖；v1 用「不写动画节点」的契约绕开，不提供混合、遮罩或分层。
+- ④ **无插值**：同帧 N tick 只保留最后一次回写，画面按帧采样物理状态；M9-00 风险⑤的「无插值、无 alpha」原样继承。
+- ⑤ **无碰撞事件与查询**：不向宿主发接触 / 触发事件，不提供射线 / 扫掠查询；拾取仍走 M11-04 的渲染侧 BVH，与物理世界不是同一份数据。
+- ⑥ **无摩擦 / 弹性 / 阻尼调参面**：样例使用 Jolt 默认接触参数（阻尼按 M10-00 经验归零），不新增旋钮。
+- ⑦ **Jolt 的许可与包体欠账不因本轮消失**：默认 OFF 的树仍 14 端口 / 30 份文本 / FROZEN 134；真把 `jolt` feature 打进发布包那天，M10-00 表 3 的五项复核照旧到期。
+- ⑧ **确定性只到同机同配置**：Jolt 端口硬写 `CROSS_PLATFORM_DETERMINISTIC=OFF`；M10-01 那种 Debug / Release 逐字节相同是窄相独有的证据，不能转交给 Jolt。
+- ⑨ **无状态序列化与跨装载持久化**：装载代一变就重建体，物理状态不保存、不回放；宿主若要存档，得自己持有初值。
+- ⑩ **暂停语义归宿主**：最小化 / 零尺寸帧不推进 tick，物理随之暂停；库不区分「暂停」与「掉帧」。
+- ⑪ **Jolt 静态库与 `mr.dll` 的 CRT 共存尚未实测**：M10-00 的探针只链 `Jolt::Jolt` 与 `mr_build_options`，从未与 `mr_core` / `mr.dll` 同进程；M10-03 第 3 段第一次把这条变成判据。
+
+**本轮零代码的取证**：以 M9-02 提交 `a39a40e` 为基线，`git diff --name-only a39a40e -- src include sample tests shaders assets CMakeLists.txt vcpkg.json` 为空；分母读的是 `out/m9-02-verify.log` 第 1 段的 `closure: 102 names, CMake 406 / 606, mr.h 95194 bytes` 与第 4 段的 `M9-01 verify: PASS` / 24 行历史批次；三检查器（`check_docs` / `check_licenses` / `check_ci_workflow`）复跑 exit 0。本轮不构建、不跑像素臂、不新开门禁——M10-02 是契约批次，它的执行证据要等 M10-03。
+
 ## M10-01 自研最小窄相开关（2026-11-02，作者指令「继续」）
 
 **这一档落什么、不落什么**：M10-00 表 0 第 4 行预留了一个名字并写明「本轮不建这个开关」，本节就是把它建起来：决策 6 的第二套后端——自研最小 AABB/球/胶囊——作为一条默认关闭的构建参数落地，配一个纯 CPU 探针。M10 的本体（物理作为一条 `step` 系统）**仍然不落**，理由与上一节同字：`MrSystem`/`MrWorldView` 是 M8 表面，而 M8 的语义地基卡在开放项 10。本节不受开放项 10 阻塞，因为它不碰场景组合、不碰渲染器、不碰 ABI。表 0 任一条在真正做 `step` 系统那天都可被推翻，推翻后就地改判据、不另立节。
