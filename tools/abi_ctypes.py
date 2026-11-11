@@ -430,6 +430,27 @@ _GROUPS_TIER_C = [
     ),
 ]
 
+# The fixed-step group (M9-01), a fourth list for the same reason the other two
+# exist: the tick arm drives it and the tier A tally keeps counting tier A. Its
+# mirror is the 24-byte record above, and the arm owns the round trip because a
+# generic one cannot express the range refusals or the accumulator.
+_GROUPS_TICKS = [
+    (
+        "MrTickParams",
+        24,
+        [
+            ("size", ctypes.c_uint32),
+            ("fixed_dt_seconds", ctypes.c_float),
+            ("max_ticks_per_frame", ctypes.c_uint32),
+            ("reserved", ctypes.c_uint32),
+            ("seed", ctypes.c_uint64),
+        ],
+        {},
+        "tick",
+        (),
+    ),
+]
+
 
 # The class name and the entry-point stem are written out rather than derived: a
 # scripting host that guessed "MrLoadTuningParams" into "loadtuning" would bind a
@@ -456,7 +477,10 @@ def _mirrors(entries):
 _GROUP_TYPES_TIER_A = _mirrors(_GROUPS)
 _GROUP_TYPES_TIER_B = _mirrors(_GROUPS_TIER_B)
 _GROUP_TYPES_TIER_C = _mirrors(_GROUPS_TIER_C)
-_GROUP_TYPES = _GROUP_TYPES_TIER_A + _GROUP_TYPES_TIER_B + _GROUP_TYPES_TIER_C
+_GROUP_TYPES_TICKS = _mirrors(_GROUPS_TICKS)
+_GROUP_TYPES = (
+    _GROUP_TYPES_TIER_A + _GROUP_TYPES_TIER_B + _GROUP_TYPES_TIER_C + _GROUP_TYPES_TICKS
+)
 
 # The span gate's own sentence, pinned the way the create arm pins its v0 text.
 GROUP_REFUSAL = "{entry}: struct size is below the v0 layout size."
@@ -813,6 +837,41 @@ class MrWorldSourceInfo(ctypes.Structure):
     ]
 
 
+# M9-01: the fixed-step records. The parameter record is 24 bytes, with a
+# four-byte reserved word between the tick cap and the 64-bit seed. The context
+# is library-filled and 32 bytes, and its published span stops at
+# fixed_dt_seconds (28), so the tail padding is the only byte a host must not
+# read. The system record is two pointer-width slots behind the size word:
+# step lands at 8 and user at 16.
+MR_TICK_PARAMS_V0_SIZE = 24
+MR_TICK_CONTEXT_V0_SIZE = 28
+MR_SYSTEM_DESC_V0_SIZE = 24
+
+
+# The parameter mirror is the class _GROUPS_TICKS built above: bind() annotates
+# the setter and getter with that class, and a second class of the same name
+# would make ctypes reject every byref as the wrong pointer type.
+MrTickParams = _GROUP_TYPES_TICKS[0][2]
+
+
+class MrTickContext(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("world_generation", ctypes.c_uint32),
+        ("tick_index", ctypes.c_uint64),
+        ("seed", ctypes.c_uint64),
+        ("fixed_dt_seconds", ctypes.c_float),
+    ]
+
+
+class MrSystemDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("step", ctypes.c_void_p),
+        ("user", ctypes.c_void_p),
+    ]
+
+
 # M13-01 E1: the sprite instance. Like MrLineVertex it is an array element with
 # no size preamble, so the whole layout is the mirror and the stride / ceiling
 # below restate the header's two macros.
@@ -1009,6 +1068,15 @@ _PLAIN_FUNCTIONS = {
                                                   ctypes.POINTER(MrSpriteInstance),
                                                   ctypes.c_uint32]),
     "mr_sprite_clear": (ctypes.c_uint32, [ctypes.c_void_p]),
+    # M9-01: the fixed-step system table and its counter. The register entry
+    # reports the id into a host-owned word, the unregister takes one by value,
+    # and the count is 64 bits.
+    "mr_system_register": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrSystemDesc),
+                                             ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_system_unregister": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_tick_count": (ctypes.c_uint32, [ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_uint64)]),
 }
 
 
@@ -4973,6 +5041,355 @@ def run_world_sources_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> in
     return failures
 
 
+MR_TICK_STEP = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(MrTickContext))
+
+
+def _tick_params(step: float, cap: int) -> MrTickParams:
+    params = MrTickParams()
+    params.size = MR_TICK_PARAMS_V0_SIZE
+    params.fixed_dt_seconds = step
+    params.max_ticks_per_frame = cap
+    return params
+
+
+def run_ticks_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The fixed-step face of M9-01.
+
+    The layout checks come first, because a mirror that disagrees with the header
+    reads the wrong bytes before anything else can be blamed. The renderer half
+    then proves the three answers the freeze names: the default per-frame path
+    does not move the counter, a 10 ms step divides a 50 ms delta into five
+    ticks, and a register or unregister requested from inside a step lands only
+    at the end of the frame. The cap, the range refusals and the frozen refusal
+    texts close the arm.
+    """
+    failures = 0
+
+    for label, got, want in (
+        ("MrTickParams sizeof", ctypes.sizeof(MrTickParams), 24),
+        ("MrTickParams.fixed_dt_seconds offset", MrTickParams.fixed_dt_seconds.offset, 4),
+        ("MrTickParams.max_ticks_per_frame offset", MrTickParams.max_ticks_per_frame.offset, 8),
+        ("MrTickParams.reserved offset", MrTickParams.reserved.offset, 12),
+        ("MrTickParams.seed offset", MrTickParams.seed.offset, 16),
+        ("MR_TICK_PARAMS_V0_SIZE", MR_TICK_PARAMS_V0_SIZE, 24),
+        ("MrTickContext sizeof", ctypes.sizeof(MrTickContext), 32),
+        ("MrTickContext.world_generation offset", MrTickContext.world_generation.offset, 4),
+        ("MrTickContext.tick_index offset", MrTickContext.tick_index.offset, 8),
+        ("MrTickContext.seed offset", MrTickContext.seed.offset, 16),
+        ("MrTickContext.fixed_dt_seconds offset", MrTickContext.fixed_dt_seconds.offset, 24),
+        ("MR_TICK_CONTEXT_V0_SIZE", MR_TICK_CONTEXT_V0_SIZE, 28),
+        ("MrSystemDesc sizeof", ctypes.sizeof(MrSystemDesc), 24),
+        ("MrSystemDesc.step offset", MrSystemDesc.step.offset, 8),
+        ("MrSystemDesc.user offset", MrSystemDesc.user.offset, 16),
+        ("MR_SYSTEM_DESC_V0_SIZE", MR_SYSTEM_DESC_V0_SIZE, 24),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    refusals = 0
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        nonlocal refusals
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        refusals += 1
+        return 0
+
+    def expect(condition: bool, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL ticks: {text}")
+            failures += 1
+
+    failures += refuse("mr_set_tick_params?null",
+        lambda: lib.mr_set_tick_params(None, None),
+        "mr_set_tick_params: renderer is null.")
+    failures += refuse("mr_get_tick_params?null",
+        lambda: lib.mr_get_tick_params(None, None),
+        "mr_get_tick_params: renderer is null.")
+    failures += refuse("mr_system_register?null",
+        lambda: lib.mr_system_register(None, None, None),
+        "mr_system_register: renderer is null.")
+    failures += refuse("mr_system_unregister?null",
+        lambda: lib.mr_system_unregister(None, 1),
+        "mr_system_unregister: renderer is null.")
+    failures += refuse("mr_tick_count?null",
+        lambda: lib.mr_tick_count(None, None),
+        "mr_tick_count: renderer is null.")
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def frames(count: int, dt: float = 1.0 / 60.0) -> bool:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, dt) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_begin_frame at frame {index}: "
+                      f"{last_error(lib)}")
+                return False
+        return True
+
+    def tick_count() -> int | None:
+        value = ctypes.c_uint64(0xFFFFFFFFFFFFFFFF)
+        if lib.mr_tick_count(handle, ctypes.byref(value)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_tick_count: {last_error(lib)}")
+            return None
+        return value.value
+
+    def write_tick_params(step: float, cap: int, seed: int = 0) -> bool:
+        params = MrTickParams()
+        params.size = MR_TICK_PARAMS_V0_SIZE
+        params.fixed_dt_seconds = step
+        params.max_ticks_per_frame = cap
+        params.seed = seed
+        if lib.mr_set_tick_params(handle, ctypes.byref(params)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_set_tick_params: {last_error(lib)}")
+            return False
+        return True
+
+    def read_tick_params():
+        params = MrTickParams()
+        params.size = MR_TICK_PARAMS_V0_SIZE
+        if lib.mr_get_tick_params(handle, ctypes.byref(params)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_get_tick_params: {last_error(lib)}")
+            return None
+        return params
+
+    try:
+        ok, waited = wait_for_scene(lib, handle, "ticks")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: ticks: the scene arrived after {waited} frame(s)")
+
+        stored = read_tick_params()
+        if stored is None:
+            return failures + 1
+        expect(
+            stored.fixed_dt_seconds == 0.0
+            and stored.max_ticks_per_frame == 8
+            and stored.seed == 0,
+            "the stored defaults are not fixed_dt 0 / cap 8 / seed 0")
+        expect(tick_count() == 0, "a fresh session did not report zero ticks")
+        if not frames(3):
+            return failures + 1
+        expect(tick_count() == 0, "the per-frame path moved the tick count")
+
+        short = MrTickParams()
+        short.size = MR_TICK_PARAMS_V0_SIZE - 1
+        short.fixed_dt_seconds = 0.01
+        short.max_ticks_per_frame = 8
+        failures += refuse("mr_set_tick_params?short",
+            lambda: lib.mr_set_tick_params(handle, ctypes.byref(short)),
+            "mr_set_tick_params: struct size is below the v0 layout size.")
+        failures += refuse("mr_get_tick_params?short",
+            lambda: lib.mr_get_tick_params(handle, ctypes.byref(short)),
+            "mr_get_tick_params: struct size is below the v0 layout size.")
+        failures += refuse("mr_set_tick_params?step-small",
+            lambda: lib.mr_set_tick_params(handle, ctypes.byref(_tick_params(0.0005, 8))),
+            "mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+            "and max_ticks_per_frame within 1..64.")
+        failures += refuse("mr_set_tick_params?step-large",
+            lambda: lib.mr_set_tick_params(handle, ctypes.byref(_tick_params(0.11, 8))),
+            "mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+            "and max_ticks_per_frame within 1..64.")
+        failures += refuse("mr_set_tick_params?cap-zero",
+            lambda: lib.mr_set_tick_params(handle, ctypes.byref(_tick_params(0.01, 0))),
+            "mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+            "and max_ticks_per_frame within 1..64.")
+        failures += refuse("mr_set_tick_params?cap-high",
+            lambda: lib.mr_set_tick_params(handle, ctypes.byref(_tick_params(0.01, 65))),
+            "mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+            "and max_ticks_per_frame within 1..64.")
+
+        bad_desc = MrSystemDesc()
+        bad_desc.size = MR_SYSTEM_DESC_V0_SIZE - 1
+        failures += refuse("mr_system_register?short",
+            lambda: lib.mr_system_register(
+                handle, ctypes.byref(bad_desc), ctypes.byref(ctypes.c_uint32())),
+            "mr_system_register: struct size is below the v0 layout size.")
+        no_step = MrSystemDesc()
+        no_step.size = MR_SYSTEM_DESC_V0_SIZE
+        failures += refuse("mr_system_register?step",
+            lambda: lib.mr_system_register(
+                handle, ctypes.byref(no_step), ctypes.byref(ctypes.c_uint32())),
+            "mr_system_register: step is null.")
+        no_step_cb = MR_TICK_STEP(lambda user, context: None)
+        no_step.step = ctypes.cast(no_step_cb, ctypes.c_void_p)
+        failures += refuse("mr_system_register?out",
+            lambda: lib.mr_system_register(handle, ctypes.byref(no_step), None),
+            "mr_system_register: out is null.")
+        failures += refuse("mr_system_unregister?unknown",
+            lambda: lib.mr_system_unregister(handle, 999),
+            "mr_system_unregister: system is not registered.")
+        failures += refuse("mr_tick_count?out",
+            lambda: lib.mr_tick_count(handle, None),
+            "mr_tick_count: out is null.")
+
+        if not write_tick_params(0.01, 8, 0x0123456789ABCDEF):
+            return failures + 1
+        stored = read_tick_params()
+        if stored is None:
+            return failures + 1
+        expect(
+            abs(stored.fixed_dt_seconds - 0.01) < 1e-6
+            and stored.max_ticks_per_frame == 8
+            and stored.seed == 0x0123456789ABCDEF,
+            "the tick parameters did not round-trip")
+        expect(tick_count() == 0, "writing the parameters ticked by itself")
+        if not frames(1, 0.05):
+            return failures + 1
+        expect(tick_count() == 5, f"50 ms at 10 ms did not make 5 ticks ({tick_count()})")
+
+        generation = ctypes.c_uint64(0)
+        if lib.mr_world_generation(handle, ctypes.byref(generation)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_world_generation: {last_error(lib)}")
+            return failures + 1
+
+        order = []
+        contexts = []
+        a_calls = 0
+        b_calls = 0
+        c_calls = 0
+        id_a = ctypes.c_uint32(0)
+        id_b = ctypes.c_uint32(0)
+        id_c = ctypes.c_uint32(0)
+
+        def step_c(user, context):
+            nonlocal c_calls
+            c_calls += 1
+            order.append("c")
+
+        cb_c = MR_TICK_STEP(step_c)
+        desc_c = MrSystemDesc()
+        desc_c.size = MR_SYSTEM_DESC_V0_SIZE
+        desc_c.step = ctypes.cast(cb_c, ctypes.c_void_p)
+
+        def step_b(user, context):
+            nonlocal b_calls
+            b_calls += 1
+            order.append("b")
+
+        cb_b = MR_TICK_STEP(step_b)
+        desc_b = MrSystemDesc()
+        desc_b.size = MR_SYSTEM_DESC_V0_SIZE
+        desc_b.step = ctypes.cast(cb_b, ctypes.c_void_p)
+
+        def step_a(user, context):
+            nonlocal a_calls
+            a_calls += 1
+            order.append("a")
+            entry = context.contents
+            contexts.append(
+                (entry.size, entry.tick_index, entry.seed, entry.fixed_dt_seconds,
+                 entry.world_generation))
+            if a_calls == 1:
+                if lib.mr_system_register(
+                        handle, ctypes.byref(desc_c), ctypes.byref(id_c)) != MR_OK:
+                    order.append("register-failed")
+            if a_calls == 2:
+                if lib.mr_system_unregister(handle, id_b.value) != MR_OK:
+                    order.append("unregister-failed")
+
+        cb_a = MR_TICK_STEP(step_a)
+        desc_a = MrSystemDesc()
+        desc_a.size = MR_SYSTEM_DESC_V0_SIZE
+        desc_a.step = ctypes.cast(cb_a, ctypes.c_void_p)
+        if lib.mr_system_register(handle, ctypes.byref(desc_a), ctypes.byref(id_a)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_system_register(a): {last_error(lib)}")
+            return failures + 1
+        if lib.mr_system_register(handle, ctypes.byref(desc_b), ctypes.byref(id_b)) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_system_register(b): {last_error(lib)}")
+            return failures + 1
+        expect(id_a.value != 0 and id_b.value == id_a.value + 1,
+            f"the ids are not monotonic from 1 ({id_a.value}, {id_b.value})")
+
+        base = tick_count()
+        if base is None:
+            return failures + 1
+        if not frames(1, 0.02):
+            return failures + 1
+        expect(a_calls == 2 and b_calls == 2 and c_calls == 0,
+            f"the first frame called a={a_calls} b={b_calls} c={c_calls}, "
+            "wanted 2/2/0 (registration deferred)")
+        expect(order == ["a", "b", "a", "b"],
+            f"the in-tick order was {order}, wanted a/b twice")
+        if not frames(1, 0.02):
+            return failures + 1
+        expect(a_calls == 4 and b_calls == 2 and c_calls == 2,
+            f"the second frame called a={a_calls} b={b_calls} c={c_calls}, "
+            "wanted 4/2/2 (removal deferred)")
+        expect(order == ["a", "b", "a", "b", "a", "c", "a", "c"],
+            f"the deferral order was {order}")
+        expect(all(context[0] == 32 for context in contexts),
+            "a tick context did not carry its 32-byte size")
+        expect(all(context[1] == base + index for index, context in enumerate(contexts)),
+            "the tick indices are not 0-based and monotonic")
+        expect(all(context[2] == 0x0123456789ABCDEF for context in contexts),
+            "the seed was not passed through unchanged")
+        expect(all(abs(context[3] - 0.01) < 1e-6 for context in contexts),
+            "the step length was not passed through unchanged")
+        expect(all(context[4] == (generation.value & 0xFFFFFFFF) for context in contexts),
+            "the world generation in the context does not match mr_world_generation")
+
+        if lib.mr_system_unregister(handle, id_a.value) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_system_unregister(a): {last_error(lib)}")
+            failures += 1
+        if lib.mr_system_unregister(handle, id_c.value) != MR_OK:
+            print(f"abi_ctypes: FAIL mr_system_unregister(c): {last_error(lib)}")
+            failures += 1
+
+        def step_noop(user, context):
+            pass
+
+        cb_noop = MR_TICK_STEP(step_noop)
+        noop = MrSystemDesc()
+        noop.size = MR_SYSTEM_DESC_V0_SIZE
+        noop.step = ctypes.cast(cb_noop, ctypes.c_void_p)
+        ids = []
+        for _index in range(64):
+            out = ctypes.c_uint32(0)
+            if lib.mr_system_register(handle, ctypes.byref(noop), ctypes.byref(out)) != MR_OK:
+                print(f"abi_ctypes: FAIL the table stopped at {len(ids)}: {last_error(lib)}")
+                break
+            ids.append(out.value)
+        expect(len(ids) == 64, f"the table holds {len(ids)} systems, wanted 64")
+        expect(all(ids[index] == ids[0] + index for index in range(len(ids))),
+            "the ids are not monotonic across the cap")
+        failures += refuse("mr_system_register?cap",
+            lambda: lib.mr_system_register(
+                handle, ctypes.byref(noop), ctypes.byref(ctypes.c_uint32())),
+            "mr_system_register: the system table already holds the maximum of 64 systems.")
+        for system in ids:
+            if lib.mr_system_unregister(handle, system) != MR_OK:
+                print(f"abi_ctypes: FAIL mr_system_unregister({system}): {last_error(lib)}")
+                failures += 1
+
+        if not write_tick_params(0.0, 8):
+            return failures + 1
+        stopped = tick_count()
+        if not frames(1):
+            return failures + 1
+        expect(tick_count() == stopped, "fixed_dt 0 did not restore the per-frame path")
+
+        print(f"abi_ctypes: ticks: per-frame default held, 5 steps per 50 ms, "
+              f"deferral and cap held, {refusals} call(s) refused")
+    finally:
+        lib.mr_destroy(handle)
+
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -4997,7 +5414,7 @@ def main() -> int:
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
-                 "world-sources"),
+                 "world-sources", "ticks"),
         default="both")
     args = parser.parse_args()
 
@@ -5068,6 +5485,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "world-sources":
         failures += run_world_sources_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "ticks":
+        failures += run_ticks_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

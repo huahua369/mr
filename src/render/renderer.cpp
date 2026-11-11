@@ -8572,6 +8572,12 @@ void Renderer::flushLightWrites()
     logForwardPlus();
 }
 
+void Renderer::flushRuntimeWrites()
+{
+    flushEntityTransforms();
+    flushLightWrites();
+}
+
 // Commits the deferred family switch (M7-05). The old family's shaders and
 // pipeline slots stay cached, so flipping back costs only the cluster buffers,
 // which retire when a scene leaves the family.

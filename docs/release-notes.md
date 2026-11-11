@@ -38,6 +38,8 @@ mr-0.1.0-windows-x64/
 
 **2026-11-08 口径注（M13-02 E2 收口）**：M13 收口门禁 `out/m13-02-verify.sh` 四段末行 `M13-02 verify: PASS`（`out/m13-02-verify.log.exit` = `0`），静态收口 `closure: 89 names, CMake 406 / 593, mr.h 86540 bytes; M13-01 recorded PASS`、`shader records: 114 md5 rows (110 live + 4 retired), 57 SPIR-V rows`，自跑 12 条历史像素臂全部 `identical`。**产品代码零改动**：公开面仍 89、产物仍 `110 = 55 + 55`、`add_test(` 6、CLI 79；发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮没有重新打包，按活树的新包算术仍是 178 份。仍未做：M4-03 的 macOS / Metal 真机、其余 31 份历史门禁的整跑。见[实施清单](implementation-checklist.md)「M13-02 E2 实施快照」与[架构](architecture.md) §5.56 的 E2 收口注、§12 第 82 条。
 
+**2026-11-11 口径注（M9-00 / M9-01 固定步长 tick）**：M9-00 只冻结、M9-01 同日实施。源码树的公开面由 **97** 抬到 **102**（`mr_set_tick_params` / `mr_get_tick_params` / `mr_system_register` / `mr_system_unregister` / `mr_tick_count`），`include/mr/mr.h` **91,092 → 95,194 B**，ctypes plain 67 → **70**、group 15 → **16**、`--arm` 21 → **22**；`mr.exe`、着色器产物 `110 = 55 + 55`、CLI 79、`add_test(` 6、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12 与 Release `abi/` 8 项全部未动。默认 `fixed_dt_seconds = 0` 的现役逐帧路径逐句保留，所以 12 条历史像素臂保持逐字节；只有显式写入 `[0.001, 0.1]` 的步长才启用库内累加器、系统回调与 seed 透传。发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮**没有重新打包**，按活树的新包算术仍是 **178 份**。门禁 `out/m9-01-verify.sh` 九段与 24 份历史门禁重钉结果见[实施清单](implementation-checklist.md)「M9-01 实施快照」与[架构](architecture.md) §5.60 的「M9-01 落地注」、§12 第 91 条：终轮 `M9-01 verify: PASS`、`.exit` 0，两配置零警告、CTest `6/6` ×2、普查 `102/102/102`、着色器 `110 = 55 + 55`、12 条历史像素臂 `identical`、两后端 `--ticks` 与 ctypes `--arm ticks` 两跑 PASS，24 份历史门禁 24/24 `exit=0`（历史批单独归档在 `out/m9-01-history.exit`）。
+
 ## 运行要求
 
 - Windows 10/11 x64，显卡驱动提供 Vulkan 1.x 或 D3D12。

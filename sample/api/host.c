@@ -27,7 +27,7 @@ static void usage(void)
         "                   [--visibility-gaps]\n"
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
-        "                   [--sprites]\n",
+        "                   [--sprites] [--ticks]\n",
         stderr);
 }
 
@@ -4378,6 +4378,474 @@ static int sprites_arm(MrRenderer* renderer, const char* capture)
     return 0;
 }
 
+/* Fixed-step tick arm (M9-01). Three systems prove the order and the context:
+ * the first one registers a third from inside a step and removes the second,
+ * both of which must land only at the end of the frame, and every callback
+ * checks the five context fields it can see. A splitmix64 stream is run twice
+ * from the same seed and compared byte for byte, then the 64-system cap and
+ * the frozen refusal texts close the arm. */
+typedef struct TickArmState
+{
+    MrRenderer* renderer;
+    uint32_t first_id;
+    uint32_t second_id;
+    uint32_t third_id;
+    int first_calls;
+    int second_calls;
+    int third_calls;
+    int first_expected;
+    int second_expected;
+    int third_expected;
+    int log_left;
+    int order_count;
+    char order[64];
+    int failures;
+    int block_third;
+    int remove_second;
+    uint64_t seed;
+    uint64_t hash;
+    uint32_t generation;
+} TickArmState;
+
+static TickArmState g_ticks;
+
+#define TICK_EXPECT(condition, text) \
+    do { \
+        if (!(condition)) { \
+            fprintf(stderr, "mr_api_host: ticks: %s\n", (text)); \
+            ++g_ticks.failures; \
+        } \
+    } while (0)
+
+static uint64_t ticks_splitmix(uint64_t value)
+{
+    value += 0x9E3779B97F4A7C15ull;
+    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+    value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+    return value ^ (value >> 31);
+}
+
+static void ticks_order(char symbol)
+{
+    if (g_ticks.order_count + 1 < (int)sizeof(g_ticks.order)) {
+        g_ticks.order[g_ticks.order_count++] = symbol;
+        g_ticks.order[g_ticks.order_count] = '\0';
+    }
+}
+
+static void ticks_check(const char* name, uint32_t id, int* expected,
+    const MrTickContext* context)
+{
+    if (context->size != (uint32_t)sizeof(MrTickContext)) {
+        fprintf(stderr, "mr_api_host: ticks: %s context size is %u\n",
+            name, (unsigned)context->size);
+        ++g_ticks.failures;
+    }
+    if (context->seed != g_ticks.seed) {
+        fprintf(stderr, "mr_api_host: ticks: %s saw seed 0x%016llx\n",
+            name, (unsigned long long)context->seed);
+        ++g_ticks.failures;
+    }
+    if (!(context->fixed_dt_seconds > 0.009999f && context->fixed_dt_seconds < 0.010001f)) {
+        fprintf(stderr, "mr_api_host: ticks: %s saw fixed_dt %.6f\n",
+            name, (double)context->fixed_dt_seconds);
+        ++g_ticks.failures;
+    }
+    if (context->world_generation != g_ticks.generation) {
+        fprintf(stderr, "mr_api_host: ticks: %s saw generation %u\n",
+            name, (unsigned)context->world_generation);
+        ++g_ticks.failures;
+    }
+    if (g_ticks.log_left > 0) {
+        printf("mr_api_host: ticks: system %u %s tick %llu | fixed_dt %.6f | "
+               "seed 0x%016llx | generation %u | size %u\n",
+            (unsigned)id, name, (unsigned long long)context->tick_index,
+            (double)context->fixed_dt_seconds,
+            (unsigned long long)context->seed,
+            (unsigned)context->world_generation, (unsigned)context->size);
+        --g_ticks.log_left;
+    }
+    if (*expected >= 0) {
+        if ((uint64_t)*expected != context->tick_index) {
+            fprintf(stderr, "mr_api_host: ticks: %s jumped from turn %d to %llu\n",
+                name, *expected, (unsigned long long)context->tick_index);
+            ++g_ticks.failures;
+        }
+        *expected = (int)context->tick_index + 1;
+    }
+}
+
+static void ticks_step_third(void* user, const MrTickContext* context)
+{
+    (void)user;
+    ticks_order('C');
+    ticks_check("third", g_ticks.third_id, &g_ticks.third_expected, context);
+    ++g_ticks.third_calls;
+}
+
+static void ticks_step_second(void* user, const MrTickContext* context)
+{
+    (void)user;
+    ticks_order('B');
+    ticks_check("second", g_ticks.second_id, &g_ticks.second_expected, context);
+    ++g_ticks.second_calls;
+}
+
+static void ticks_step_first(void* user, const MrTickContext* context)
+{
+    (void)user;
+    ticks_order('A');
+    ticks_check("first", g_ticks.first_id, &g_ticks.first_expected, context);
+    ++g_ticks.first_calls;
+    g_ticks.hash = ticks_splitmix(
+        g_ticks.hash ^ (g_ticks.seed + (uint64_t)g_ticks.first_calls));
+    if (g_ticks.first_calls == 1 && !g_ticks.block_third) {
+        MrSystemDesc desc = MR_SYSTEM_DESC_INIT;
+        desc.step = ticks_step_third;
+        if (mr_system_register(g_ticks.renderer, &desc, &g_ticks.third_id) != MR_OK) {
+            fprintf(stderr, "mr_api_host: ticks: registering the third system from a "
+                "step failed\n");
+            ++g_ticks.failures;
+        } else {
+            g_ticks.third_expected = (int)context->tick_index + 2;
+        }
+    }
+    if (g_ticks.first_calls == 2 && g_ticks.remove_second) {
+        if (mr_system_unregister(g_ticks.renderer, g_ticks.second_id) != MR_OK) {
+            fprintf(stderr, "mr_api_host: ticks: unregistering the second system from "
+                "a step failed\n");
+            ++g_ticks.failures;
+        }
+    }
+}
+
+static void ticks_step_noop(void* user, const MrTickContext* context)
+{
+    (void)user;
+    (void)context;
+}
+
+static int ticks_register(MrRenderer* renderer, void (*step)(void*, const MrTickContext*),
+    uint32_t* out_id)
+{
+    MrSystemDesc desc = MR_SYSTEM_DESC_INIT;
+    desc.step = step;
+    if (mr_system_register(renderer, &desc, out_id) != MR_OK) {
+        report("mr_system_register (ticks)");
+        return 0;
+    }
+    return 1;
+}
+
+static int ticks_refuse(const char* label, MrResult got, const char* want)
+{
+    char message[256];
+    if (got != MR_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "mr_api_host: ticks: %s was not refused\n", label);
+        return 0;
+    }
+    if (mr_get_last_error(message, (uint32_t)sizeof(message)) != MR_OK
+        || strcmp(message, want) != 0) {
+        fprintf(stderr, "mr_api_host: ticks: %s refused with %s\n", label, message);
+        return 0;
+    }
+    return 1;
+}
+
+static int ticks_arm(MrRenderer* renderer)
+{
+    MrTickParams params = MR_TICK_PARAMS_INIT;
+    MrTickParams read = MR_TICK_PARAMS_INIT;
+    MrSystemDesc desc = MR_SYSTEM_DESC_INIT;
+    uint32_t refusals = 0u;
+    uint32_t ids[64];
+    uint64_t count = 0u;
+    uint64_t base = 0u;
+    uint64_t stopped = 0u;
+    uint64_t world = 0u;
+    uint64_t first_hash = 0u;
+    uint64_t second_hash = 0u;
+    int waited = 0;
+    int index;
+
+    memset(&g_ticks, 0, sizeof(g_ticks));
+    g_ticks.renderer = renderer;
+    g_ticks.log_left = 3;
+    g_ticks.remove_second = 1;
+    g_ticks.first_expected = -1;
+    g_ticks.second_expected = -1;
+    g_ticks.third_expected = -1;
+
+    if (!wait_for_scene(renderer, "ticks", &waited)) {
+        return 1;
+    }
+    if (mr_get_tick_params(renderer, &read) != MR_OK) {
+        report("mr_get_tick_params (defaults)");
+        return 1;
+    }
+    TICK_EXPECT(read.fixed_dt_seconds == 0.0f && read.max_ticks_per_frame == 8u
+            && read.seed == 0u,
+        "the stored defaults are not fixed_dt 0 / cap 8 / seed 0");
+    if (mr_tick_count(renderer, &count) != MR_OK || count != 0u) {
+        fprintf(stderr, "mr_api_host: ticks: a fresh session reports %llu tick(s)\n",
+            (unsigned long long)count);
+        ++g_ticks.failures;
+    }
+    if (!run_frames(renderer, 2, "ticks")) {
+        return 1;
+    }
+    if (mr_tick_count(renderer, &count) != MR_OK || count != 0u) {
+        fprintf(stderr, "mr_api_host: ticks: the per-frame path reports %llu tick(s)\n",
+            (unsigned long long)count);
+        ++g_ticks.failures;
+    }
+
+    {
+        MrTickParams short_params = MR_TICK_PARAMS_INIT;
+        short_params.size = MR_TICK_PARAMS_V0_SIZE - 1u;
+        short_params.fixed_dt_seconds = 0.01f;
+        short_params.max_ticks_per_frame = 8u;
+        if (ticks_refuse("mr_set_tick_params short",
+                mr_set_tick_params(renderer, &short_params),
+                "mr_set_tick_params: struct size is below the v0 layout size.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+    }
+    {
+        MrTickParams bad = MR_TICK_PARAMS_INIT;
+        bad.fixed_dt_seconds = 0.0005f;
+        bad.max_ticks_per_frame = 8u;
+        if (ticks_refuse("mr_set_tick_params step",
+                mr_set_tick_params(renderer, &bad),
+                "mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+                "and max_ticks_per_frame within 1..64.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+    }
+    {
+        MrTickParams bad = MR_TICK_PARAMS_INIT;
+        bad.fixed_dt_seconds = 0.01f;
+        bad.max_ticks_per_frame = 65u;
+        if (ticks_refuse("mr_set_tick_params cap",
+                mr_set_tick_params(renderer, &bad),
+                "mr_set_tick_params: fixed_dt_seconds must be 0 or within [0.001, 0.1] "
+                "and max_ticks_per_frame within 1..64.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+    }
+    if (ticks_refuse("mr_set_tick_params null",
+            mr_set_tick_params(renderer, NULL),
+            "mr_set_tick_params: params is null.")) {
+        ++refusals;
+    } else {
+        ++g_ticks.failures;
+    }
+    {
+        MrSystemDesc short_desc = MR_SYSTEM_DESC_INIT;
+        uint32_t out = 0u;
+        short_desc.size = MR_SYSTEM_DESC_V0_SIZE - 1u;
+        short_desc.step = ticks_step_noop;
+        if (ticks_refuse("mr_system_register short",
+                mr_system_register(renderer, &short_desc, &out),
+                "mr_system_register: struct size is below the v0 layout size.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+    }
+    {
+        uint32_t out = 0u;
+        desc.step = ticks_step_noop;
+        if (ticks_refuse("mr_system_register null out",
+                mr_system_register(renderer, &desc, NULL),
+                "mr_system_register: out is null.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+        desc.step = NULL;
+        if (ticks_refuse("mr_system_register null step",
+                mr_system_register(renderer, &desc, &out),
+                "mr_system_register: step is null.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+    }
+    if (ticks_refuse("mr_system_unregister unknown",
+            mr_system_unregister(renderer, 999u),
+            "mr_system_unregister: system is not registered.")) {
+        ++refusals;
+    } else {
+        ++g_ticks.failures;
+    }
+    if (ticks_refuse("mr_tick_count null",
+            mr_tick_count(renderer, NULL),
+            "mr_tick_count: out is null.")) {
+        ++refusals;
+    } else {
+        ++g_ticks.failures;
+    }
+
+    params.fixed_dt_seconds = 0.01f;
+    params.max_ticks_per_frame = 8u;
+    params.seed = 0x0123456789ABCDEFull;
+    if (mr_set_tick_params(renderer, &params) != MR_OK) {
+        report("mr_set_tick_params (fixed step)");
+        return 1;
+    }
+    read = (MrTickParams)MR_TICK_PARAMS_INIT;
+    if (mr_get_tick_params(renderer, &read) != MR_OK) {
+        report("mr_get_tick_params (fixed step)");
+        return 1;
+    }
+    TICK_EXPECT(read.fixed_dt_seconds > 0.009999f && read.fixed_dt_seconds < 0.010001f
+            && read.max_ticks_per_frame == 8u && read.seed == params.seed,
+        "the tick parameters did not round-trip");
+    g_ticks.seed = params.seed;
+    if (mr_world_generation(renderer, &world) != MR_OK) {
+        report("mr_world_generation (ticks)");
+        return 1;
+    }
+    g_ticks.generation = (uint32_t)world;
+
+    if (mr_begin_frame(renderer, 0.05f) != MR_OK) {
+        report("mr_begin_frame (ticks, 50 ms)");
+        return 1;
+    }
+    if (mr_tick_count(renderer, &count) != MR_OK || count != 5u) {
+        fprintf(stderr, "mr_api_host: ticks: 50 ms at 10 ms made %llu tick(s)\n",
+            (unsigned long long)count);
+        ++g_ticks.failures;
+    }
+    base = count;
+
+    if (!ticks_register(renderer, ticks_step_first, &g_ticks.first_id)
+        || !ticks_register(renderer, ticks_step_second, &g_ticks.second_id)) {
+        return 1;
+    }
+    TICK_EXPECT(g_ticks.first_id != 0u && g_ticks.second_id == g_ticks.first_id + 1u,
+        "the system ids are not monotonic from 1");
+    g_ticks.first_expected = (int)base;
+    g_ticks.second_expected = (int)base;
+
+    if (mr_begin_frame(renderer, 0.02f) != MR_OK) {
+        report("mr_begin_frame (ticks, deferral)");
+        return 1;
+    }
+    TICK_EXPECT(g_ticks.first_calls == 2 && g_ticks.second_calls == 2
+            && g_ticks.third_calls == 0,
+        "the first frame did not call first=2 second=2 third=0");
+    TICK_EXPECT(strcmp(g_ticks.order, "ABAB") == 0,
+        "the first frame order is not ABAB");
+    if (mr_begin_frame(renderer, 0.02f) != MR_OK) {
+        report("mr_begin_frame (ticks, deferred apply)");
+        return 1;
+    }
+    TICK_EXPECT(g_ticks.first_calls == 4 && g_ticks.second_calls == 2
+            && g_ticks.third_calls == 2,
+        "the second frame did not call first=4 second=2 third=2");
+    TICK_EXPECT(strcmp(g_ticks.order, "ABABACAC") == 0,
+        "the deferral order is not ABABACAC");
+    TICK_EXPECT(g_ticks.third_id != 0u, "the deferred registration returned no id");
+
+    if (mr_system_unregister(renderer, g_ticks.first_id) != MR_OK
+        || mr_system_unregister(renderer, g_ticks.third_id) != MR_OK) {
+        report("mr_system_unregister (ticks, reset)");
+        return 1;
+    }
+    g_ticks.first_calls = 0;
+    g_ticks.first_expected = -1;
+    g_ticks.remove_second = 0;
+    g_ticks.block_third = 1;
+    g_ticks.hash = 0u;
+    if (!ticks_register(renderer, ticks_step_first, &g_ticks.first_id)) {
+        return 1;
+    }
+    if (mr_begin_frame(renderer, 0.05f) != MR_OK
+        || mr_begin_frame(renderer, 0.05f) != MR_OK) {
+        report("mr_begin_frame (ticks, first determinism run)");
+        return 1;
+    }
+    first_hash = g_ticks.hash;
+    g_ticks.first_calls = 0;
+    g_ticks.hash = 0u;
+    if (mr_begin_frame(renderer, 0.05f) != MR_OK
+        || mr_begin_frame(renderer, 0.05f) != MR_OK) {
+        report("mr_begin_frame (ticks, second determinism run)");
+        return 1;
+    }
+    second_hash = g_ticks.hash;
+    TICK_EXPECT(first_hash == second_hash, "the two tick sequences diverged");
+    printf("mr_api_host: ticks: sequence 0x%016llx twice\n",
+        (unsigned long long)first_hash);
+    if (mr_system_unregister(renderer, g_ticks.first_id) != MR_OK) {
+        report("mr_system_unregister (ticks, determinism)");
+        return 1;
+    }
+
+    for (index = 0; index < 64; ++index) {
+        if (!ticks_register(renderer, ticks_step_noop, &ids[index])) {
+            break;
+        }
+    }
+    TICK_EXPECT(index == 64, "the system table did not accept 64 systems");
+    desc = (MrSystemDesc)MR_SYSTEM_DESC_INIT;
+    desc.step = ticks_step_noop;
+    {
+        uint32_t out = 0u;
+        if (ticks_refuse("mr_system_register cap",
+                mr_system_register(renderer, &desc, &out),
+                "mr_system_register: the system table already holds the maximum of "
+                "64 systems.")) {
+            ++refusals;
+        } else {
+            ++g_ticks.failures;
+        }
+    }
+    for (index = 0; index < 64; ++index) {
+        if (mr_system_unregister(renderer, ids[index]) != MR_OK) {
+            report("mr_system_unregister (ticks, cap reset)");
+            return 1;
+        }
+    }
+
+    params = (MrTickParams)MR_TICK_PARAMS_INIT;
+    if (mr_set_tick_params(renderer, &params) != MR_OK) {
+        report("mr_set_tick_params (ticks, disable)");
+        return 1;
+    }
+    if (mr_tick_count(renderer, &stopped) != MR_OK) {
+        report("mr_tick_count (ticks, disable)");
+        return 1;
+    }
+    if (!run_frames(renderer, 1, "ticks")) {
+        return 1;
+    }
+    if (mr_tick_count(renderer, &count) != MR_OK || count != stopped) {
+        fprintf(stderr, "mr_api_host: ticks: fixed_dt 0 still reports %llu tick(s)\n",
+            (unsigned long long)count);
+        ++g_ticks.failures;
+    }
+
+    printf("mr_api_host: ticks: waited %d frame(s), order ABABACAC, %u refusal(s)\n",
+        waited, (unsigned)refusals);
+    if (g_ticks.failures != 0) {
+        fprintf(stderr, "mr_api_host: ticks: FAIL (%d problem(s))\n", g_ticks.failures);
+        return 1;
+    }
+    printf("mr_api_host: ticks: PASS\n");
+    return 0;
+}
+
+#undef TICK_EXPECT
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -4405,6 +4873,7 @@ int main(int argc, char** argv)
     int want_lights_runtime = 0;
     int want_world_sources = 0;
     int want_sprites = 0;
+    int want_ticks = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -4507,6 +4976,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--world-sources") == 0) {
             want_world_sources = 1;
+            continue;
+        }
+        if (strcmp(argument, "--ticks") == 0) {
+            want_ticks = 1;
             continue;
         }
         if (strcmp(argument, "--retain") == 0) {
@@ -4767,6 +5240,11 @@ int main(int argc, char** argv)
     }
 
     if (want_world_sources && world_sources_arm(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_ticks && ticks_arm(renderer) != 0) {
         mr_destroy(renderer);
         return 1;
     }

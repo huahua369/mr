@@ -500,7 +500,12 @@ set(MR_CAPI_SYMBOLS
   mr_world_load_add
   mr_world_load_remove
   mr_world_source_count
-  mr_world_source_info)
+  mr_world_source_info
+  mr_set_tick_params
+  mr_get_tick_params
+  mr_system_register
+  mr_system_unregister
+  mr_tick_count)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")
