@@ -42,6 +42,8 @@ mr-0.1.0-windows-x64/
 
 **2026-11-11 口径注（M9-02 M9 收口）**：M9 的收口批次 **0 符号**，产品代码零 diff（对 M9-01 提交 `8f500ac` 的 `src` / `include` / `sample` / `tests` / `shaders` / `assets` / `CMakeLists.txt` / `vcpkg.json` 为空），公开面停在 **102**、`mr.h` 95,194 B、着色器 `110 = 55 + 55`、CLI 79、`add_test(` 6、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12 全部未动。门禁 `out/m9-02-verify.sh` 六段末行 `M9-02 verify: PASS`（`.exit` 0）：静态收口与 12 条 `--no-async-load` 历史像素臂 `identical`，两后端 `--ticks` 与 ctypes `--arm ticks` 两跑重跑，`out/m9-01-history.exit` 的 **24 行 / 24 个 `exit=0`** 与 M9-01 的最终 PASS / `.exit` 0 读回，`--ticks` 墙钟 **2077 ms**（M9-01 记录 1561 ms，只记录、不设预算），三检查器 0 失败。发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮**没有重新打包**，按活树的新包算术仍是 **178 份**。M9-01 的未证明项（tick 间 BMP 同序对比、动画逐帧相等、跨平台逐位确定性、系统异常 / 优先级 / 并发）照旧。见[实施清单](implementation-checklist.md)「M9-02 M9 收口」与[架构](architecture.md) §5.60 的「M9-02 收口注」、§12 第 92 条。
 
+**2026-11-11 口径注（M10-02 物理 step 接线冻结）**：M10-02 只冻结、零代码。物理世界归宿主，经 M9 的 `mr_system_register` 接入，`mr.dll` 不新增任何物理符号；v1 只用 Jolt（`MR_PHYSICS_JOLT=ON` 时新增 `mr_physics_step` 样例目标），`MR_PHYSICS_NARROW` 仍只做探针；体只挂根节点、单位缩放、盒 / 球 / 胶囊三种宿主侧形状；dt 只取 `MrTickContext.fixed_dt_seconds`（样例 0.01 s / cap 8 / 120 tick），每 tick 后经 `mr_entity_set_transform` 回写、同帧折叠；装载代变化即重建体；单线程确定性只承诺同二进制同配置，Jolt 端口的 `CROSS_PLATFORM_DETERMINISTIC=OFF` 照旧。公开面仍 **102**、`mr.h` 95,194 B、着色器 `110 = 55 + 55`、CLI 79、`add_test(` 6、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12 全部未动；发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮没有重新打包。M10-03 的八段门禁计划、风险与不承诺见[实施清单](implementation-checklist.md)「M10-02 物理 step 接线冻结」与[架构](architecture.md) §5.61、§12 第 93 条。
+
 ## 运行要求
 
 - Windows 10/11 x64，显卡驱动提供 Vulkan 1.x 或 D3D12。

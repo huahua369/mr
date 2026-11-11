@@ -1199,6 +1199,21 @@ M9-00 第一次把「模拟在什么时刻被调用」写成契约。现役只�
 
 **M9-02 收口注（2026-11-11，0 符号）**。M9 的最后一格是门禁收口：产品代码零 diff（对 `8f500ac` 的 `src`、`include`、`sample`、`tests`、`shaders`、`assets`、`CMakeLists.txt`、`vcpkg.json` 为空），公开面停在 **102**、`mr.h` 95,194 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、Release `abi/` 8、`bin/` 0 份 DLL 全部未动。`out/m9-02-verify.sh` 六段末行 `M9-02 verify: PASS`（`.exit` 0）：静态收口 102 名 / 406 / 606 / 守卫 `5 + 52 + 16 + 29` / `applyKnob` 68 / ctypes 70 / 16 / 22；12 条历史像素臂以 `--no-async-load` 逐条 `identical`；两后端 `--ticks` 与 ctypes `--arm ticks` 两跑重跑（10 条拒绝 / 17 条拒绝、`sequence 0xdefd56fd081765a8 twice`）；`out/m9-01-verify/final.log` 的 `M9-01 verify: PASS` 与 `out/m9-01-verify.exit` 0 读回，`out/m9-01-history.exit` 的 24 行 / 24 个 `exit=0` 逐份对日志复核；`--ticks` 墙钟 2077 ms 只记录（M9-01 1561 ms），三检查器 0 失败。**替代**：不重跑干净构建 / CTest / 历史批，前者由产品零 diff 加 M9-01 读数替代，后者是约 2 小时批次已归档；M9-01 的未证明项照旧。M9 两格至此全部落地，公开面停在 **102**。
 
+### 5.61 物理 step 与变换回写（M10-02，2026-11-11 冻结、零代码）
+
+M9 的系统表第一次有了一个真实的模拟消费者：物理不是库里的世界，而是宿主注册的一条 `MrSystem`。M10-02 只冻结这条接线，**零代码、零符号**——公开面仍 102、`mr.h` 95,194 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12 全部未动。
+
+- **层次**：宿主自建 Jolt `PhysicsSystem`，用 `mr_system_register` 注册一条系统；库只提供 tick 回调与 `mr_entity_set_transform` 写通道，`mr.dll` 不新增物理符号、不新增物理头。M10-00 表 3 那句「物理进不了渲染器 ABI，也不该进」原样成立。
+- **后端**：v1 step 只用 Jolt；`MR_PHYSICS_NARROW` 保持探针身份。窄相没有宽相、迭代求解、多接触、摩擦、休眠、关节与旋转惯量，胶囊只平行世界 Y，接 step 只能演示单体数学；跨配置逐位证据仍归窄相，不转交 Jolt。
+- **构建**：不新增第三个开关。`MR_PHYSICS_JOLT=ON` 时在现有块内加 `mr_physics_step`（`sample/physics/step_host.cpp`），与 `mr_jolt_probe` 并列；默认 OFF 树零新目标、零新 DLL、零新 CTest。这也第一次让 Jolt 静态库与 `mr.dll` 同进程，M10-00 没测的 CRT / 符号共存进 M10-03 判据。
+- **体与节点**：一体一节点，只允许根节点（`MrNodeInfo.parent == MR_ENTITY_ID_NONE`）与单位缩放；形状由样例侧描述符给出（盒 / 球 / 胶囊 Y），不做网格碰撞体、不自动把 AABB 当碰撞体。根节点局部即世界，所以回写不需要父逆矩阵；子节点与非单位缩放在 v1 明确拒绝，而不是静默写错。
+- **时间与顺序**：只读 `MrTickContext.fixed_dt_seconds`，样例 `0.01 s`、cap 8、15 帧 × 0.1 s = 120 tick；`mr_begin_frame` 的帧 dt 不进 Jolt。系统仍按 M9 的「系统 → 动画 → 飞行相机 → 折叠」执行，因此物理只能写不被当前 clip 驱动的节点；样例断言无动画选择并用无 clip 夹具，公开面没有「谁在驱动这个节点」的查询，这条只能写成契约。
+- **回写**：`PhysicsSystem::Update(dt, 1, ...)` 成功后逐动态体读位置 + 归一化四元数，经 `mr_entity_set_transform` 写回，缩放保留；拒绝计数，任何拒绝让臂失败；同帧 N tick 时最后一次写生效，折叠仍在 `flushRuntimeWrites`。M9 的「无插值、无 alpha」原样继承。
+- **装载**：每 tick 比较 `context->world_generation`，变化即销毁全部体并按新场景重建；实体下标不跨装载，系统表 / tick 计数 / 参数按 M9 存活。缓存旧下标就是悬垂写。
+- **确定性**：单线程 `JobSystemSingleThreaded`、`Update(dt, 1, ...)`；承诺同二进制 + 同配置 + 同场景 + 同 dt 序列 + 同 seed → 变换字节相同，不承诺跨平台或跨配置。Jolt 端口硬写 `CROSS_PLATFORM_DETERMINISTIC=OFF`。
+- **失败语义**：`EPhysicsUpdateError != None` → 记录并跳过该 tick 的全部回写、停止继续步进；异常不得穿过 C 回调。M9-00 风险④「系统是宿主代码、不得抛出」在这里第一次有真实消费者。
+- **不做**：宿主可用的物理 API、子节点 / 复合形状 / 网格碰撞体、碰撞事件与查询、摩擦 / 弹性调参面、状态序列化、跨装载持久化、跨平台确定性；Jolt 的 14 → 15 端口 / 30 → 31 份文本欠账仍按 M10-00 表 3 挂账。十二条决定、八段门禁计划与十一条风险见清单「M10-02 物理 step 接线冻结」，登记见 §12 第 93 条。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
@@ -2170,6 +2185,8 @@ direct3d12  GPU: NVIDIA GeForce GTX 1650 (driver version 32.0.16.2101)
 
 
 92. **M9-02 门禁收口（2026-11-11，0 符号，M9 最后一格）**：产品代码零 diff、公开面停在 **102**、`mr.h` 95,194 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12、Release `abi/` 8 项、`bin/` 0 份 DLL 全部未动；新写的只有 `out/m9-02-verify.sh`（`out/` 不入库）。门禁六段末行 `M9-02 verify: PASS`、`.exit` 0：① 静态收口 102 名 / 406 / 606 / 守卫 `5 + 52 + 16 + 29` / `applyKnob` 68 / ctypes 70 / 16 / 22，产品路径对 `8f500ac` 零 diff；② 12 条历史像素臂 `--no-async-load` 逐条 `identical`；③ 默认臂 `tick lines=0`，D3D12 / Vulkan `--ticks` 各 PASS（`sequence 0xdefd56fd081765a8 twice`、10 条拒绝），ctypes `--arm ticks` 两跑同文（17 条拒绝）；④ `out/m9-01-verify/final.log` 末行 `M9-01 verify: PASS`、`.exit` 0，`out/m9-01-history.exit` 24 行 / 24 个 `exit=0`，逐份日志末行对账；⑤ `--ticks` 墙钟 2077 ms（M9-01 1561 ms，只记录）；⑥ 三检查器 `exit=0`。**偏离**：不重跑两配置干净构建、CTest、普查与 24 份历史门禁（产品零 diff + M9-01 读数替代；历史批约 2 小时，已归档）。M9-01 的未证明项（tick 间 BMP 同序对比、动画逐帧相等、跨平台逐位确定性、系统异常 / 优先级 / 并发）照旧登记。M9 的两格至此全部落地，公开面停在 **102**。
+
+93. **M10-02 物理 step 接线冻结（2026-11-11，实施前冻结、零代码）**：M9 系统表的第一条真实模拟消费者被钉成契约。**物理世界归宿主**：宿主自建 Jolt `PhysicsSystem`，用 `mr_system_register` 注册一条系统，库只提供 tick 回调与 `mr_entity_set_transform` 写通道，`mr.dll` 不新增物理符号、不新增物理头。**v1 只用 Jolt**，`MR_PHYSICS_NARROW` 保持探针（无宽相 / 迭代求解 / 多接触 / 摩擦 / 休眠 / 关节，胶囊只平行 Y）；`MR_PHYSICS_JOLT=ON` 时在现有块内加 `mr_physics_step`（`sample/physics/step_host.cpp`），不新增第三个开关，默认 OFF 树零新目标。**体只挂根节点**（`parent == MR_ENTITY_ID_NONE`）与单位缩放，形状由样例侧描述符给出（盒 / 球 / 胶囊 Y），不做网格碰撞体、不自动拿 AABB 当碰撞体。**时间只取 `MrTickContext.fixed_dt_seconds`**（样例 0.01 s / cap 8 / 15 × 0.1 s = 120 tick），帧 dt 不进 Jolt；系统仍按 M9 的「系统 → 动画 → 飞行相机 → 折叠」执行，物理只允许写不被当前 clip 驱动的节点。**回写**：`Update(dt, 1, ...)` 成功后逐动态体读位置 + 归一化四元数，经 `mr_entity_set_transform` 写回，拒绝计数、任何拒绝让臂失败，同帧最后一次写生效。**装载**：每 tick 比较 `world_generation`，变化即销毁并重建体，实体下标不跨装载。**确定性**：单线程 `JobSystemSingleThreaded`，只承诺同二进制 + 同配置 + 同场景 + 同 dt 序列 + 同 seed → 变换字节相同，Jolt 端口的 `CROSS_PLATFORM_DETERMINISTIC=OFF` 照旧。**失败**：`EPhysicsUpdateError != None` 即记录、跳过该 tick 全部回写并停止步进，异常不得穿过 C 回调。**本轮零代码**：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`CMakeLists.txt`、`vcpkg.json` 与三检查器一字未动；公开面仍 **102**、`mr.h` 95,194 B、产物 `110 = 55 + 55`、`add_test(` 6、CLI 79、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12。十二条决定、八段门禁计划（M10-03）与十一条风险见清单「M10-02 物理 step 接线冻结」，机制见 §5.61。
 
 ## 13. 里程碑映射
 
