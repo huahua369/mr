@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_stdinc.h>
 
 #include <cstdint>
 #include <cstring>
@@ -122,6 +123,18 @@ std::size_t mipByteSize(const Device::TextureMipData& mip)
         : static_cast<std::size_t>(mip.width) * mip.height * 4;
 }
 
+// SDL compares the requested backend against its own names -- "direct3d12" and
+// "vulkan" on this platform -- verbatim, and reports a mismatch as "driver
+// unsupported" before it ever tries a device. The short spelling is what hosts
+// and command lines usually type, so accept it instead of failing at create.
+const char* normalizedDriverName(const char* name)
+{
+    if (name && SDL_strcasecmp(name, "d3d12") == 0) {
+        return "direct3d12";
+    }
+    return name;
+}
+
 }
 
 Device::~Device()
@@ -146,9 +159,13 @@ bool Device::create(SDL_Window* window, const DeviceConfig& config, std::string&
     bool debug = config.debug;
     for (int attempt = 0; attempt < 2 && !device_; ++attempt) {
         if (config.driver) {
-            device_ = createDevice(requestedFormats, debug, config.driver);
+            const char* requestedDriver = normalizedDriverName(config.driver);
+            if (requestedDriver != config.driver) {
+                logInfo("Driver alias '%s' mapped to '%s'", config.driver, requestedDriver);
+            }
+            device_ = createDevice(requestedFormats, debug, requestedDriver);
             if (!device_) {
-                logWarn("GPU device creation failed for driver '%s': %s", config.driver, SDL_GetError());
+                logWarn("GPU device creation failed for driver '%s': %s", requestedDriver, SDL_GetError());
             }
         } else {
 #ifdef _WIN32
