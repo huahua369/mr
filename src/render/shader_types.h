@@ -293,6 +293,18 @@ struct FxaaPSUniforms
     float padding;
 };
 
+// M16-01 TAA resolve. The two matrices are the jittered view-projection of the
+// current and the previous frame this history slot was written with, so the
+// shader can turn the current depth back into world space and project it into
+// the history. params: x/y = 1 / target size, z = current-frame weight,
+// w = 1 when the slot holds a usable history.
+struct TaaPSUniforms
+{
+    glm::mat4 inverseViewProjection;
+    glm::mat4 previousViewProjection;
+    glm::vec4 params;
+};
+
 struct ShadowDebugPSUniforms
 {
     glm::vec4 params;
@@ -327,6 +339,7 @@ static_assert(std::is_trivially_copyable_v<SkyPSUniforms>);
 static_assert(std::is_trivially_copyable_v<TonemapPSUniforms>);
 static_assert(std::is_trivially_copyable_v<BloomPSUniforms>);
 static_assert(std::is_trivially_copyable_v<FxaaPSUniforms>);
+static_assert(std::is_trivially_copyable_v<TaaPSUniforms>);
 static_assert(std::is_trivially_copyable_v<ShadowDebugPSUniforms>);
 static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
 static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);

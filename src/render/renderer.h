@@ -86,6 +86,11 @@ struct RendererConfig
     float bloomThreshold = 1.0f;
     float bloomIntensity = 0.10f;
     bool fxaa = true;
+    // M16-01 temporal anti-aliasing (opt-in, default off). It needs a
+    // single-sample depth buffer to reproject through, so it is only valid with
+    // msaa == 1; initialize() refuses the combination instead of silently
+    // choosing one. Off keeps every historical pixel baseline byte-identical.
+    bool taa = false;
     bool instancing = true;
     bool oit = true;
     // Material sampler tiers (M6-04). Off keeps every opaque draw on the
@@ -611,6 +616,7 @@ public:
     // config_, so the overlay view needs no second getter.
     bool bloomRequested() const { return config_.bloom; }
     bool fxaaRequested() const { return config_.fxaa; }
+    bool taaRequested() const { return config_.taa; }
     bool oitRequested() const { return config_.oit; }
     bool transmissionRequested() const { return config_.transmission; }
     bool skinningRequested() const { return config_.skinning; }
@@ -1155,6 +1161,20 @@ private:
         // anti-aliasing pass gets a sampleable source in every mode and the
         // screenshot path reuses the exact same shader chain.
         gpu::Texture ldrColor;
+        // TAA (M16-01): two RGBA16F HDR colors per slot, ping-ponged so the
+        // pass reads the previous resolve of this slot and writes the current
+        // one. The slot's fence is waited before recording, which is what makes
+        // reusing this slot's own history safe with two frames in flight.
+        gpu::Texture taaColor[2];
+        // The jittered view-projection this slot rendered the current frame
+        // with, and the one its history was resolved against. Both include the
+        // sub-pixel jitter so the reprojection matches the depth it samples.
+        glm::mat4 taaViewProjection{ 1.0f };
+        glm::mat4 taaPrevViewProjection{ 1.0f };
+        // Index taaColor is written this frame; 1 - index holds the history.
+        std::uint32_t taaIndex = 0;
+        // False after a resize or a scene swap, and on the slot's first use.
+        bool taaHistoryValid = false;
     };
 
     // The view and depth one renderContent call runs against. A viewport with
@@ -1688,6 +1708,18 @@ private:
         SDL_GPUTexture* target,
         SDL_GPUGraphicsPipeline* pipeline,
         bool targetSrgb);
+    // M16-01: resolves the current jittered HDR frame against this slot's
+    // history. The caller passes the color to resolve and the ping-pong target;
+    // the pass flips the slot's index and marks the history valid afterwards.
+    void renderTaa(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        SDL_GPUTexture* sourceColor,
+        SDL_GPUTexture* target);
+    // Drops every slot's history: resize, scene swap and the debug views use it,
+    // because a reprojection across those boundaries samples content that no
+    // longer corresponds to the current depth.
+    void resetTaaHistory();
     void renderShadowMapDebug(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* target,
@@ -1836,6 +1868,8 @@ private:
     gpu::Shader bloomUpsampleFragmentShader_;
     gpu::Shader fxaaVertexShader_;
     gpu::Shader fxaaFragmentShader_;
+    gpu::Shader taaVertexShader_;
+    gpu::Shader taaFragmentShader_;
 
     // Indexed by scenePipelineSlot(variant, kind) + doubleSided, and by
     // variant for the depth-only pass. Slots the scene never draws with stay
@@ -1864,6 +1898,7 @@ private:
     gpu::GraphicsPipeline bloomUpsamplePipeline_;
     gpu::GraphicsPipeline fxaaSwapchainPipeline_;
     gpu::GraphicsPipeline fxaaScreenshotPipeline_;
+    gpu::GraphicsPipeline taaPipeline_;
 
     // Borrowed from the retained scene of the displayed entry, which owns them
     // for as long as the registry keeps it.
@@ -1881,6 +1916,9 @@ private:
     // the border at the frame edges, where repeat wrapping would sample the
     // opposite edge instead of the edge texel.
     gpu::Sampler postSampler_;
+    // Nearest clamp-to-edge sampler for the depth the TAA resolve reprojects;
+    // linear depth filtering would blend across silhouette depths.
+    gpu::Sampler taaDepthSampler_;
     gpu::Sampler spriteSampler_;
     glm::mat4 shadowViewProjection_{ 1.0f };
     float shadowWorldTexelSize_ = 1.0f;
@@ -2054,6 +2092,15 @@ private:
     float bloomThreshold_ = 1.0f;
     float bloomIntensity_ = 0.10f;
     bool fxaaEnabled_ = true;
+    // M16-01: startup-fixed like the other pass switches. taaPhase_ indexes the
+    // eight-sample Halton(2,3) jitter sequence and advances once per main-frame
+    // renderContent, so a fixed frame count reproduces the same capture.
+    bool taaEnabled_ = false;
+    std::uint32_t taaPhase_ = 0;
+    // The current-frame weight of the temporal blend (1/8, the length of the
+    // jitter cycle). Copied into the pass uniform so the shader holds no
+    // constant that the C++ side cannot explain.
+    static constexpr float kTaaBlend = 0.125f;
 
     bool postEnabled() const { return bloomEnabled_ || fxaaEnabled_; }
 
@@ -2201,6 +2248,7 @@ private:
         PassTimingScene,
         PassTimingTransmission,
         PassTimingOit,
+        PassTimingTaa,
         PassTimingBloom,
         PassTimingTonemap,
         PassTimingFxaa,
@@ -2227,6 +2275,7 @@ private:
         { "scene" },
         { "transmission" },
         { "OIT" },
+        { "TAA" },
         { "bloom" },
         { "tonemap" },
         { "FXAA" },

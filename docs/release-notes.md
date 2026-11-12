@@ -51,10 +51,10 @@ mr-0.1.0-windows-x64/
 | 项 | 值 |
 | --- | --- |
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
-| 字节 | `25,914,648` |
-| sha256 | `ac70e681da920ed182d20f0bfec268fdd76fb3cad6c3111d322555675f7f9c22` |
-| 文件 | `233`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 110 着色器 + 30 许可 + 1 声明 + 1 README） |
-| 着色器 | `110` = `55` `.dxil` + `55` `.spv` |
+| 字节 | `25,932,428` |
+| sha256 | `7d1856c4bd020da46d8a1f57a66e5c6329abbc13bd94ecb676a1471cbeb744db` |
+| 文件 | `237`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 114 着色器 + 30 许可 + 1 声明 + 1 README） |
+| 着色器 | `114` = `57` `.dxil` + `57` `.spv` |
 | 导出 | `102` |
 
 包内布局（解压后顶层目录即 `mr-0.1.0-windows-x64-sdk/`）：
@@ -74,7 +74,7 @@ mr-0.1.0-windows-x64-sdk/
   include/mr/mr_version.h    配置期生成的版本与 ABI 宏
   include/SDL3/              静态形态所需的 SDL3 头（75 份）
   api-manifest.txt           102 个导出名的冻结清单
-  shaders/                   110 份着色器产物（55 DXIL + 55 SPIR-V）
+  shaders/                   114 份着色器产物（57 DXIL + 57 SPIR-V）
   LICENSES/                  30 份逐字许可文本
   third-party-licenses.md    第三方许可与声明
   README.md                  SDK 使用说明与限制

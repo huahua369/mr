@@ -77,6 +77,8 @@ struct Options
     float bloomThreshold = 1.0f;
     float bloomIntensity = 0.10f;
     bool fxaa = true;
+    // M16-01: opt-in temporal anti-aliasing. Requires --msaa 1; refused below.
+    bool taa = false;
     bool lod = true;
     int lodMaxLevel = 3;
     bool lodDebug = false;
@@ -172,6 +174,7 @@ void printUsage()
         "  --bloom-threshold V  bloom soft-knee threshold on exposure-scaled HDR, 0-100 (default 1.0)\n"
         "  --bloom-intensity V  bloom contribution scale in the composite, 0-10 (default 0.10)\n"
         "  --no-fxaa            skip the FXAA pass and write the tonemap result directly\n"
+        "  --taa                resolve with 8-phase temporal AA (requires --msaa 1)\n"
         "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
         "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
@@ -461,6 +464,8 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.bloom = false;
         } else if (argument == "--no-fxaa") {
             options.fxaa = false;
+        } else if (argument == "--taa") {
+            options.taa = true;
         } else if (argument == "--no-lod") {
             options.lod = false;
         } else if (argument == "--lod-max-level") {
@@ -704,6 +709,14 @@ bool parseOptions(int argc, char** argv, Options& options)
         // The synchronous path decodes one file inline; merging lives in the
         // loader worker, so this combination is refused before a device exists.
         mr::logError("--no-async-load cannot be combined with more than one --model.");
+        return false;
+    }
+    if (options.taa && options.msaa > 1) {
+        // The resolve reprojects through the depth buffer; MSAA has no
+        // single-sample depth to sample. Refused up front instead of silently
+        // turning one of the two off.
+        mr::logError("--taa requires --msaa 1: the resolve reprojects through the "
+            "single-sample depth buffer.");
         return false;
     }
     if (!options.asyncLoad && !options.loadDuring.empty()) {
@@ -1096,6 +1109,7 @@ int main(int argc, char** argv)
         rendererConfig.bloomThreshold = options.bloomThreshold;
         rendererConfig.bloomIntensity = options.bloomIntensity;
         rendererConfig.fxaa = options.fxaa;
+        rendererConfig.taa = options.taa;
         rendererConfig.lod = options.lod;
         rendererConfig.lodMaxLevel = options.lodMaxLevel;
         rendererConfig.lodDebug = options.lodDebug;

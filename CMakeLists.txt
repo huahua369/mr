@@ -270,6 +270,9 @@ mr_add_shader_variant(bloom_upsample vertex VSMain)
 mr_add_shader_variant(bloom_upsample fragment PSMain)
 mr_add_shader_variant(fxaa vertex VSMain)
 mr_add_shader_variant(fxaa fragment PSMain)
+# M16-01 temporal anti-aliasing resolve (opt-in, default off; requires MSAA 1).
+mr_add_shader_variant(taa vertex VSMain)
+mr_add_shader_variant(taa fragment PSMain)
 
 # CI (M4-05) reads the registered product list and the dxil.dll the build
 # validated with instead of globbing the shader dir or guessing vcpkg's layout;

@@ -334,6 +334,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--bloom-threshold V` | Bloom 软膝阈值，作用于曝光之后的亮度，0–100，默认 1.0；knee 固定为 `0.6 × threshold` |
 | `--bloom-intensity V` | Bloom 在 tonemap 合成中的强度，0–10，默认 0.10 |
 | `--no-fxaa` | 关闭 FXAA，tonemap 直接写交换链/截图目标，不分配 LDR 离屏目标 |
+| `--taa` | 8 相 Halton(2,3) 抖动的时间性抗锯齿（M16-01），默认 OFF。resolve 在 tonemap/bloom 之前读 HDR 与深度，历史按帧槽 ping-pong；**必须配 `--msaa 1`**，与 2/4/8 组合在参数解析阶段报错退出。v1 无逐物体 motion vector，动画/蒙皮/morph/透射/精灵拖影是已知限制；`--screenshot` 只截当前帧、不预热，TAA 证据用 `--capture-at N=FILE`（建议 N ≥ 16） |
 | `--no-lod` | 忽略 `MSFT_lod` 链，所有打标图元按级别 0 绘制（A/B、回归与退路） |
 | `--lod-max-level N` | 运行期钳制可选的最高级别 0–3，默认 3；链仍按覆盖率选级，只是不超过该级。>3 在参数解析阶段报错退出 |
 | `--lod-debug` | 叠加当前选中级别的世界 AABB 线框（L0 绿 / L1 黄 / L2 青 / L3 品红 / 整链丢弃标暗红），上限 512 框 |
