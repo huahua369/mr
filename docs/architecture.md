@@ -1250,6 +1250,8 @@ TAA 在本树可做，但不能直接替换默认的 MSAA 4×，因为现役有�
 
 **M16-04 注（2026-11-12，未落地）**：为让 Vulkan 捕获恢复时域累积又保持逐字节，试了两条路径并都回退——① 每槽增加一张只作拷贝目的地/采样源的 `taaHistory`（`SDL_CopyGPUTextureToTexture` 回拷，捕获跑 8 帧 warm-up），两跑 md5 仍不同（`CE6B1691…` / `B98B141E…`）；② 把 8 帧 warm-up 与捕获帧并进同一个 command buffer，历史读不再跨提交，两跑仍不同（`1A9C1AC7…` / `B78DA16D…`）。这说明根因既不只是「历史纹理曾是渲染目标」也不只是「跨提交」，剩余怀疑在 SDL_GPU Vulkan 对同一批目标反复「渲染目标 ↔ 采样源」切换的屏障/布局跟踪；未再下钻。源码回退后 `git diff` 为空，Vulkan 两跑恢复 `F82F4A96…`、账本 `0 live`；D3D12 复跑被环境挡住（`--driver d3d12` 设备创建失败，同机 Vulkan 正常），沿用 M16-03 的 `7B7F1620…` 读数。逐条见清单「M16-04 Vulkan TAA 捕获时域收敛尝试」。
 
+**M16-05 注（2026-11-12）**：TAA 从「仅 CLI」扩成 C ABI 运行期开关——`MrPassToggleParams` 尾部追加 `taa`（`MR_PASS_TOGGLE_PARAMS_TAA_SIZE` 24 B，v0 span 仍 20 B，旧宿主行为不变），`taa` 请求为 1 而实况 MSAA ≠ 1 时整组拒绝；渲染器新增 `setTaaEnabled`，开启时清历史/相位、关闭时用 `retireTargets` 回收每槽两张 `taaColor`，着色器/管线/深度采样器改为目标门上的惰性 `ensureTaaResources`（默认 TAA 关的启动对象集合不变），`setDebugView` 补上 TAA 旁路与恢复。Vulkan ctypes 探针实测 msaa 1 开/关/再开全部落地、开关两次捕获 md5 不同、三个生命周期账本 `0 live`，msaa 4 拒绝且请求不落，v0 span 毒尾未被读写；CLI 两跑仍 `F82F4A96…`。冻结面：`mr.h` 95,901 B、SDK 237 文件 / 26,700,690 B / sha256 `dfabc058…`、导出仍 102、CTest 6/6、`M15-00 verify: PASS`。D3D12 受本轮环境限制未实测。逐条见清单「M16-05 C ABI TAA 动态开关」。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
@@ -2245,6 +2247,8 @@ direct3d12  GPU: NVIDIA GeForce GTX 1650 (driver version 32.0.16.2101)
 103. **M16-02 Vulkan 设备创建修复（2026-11-12，工具链 + TAA 关闭泄漏）**：`--driver vulkan` 失败根因是 classic vcpkg 树的 `x64-windows-static` SDL3 3.4.14 缺 `vulkan` feature（`vcpkg status` 只在 `x64-windows` 记录该 feature；`SDL3-static.lib` 无 `vulkan-1.dll` 字符串；探针只列出 `direct3d12`），不是驱动或 loader。`vcpkg install 'sdl3[vulkan]:x64-windows-static' --classic --recurse` 后重链：探针列出 `direct3d12, vulkan`，`mr.exe --driver vulkan --hidden` 以 `GPU driver: vulkan` / SPIR-V / `0 live` 退出，`--gpu-debug` 0 Validation Error。同批补 `Renderer::shutdown` 的 `taaColor[0/1]` 与 `taaDepthSampler_` 释放，TAA 账本从 `5 live` 回到 `0 live`。**没证明**：Vulkan TAA 逐字节确定性（204 px / 0.09% 漂移；D3D12 两跑相同）、`--hidden` Vulkan 交换链（M4-01 旧限制）、Linux / macOS。SDK 重打为 **237 文件 / 26,692,556 B / sha256 `e4d8056c…`**。机制见 §5.68，逐条见清单「M16-02 Vulkan 设备创建修复」。
 
 104. **M16-03 Vulkan TAA 捕获确定性（2026-11-12，0 新符号）**：Vulkan 上跨提交读取 TAA 历史纹理两跑不可复现（排除深度采样、warm-up 帧数、GPU idle、load-op 与提交拆分；根因在 SDL_GPU Vulkan/驱动层）。捕获路径改为 `resetTaaHistory()` 后单帧抖动（窗口仍累积），Vulkan `--screenshot` / `--capture-at 16` 两跑 md5 同为 `F82F4A96…`，D3D12 两跑同为 `7B7F1620…`；跨后端仍不同，账本 `0 live`。**限制**：捕获不是窗口的时序收敛图；Vulkan 历史纹理跨提交可复现的根因未定。机制见 §5.68 的 M16-03 注，逐条见清单「M16-03 Vulkan TAA 捕获确定性」。
+
+105. **M16-05 C ABI TAA 动态开关（2026-11-12，0 新符号）**：`MrPassToggleParams` 追加尾部 `taa`（span 24 B，v0 仍 20 B），set 在 `taa=1` 且实况 MSAA ≠ 1 时整组拒绝；渲染器 `setTaaEnabled` 清历史/相位并在关闭时 `retireTargets` 回收 `taaColor`，着色器/管线/深度采样器改为 `ensureTaaResources` 的惰性创建，`setDebugView` 补 TAA 旁路与恢复。Vulkan ctypes 探针：msaa 1 开/关/再开落地、开关两次捕获 md5 不同、账本 `0 live`；msaa 4 拒绝且请求不落；v0 span 毒尾未被读写。冻结面 `mr.h` 95,901 B、SDK 237 / 26,700,690 B / `dfabc058…`、导出 102、CTest 6/6、`M15-00 verify: PASS`。**限制**：D3D12 受环境限制未实测；窗口收敛画质与 resize/换场景组合无量化臂。机制见 §5.68 的 M16-05 注，逐条见清单「M16-05 C ABI TAA 动态开关」。
 
 ## 13. 里程碑映射
 

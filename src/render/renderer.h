@@ -598,6 +598,7 @@ public:
     void setFxaaEnabled(bool enabled);
     void setOitEnabled(bool enabled);
     void setTransmissionEnabled(bool enabled);
+    void setTaaEnabled(bool enabled);
     void setSkinningEnabled(bool enabled);
     void setMorphEnabled(bool enabled);
     void setIblEnabled(bool enabled);
@@ -1556,6 +1557,10 @@ private:
     // convenience form, the host's last notification in the attached form.
     void windowPixelSize(int& width, int& height) const;
     bool ensureTargets(int width, int height, std::string& error);
+    // M16-05: the resolve shaders, pipeline and depth sampler exist only while
+    // the pass is on, so a runtime enable creates them on the frame's target
+    // gate instead of at initialize.
+    bool ensureTaaResources(std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
     // Recreates the viewport's colour/depth pair when the requested size moved.
     // The caller has already waited the host fence on every path that could

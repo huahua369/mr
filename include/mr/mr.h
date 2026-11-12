@@ -447,7 +447,7 @@ extern "C"
      * one it takes:
      *   - the target gate. It runs at the start of every frame and rebuilds the
      *     offscreen targets inside that frame when a toggle changed which targets
-     *     exist. The four pass toggles take it, so their picture changes on the
+     *     exist. The five pass toggles take it, so their picture changes on the
      *     next mr_begin_frame and no scene load is needed.
      *   - the load tail. It runs when a scene is adopted, which a host asks for
      *     with mr_load_model -- the same model path is enough, and a resident
@@ -462,12 +462,15 @@ extern "C"
      * the matching get unless the whole struct is meant as written.
      * ------------------------------------------------------------------- */
 
-    /* Group 10: the four post-processing and blending passes. Disabling one
+    /* Group 10: the five post-processing and blending passes. Disabling one
      * retires its targets, enabling one allocates them again, and both happen
      * inside the frame that first sees the change. oit additionally decides
      * whether the weight and accumulation textures exist, which is also what the
      * MSAA support probe looked at when the device was set up; a host that turns
-     * it on at a sample count the probe had rejected gets no new probe. */
+     * it on at a sample count the probe had rejected gets no new probe. taa is
+     * the tail field of M16-05: its resolve reprojects through a single-sample
+     * depth buffer, so a create-time msaa other than 1 makes the set refuse the
+     * whole group instead of leaving the pass half-configured. */
     typedef struct MrPassToggleParams
     {
         uint32_t size;
@@ -475,13 +478,21 @@ extern "C"
         uint32_t fxaa;
         uint32_t oit;
         uint32_t transmission;
+        /* Temporal anti-aliasing (M16-05). Enabling allocates the resolve pair,
+         * the depth sampler and the resolve pipeline on the next frame, and
+         * disabling retires the pair; requires MrDesc.msaa == 1. */
+        uint32_t taa;
     } MrPassToggleParams;
 
 /* Span of the layout first published: every field through transmission. */
 #define MR_PASS_TOGGLE_PARAMS_V0_SIZE MR_FIELD_SPAN(MrPassToggleParams, transmission)
 
+/* Span the M16-05 tail field was published with. A host that declares only the
+ * v0 span keeps the four-pass behaviour it was written for. */
+#define MR_PASS_TOGGLE_PARAMS_TAA_SIZE MR_FIELD_SPAN(MrPassToggleParams, taa)
+
 #define MR_PASS_TOGGLE_PARAMS_INIT \
-    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0 }
+    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0, 0 }
 
     /* Group 11: the two skinned-animation channels and the two device objects
      * sized by a request. skinning and morph are read by the load of the next

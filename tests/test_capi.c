@@ -359,6 +359,23 @@ static void testDescriptorInitialiser(void)
     CHECK(desc.size == MR_DESC_LATEST_SIZE + 4u);
 }
 
+/* M16-05 appended taa to the pass-toggle group. The v0 span stays where it was
+ * published, so a host built against the earlier header keeps the four-pass
+ * behaviour; the initialiser declares the whole struct and zeroes the tail. */
+static void testPassToggleInitialiser(void)
+{
+    MrPassToggleParams toggles = MR_PASS_TOGGLE_PARAMS_INIT;
+    CHECK(MR_PASS_TOGGLE_PARAMS_V0_SIZE == 20u);
+    CHECK(MR_PASS_TOGGLE_PARAMS_TAA_SIZE == 24u);
+    CHECK(toggles.size == (uint32_t)sizeof(MrPassToggleParams));
+    CHECK(toggles.size == MR_PASS_TOGGLE_PARAMS_TAA_SIZE);
+    CHECK(toggles.bloom == 0u);
+    CHECK(toggles.fxaa == 0u);
+    CHECK(toggles.oit == 0u);
+    CHECK(toggles.transmission == 0u);
+    CHECK(toggles.taa == 0u);
+}
+
 /* The event enumerators are what a host writes into MrEvent, so they are pinned
  * by value for the same reason the MrResult ones are. Unknown values are the
  * documented no-op, which is why the enums stop where the library stops. */
@@ -820,6 +837,7 @@ int main(void)
     testVersionIsDerived();
     testResultValues();
     testDescriptorInitialiser();
+    testPassToggleInitialiser();
     testEventEnumValues();
     testEntityTransformInitialiser();
     testEmptyErrorIsAValidCopy();

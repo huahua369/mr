@@ -5076,6 +5076,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **处置**：两条路径全部回退，保留 M16-03 现状（捕获 `resetTaaHistory()` 后单帧抖动），`git diff` 为空。Vulkan 复跑两跑恢复到 `F82F4A96128B4B3B789881F98868C9B1`（`out/m16-04r-vk-1/2.bmp`），账本 `0 live`。D3D12 复跑本轮被环境挡住：`--driver d3d12` 报 `SDL_HINT_GPU_DRIVER d3d12 unsupported!` 且设备创建失败（同机 Vulkan 正常、系统日志无 TDR 事件），M16-03 的 D3D12 读数 `7B7F16204E0AFFF6FC8F3672B916DFBC` 来自同一份源码 13:32 的实测，未被本轮改动。
 
+## M16-05 C ABI TAA 动态开关（2026-11-12，作者指令「taa改成动态修改启用」）
+
+**落点**：`MrPassToggleParams` 尾部追加 `taa`（不新增导出符号），并发布 `MR_PASS_TOGGLE_PARAMS_TAA_SIZE`；`MR_PASS_TOGGLE_PARAMS_V0_SIZE` 保持 20 字节（through `transmission`），所以旧头编译的宿主行为不变。`mr_set_pass_toggle_params` 只在声明的 span ≥ 24 时读 `taa`，`mr_get_pass_toggle_params` 同条件回写；`taa` 请求为 1 且实况 MSAA ≠ 1 时整组拒绝（`MR_ERR_INVALID_ARGUMENT`，文案 `mr_set_pass_toggle_params: taa requires MrDesc.msaa 1.`），不会只落其余四个字段。渲染器侧新增 `setTaaEnabled`：请求存进 `config_.taa`（`taaRequested()` 既有），运行状态 `taaEnabled_` 受 MSAA 与 debug view 约束；开启时清历史/相位/`taaIndex`，关闭时把每槽两张 `taaColor` 交给 `retireTargets` 回收。着色器、resolve 管线与深度最近邻采样器改为惰性创建（`ensureTaaResources`，由每帧 `ensureTargets` 的目标门与 `createPostResources` 共用），因此默认（TAA 关）的启动对象集合与历史读数不变。`setDebugView` 补上 TAA 的旁路与恢复（此前只旁路 OIT/bloom/FXAA），状态翻转时重置历史。
+
+**读数（Vulkan 640×360，ctypes 探针 `out/m16-05-probe.py`）**：msaa 1 下 `taa 0 → 1` 写入后 8 帧回读 1、关闭 2 帧回读 0、再次开启回读 1；开启/关闭两次 `mr_capture` 的 md5 分别为 `AFD105873C2207FC8E47CDA420352ED7` / `15EA0FFC5E972C943736416F167AF45D`（画面确实不同）；三次渲染器生命周期的账本均 `0 live`。msaa 4 下 `taa=1` 返回 1 且文案命中，请求保持 0。v0 span（20 字节）读写成功，越过 span 的毒尾 `0xDDDDDDDD` 未被读改写，且 v0 写入的 `taa` 毒值 1 未把 pass 打开。CLI 回归：`--taa --msaa 1 --capture-at 16` 两跑仍同为 `F82F4A96…`。构建零警告，CTest `6/6`，`out/m15-00-verify.sh` 末行 `M15-00 verify: PASS`（smoke 三臂 exit 0）。
+
+**冻结面重钉**：`mr.h` 95,194 → **95,901 B**（仍是 ASCII、零 SDL 类型）；`out/m15-00-verify.sh` 的静态收口断言与注释同批改到 95,901；SDK 重打为 **237 文件 / 26,700,690 B / sha256 `dfabc058…`**（`mr.dll` 变化，着色器仍 114），release-notes 的 SDK 表与 `check_sdk --require-docs` 同批对齐。导出仍 **102**，运行包仍 134 文件 / `345552fd…`，CLI 80 个 flag、`add_test(` 6、许可普查 14 / 30 / 156 均未动。
+
+**没证明 / 限制**：本机 D3D12 设备创建仍失败（`SDL_HINT_GPU_DRIVER d3d12 unsupported!`，M16-04 记录的环境问题），动态开关只有 Vulkan 实测；窗口时域收敛画质、TAA 与 FXAA 叠加的观感、动态开启后的 resize/换场景组合没有量化臂；历史门禁里仍钉 `mr.h` 95,194 的 M7–M13 脚本未重钉（与 110/55 的旧账合并，整跑前需按 95,901 / 114 / 57 重钉）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

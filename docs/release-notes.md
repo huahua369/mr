@@ -51,8 +51,8 @@ mr-0.1.0-windows-x64/
 | 项 | 值 |
 | --- | --- |
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
-| 字节 | `26,692,556` |
-| sha256 | `e4d8056cc0add9d09af7b09706f9bfef7678c35b7eeb120c92c49b0ba9c533da` |
+| 字节 | `26,700,690` |
+| sha256 | `dfabc058bb294c52bccc0809f67e52d08137a54acb67e4762bfce0a481d9b589` |
 | 文件 | `237`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 114 着色器 + 30 许可 + 1 声明 + 1 README） |
 | 着色器 | `114` = `57` `.dxil` + `57` `.spv` |
 | 导出 | `102` |
