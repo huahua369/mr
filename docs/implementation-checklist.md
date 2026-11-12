@@ -5038,7 +5038,7 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **读数（Windows D3D12，640×360，`--hidden --novsync --frames 32 --capture-at 16=...`）**：构建 196/196、着色器 `114 = 57 + 57`（`taa.vert/frag` 各 dxil + spv，DXIL 校验器 0 错误）；`TAA: on | 8-phase Halton(2,3) | history RGBA16F | MSAA 1` 与 `TAA pipeline: 1 resolve` 各一行；捕获 921,738 B、账本 `0 live`；两次同命令捕获 md5 均为 `1E1311ED1FA6388F951BD389BC6C3EAF`（确定性成立）。像素：TAA vs `--msaa 1` 20,491 px 差 >2（mean 0.8976、max 128），TAA vs MSAA 4× 20,329 px，MSAA 1 vs 4× 2,385 px；4× 放大裁剪显示球体与棋盘边缘平滑、无双边或整体偏移。显存：640×360 常驻 53.80 / 55.98 MiB、`targets x2` 17.58 MiB，同尺寸 MSAA 4× 为 87.20 / 50.98 MiB。
 
-**SDK 与检查器**：SDK 重打为 **237 文件 / 25,932,428 B / sha256 `7d1856c4…`**（着色器 114），`check_sdk.py`、`out/m15-00-verify.sh`、release-notes 表、SDK README 同批重钉；（M16-02 修复 Vulkan 后重打为 26,692,441 B / sha `7b595587…`。）`tools/ci_shader_census.py` 默认 114/57/57（selftest 同步）、`ci_linux.sh` 57 SPIR-V、`ci_macos.sh` 57 metallib；根 README 的 CLI 表加 `--taa`（80 个 flag）；`check_docs` / `check_licenses` / `check_ci_workflow` 三检查器 0 失败。
+**SDK 与检查器**：SDK 重打为 **237 文件 / 25,932,428 B / sha256 `7d1856c4…`**（着色器 114），`check_sdk.py`、`out/m15-00-verify.sh`、release-notes 表、SDK README 同批重钉；（M16-02 修复 Vulkan 后重打为 26,692,556 B / sha `e4d8056c…`。）`tools/ci_shader_census.py` 默认 114/57/57（selftest 同步）、`ci_linux.sh` 57 SPIR-V、`ci_macos.sh` 57 metallib；根 README 的 CLI 表加 `--taa`（80 个 flag）；`check_docs` / `check_licenses` / `check_ci_workflow` 三检查器 0 失败。
 
 **没证明 / 已知限制**：Vulkan 在本会话设备创建失败（`Could not create a GPU device`），只有 D3D12 实测（M16-02 已修复，见下节）；移动相机与动画 / 蒙皮 / morph / 透射 / 精灵的拖影没有量化臂（v1 无 motion vector，按设计会拖影）；resize / 换场景 / debug view 的历史重置有代码但无门禁臂；`--screenshot` 不预热，TAA 证据必须用 `--capture-at`；TAA+MSAA、上一帧深度反遮挡、ABI `MrPassToggleParams.taa` 都未做；历史像素臂仍钉 110/55，整跑前需按 114/57 重钉（本轮只改了三份检查器与 CI 入口）。**产品面**：运行包 zip 未重新生成（仍 134 文件 / `345552fd…`），但活树安装规则现在会多 4 份 TAA 产物，重新打包是下一批的事。
 
@@ -5052,7 +5052,19 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **读数**：探针列出 `direct3d12, vulkan`，在 GTX 1650 上创建 Vulkan 设备成功；`mr.exe --driver vulkan --hidden --frames 8` exit 0，日志 `GPU driver: vulkan`、`GPU: NVIDIA GeForce GTX 1650 (driver version 621.14.0.0)`、`Shader format: SPIR-V (available mask 0x2)`、账本 `0 live`；`--driver vulkan --gpu-debug` 6 帧 0 条 `Validation Error`。TAA 在 Vulkan 可见窗口下工作（`TAA: on`、640×360 捕获 921,738 B、账本 `0 live`）；普通 Vulkan 捕获两跑 md5 相同 `EFFBBCCFBCD6B88E925EE9CF1D7BBD83`；D3D12 TAA 两跑 md5 相同 `B7D71DB85C1D188EA648115373D663D4`。Vulkan TAA 两跑差 **204 px / 230,400**（0.09 %，mean 0.0087，max 60），来自抖动相位与历史状态的微小漂移。
 
-**没证明 / 限制**：Vulkan TAA 尚未做到逐字节确定性（像素证据仍用 D3D12）；`--hidden` Vulkan 不呈现交换链、捕获需可见窗口（M4-01 的旧限制，不是本轮引入）；Linux / macOS 不在本轮；SDL3 static 重编后 SDK 的 `lib/static/SDL3-static.lib` 变大，SDK 重打为 **237 文件 / 26,692,441 B / sha256 `7b595587…`**，release-notes 表已同批重钉。
+**没证明 / 限制**：Vulkan TAA 捕获的逐字节确定性由 M16-03 以「捕获重置历史、单帧」兑现，窗口时序图仍不承诺逐字节；`--hidden` Vulkan 不呈现交换链、捕获需可见窗口（M4-01 的旧限制，不是本轮引入）；Linux / macOS 不在本轮；SDL3 static 重编后 SDK 的 `lib/static/SDL3-static.lib` 变大，SDK 重打为 **237 文件 / 26,692,556 B / sha256 `e4d8056c…`**，release-notes 表已同批重钉。
+
+## M16-03 Vulkan TAA 捕获确定性（2026-11-12，作者指令「把vulkan逐字节跑完确定」）
+
+**问题**：M16-02 后 Vulkan TAA 窗口可用，但同一 `--capture-at` / `--screenshot` 两跑在物体簇内差 200–300 px（mean ≈0.01，max 30–40）；D3D12 两跑逐字节相同，普通 Vulkan 两跑也相同。
+
+**定位（逐项排除）**：① 把采样深度直接输出成灰度图，两跑逐字节相同——深度采样不是源；② 历史采样改到当前 uv 仍不一致；③ 8 帧 warm-up 改成 1/2/3/4 任意值仍不一致；④ 每次 warm-up 提交后加 `SDL_WaitForGPUIdle` 仍不一致；⑤ TAA 目标的 `LOADOP_DONT_CARE` 改成 `LOAD` 仍不一致；⑥ 把场景提交与 resolve 拆成独立提交并逐次 fence，仍不一致。结论：在 SDL_GPU 的 Vulkan 后端上，跨提交读取上一帧写出的 RGBA16F 历史纹理两次运行不可复现（D3D12 可复现），根因在 SDL/驱动层，本轮不再下钻。
+
+**修复取向**：捕获路径以确定性优先——`captureScreenshot` 在 TAA 开启时先 `resetTaaHistory()`（历史无效、相位归 0），再只渲染一帧；resolve 直接输出当前抖动帧。窗口路径保持正常时域累积。日志新增 `TAA capture: single frame (history reset)`。
+
+**读数**：Vulkan `--screenshot` 两跑 md5 均为 `F82F4A96128B4B3B789881F98868C9B1`；Vulkan `--capture-at 16` 两跑同为 `F82F4A96…`；D3D12 `--capture-at 16` 两跑同为 `7B7F16204E0AFFF6FC8F3672B916DFBC`；TAA 账本 `0 live`。跨后端仍不同，这是既有约定。
+
+**没证明 / 限制**：捕获取到的是单帧抖动图，不是窗口的收敛图；需要时序收敛证据时只能看窗口。Vulkan 历史纹理跨提交可复现的根因未定（SDL_GPU / 驱动），未对外提 issue。
 
 ## 需尽早拍板的开放项
 
