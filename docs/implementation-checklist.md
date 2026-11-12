@@ -5038,9 +5038,21 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **读数（Windows D3D12，640×360，`--hidden --novsync --frames 32 --capture-at 16=...`）**：构建 196/196、着色器 `114 = 57 + 57`（`taa.vert/frag` 各 dxil + spv，DXIL 校验器 0 错误）；`TAA: on | 8-phase Halton(2,3) | history RGBA16F | MSAA 1` 与 `TAA pipeline: 1 resolve` 各一行；捕获 921,738 B、账本 `0 live`；两次同命令捕获 md5 均为 `1E1311ED1FA6388F951BD389BC6C3EAF`（确定性成立）。像素：TAA vs `--msaa 1` 20,491 px 差 >2（mean 0.8976、max 128），TAA vs MSAA 4× 20,329 px，MSAA 1 vs 4× 2,385 px；4× 放大裁剪显示球体与棋盘边缘平滑、无双边或整体偏移。显存：640×360 常驻 53.80 / 55.98 MiB、`targets x2` 17.58 MiB，同尺寸 MSAA 4× 为 87.20 / 50.98 MiB。
 
-**SDK 与检查器**：SDK 重打为 **237 文件 / 25,932,428 B / sha256 `7d1856c4…`**（着色器 114），`check_sdk.py`、`out/m15-00-verify.sh`、release-notes 表、SDK README 同批重钉；`tools/ci_shader_census.py` 默认 114/57/57（selftest 同步）、`ci_linux.sh` 57 SPIR-V、`ci_macos.sh` 57 metallib；根 README 的 CLI 表加 `--taa`（80 个 flag）；`check_docs` / `check_licenses` / `check_ci_workflow` 三检查器 0 失败。
+**SDK 与检查器**：SDK 重打为 **237 文件 / 25,932,428 B / sha256 `7d1856c4…`**（着色器 114），`check_sdk.py`、`out/m15-00-verify.sh`、release-notes 表、SDK README 同批重钉；（M16-02 修复 Vulkan 后重打为 26,692,441 B / sha `7b595587…`。）`tools/ci_shader_census.py` 默认 114/57/57（selftest 同步）、`ci_linux.sh` 57 SPIR-V、`ci_macos.sh` 57 metallib；根 README 的 CLI 表加 `--taa`（80 个 flag）；`check_docs` / `check_licenses` / `check_ci_workflow` 三检查器 0 失败。
 
-**没证明 / 已知限制**：Vulkan 在本会话设备创建失败（`Could not create a GPU device`），只有 D3D12 实测；移动相机与动画 / 蒙皮 / morph / 透射 / 精灵的拖影没有量化臂（v1 无 motion vector，按设计会拖影）；resize / 换场景 / debug view 的历史重置有代码但无门禁臂；`--screenshot` 不预热，TAA 证据必须用 `--capture-at`；TAA+MSAA、上一帧深度反遮挡、ABI `MrPassToggleParams.taa` 都未做；历史像素臂仍钉 110/55，整跑前需按 114/57 重钉（本轮只改了三份检查器与 CI 入口）。**产品面**：运行包 zip 未重新生成（仍 134 文件 / `345552fd…`），但活树安装规则现在会多 4 份 TAA 产物，重新打包是下一批的事。
+**没证明 / 已知限制**：Vulkan 在本会话设备创建失败（`Could not create a GPU device`），只有 D3D12 实测（M16-02 已修复，见下节）；移动相机与动画 / 蒙皮 / morph / 透射 / 精灵的拖影没有量化臂（v1 无 motion vector，按设计会拖影）；resize / 换场景 / debug view 的历史重置有代码但无门禁臂；`--screenshot` 不预热，TAA 证据必须用 `--capture-at`；TAA+MSAA、上一帧深度反遮挡、ABI `MrPassToggleParams.taa` 都未做；历史像素臂仍钉 110/55，整跑前需按 114/57 重钉（本轮只改了三份检查器与 CI 入口）。**产品面**：运行包 zip 未重新生成（仍 134 文件 / `345552fd…`），但活树安装规则现在会多 4 份 TAA 产物，重新打包是下一批的事。
+
+## M16-02 Vulkan 设备创建修复（2026-11-12，作者指令「请修复 Vulkan 设备创建失败的问题」）
+
+**现象**：`mr.exe --driver vulkan`（visible 与 `--hidden` 一样）在设备创建处退出：`SDL_HINT_GPU_DRIVER vulkan unsupported!`、`GPU initialization failed`、`stage=device_create policy=terminate`；同一时刻 `vulkaninfo` 能看到 NVIDIA GTX 1650（1.4.357 / 驱动 621.14）与 Intel UHD 630，所以不是驱动或 loader 缺失。
+
+**根因**：classic vcpkg 树的 `x64-windows-static` SDL3 3.4.14 安装时**没有带 `vulkan` feature**。三份证据：① `vcpkg status` 的 `Feature: vulkan` 只出现在 `x64-windows`，static 条目没有；② 安装的 `SDL3-static.lib` 里连 `vulkan-1.dll` 字符串都不存在（`Index = -1`）；③ 用同一静态库编的探针输出 `compiled GPU drivers: 1 (direct3d12)` 与 `SDL_Vulkan_LoadLibrary failed: No dynamic Vulkan support in current SDL video driver (windows)`。仓库的 `vcpkg.json` 本来就声明了 Windows 的 `sdl3[vulkan]`，所以 manifest 是对的，漂移在机器树（static 三元被以 core-only 重装过）。
+
+**修复**：`vcpkg install 'sdl3[vulkan]:x64-windows-static' --classic --recurse`（1.2 min，重编 SDL3 static 两个配置），随后重链项目；`vcpkg status` 的 static 条目出现 `Feature: vulkan`。另修一个 M16-01 的收尾缺陷：`Renderer::shutdown` 漏掉 `frame.taaColor[0/1]` 与 `taaDepthSampler_`，TAA 开启时账本会以 `5 live (4 texture + 1 sampler)` 退出；补上后 Vulkan 与 D3D12 都回到 `0 live`。
+
+**读数**：探针列出 `direct3d12, vulkan`，在 GTX 1650 上创建 Vulkan 设备成功；`mr.exe --driver vulkan --hidden --frames 8` exit 0，日志 `GPU driver: vulkan`、`GPU: NVIDIA GeForce GTX 1650 (driver version 621.14.0.0)`、`Shader format: SPIR-V (available mask 0x2)`、账本 `0 live`；`--driver vulkan --gpu-debug` 6 帧 0 条 `Validation Error`。TAA 在 Vulkan 可见窗口下工作（`TAA: on`、640×360 捕获 921,738 B、账本 `0 live`）；普通 Vulkan 捕获两跑 md5 相同 `EFFBBCCFBCD6B88E925EE9CF1D7BBD83`；D3D12 TAA 两跑 md5 相同 `B7D71DB85C1D188EA648115373D663D4`。Vulkan TAA 两跑差 **204 px / 230,400**（0.09 %，mean 0.0087，max 60），来自抖动相位与历史状态的微小漂移。
+
+**没证明 / 限制**：Vulkan TAA 尚未做到逐字节确定性（像素证据仍用 D3D12）；`--hidden` Vulkan 不呈现交换链、捕获需可见窗口（M4-01 的旧限制，不是本轮引入）；Linux / macOS 不在本轮；SDL3 static 重编后 SDK 的 `lib/static/SDL3-static.lib` 变大，SDK 重打为 **237 文件 / 26,692,441 B / sha256 `7b595587…`**，release-notes 表已同批重钉。
 
 ## 需尽早拍板的开放项
 
