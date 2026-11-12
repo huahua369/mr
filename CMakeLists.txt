@@ -308,7 +308,7 @@ endif()
 # Targets
 # ---------------------------------------------------------------------------
 
-add_library(mr_core STATIC
+set(MR_CORE_SOURCES
   src/asset/animation.cpp
   src/asset/draco.cpp
   src/asset/gltf.cpp
@@ -334,9 +334,54 @@ add_library(mr_core STATIC
   src/render/mip.cpp
   src/render/renderer.cpp
 )
+add_library(mr_core STATIC ${MR_CORE_SOURCES})
 target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(mr_core SYSTEM PRIVATE "${MR_TINYGLTF_INCLUDE_DIR}")
 target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm KTX::ktx draco::draco)
+
+# ---------------------------------------------------------------------------
+# The DLL form shares the host's SDL (M15-02)
+# ---------------------------------------------------------------------------
+# MrDesc.interop hands SDL_Window and SDL_GPUDevice pointers across the C ABI,
+# and a handle only means something to the SDL runtime that created it. mr_core
+# above is compiled against the static triplet, so linking it into mr.dll would
+# put a second, private SDL copy inside the module and no host handle could
+# cross. The DLL therefore links SDL3's import library from the dynamic triplet
+# instead: the module and the host both call into the one SDL3.dll this build
+# ships. mr_core itself does not move -- mr.exe, the tests and the static SDK
+# keep the zero-DLL static form, so the frozen run package cannot change here.
+if(WIN32)
+  set(MR_SDL3_DYNAMIC_ROOT "")
+  foreach(candidate
+      "${VCPKG_INSTALLED_DIR}/x64-windows"
+      "$ENV{VCPKG_ROOT}/installed/x64-windows")
+    if(EXISTS "${candidate}/lib/SDL3.lib" AND EXISTS "${candidate}/bin/SDL3.dll")
+      set(MR_SDL3_DYNAMIC_ROOT "${candidate}")
+      break()
+    endif()
+  endforeach()
+  if(NOT MR_SDL3_DYNAMIC_ROOT)
+    message(FATAL_ERROR
+      "SDL3's dynamic triplet (x64-windows) was not found next to the static one. "
+      "mr.dll links SDL3.dll so the module and its host can share one SDL runtime "
+      "(MrDesc.interop); install SDL3 for the x64-windows triplet.")
+  endif()
+  add_library(mr_sdl3_dynamic UNKNOWN IMPORTED)
+  set_target_properties(mr_sdl3_dynamic PROPERTIES
+    IMPORTED_LOCATION "${MR_SDL3_DYNAMIC_ROOT}/lib/SDL3.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${MR_SDL3_DYNAMIC_ROOT}/include")
+  set(MR_SDL3_DLL "${MR_SDL3_DYNAMIC_ROOT}/bin/SDL3.dll")
+  message(STATUS "mr: SDL3.dll = ${MR_SDL3_DLL}")
+
+  add_library(mr_core_dll STATIC ${MR_CORE_SOURCES})
+  target_include_directories(mr_core_dll PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_include_directories(mr_core_dll SYSTEM PRIVATE "${MR_TINYGLTF_INCLUDE_DIR}")
+  target_link_libraries(mr_core_dll PUBLIC mr_build_options mr_sdl3_dynamic
+    PRIVATE glm::glm KTX::ktx draco::draco)
+  set(MR_LIBMR_CORE mr_core_dll)
+else()
+  set(MR_LIBMR_CORE mr_core)
+endif()
 
 # The CLI lives under sample/ because the host owns the window and the event
 # loop (M7-00 decision 2): this executable is an example host, not library code.
@@ -526,8 +571,19 @@ target_include_directories(libmr PUBLIC
   "${CMAKE_CURRENT_BINARY_DIR}/include")
 target_compile_definitions(libmr PRIVATE MR_BUILD_SHARED)
 # mr_core stays a private implementation detail of the DLL: its PUBLIC SDL face
-# must not reach a host that only includes mr.h.
-target_link_libraries(libmr PRIVATE mr_core)
+# must not reach a host that only includes mr.h. MR_LIBMR_CORE is the archive
+# compiled against the dynamic SDL triplet on Windows (M15-02), so the module
+# imports SDL3.dll instead of carrying its own copy and a host handle can cross.
+target_link_libraries(libmr PRIVATE ${MR_LIBMR_CORE})
+if(WIN32)
+  # The DLL loads SDL3.dll by name; the test hosts and the smoke runs live in
+  # abi/ too, so the module is copied next door rather than onto PATH.
+  add_custom_command(TARGET libmr POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MR_SDL3_DLL}"
+      "${CMAKE_BINARY_DIR}/abi/SDL3.dll"
+    COMMENT "Copying SDL3.dll next to mr.dll"
+    VERBATIM)
+endif()
 
 # The spike host: C11, the public header and the import library are the only
 # things it can see. It still loads bytecode from its own directory by default,
@@ -554,13 +610,12 @@ add_custom_command(TARGET mr_api_host POST_BUILD
 # ---------------------------------------------------------------------------
 # mr_interop.h lets a host hand the library its own SDL_Window and
 # SDL_GPUDevice. Those pointers only mean something to the SDL that made them,
-# so the sharing host and the library must resolve to one SDL runtime: the
-# vcpkg triplet is x64-windows-static and mr.dll links no SDL module at all
-# (tools/check_capi.py makes that a rule), so a host that loaded mr.dll would
-# own a second copy and pass handles into a device list the library never saw.
-# Linking this archive instead puts capi.cpp in the host image, next to the
-# same SDL3::SDL3 that mr_core already carries -- and the exported-symbol
-# census keeps measuring mr.dll, which this target does not touch.
+# so the sharing host and the library must resolve to one SDL runtime. The
+# dynamic form does that through SDL3.dll (M15-02 above); this archive is the
+# other way to share: capi.cpp and mr_core land in the host image next to the
+# same SDL3::SDL3 they already carry, so a host that wants one self-contained
+# image links no module at all. The exported-symbol census keeps measuring
+# mr.dll, which this target does not touch.
 add_library(libmr_static STATIC src/api/capi.cpp)
 set_target_properties(libmr_static PROPERTIES
   OUTPUT_NAME mr_static
@@ -668,6 +723,14 @@ install(TARGETS libmr
   RUNTIME DESTINATION bin COMPONENT sdk
   LIBRARY DESTINATION lib COMPONENT sdk
   ARCHIVE DESTINATION lib COMPONENT sdk)
+# M15-02: the dynamic form's SDL. bin/SDL3.dll is the module mr.dll loads at
+# runtime, and lib/SDL3.lib is the import library a host links when it wants to
+# create the window or device itself and pass the handles in. Both come from the
+# dynamic triplet, so there is exactly one SDL runtime in a host process.
+if(WIN32)
+  install(FILES "${MR_SDL3_DLL}" DESTINATION bin COMPONENT sdk)
+  install(FILES "${MR_SDL3_DYNAMIC_ROOT}/lib/SDL3.lib" DESTINATION lib COMPONENT sdk)
+endif()
 install(TARGETS mr_core libmr_static
   ARCHIVE DESTINATION lib/static COMPONENT sdk)
 install(FILES
