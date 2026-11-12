@@ -4905,6 +4905,30 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **这一轮证不了的事**：本轮没有新构建、没有新运行；表 1 的「能」是入口存在性 + 已归档门禁行为的组合判断，不是对某个真实宿主的端到端验收；4 视口、65,536 精灵、1 Mi 线、1024 灯这些上限只按头文件与既有门禁读数记录，没有逐项压到边界；`retain_geometry` 的 45.22 MiB 是 M7-01 的 31 源读数，不随本评估重测；跨平台（Linux / Metal）的 C 面行为仍只有 Windows 实测。**本轮零代码**：`git diff --name-only 7b86c08 -- src include sample tests shaders assets CMakeLists.txt vcpkg.json tools` 为空；读数落 `out/m14-g0/api-inventory2.txt`，不进仓库。
 
+## M15-00 C ABI SDK 分发（2026-11-12，作者指令「先解决 C ABI 分发问题」）
+
+**这一档落什么**：开放项 11 的答案落成**第二件制品**——运行包不做任何改动（仍是 M4-04 冻结的 134 文件、零导出 C 符号、sha256 `345552fd…`），另出 `mr-0.1.0-windows-x64-sdk.zip`，只含动态形态：`bin/mr.dll` + `lib/mr.lib` + 三个公开头（`mr.h` / `mr_interop.h` / 配置期生成的 `mr_version.h`）+ `api-manifest.txt` + 当前 110 份着色器产物 + 30 份许可文本 + 声明 + SDK README，共 **148 文件 / 3,435,414 B / sha256 `e2f65d7b…` / 102 导出**。运行包与 SDK 的安装规则用 CMake 组件分开：运行包脚本只装 `Unspecified`，SDK 脚本只装 `sdk`；两份 zip 都由 `out/m4-04-zip.py` 以固定时间戳、排序条目压出，同一构建两次打包逐字节相同。
+
+**表 0：SDK 内容与判据**
+
+| 项 | 值 | 判据 |
+| --- | --- | --- |
+| 文件 | 148 = 1 dll + 1 lib + 3 头 + 1 清单 + 110 着色器 + 30 许可 + 1 声明 + 1 README | `tools/check_sdk.py` 精确计数，多一件少一件都红 |
+| 着色器 | 110 = 55 `.dxil` + 55 `.spv` | 与活树 `MR_SHADER_OUTPUTS` 同源，`cmake --install` 白名单 |
+| 导出 / 清单 | 102 | `api-manifest.txt` 逐名等于 `MR_CAPI_SYMBOLS`；`check_capi.py --dll` 实测 `exported=102 missing=0 extra=0 sdl=0` |
+| 头 | `mr.h` 95,194 B、`mr_interop.h`、`mr_version.h`（ABI 0 / 0.1.0） | 前两份与仓库逐字节相同，版本头断言宏值 |
+| 许可 | 30 份 + `third-party-licenses.md` | 与运行包同一套 `LICENSES/` |
+| 运行包 | 134 文件 / sha256 `345552fd…` | 本档前后逐字节不变 |
+| 静态形态 | **不包含** | `mr_interop.h` 的宿主 SDL 句柄交接需要库与宿主共用一份 SDL；动态包给不了，README 明写 |
+
+**门禁 `out/m15-00-verify.sh`（五段，末行 `M15-00 verify: PASS`、`.exit` 0；日志 `out/m15-00-verify.log`）**：① 静态——102 名 / `mr.h` 95,194 B、CMake 10 处 `COMPONENT sdk` 引用、运行包安装器 `--component Unspecified`、SDK 安装器 `--component sdk`，且 `CMakeCache.txt` 必须是 Release / `x64-windows-static` / manifest OFF（防止外部 VS 配置把标准树换成 Debug）；② 打包——两次 `out/m15-00-package-sdk.sh` 的 zip 逐字节相同，148 文件、110 着色器（55 + 55）；③ 形状——`check_sdk.py --require-docs` 核对 zip、release-notes 表、清单与 DLL 导出 / 导入表；④ 可用性——把 zip 解到干净目录，只用它的 `include/` 与 `lib/` 编译 `sample/api/host.c`，再只用它的 `bin/mr.dll` 与 `shaders/` 跑 `--driver direct3d12 --hidden 640x360 --frames 5`：exit 0、`ABI 0 | libmr 0.1.0`、截图 921,738 B、账本 `0 live`、0 条 `Validation Error`；⑤ 运行包 134 / sha 不变 + 三检查器 0 失败。
+
+**实施快照**：`CMakeLists.txt` 新增 SDK 安装组件（`libmr` 的 RUNTIME / LIBRARY / ARCHIVE 三段各带 `COMPONENT sdk`，再加头、清单、着色器、许可、声明、README 六条 `install`）；新增 `docs/sdk-readme.md`（安装后改名 `README.md`）；新增 `tools/check_sdk.py`（纯标准库，自己解 zip、核对清单、转调 `check_capi.py` 解 PE）；新增 `out/m15-00-install-sdk.bat`、`out/m15-00-package-sdk.sh`、`out/m15-00-smoke.bat`、`out/m15-00-verify.sh`；`out/m4-04-install.bat` 加 `--component Unspecified`。产品代码零 diff：`src/`、`include/`、`sample/`、`shaders/`、`tests/`、`assets/`、`vcpkg.json` 一字未动；运行包 zip 未重新生成，sha256 仍是 `345552fd…`。
+
+**环境偏离 / 登记**：① `out/build/x64-release` 在本档期间被一个外部 VS/CMake 配置**连续三次**改成 Debug + 项目内 vcpkg 三元（10:01、11:18、12:1x），每次都必须删树重建（MSVC 14.44.35207 + SDK 10.0.26100.0 + 经典树 + 本地 KTX 4.4.2 / Draco 1.5.7，零警告）；门禁第 ① 段因此加了一条 cache 断言，把「包装了 Debug 树」变成显式红而不是静默。② 每次重建仍需把静态三元 `include/ktx.h` 临时改名，构建后恢复；这是机器状态，不是仓库状态。③ SDK 的 sha256 随 DLL 的链接时间戳变化：同一构建两次打包相同，重建一次就换哈希；文档里的 `e2f65d7b…` 是最终那次构建的读数，重新构建必须同批重钉。④ 本档**没有**签 `mr.dll`、没有 SDK 的托管 CI、没有 Linux / macOS SDK、没有旧宿主对新 DLL 的兼容臂——这些都不在本档的证明范围。
+
+**这一轮证明了什么、没证明什么**：证明 C ABI 可以离开源码树交付——一个干净目录里的宿主只凭 SDK 的头、导入库、DLL 与着色器就能编译、链接、出图，且导出面仍是 102、DLL 不导入 SDL；运行包合同没有被 SDK 撑大。没证明：动态形态的 interop（宿主自建 SDL 句柄仍要静态形态，本包不含）、跨版本 ABI 兼容（宿主与 DLL 必须同一份头构建）、签名 / 校验 / 安装器、Linux / Metal SDK、托管 CI 首跑。开放项 11 至此关闭「分发形态」这一半，剩下的仍是外部动作：托管 CI、分支保护、干净 Windows 机器与签名工具链。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
