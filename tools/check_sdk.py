@@ -106,28 +106,39 @@ def main():
     counts = {
         "dll": count(lambda n: n == "bin/mr.dll"),
         "lib": count(lambda n: n == "lib/mr.lib"),
+        "static_lib": count(lambda n: n.startswith("lib/static/") and n.endswith(".lib")),
         "header": count(lambda n: n.startswith("include/mr/") and n.endswith(".h")),
+        "sdl_header": count(lambda n: n.startswith("include/SDL3/")),
         "manifest": count(lambda n: n == "api-manifest.txt"),
         "shader": dxil + spv,
         "license": count(lambda n: n.startswith("LICENSES/")),
         "declaration": count(lambda n: n == "third-party-licenses.md"),
         "readme": count(lambda n: n == "README.md"),
     }
-    expected = {"dll": 1, "lib": 1, "header": 3, "manifest": 1, "shader": 110,
-                "license": 30, "declaration": 1, "readme": 1}
-    if len(relative) != 148:
-        fail("sdk has %d files, expected 148" % len(relative))
+    expected = {"dll": 1, "lib": 1, "static_lib": 8, "header": 3, "sdl_header": 75,
+                "manifest": 1, "shader": 110, "license": 30, "declaration": 1,
+                "readme": 1}
+    if len(relative) != 231:
+        fail("sdk has %d files, expected 231" % len(relative))
     for key, value in expected.items():
         if counts[key] != value:
             fail("sdk %s count %d != %d" % (key, counts[key], value))
     if dxil != 55 or spv != 55:
         fail("sdk shaders %d .dxil + %d .spv != 55 + 55" % (dxil, spv))
+    static_set = {name.rsplit("/", 1)[-1] for name in relative if name.startswith("lib/static/")}
+    wanted_static = {"mr_static.lib", "mr_core.lib", "SDL3-static.lib", "glm.lib",
+                     "ktx.lib", "zstd.lib", "astcenc-avx2-static.lib", "draco.lib"}
+    if static_set != wanted_static:
+        fail("sdk static archives %s != %s" % (sorted(static_set), sorted(wanted_static)))
+    if "include/SDL3/SDL.h" not in relative:
+        fail("sdk is missing include/SDL3/SDL.h")
     for forbidden in ("mr.exe", ".pdb", "assets/"):
         if any(forbidden in name for name in relative):
             fail("sdk carries a forbidden entry: %s" % forbidden)
     if not problems:
-        ok("files: 148 = 1 dll + 1 lib + 3 headers + 1 manifest + 110 shaders + "
-           "30 licenses + 1 declaration + 1 README")
+        ok("files: 231 = 1 dll + 1 lib + 8 static archives + 3 public headers + "
+           "75 SDL3 headers + 1 manifest + 110 shaders + 30 licenses + "
+           "1 declaration + 1 README")
 
     for name, source in (("include/mr/mr.h", HEADER),
                          ("include/mr/mr_interop.h", INTEROP),
@@ -194,7 +205,8 @@ def main():
         else:
             if int(found.group(1)) != facts["files"]:
                 fail("release-notes SDK file total %s != %d" % (found.group(1), facts["files"]))
-            for pattern, value in ((r"(\d+) dll", 1), (r"(\d+) lib", 1), (r"(\d+) 头", 3),
+            for pattern, value in ((r"(\d+) dll", 1), (r"(\d+) lib", 1),
+                                   (r"(\d+) 静态库", 8), (r"(\d+) 头", 78),
                                    (r"(\d+) 清单", 1), (r"(\d+) 着色器", 110),
                                    (r"(\d+) 许可", 30), (r"(\d+) 声明", 1),
                                    (r"(\d+) README", 1)):
