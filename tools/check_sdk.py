@@ -176,13 +176,15 @@ def main():
              "--dll", str(temp_path / "mr.dll")],
             capture_output=True, text=True)
         print(result.stdout.strip())
+        expected = "exported=%d" % len(manifest)
         if result.returncode != 0:
             fail("check_capi rejected the SDK DLL")
-        elif ("exported=102" not in result.stdout or "missing=0 extra=0" not in result.stdout
+        elif (expected not in result.stdout or "missing=0 extra=0" not in result.stdout
               or "sdl-module=1" not in result.stdout or "sdl=0" not in result.stdout):
-            fail("SDK DLL census is not 102/102 with one SDL3.dll import")
+            fail("SDK DLL census is not %d/%d with one SDL3.dll import" % (
+                len(manifest), len(manifest)))
         else:
-            ok("SDK DLL exports 102 names and imports one SDL3.dll (shared runtime)")
+            ok("SDK DLL exports %d names and imports one SDL3.dll (shared runtime)" % len(manifest))
 
     facts = {
         "bytes": zip_path.stat().st_size,

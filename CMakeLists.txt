@@ -553,7 +553,11 @@ set(MR_CAPI_SYMBOLS
   mr_get_tick_params
   mr_system_register
   mr_system_unregister
-  mr_tick_count)
+  mr_tick_count
+  mr_entity_add
+  mr_entity_duplicate
+  mr_entity_remove
+  mr_entity_reparent)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

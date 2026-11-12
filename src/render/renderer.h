@@ -483,6 +483,20 @@ public:
     // survive a load; the importer leaves every node visible.
     bool setEntityVisible(std::size_t entity, bool visible);
     bool entityVisible(std::size_t entity, bool& out) const;
+    // Runtime scene-structure edits (M17-01). Append-only: the node table never
+    // shifts, a removal tombstones the subtree (in_scene = 0, primitives
+    // disabled) and new nodes append at the end, so indices and MrEntityId stay
+    // valid within one load generation. add creates an empty grouping node;
+    // duplicate deep-copies the subtree and its static primitives, sharing the
+    // source's vertex/index ranges; reparent only changes the parent and keeps
+    // the node's local TRS. Every write drains the GPU (waitForAllFences) before
+    // touching shared tables. None of them survives a load or a world-source
+    // change, and none of them increments worldGeneration_.
+    static constexpr std::size_t kMaxRuntimeNodes = 65536;
+    bool addEntityNode(int parent, uint32_t& out, std::string& error);
+    bool duplicateEntityNode(std::size_t source, uint32_t& out, std::string& error);
+    bool removeEntityNode(std::size_t node, std::string& error);
+    bool reparentEntityNode(std::size_t node, int newParent, std::string& error);
     // Runtime light writes (M12-03 E3). The table is scene_.lights in import
     // order; the read is the source record (light_scale is not folded in), and
     // the write stores the five values and marks the pools for a one-frame
@@ -1400,6 +1414,11 @@ private:
     // The frame's visibility answer for one node (M12-02 E2): its own flag and
     // every ancestor's. Bounded by the node count so a malformed chain cannot spin.
     bool nodeVisibleEffective(std::size_t node) const;
+    // M17-01 helpers: the in-scene subtree of one node (root first, parents
+    // before children), and the one bookkeeping tail every structural edit ends
+    // with (visibility stamp, light reselect, TAA history).
+    void collectSubtreeNodes(std::size_t root, std::vector<std::size_t>& out) const;
+    void finishStructuralEdit();
     bool createFullscreenPipeline(
         SDL_GPUShader* vertexShader,
         SDL_GPUShader* fragmentShader,
@@ -1410,6 +1429,9 @@ private:
         bool additiveBlend = false);
     bool uploadGeometry(std::string& error);
     bool createInstanceBuffers(std::string& error);
+    // M17-01: the same allocation sized for a primitive table a structural edit
+    // is about to produce, so a failed grow leaves the tables untouched.
+    bool createInstanceBuffers(std::size_t primitiveCount, std::string& error);
     bool createDefaultTextures(std::string& error);
     bool createSamplers(std::string& error);
     bool initializeMipGenerator(std::string& error);

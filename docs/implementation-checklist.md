@@ -5096,6 +5096,18 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **更正**：M16-04 与 M16-05 里「D3D12 被环境挡住」的结论作废，两处限制以本节为准；当时的 `out/m16-04r-d3d-*` 日志是同一个别名错误。
 
+## M17-01 运行期场景结构编辑 v1（2026-11-12，作者指令「按优先级开始修复场景结构编辑缺口」）
+
+**四条拍板**：① 范围 = 新增空节点、复制整棵子树、删除子树、重挂节点，不做新几何导入；② 身份 = 追加 + 墓碑，节点索引代内稳定，删除置 `in_scene=0` 并禁用图元，新节点追加到表尾；③ 复制 = 深拷贝整棵子树，只复制静态图元，子树含蒙皮 / morph 时整次拒绝；④ 重挂 = 只改 `parent`，保留局部 TRS。
+
+**落点**：`asset::Primitive` 增加 `enabled`（M17-01），所有绘制 / 拾取 / 包围盒 / 阴影 / 统计路径先判它；`mr_scene_primitive_info.flags` 增加 bit3 `MR_PRIMITIVE_INFO_DISABLED`。渲染器新增 `addEntityNode` / `duplicateEntityNode` / `removeEntityNode` / `reparentEntityNode` 与 `collectSubtreeNodes` / `finishStructuralEdit`：每次改表前 `waitForAllFences`，复制前整树预检静态图元与容量、必要时先按最终图元数重建每帧实例缓冲，复制图元共享原顶点 / 索引区间并强制 `skin=-1, morph=-1, lod=-1`，同时扩展 `primitiveLoadMaterial_` / `primitivePaletteOffsets_` / `morphBlockRanges_` / `pickGeometry_`；删除把子树节点置 `inScene=false`、图元 `enabled=false`；重挂后把子树整体挪到 `nodeOrder` 末尾；收尾统一抬可见性 stamp、清可见性缓存、标灯脏、重置 TAA 历史，**不递增 `worldGeneration_`**。运行时灯在所有者节点被删除后由灯循环跳过（导入灯不动、灯表不移）。
+
+**C ABI**：`mr.h` 追加 `MR_ENTITY_INDEX_NONE` 与四个入口 `mr_entity_add` / `mr_entity_duplicate` / `mr_entity_remove` / `mr_entity_reparent`，无公开结构体布局变化；`MR_CAPI_SYMBOLS` 102 → **106**。拒绝文案走 `structureFailure`：无场景 / 装载中 / 表满 / 蒙皮或 morph 复制 → `MR_ERR_UNAVAILABLE`，越界 / 不在场景 / 环 → `MR_ERR_INVALID_ARGUMENT`，SDL fence / 分配失败走 `resultForFailure`。
+
+**读数**：ctypes `--arm structure` 在 D3D12 与 Vulkan 各 PASS（`nodes 1 -> 3`、可见图元 `1 -> 2 -> 1`、`generation stable`、morph 夹具复制被拒且表不变、账本 `0 live`）；C 宿主 `--structure` 两后端 PASS（`visible 1 -> 2 -> 1`、5 次守卫拒绝、`generation 1`、账本 `0 live`）；四张 BMP 中 `base == removed`、`duplicate` / `shifted` 与 base 不同（D3D12 md5：base/removed `D65A35FB…`、duplicate `3C8D2BA6…`、shifted `2B943367…`）。CTest `6/6`；`mr.h` 95,901 → **98,763 B**；SDK 重打为 **237 文件 / 26,751,811 B / sha256 `77a7bf47…`**，`release-notes` 表与 `check_sdk --require-docs` 同批对齐；`out/m15-00-verify.sh` 的 102 / 95,901 断言改到 106 / 98,763。导出 106、着色器 `114 = 57 + 57`、运行包 134 文件不变。
+
+**没证明 / 限制**：复制只支持静态图元且只取 LOD0，蒙皮 / morph 复制被拒；删除不删灯（运行时灯变暗、表项保留，宿主自行 `mr_light_remove`）；结构编辑不跨装载 / world 源变更存活，`worldGeneration` 不因编辑递增；节点名复制后可能重复且无改名入口；历史门禁仍钉 102 与旧头字节，整跑前需按 106 / 98,763 重钉（与 110/55 旧账合并）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

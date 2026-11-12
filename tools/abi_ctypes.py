@@ -898,6 +898,8 @@ STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 MR_OK = 0
 MR_INVALID_ARGUMENT = 1
 MR_OUT_OF_MEMORY = 2
+# M17-01: the structural-edit parent sentinel.
+MR_ENTITY_INDEX_NONE = 0xFFFFFFFF
 # "The path does not exist in this state or build" (M11-01 E1): the convenience
 # form asking to present to a host, a mode switch after the first frame, and any
 # viewport call outside HOST mode all answer this rather than an argument error.
@@ -953,6 +955,15 @@ _PLAIN_FUNCTIONS = {
                                                   ctypes.POINTER(MrEntityTransform)]),
     "mr_entity_set_transform": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                                   ctypes.POINTER(MrEntityTransform)]),
+    # M17-01: the structural-edit face. The two "create" entries answer a table
+    # index, the other two take one; the parent sentinel is a plain uint32.
+    "mr_entity_add": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                       ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_entity_duplicate": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_entity_remove": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_entity_reparent": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                             ctypes.c_uint32]),
     # M11-01 E1: the editor-backend face. The three descriptor entries take a
     # struct pointer, the two getters report one, and the opaque viewport handle
     # crosses as void* exactly like MrRenderer does.
@@ -5390,6 +5401,210 @@ def run_ticks_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_structure_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The four runtime structural edits through the C face (M17-01).
+
+    One renderer lifetime on the static cube: add an empty grouping node,
+    duplicate the cube beside it, move the duplicate under the grouping node,
+    translate the group (the duplicate follows because reparent kept its local
+    TRS), then remove the duplicate and the group and prove the picture is back
+    to the baseline. A second lifetime on the morph showcase proves the
+    static-only refusal. Captures are compared as bytes; the world generation
+    must not move across any edit.
+    """
+    failures = 0
+
+    def frame(handle, count=1):
+        for _ in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                raise SystemExit(f"structure: mr_begin_frame failed: {last_error(lib)}")
+
+    def node_info(handle, index):
+        info = MrNodeInfo()
+        info.size = ctypes.sizeof(info)
+        if lib.mr_scene_node_info(handle, index, ctypes.byref(info)) != MR_OK:
+            raise SystemExit(f"structure: node_info({index}): {last_error(lib)}")
+        return info
+
+    def stats(handle):
+        value = MrSceneStats()
+        value.size = ctypes.sizeof(value)
+        if lib.mr_scene_stats(handle, ctypes.byref(value)) != MR_OK:
+            raise SystemExit(f"structure: scene_stats: {last_error(lib)}")
+        return value
+
+    def capture(handle, name):
+        path = ROOT / "out" / name
+        if lib.mr_capture(handle, str(path).encode("utf-8")) != MR_OK:
+            raise SystemExit(f"structure: capture {name}: {last_error(lib)}")
+        return path.read_bytes()
+
+    def generation(handle):
+        out = ctypes.c_uint64(0)
+        if lib.mr_world_generation(handle, ctypes.byref(out)) != MR_OK:
+            raise SystemExit(f"structure: world generation: {last_error(lib)}")
+        return out.value
+
+    model = asset_root + b"/assets/models/minimal_cube.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, model)
+    desc.retain_geometry = 1
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL structure mr_create: {last_error(lib)}")
+        return 1
+    try:
+        ok, _waited = wait_for_scene(lib, handle, "structure")
+        if not ok:
+            return 1
+        frame(handle, 3)
+        count0 = query_one(lib, "mr_entity_count", handle)
+        visible0 = stats(handle).visible_primitives
+        generation0 = generation(handle)
+        baseline = capture(handle, "m17-01-abi-base.bmp")
+
+        group = ctypes.c_uint32(0xFFFFFFFF)
+        code = lib.mr_entity_add(handle, MR_ENTITY_INDEX_NONE, ctypes.byref(group))
+        if code != MR_OK:
+            print(f"abi_ctypes: FAIL structure add: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        if query_one(lib, "mr_entity_count", handle) != count0 + 1:
+            print("abi_ctypes: FAIL structure add did not grow the node table")
+            failures += 1
+        if node_info(handle, group.value).flags & 1 == 0:
+            print("abi_ctypes: FAIL structure add produced a node not in the scene")
+            failures += 1
+
+        duplicate = ctypes.c_uint32(0xFFFFFFFF)
+        code = lib.mr_entity_duplicate(handle, 0, ctypes.byref(duplicate))
+        if code != MR_OK:
+            print(f"abi_ctypes: FAIL structure duplicate: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        if query_one(lib, "mr_entity_count", handle) != count0 + 2:
+            print("abi_ctypes: FAIL structure duplicate did not grow the node table")
+            failures += 1
+        if stats(handle).visible_primitives <= visible0:
+            print("abi_ctypes: FAIL structure duplicate did not add a visible primitive")
+            failures += 1
+        # The copy lands exactly on the source; move it before comparing pixels.
+        offset = MrEntityTransform()
+        offset.size = ctypes.sizeof(offset)
+        offset.translation[0] = 2.0
+        offset.rotation[3] = 1.0
+        offset.scale[0] = 1.0
+        offset.scale[1] = 1.0
+        offset.scale[2] = 1.0
+        if lib.mr_entity_set_transform(handle, duplicate.value, ctypes.byref(offset)) != MR_OK:
+            print(f"abi_ctypes: FAIL structure duplicate transform: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        duplicated = capture(handle, "m17-01-abi-duplicate.bmp")
+        if duplicated == baseline:
+            print("abi_ctypes: FAIL structure duplicate produced the baseline picture")
+            failures += 1
+
+        code = lib.mr_entity_reparent(handle, duplicate.value, group.value)
+        if code != MR_OK:
+            print(f"abi_ctypes: FAIL structure reparent: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        if node_info(handle, duplicate.value).parent != group.value:
+            print("abi_ctypes: FAIL structure reparent did not move the parent")
+            failures += 1
+
+        moved = MrEntityTransform()
+        moved.size = ctypes.sizeof(moved)
+        moved.translation[0] = 1.5
+        moved.rotation[3] = 1.0
+        moved.scale[0] = 1.0
+        moved.scale[1] = 1.0
+        moved.scale[2] = 1.0
+        if lib.mr_entity_set_transform(handle, group.value, ctypes.byref(moved)) != MR_OK:
+            print(f"abi_ctypes: FAIL structure group transform: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        shifted = capture(handle, "m17-01-abi-shifted.bmp")
+        if shifted == duplicated:
+            print("abi_ctypes: FAIL structure reparent did not follow the new parent")
+            failures += 1
+
+        if lib.mr_entity_remove(handle, duplicate.value) != MR_OK:
+            print(f"abi_ctypes: FAIL structure remove: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        if node_info(handle, duplicate.value).flags & 1 != 0:
+            print("abi_ctypes: FAIL structure remove left the node in the scene")
+            failures += 1
+        if query_one(lib, "mr_entity_count", handle) != count0 + 2:
+            print("abi_ctypes: FAIL structure remove compacted the node table")
+            failures += 1
+        removed = capture(handle, "m17-01-abi-removed.bmp")
+        if removed != baseline:
+            print("abi_ctypes: FAIL structure remove did not restore the picture")
+            failures += 1
+
+        if lib.mr_entity_remove(handle, group.value) != MR_OK:
+            print(f"abi_ctypes: FAIL structure remove group: {last_error(lib)}")
+            return 1
+        frame(handle, 2)
+        if generation(handle) != generation0:
+            print("abi_ctypes: FAIL structure edit moved the world generation")
+            failures += 1
+        if not failures:
+            print(f"abi_ctypes: structure: add / duplicate / reparent / remove held, "
+                  f"nodes {count0} -> {count0 + 2}, visible primitives "
+                  f"{visible0} -> {stats(handle).visible_primitives}, generation stable")
+    finally:
+        lib.mr_destroy(handle)
+
+    # The static-only refusal: morph_showcase carries a morphed primitive, and
+    # duplicating its owner must leave the table untouched.
+    morph_model = asset_root + b"/assets/models/morph_showcase.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, morph_model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL structure morph create: {last_error(lib)}")
+        return failures + 1
+    try:
+        ok, _waited = wait_for_scene(lib, handle, "structure morph")
+        if not ok:
+            return failures + 1
+        morph_node = None
+        primitive_count = query_one(lib, "mr_scene_primitive_count", handle)
+        for index in range(primitive_count or 0):
+            info = MrPrimitiveInfo()
+            info.size = ctypes.sizeof(info)
+            if lib.mr_scene_primitive_info(handle, index, ctypes.byref(info)) != MR_OK:
+                continue
+            if info.flags & 2:
+                morph_node = info.node_index
+                break
+        if morph_node is None or morph_node == 0xFFFFFFFF:
+            print("abi_ctypes: FAIL structure: the morph fixture has no morphed primitive")
+            failures += 1
+        else:
+            before = query_one(lib, "mr_entity_count", handle)
+            out = ctypes.c_uint32(0xFFFFFFFF)
+            code = lib.mr_entity_duplicate(handle, morph_node, ctypes.byref(out))
+            message = last_error(lib)
+            if code != MR_UNAVAILABLE or "skinned or morphed primitive" not in message:
+                print(f"abi_ctypes: FAIL structure static-only refusal: code {code}, "
+                      f"message {message!r}")
+                failures += 1
+            if query_one(lib, "mr_entity_count", handle) != before:
+                print("abi_ctypes: FAIL structure refusal changed the node table")
+                failures += 1
+            if not failures:
+                print("abi_ctypes: structure: skinned/morphed duplicate refused, table unchanged")
+    finally:
+        lib.mr_destroy(handle)
+
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -5414,7 +5629,7 @@ def main() -> int:
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
-                 "world-sources", "ticks"),
+                 "world-sources", "ticks", "structure"),
         default="both")
     args = parser.parse_args()
 
@@ -5488,6 +5703,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "ticks":
         failures += run_ticks_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "structure":
+        failures += run_structure_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

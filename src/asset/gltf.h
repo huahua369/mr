@@ -346,6 +346,11 @@ struct Primitive
     // subtree, so 0 marks the highest quality the author put in the scene.
     int lod = -1;
     std::uint8_t lodLevel = 0;
+
+    // M17-01: cleared when a structural edit removes the primitive's subtree.
+    // The slot stays in the table (indices never shift), but every draw, pick,
+    // bounds and statistics path skips it.
+    bool enabled = true;
 };
 
 struct SamplerDesc
