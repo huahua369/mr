@@ -4973,7 +4973,7 @@ Merge rejected: source[<i>] '<path>': <error>
 1. **jitter**：Halton(2,3) 8 相，NDC 偏移注入 `Renderer` 主帧的 `projection`（`renderer.cpp:11391-11393`），离屏视口自己的正交/透视路径（`:10922-10933`）也需要同一规则；阴影与剔除沿用同一 jittered 矩阵或明确排除，二者择一登记。
 2. **history**：1× `RGBA16F`，每帧槽一份，读写 ping-pong；复用 `FrameResources` 的「槽的 fence 过了才重写」纪律，与实例缓冲同规。
 3. **上一帧 viewProjection**：`prevViewProjection_` 每视图一份；`camera.frame()`、换场景、resize、`--debug-view` 切换、最小化恢复时清历史。
-4. **反遮挡**：上一帧 1× 深度（`D32_FLOAT`）与当前深度差；MSAA=1 时当前深度可采样，这是 v1 要求 MSAA=1 的直接原因。
+4. **反遮挡**：上一帧 1× 深度（`D32_FLOAT`）与当前深度差；MSAA=1 时当前深度可采样，这是 v1 要求 MSAA=1 的直接原因。（M16-01 实施注：v1 最终没有保留上一帧深度——反遮挡改为 3×3 邻域 clamp 加屏幕外丢弃，深度只用于本帧重投影；上一帧深度留给 v2。）
 5. **邻域 clamp**：3×3 AABB / 方差裁剪，抑制鬼影与 bloom 萤火虫；法线不在 1× 目标里，v1 只用深度与颜色做权重。
 6. **合成点**：`renderContent` 之后、`renderBloom` 之前；`renderBloom` 与 `renderTonemap` 的输入从 `frame.hdrColor` 改为 TAA 输出，`sceneColorCopy`、OIT 累加与 FXAA 链不动。
 7. **截图路径**：`captureScreenshot` 的 `renderContent → bloom → tonemap` 也要过 TAA；命令必须固定 warm-up（建议 16 帧）后再截，否则截到的是历史未收敛的一帧。
@@ -4983,9 +4983,9 @@ Merge rejected: source[<i>] '<path>': <error>
 **显存与成本（按现有账本口径估算，实施时实测）**
 
 - 4× 的冻结读数（§5.14）：1080p 两帧在飞约 458.8 MiB（1× 为 94.9 MiB）；720p 冒烟日志 `MSAA target memory: 203.9 MiB`、总常驻 251.10 MiB。
-- TAA v1 目标：1× 链 24 B/px（HDR 8 + 深度 4 + OIT 累加 8 + 权重 4）+ 历史 12 B/px（HDR 8 + 上一帧深度 4）= 36 B/px/槽，两槽 72 B/px；1080p 约 142 MiB、720p 约 63 MiB。
+- TAA v1 目标：1× 链 24 B/px（HDR 8 + 深度 4 + OIT 累加 8 + 权重 4）+ 历史 12 B/px（HDR 8 + 上一帧深度 4）= 36 B/px/槽，两槽 72 B/px；1080p 约 142 MiB、720p 约 63 MiB。（M16-01 实施注：实际落地的历史是每槽两张 RGBA16F ping-pong（+16 B/px/槽），且没有上一帧深度，所以估值为 1× 链 + 32 B/px，1080p 约 158 MiB；640×360 实测 `targets x2` 17.58 MiB，同尺寸 MSAA 4× 为 50.98 MiB。）
 - 相对 4×：1080p 省约 316 MiB、720p 省约 141 MiB；代价是一次全屏 resolve pass 与所有不透明像素的一次历史采样。pass 成本待实测，量级参照 §5.22 同分辨率后处理 A/B（四路 0.67–1.74 ms）。
-- 着色器与产物：新增 1 个入口（`taa` 的 VSMain/PSMain，沿用 fxaa 的独立文件形状）= 2 份产物；变体 55 → **56**、产物 110 → **112**。CLI 79 → 80（`--taa`），README 的 CLI 表与 `tools/check_docs.py` 的计数需同批重钉。
+- 着色器与产物：新增 2 个入口（`taa` 的 VSMain/PSMain，沿用 fxaa 的独立文件形状）= 4 份产物；变体 55 → **57**、产物 110 → **114 = 57 + 57**。CLI 79 → 80（`--taa`），README 的 CLI 表与 `tools/check_docs.py` 的计数需同批重钉。
 - 日志：启动期新增一行 `TAA: on | 8-phase Halton(2,3) | history RGBA16F | MSAA 1`，与 `MSAA:` / `Post:` 并列。
 
 **方案对比**
@@ -5030,6 +5030,18 @@ Merge rejected: source[<i>] '<path>': <error>
 4. 是否接受 v1 对动画 / 蒙皮 / morph / 透射 / 精灵的鬼影限制并写进已知限制？
 5. 是否给 C ABI 加 `MrPassToggleParams.taa`（尾部字段、不新增符号），还是 v1 只走 CLI？
 
+## M16-01 TAA v1 实施（2026-11-12，作者指令「提交开始实施」）
+
+**这一档落什么**：把评估里的方案 B 落成代码——`--taa`（默认 OFF）、强制 `--msaa 1`、8 相 Halton(2,3) 抖动、相机重投影、每帧槽两张 RGBA16F 历史 ping-pong、3×3 邻域 clamp、resolve 插在 `hdrColor` 之后与 bloom/tonemap 之前；FXAA 链、OIT 合成、运行包与 C ABI 一字未动（`MR_CAPI_SYMBOLS` 仍 102）。公开面读数不变：`mr.h` 95,194 B、`add_test(` 6、CTest `6/6`、三检查器 0 失败。
+
+**代码落点**：`shaders/taa.slang`（VSMain/PSMain、3 采样器 + 1 uniform）与 `CMakeLists.txt` 两个变体；`RendererConfig.taa`、`Renderer::taaEnabled_` / `taaPhase_` / `kTaaBlend = 0.125`；`FrameResources` 加 `taaColor[2]`、`taaViewProjection` / `taaPrevViewProjection` / `taaIndex` / `taaHistoryValid`；`renderTaa`、`resetTaaHistory`；`renderContent` 注入 jitter 并存矩阵；`renderFrame` 与 `captureScreenshot` 在 bloom/tonemap 前调用 resolve；`ensureTargets` 在 TAA 下给深度加 `SAMPLER` 并分配两张历史；`logResidentMemory` 计入 TAA 目标；`initialize` 拒绝 `taa && msaa > 1`，`--debug-view` 静默绕过 TAA（冻结日志行一字未改）；`sample/app/main.cpp` 的 `--taa` 解析、帮助行与前置拒绝。
+
+**读数（Windows D3D12，640×360，`--hidden --novsync --frames 32 --capture-at 16=...`）**：构建 196/196、着色器 `114 = 57 + 57`（`taa.vert/frag` 各 dxil + spv，DXIL 校验器 0 错误）；`TAA: on | 8-phase Halton(2,3) | history RGBA16F | MSAA 1` 与 `TAA pipeline: 1 resolve` 各一行；捕获 921,738 B、账本 `0 live`；两次同命令捕获 md5 均为 `1E1311ED1FA6388F951BD389BC6C3EAF`（确定性成立）。像素：TAA vs `--msaa 1` 20,491 px 差 >2（mean 0.8976、max 128），TAA vs MSAA 4× 20,329 px，MSAA 1 vs 4× 2,385 px；4× 放大裁剪显示球体与棋盘边缘平滑、无双边或整体偏移。显存：640×360 常驻 53.80 / 55.98 MiB、`targets x2` 17.58 MiB，同尺寸 MSAA 4× 为 87.20 / 50.98 MiB。
+
+**SDK 与检查器**：SDK 重打为 **237 文件 / 25,932,428 B / sha256 `7d1856c4…`**（着色器 114），`check_sdk.py`、`out/m15-00-verify.sh`、release-notes 表、SDK README 同批重钉；`tools/ci_shader_census.py` 默认 114/57/57（selftest 同步）、`ci_linux.sh` 57 SPIR-V、`ci_macos.sh` 57 metallib；根 README 的 CLI 表加 `--taa`（80 个 flag）；`check_docs` / `check_licenses` / `check_ci_workflow` 三检查器 0 失败。
+
+**没证明 / 已知限制**：Vulkan 在本会话设备创建失败（`Could not create a GPU device`），只有 D3D12 实测；移动相机与动画 / 蒙皮 / morph / 透射 / 精灵的拖影没有量化臂（v1 无 motion vector，按设计会拖影）；resize / 换场景 / debug view 的历史重置有代码但无门禁臂；`--screenshot` 不预热，TAA 证据必须用 `--capture-at`；TAA+MSAA、上一帧深度反遮挡、ABI `MrPassToggleParams.taa` 都未做；历史像素臂仍钉 110/55，整跑前需按 114/57 重钉（本轮只改了三份检查器与 CI 入口）。**产品面**：运行包 zip 未重新生成（仍 134 文件 / `345552fd…`），但活树安装规则现在会多 4 份 TAA 产物，重新打包是下一批的事。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
@@ -5047,4 +5059,4 @@ Merge rejected: source[<i>] '<path>': <error>
 13. 拾取 / 查询服务的数据源三选一（为宿主保留一份 CPU 几何、库内建查询服务、还是暴露 gbuffer 走 GPU 拾取）。（**2026-11-03 新立，未拍板**：边界把「鼠标点中谁」的决策判给宿主之后，几何数据仍在库内，而现役默认行为是装载尾释放 CPU 副本（`src/render/renderer.cpp:6150-6171`，唯一调用点 `:6043` 只在异步尾）；③ 还要先把场景深度变成可采样（`:7693-7696` 现在没有 `SAMPLER`）。① 的价格已由上一节 P0-c 实测，不在这里重复。判据、三条出路与被顶住的既有行为见评估节表 4 的 A 条。**不拍板则 `M8` 的只读枚举面写不出第一条查询函数**）（**2026-11-05 已决：选 ①「为宿主保留一份 CPU 几何」**——形态是 `MrDesc.retain_geometry` 第四个尾字段 opt-in（默认 0 时装载尾照旧释放、行为与现役逐字节相同），配逐图元 BVH 与 `mr_query_ray` / `mr_query_box` 两条 E4 符号；②「库内建查询服务」与 ③「GPU 拾取」否决的理由（AAB 与 T 的改动面、深度不可采样、回读延迟）见「M11-00」表 0 第 2 行。深度不可采样这条前提一字未变，③ 因此仍不可行而不是未选。）
 14. 叠加绘制与多视口 / 离屏渲染的 ABI 形状（宿主线列表 → 一次 draw；viewport 对象 + 渲染到纹理；正交投影何时进表面）。（**2026-11-03 新立，未拍板**：三件事都在边界内，而 M7-00 表 4 的 v0 全表面一条都没含——线管线现在只对库内 debug view 开放（`renderer.cpp:3873`、`:9232-9272`），一帧只有一次 `renderFrame`（`:8486`）→ `renderContent`（`:9050`），投影只有 perspective（`src/render/camera.cpp:304`）。表 4 的「每个函数都必须能真实现，不留 stub」禁止先立符号后找实现，所以这三条要先决定进 v0 还是进 v1。见评估节表 2 第 6 / 7 / 8 行）（**2026-11-05 已决：三件事都进 v1，作为 M11 的符号面**——正交是 `MrViewParams.projection` 加 `ortho_height`；多视口 / 离屏是第二个不透明句柄 `MrViewport` 加 8 个视口入口（至多 4 个、同场景、最终纹理单采样）；画线是 `mr_overlay_set_lines` / `mr_overlay_clear`（只画线，字形仍归宿主）。形状冻结在「M11-00」表 1 与表 2，实施从 E1 起；`M8` 的 v0 全表面不因此改写。）
 15. 物理与实体变换的双向同步点（`step` 系统算出的位姿由谁、在帧的哪一段写回渲染上传）。（**2026-11-03 新立，未拍板**：边界把物理留在本项目内，但回写依赖实体变换写入口（评估节表 2 第 2 行，归 `M7-03`），而 `M7-03` 未实施；两套开关现在只建独立探针、不链 `mr_core`（`CMakeLists.txt:460`、`:482`）。这条与 §12 第 57 条那句「两套后端在引擎侧如何共存」是同一个未决问题的两个面）（**2026-11-05 M7-03 落地注**：这段里的「`M7-03` 未实施」到此作废——写入口已存在（`mr_entity_set_transform`，语义是节点局部 TRS、置脏、下一帧至多重拟合一次），所以这条开放项**只剩后半句**：「谁在帧的哪一段调用它」仍没有答案，因为 `step` 系统本身要 `MrSystem`、那是 M8 表面，而定步长与更新顺序是 M9；两套探针仍不链 `mr_core`。M7-03 的写不保证跨装载存活（装载尾清脏），这条对物理回写是已知边界。）
-16. 是否实施 TAA（时间性抗锯齿）。（**2026-11-12 新立，未拍板**：评估见「TAA 评估」节——v1 的可行形态是 opt-in、默认关、`--taa` 要求 `--msaa 1`、只做相机重投影；1080p 目标显存约 458.8 → 142 MiB，代价是动态内容鬼影与单帧像素纪律的时域依赖。要拍的五点：是否实施 v1、是否强制 MSAA=1、TAA 开启时 FXAA 是否自动关、是否接受 v1 的鬼影限制、是否给 `MrPassToggleParams` 加尾部 `taa` 字段。本项零代码。）
+16. 是否实施 TAA（时间性抗锯齿）。（**2026-11-12 新立，未拍板**：评估见「TAA 评估」节——v1 的可行形态是 opt-in、默认关、`--taa` 要求 `--msaa 1`、只做相机重投影；1080p 目标显存约 458.8 → 142 MiB，代价是动态内容鬼影与单帧像素纪律的时域依赖。要拍的五点：是否实施 v1、是否强制 MSAA=1、TAA 开启时 FXAA 是否自动关、是否接受 v1 的鬼影限制、是否给 `MrPassToggleParams` 加尾部 `taa` 字段。本项零代码。）（**2026-11-12 已拍板并实施 v1**：作者指令「提交开始实施」按评估方案 B 落地——`--taa` 默认 OFF、强制 `--msaa 1`、相机重投影、3×3 clamp；D3D12 同命令两跑 md5 相同、TAA vs MSAA1 20,491 px、640×360 `targets x2` 17.58 MiB；Vulkan、拖影量化、TAA+MSAA 与 ABI 开关仍未证明。详见「M16-01 TAA v1 实施」节。）

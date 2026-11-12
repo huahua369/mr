@@ -719,6 +719,16 @@ bool Renderer::initialize(
     device_ = &device;
     window_ = window;
     config_ = config;
+    // M16-01: TAA reprojects through the single-sample depth buffer, so the
+    // combination with MSAA is refused rather than silently downgraded. The
+    // refusal sits before any target is created so a rejected config leaves no
+    // half-initialized renderer behind.
+    taaEnabled_ = config.taa;
+    if (taaEnabled_ && std::clamp(config.msaa, 1, 8) > 1) {
+        error = "TAA requires MSAA 1: the resolve reprojects through the single-sample "
+            "depth buffer, so --taa cannot be combined with --msaa 2, 4 or 8.";
+        return false;
+    }
     exposure_ = config.exposure;
     shadowsEnabled_ = config.shadows || config.shadowDebug ||
         config.shadowMapDebug || config.shadowFrustumDebug;
@@ -759,6 +769,9 @@ bool Renderer::initialize(
         oitEnabled_ = false;
         bloomEnabled_ = false;
         fxaaEnabled_ = false;
+        // TAA joins the bypass without changing the frozen log line above: a
+        // debug view must show the raw value, never a temporally blended one.
+        taaEnabled_ = false;
     } else if (config.debugView != DebugView::None) {
         logInfo("Debug view: %s (startup-only overlay)", debugViewName(config.debugView));
     }
@@ -785,6 +798,9 @@ bool Renderer::initialize(
             requestedMsaa,
             oitEnabled_ ? "/OIT weights" : "",
             selectedMsaa);
+    }
+    if (taaEnabled_) {
+        logInfo("TAA: on | 8-phase Halton(2,3) | history RGBA16F | MSAA 1");
     }
 
     const auto loadStart = std::chrono::steady_clock::now();
@@ -956,6 +972,8 @@ bool Renderer::initialize(
     retireAfterSwap(displayedId_);
 
     sceneReady_ = true;
+    // A different scene has no relationship to the retained history.
+    resetTaaHistory();
     ++worldGeneration_;
     logSceneSummary(loadMs);
     // The synchronous path never released the CPU copies, so building over them is
@@ -1222,6 +1240,10 @@ void Renderer::logResidentMemory() const
         if (frames_[0].msaaOitAccum) {
             slotBytes += (pixels * kHdrBytes + pixels * kOitWeightBytes) * samples;
         }
+        // M16-01: two ping-pong RGBA16F resolves per slot, both resident.
+        if (frames_[0].taaColor[0]) {
+            slotBytes += pixels * kHdrBytes * 2u;
+        }
         targets += slotBytes * kFramesInFlight;
     }
     if (oitPlaceholderAccum_) {
@@ -1392,6 +1414,9 @@ void Renderer::shutdown()
     brdfLutVertexShader_.reset();
     fxaaFragmentShader_.reset();
     fxaaVertexShader_.reset();
+    taaFragmentShader_.reset();
+    taaVertexShader_.reset();
+    taaPipeline_.reset();
     bloomUpsampleFragmentShader_.reset();
     bloomUpsampleVertexShader_.reset();
     bloomDownsampleFragmentShader_.reset();
@@ -3791,6 +3816,8 @@ bool Renderer::loadShaders(std::string& error)
         joinPath(config_.shaderDir, "bloom_upsample.frag." + extension);
     const std::string fxaaVertexPath = joinPath(config_.shaderDir, "fxaa.vert." + extension);
     const std::string fxaaFragmentPath = joinPath(config_.shaderDir, "fxaa.frag." + extension);
+    const std::string taaVertexPath = joinPath(config_.shaderDir, "taa.vert." + extension);
+    const std::string taaFragmentPath = joinPath(config_.shaderDir, "taa.frag." + extension);
 
     return device_->createShader(
                skyVertexPath,
@@ -3983,7 +4010,26 @@ bool Renderer::loadShaders(std::string& error)
             1,
             1,
             fxaaFragmentShader_,
-            error);
+            error)
+        // M16-01: loaded only when the pass is on, so the default run keeps the
+        // exact shader and pipeline set every historical gate measured.
+        && (!taaEnabled_
+            || (device_->createShader(
+                    taaVertexPath,
+                    SDL_GPU_SHADERSTAGE_VERTEX,
+                    "VSMain",
+                    0,
+                    0,
+                    taaVertexShader_,
+                    error)
+                && device_->createShader(
+                    taaFragmentPath,
+                    SDL_GPU_SHADERSTAGE_FRAGMENT,
+                    "PSMain",
+                    3,
+                    1,
+                    taaFragmentShader_,
+                    error)));
 }
 
 // Builds the scene and depth-only pipelines of every needed variant whose slots
@@ -4201,9 +4247,19 @@ bool Renderer::createPipelines(std::string& error)
             "fxaa-screenshot",
             fxaaScreenshotPipeline_,
             error)
+        || (taaEnabled_ && !createFullscreenPipeline(
+            taaVertexShader_.get(),
+            taaFragmentShader_.get(),
+            kHdrFormat,
+            "taa",
+            taaPipeline_,
+            error))
         || !createOverlayLinePipeline(error)
         || !createSpriteResources(error)) {
         return false;
+    }
+    if (taaEnabled_) {
+        logInfo("TAA pipeline: 1 resolve");
     }
 
     logInfo("Pipelines created: %u scene, %u shadow, sky, 2 tonemap, 2 shadow-map debug, "
@@ -7315,6 +7371,8 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
 
     sceneReady_ = true;
     loadFailed_ = false;
+    // A different scene has no relationship to the retained history.
+    resetTaaHistory();
     ++worldGeneration_;
     logSceneSummary(report.decodeMs);
 
@@ -8135,6 +8193,39 @@ bool Renderer::createPostResources(std::string& error)
             return false;
         }
         postSampler_ = gpu::Sampler(device_->handle(), handle);
+    }
+
+    // M16-01: the TAA resolve samples depth at the reprojected texel; nearest
+    // filtering keeps two different silhouette depths from blending into one.
+    if (taaEnabled_ && !taaDepthSampler_) {
+        SDL_GPUSamplerCreateInfo info{};
+        info.min_filter = SDL_GPU_FILTER_NEAREST;
+        info.mag_filter = SDL_GPU_FILTER_NEAREST;
+        info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        info.min_lod = 0.0f;
+        info.max_lod = 0.0f;
+
+        SDL_PropertiesID properties = SDL_CreateProperties();
+        if (properties) {
+            SDL_SetStringProperty(
+                properties,
+                SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING,
+                "taa-depth-nearest-clamp");
+            info.props = properties;
+        }
+        SDL_GPUSampler* handle = SDL_CreateGPUSampler(device_->handle(), &info);
+        if (properties) {
+            SDL_DestroyProperties(properties);
+        }
+        if (!handle) {
+            error = std::string("SDL_CreateGPUSampler failed for taa-depth-nearest-clamp: ") +
+                SDL_GetError();
+            return false;
+        }
+        taaDepthSampler_ = gpu::Sampler(device_->handle(), handle);
     }
 
     return true;
@@ -9507,6 +9598,9 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         if (fxaaEnabled_) {
             targetsReady = targetsReady && frame.ldrColor;
         }
+        if (taaEnabled_) {
+            targetsReady = targetsReady && frame.taaColor[0] && frame.taaColor[1];
+        }
         if (config_.screenAo) {
             targetsReady = targetsReady && frame.aoGbuffer && frame.aoDepth;
         }
@@ -9533,6 +9627,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             oldTargets.push_back(std::move(bloomMip));
         }
         oldTargets.push_back(std::move(frame.ldrColor));
+        oldTargets.push_back(std::move(frame.taaColor[0]));
+        oldTargets.push_back(std::move(frame.taaColor[1]));
     }
     oldTargets.push_back(std::move(screenshotTarget_));
     screenshotWidth_ = 0;
@@ -9599,7 +9695,11 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         frame.depth = createTexture(
             *device_,
             kDepthFormat,
-            SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+            // M16-01: the resolve samples depth for reprojection; the flag is
+            // added only in that mode so the default targets keep the exact
+            // usage set the historical gates measured.
+            SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
+                (taaEnabled_ ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0u),
             targetWidth,
             targetHeight,
             1,
@@ -9704,6 +9804,31 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 error);
             if (!frame.ldrColor) {
                 return false;
+            }
+        }
+
+        // M16-01: two ping-pong HDR colors per slot, the current resolve and
+        // the history the next use of this slot reads. A recreated slot always
+        // starts without history.
+        frame.taaIndex = 0;
+        frame.taaHistoryValid = false;
+        if (taaEnabled_) {
+            for (std::uint32_t index = 0; index < 2; ++index) {
+                const std::string taaName =
+                    "taa-color-" + std::to_string(slot) + "-" + std::to_string(index);
+                frame.taaColor[index] = createTexture(
+                    *device_,
+                    kHdrFormat,
+                    SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                    targetWidth,
+                    targetHeight,
+                    1,
+                    SDL_GPU_SAMPLECOUNT_1,
+                    taaName.c_str(),
+                    error);
+                if (!frame.taaColor[index]) {
+                    return false;
+                }
             }
         }
 
@@ -10506,6 +10631,16 @@ bool Renderer::renderFrame(std::string& error)
 
     const auto recordStart = std::chrono::steady_clock::now();
     renderContent(command, frame);
+    // M16-01: resolve the temporal history before the post chain reads the HDR
+    // image. The shadow-map debug view bypasses every post pass, TAA included.
+    SDL_GPUTexture* postSource = frame.hdrColor.get();
+    if (taaEnabled_ && !config_.shadowMapDebug && frame.taaColor[frame.taaIndex]) {
+        SDL_GPUTexture* taaTarget = frame.taaColor[frame.taaIndex].get();
+        const auto taaStart = std::chrono::steady_clock::now();
+        renderTaa(command, frame, frame.hdrColor.get(), taaTarget);
+        recordPassTiming(PassTimingTaa, elapsedMilliseconds(taaStart));
+        postSource = taaTarget;
+    }
     if (config_.shadowMapDebug && shadowMap_) {
         const auto passStart = std::chrono::steady_clock::now();
         renderShadowMapDebug(
@@ -10518,7 +10653,7 @@ bool Renderer::renderFrame(std::string& error)
     } else {
         if (bloomEnabled_) {
             const auto passStart = std::chrono::steady_clock::now();
-            renderBloom(command, frame.hdrColor.get(), frame);
+            renderBloom(command, postSource, frame);
             recordPassTiming(PassTimingBloom, elapsedMilliseconds(passStart));
         }
         // FXAA samples an offscreen LDR copy of the tonemapped image, so the
@@ -10528,7 +10663,7 @@ bool Renderer::renderFrame(std::string& error)
         const auto tonemapStart = std::chrono::steady_clock::now();
         renderTonemap(
             command,
-            frame.hdrColor.get(),
+            postSource,
             fxaaPass ? frame.ldrColor.get() : swapchainTexture,
             fxaaPass ? tonemapScreenshotPipeline_.get() : tonemapSwapchainPipeline_.get(),
             fxaaPass || !isSrgbFormat(device_->swapchainFormat()),
@@ -10611,6 +10746,14 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
 
     FrameResources& captureFrame = frames_[0];
     renderContent(command, captureFrame);
+    // M16-01: the capture runs the same resolve as the display path, so a
+    // `--taa` capture is the temporal image the window would have shown.
+    SDL_GPUTexture* captureSource = captureFrame.hdrColor.get();
+    if (taaEnabled_ && !config_.shadowMapDebug && captureFrame.taaColor[captureFrame.taaIndex]) {
+        SDL_GPUTexture* taaTarget = captureFrame.taaColor[captureFrame.taaIndex].get();
+        renderTaa(command, captureFrame, captureFrame.hdrColor.get(), taaTarget);
+        captureSource = taaTarget;
+    }
     if (config_.shadowMapDebug && shadowMap_) {
         renderShadowMapDebug(
             command,
@@ -10620,12 +10763,12 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
             true);
     } else {
         if (bloomEnabled_) {
-            renderBloom(command, captureFrame.hdrColor.get(), captureFrame);
+            renderBloom(command, captureSource, captureFrame);
         }
         const bool fxaaPass = fxaaEnabled_ && captureFrame.ldrColor;
         renderTonemap(
             command,
-            captureFrame.hdrColor.get(),
+            captureSource,
             fxaaPass ? captureFrame.ldrColor.get() : screenshotTarget_.get(),
             tonemapScreenshotPipeline_.get(),
             true,
@@ -11388,9 +11531,36 @@ void Renderer::renderContent(
     const float aspect =
         static_cast<float>(targetWidth_) / static_cast<float>(targetHeight_);
     const glm::mat4 view = viewOverride ? viewOverride->view : camera_.viewMatrix();
-    const glm::mat4 projection =
+    glm::mat4 projection =
         viewOverride ? viewOverride->projection : camera_.projectionMatrix(aspect);
+    // M16-01: the main frame walks an eight-sample Halton(2,3) sub-pixel cycle.
+    // Viewports keep their exact projection: their result is lent to the host
+    // outside the temporal history, so a jitter there would only be noise. The
+    // offset is in pixels and becomes a clip-space shift of 2 * px / size.
+    if (taaEnabled_ && !viewOverride) {
+        static constexpr float kTaaJitterPixels[8][2] = {
+            { 0.0f, -0.166667f },
+            { -0.25f, 0.166667f },
+            { 0.25f, -0.388889f },
+            { -0.375f, -0.055556f },
+            { 0.125f, 0.277778f },
+            { -0.125f, -0.277778f },
+            { 0.375f, 0.055556f },
+            { -0.4375f, 0.388889f },
+        };
+        const std::size_t phase = static_cast<std::size_t>(taaPhase_ % 8u);
+        ++taaPhase_;
+        projection[2][0] +=
+            2.0f * kTaaJitterPixels[phase][0] / static_cast<float>(targetWidth_);
+        projection[2][1] +=
+            2.0f * kTaaJitterPixels[phase][1] / static_cast<float>(targetHeight_);
+    }
     const glm::mat4 viewProjection = projection * view;
+    if (taaEnabled_ && !viewOverride) {
+        // The resolve and the next frame's reprojection read this exact matrix,
+        // jitter included, so depth and history stay in one space.
+        frame.taaViewProjection = viewProjection;
+    }
     const glm::vec3 cameraPosition =
         viewOverride ? viewOverride->position : camera_.position();
     const float cameraRadius = viewOverride ? viewOverride->radius : camera_.radius();
@@ -12459,6 +12629,69 @@ void Renderer::renderFxaa(
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(renderPass);
     ++lastDrawCalls_;
+}
+
+void Renderer::renderTaa(
+    SDL_GPUCommandBuffer* command,
+    FrameResources& frame,
+    SDL_GPUTexture* sourceColor,
+    SDL_GPUTexture* target)
+{
+    const std::uint32_t historyIndex = 1u - frame.taaIndex;
+
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = target;
+    // Every texel is written, so the old content is irrelevant.
+    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* renderPass =
+        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
+    if (!renderPass) {
+        return;
+    }
+
+    SDL_BindGPUGraphicsPipeline(renderPass, taaPipeline_.get());
+
+    SDL_GPUTextureSamplerBinding bindings[3]{};
+    bindings[0].texture = sourceColor;
+    bindings[0].sampler = postSampler_.get();
+    bindings[1].texture = frame.depth.get();
+    bindings[1].sampler = taaDepthSampler_.get();
+    bindings[2].texture = frame.taaColor[historyIndex].get();
+    bindings[2].sampler = postSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 3);
+
+    shader::TaaPSUniforms uniforms{};
+    uniforms.inverseViewProjection = glm::inverse(frame.taaViewProjection);
+    uniforms.previousViewProjection = frame.taaPrevViewProjection;
+    uniforms.params = glm::vec4(
+        1.0f / static_cast<float>(targetWidth_),
+        1.0f / static_cast<float>(targetHeight_),
+        kTaaBlend,
+        frame.taaHistoryValid ? 1.0f : 0.0f);
+    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
+
+    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(renderPass);
+    ++lastDrawCalls_;
+
+    // The frame just resolved becomes the history the next use of this slot
+    // reads, and the slot's write target flips to the one it just left.
+    frame.taaPrevViewProjection = frame.taaViewProjection;
+    frame.taaHistoryValid = true;
+    frame.taaIndex = historyIndex;
+}
+
+void Renderer::resetTaaHistory()
+{
+    for (FrameResources& frame : frames_) {
+        frame.taaHistoryValid = false;
+        frame.taaPrevViewProjection = glm::mat4(1.0f);
+    }
+    // Restarting the cycle makes a capture after a swap follow the same jitter
+    // sequence as the first capture of the run.
+    taaPhase_ = 0;
 }
 
 void Renderer::renderShadowMapDebug(

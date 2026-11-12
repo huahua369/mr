@@ -22,7 +22,7 @@ include/mr/mr_interop.h    SDL 句柄交接头（两种形态都可用）
 include/mr/mr_version.h    配置期生成的版本与 ABI 宏
 include/SDL3/              静态形态所需的 SDL3 头（75 份）
 api-manifest.txt           102 个导出名的冻结清单
-shaders/                   110 份着色器产物（55 DXIL + 55 SPIR-V）
+shaders/                   114 份着色器产物（57 DXIL + 57 SPIR-V）
 LICENSES/                  30 份逐字许可文本
 third-party-licenses.md    第三方许可与声明
 README.md                  本文件
