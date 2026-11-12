@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """M15-00: check the C ABI SDK artifact against the tree's frozen shape.
 
-The SDK is the second release artifact: bin/mr.dll + lib/mr.lib + three public
-headers + api-manifest.txt + the current shader products + the same license
-texts + README. It is deliberately separate from the frozen run package, so this
-checker pins its own counts instead of touching check_docs' M4-04 FROZEN table.
+The SDK is the second release artifact: bin/mr.dll + lib/mr.lib + bin/SDL3.dll
++ lib/SDL3.lib + three public headers + api-manifest.txt + the current shader
+products + the same license texts + README. It is deliberately separate from the
+frozen run package, so this checker pins its own counts instead of touching
+check_docs' M4-04 FROZEN table.
 
 Checks:
-  * exact file set / counts (148 = 1 dll + 1 lib + 3 headers + 1 manifest +
-    110 shaders + 30 licenses + 1 declaration + 1 README), no extras;
+  * exact file set / counts (233 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib +
+    8 static archives + 3 headers + 75 SDL3 headers + 1 manifest + 110 shaders
+    + 30 licenses + 1 declaration + 1 README), no extras;
   * headers and README byte-equal to the tree; version header says ABI 0 / 0.1.0;
   * api-manifest.txt equals MR_CAPI_SYMBOLS in CMakeLists.txt;
-  * the DLL exports the manifest names and imports no SDL module (delegated to
-    tools/check_capi.py, which parses the PE itself);
+  * the DLL exports the manifest names and imports exactly one SDL module,
+    SDL3.dll (delegated to tools/check_capi.py, which parses the PE itself);
   * the SDK table in docs/release-notes.md matches the zip when --require-docs.
 
 Usage: python tools/check_sdk.py [--zip PATH] [--require-docs]
@@ -106,6 +108,8 @@ def main():
     counts = {
         "dll": count(lambda n: n == "bin/mr.dll"),
         "lib": count(lambda n: n == "lib/mr.lib"),
+        "sdl_dll": count(lambda n: n == "bin/SDL3.dll"),
+        "sdl_lib": count(lambda n: n == "lib/SDL3.lib"),
         "static_lib": count(lambda n: n.startswith("lib/static/") and n.endswith(".lib")),
         "header": count(lambda n: n.startswith("include/mr/") and n.endswith(".h")),
         "sdl_header": count(lambda n: n.startswith("include/SDL3/")),
@@ -115,11 +119,11 @@ def main():
         "declaration": count(lambda n: n == "third-party-licenses.md"),
         "readme": count(lambda n: n == "README.md"),
     }
-    expected = {"dll": 1, "lib": 1, "static_lib": 8, "header": 3, "sdl_header": 75,
-                "manifest": 1, "shader": 110, "license": 30, "declaration": 1,
-                "readme": 1}
-    if len(relative) != 231:
-        fail("sdk has %d files, expected 231" % len(relative))
+    expected = {"dll": 1, "lib": 1, "sdl_dll": 1, "sdl_lib": 1, "static_lib": 8,
+                "header": 3, "sdl_header": 75, "manifest": 1, "shader": 110,
+                "license": 30, "declaration": 1, "readme": 1}
+    if len(relative) != 233:
+        fail("sdk has %d files, expected 233" % len(relative))
     for key, value in expected.items():
         if counts[key] != value:
             fail("sdk %s count %d != %d" % (key, counts[key], value))
@@ -136,9 +140,9 @@ def main():
         if any(forbidden in name for name in relative):
             fail("sdk carries a forbidden entry: %s" % forbidden)
     if not problems:
-        ok("files: 231 = 1 dll + 1 lib + 8 static archives + 3 public headers + "
-           "75 SDL3 headers + 1 manifest + 110 shaders + 30 licenses + "
-           "1 declaration + 1 README")
+        ok("files: 233 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + "
+           "8 static archives + 3 public headers + 75 SDL3 headers + 1 manifest + "
+           "110 shaders + 30 licenses + 1 declaration + 1 README")
 
     for name, source in (("include/mr/mr.h", HEADER),
                          ("include/mr/mr_interop.h", INTEROP),
@@ -174,10 +178,11 @@ def main():
         print(result.stdout.strip())
         if result.returncode != 0:
             fail("check_capi rejected the SDK DLL")
-        elif "exported=102" not in result.stdout or "missing=0 extra=0" not in result.stdout:
-            fail("SDK DLL export census is not 102/102 with no gaps")
+        elif ("exported=102" not in result.stdout or "missing=0 extra=0" not in result.stdout
+              or "sdl-module=1" not in result.stdout or "sdl=0" not in result.stdout):
+            fail("SDK DLL census is not 102/102 with one SDL3.dll import")
         else:
-            ok("SDK DLL exports 102 names and imports no SDL module")
+            ok("SDK DLL exports 102 names and imports one SDL3.dll (shared runtime)")
 
     facts = {
         "bytes": zip_path.stat().st_size,
@@ -206,6 +211,7 @@ def main():
             if int(found.group(1)) != facts["files"]:
                 fail("release-notes SDK file total %s != %d" % (found.group(1), facts["files"]))
             for pattern, value in ((r"(\d+) dll", 1), (r"(\d+) lib", 1),
+                                   (r"(\d+) SDL3\.dll", 1), (r"(\d+) SDL3\.lib", 1),
                                    (r"(\d+) 静态库", 8), (r"(\d+) 头", 78),
                                    (r"(\d+) 清单", 1), (r"(\d+) 着色器", 110),
                                    (r"(\d+) 许可", 30), (r"(\d+) 声明", 1),

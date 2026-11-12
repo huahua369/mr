@@ -18,8 +18,13 @@ includes no SDL header and stays pure ASCII (a target that links libmr PRIVATE
 does not inherit mr_build_options' /utf-8, so a non-ASCII public header is a
 warning C4819 on a code-page-936 machine and a CI warning-line failure). With
 --dll the export table equals the manifest set, no exported function is
-ordinal-only, and no SDL symbol crosses either side of the boundary -- mr.dll
-must not need SDL3.dll to exist.
+ordinal-only, and no SDL symbol crosses the boundary in the wrong direction:
+exports must not name SDL, public headers must not include SDL, and the only
+permitted SDL import module is SDL3.dll itself (M15-02). That import is what
+lets a host hand in the window or device it created: the module and the host
+resolve to one SDL runtime instead of two. Any other SDL-named import module,
+an SDL symbol pulled from a non-SDL module, or no SDL3.dll import at all is a
+finding.
 
 The PE reader is stdlib-only on purpose: dumpbin exists only inside a Visual
 Studio developer prompt, and the census has to run from a plain shell, which is
@@ -64,9 +69,14 @@ SYMBOL = re.compile(r"^mr_[a-z0-9_]+$")
 DECORATED = re.compile(r"\?|_Z[ANY]|@[0-9A-Fa-f]{4,}|\.(?:II|I\.F)")
 HEADER_DECL = re.compile(r"\bMR_API\b[^;{]*?\b(mr_[a-z0-9_]+)\s*\(", re.S)
 INCLUDE = re.compile(r"^\s*#\s*include\s*[<\"][^>\"]*[>\"]", re.M)
-# Either an SDL_ symbol or a module whose own name starts with SDL (SDL3.dll),
-# because either one makes the host's link closure depend on SDL being present.
+# Either an SDL_ symbol or a module whose own name starts with SDL (SDL3.dll).
+# The census uses it to flag SDL-named exports and to pick the import modules
+# and symbols that have to be accounted for below.
 SDL_NAME = re.compile(r"^SDL[0-9_.]|SDL_", re.IGNORECASE)
+# The one SDL module the ABI is allowed to import from (M15-02). The SDK ships
+# exactly this module, so a host that created SDL_Window / SDL_GPUDevice itself
+# links the same file the module loads and the handles stay meaningful.
+SDL_MODULE = "SDL3.dll"
 
 
 class CensusError(Exception):
@@ -195,13 +205,13 @@ class PeImage:
         return found, max(function_count - name_count, 0)
 
     def import_symbols(self):
-        """(module names, imported symbol names)."""
+        """(module names, [(module, imported symbol name)])."""
         modules = []
         symbols = []
         for lookup, module in self.descriptors(1):
             modules.append(module)
             for hint_name_rva in self.thunk_rvas(lookup):
-                symbols.append(cstring(self.image, self.offset(hint_name_rva) + 2))
+                symbols.append((module, cstring(self.image, self.offset(hint_name_rva) + 2)))
         return modules, symbols
 
 
@@ -258,6 +268,8 @@ def inspect(
         "ordinal_only": 0,
         "decorated": 0,
         "sdl": 0,
+        "sdl_module": 0,
+        "sdl_imports": 0,
         "imports": 0,
         "non_ascii": 0,
     }
@@ -372,6 +384,12 @@ def inspect(
     stats["exported"] = len(exports)
     stats["ordinal_only"] = ordinal_only
     stats["imports"] = len(modules)
+    stats["sdl_module"] = sum(1 for module in modules if module.lower() == SDL_MODULE.lower())
+    stats["sdl_imports"] = sum(
+        1
+        for module, symbol in imports
+        if module.lower() == SDL_MODULE.lower() and SDL_NAME.search(symbol)
+    )
     if ordinal_only:
         problems.append(
             f"{ordinal_only} exported function(s) have no name; an unnamed export "
@@ -385,15 +403,26 @@ def inspect(
             stats["sdl"] += 1
             problems.append(f"{dll.name} exports an SDL symbol: {name}")
     for module in modules:
-        if SDL_NAME.search(module):
+        if not SDL_NAME.search(module):
+            continue
+        if module.lower() != SDL_MODULE.lower():
             stats["sdl"] += 1
             problems.append(
-                f"{dll.name} depends on {module}: a host of the C ABI must not need SDL present"
+                f"{dll.name} depends on {module}: the only SDL module the SDK ships "
+                f"and a host can link is {SDL_MODULE}"
             )
-    for symbol in imports:
-        if SDL_NAME.search(symbol):
+    if stats["sdl_module"] == 0:
+        problems.append(
+            f"{dll.name} does not import {SDL_MODULE}: the module would carry its own "
+            "SDL copy, and MrDesc.interop handles created by a host could not cross"
+        )
+    elif stats["sdl_module"] > 1:
+        stats["sdl"] += 1
+        problems.append(f"{dll.name} imports {SDL_MODULE} {stats['sdl_module']} times")
+    for module, symbol in imports:
+        if SDL_NAME.search(symbol) and module.lower() != SDL_MODULE.lower():
             stats["sdl"] += 1
-            problems.append(f"{dll.name} imports an SDL symbol: {symbol}")
+            problems.append(f"{dll.name} imports SDL symbol {symbol} from {module}")
     missing = sorted(set(names) - set(exports))
     extra = sorted(set(exports) - set(names))
     stats["missing"] += len(missing)
@@ -409,7 +438,8 @@ def print_report(stats, problems):
     print(
         "capi census: manifest={manifest} header={header} exported={exported} "
         "missing={missing} extra={extra} ordinal-only={ordinal_only} "
-        "decorated={decorated} sdl={sdl} imports={imports} "
+        "decorated={decorated} sdl={sdl} sdl-module={sdl_module} "
+        "sdl-imports={sdl_imports} imports={imports} "
         "non-ascii={non_ascii}".format(**stats)
     )
     for problem in problems:
@@ -580,7 +610,11 @@ def selftest():
         )
 
         dll = root / "mr.dll"
-        clean_dll = build_pe(names, [("KERNEL32.dll", ["GetProcAddress", "LoadLibraryA"])])
+        clean_dll = build_pe(
+            names,
+            [("KERNEL32.dll", ["GetProcAddress", "LoadLibraryA"]),
+             ("SDL3.dll", ["SDL_CreateGPUDevice", "SDL_GetError"])],
+        )
         dll.write_bytes(clean_dll)
         stats, problems = inspect(manifest, header, expect_symbols=3, dll_path=dll)
         expect(not problems, "clean fixture with a PE export table must pass")
@@ -589,7 +623,9 @@ def selftest():
             "clean fixture counts",
         )
         expect(
-            stats["imports"] == 1 and stats["sdl"] == 0 and stats["non_ascii"] == 0,
+            stats["imports"] == 2 and stats["sdl_module"] == 1
+            and stats["sdl_imports"] == 2 and stats["sdl"] == 0
+            and stats["non_ascii"] == 0,
             "clean fixture import and hygiene counts",
         )
 
@@ -655,11 +691,20 @@ def selftest():
 
         dll.write_bytes(build_pe(names, [("SDL3.dll", ["SDL_GetError"])]))
         _, problems = inspect(manifest, header, expect_symbols=3, dll_path=dll)
-        expect(problems, "an SDL import module must fail")
+        expect(not problems, "an SDL3.dll import is the permitted shared-runtime shape")
 
-        dll.write_bytes(build_pe(names, [("SDL3.dll", ["__guard_fids_table"])]))
+        dll.write_bytes(build_pe(names, [("SDL2.dll", ["SDL_GetError"])]))
         _, problems = inspect(manifest, header, expect_symbols=3, dll_path=dll)
-        expect(problems, "an SDL-dependent module must fail even without an SDL symbol")
+        expect(problems, "an SDL module other than SDL3.dll must fail")
+
+        dll.write_bytes(build_pe(names, [("SDL3.dll", ["__guard_fids_table"]),
+                                        ("SDL3.dll", ["SDL_GetError"])]))
+        _, problems = inspect(manifest, header, expect_symbols=3, dll_path=dll)
+        expect(problems, "a duplicated SDL3.dll import must fail")
+
+        dll.write_bytes(build_pe(names, [("KERNEL32.dll", ["GetProcAddress"])]))
+        _, problems = inspect(manifest, header, expect_symbols=3, dll_path=dll)
+        expect(problems, "a module that carries its own SDL copy must fail")
 
         dll.write_bytes(b"\x7fELF\x02\x01\x01" + b"\0" * 64)
         _, problems = inspect(manifest, header, expect_symbols=3, dll_path=dll)

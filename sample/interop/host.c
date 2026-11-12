@@ -4,8 +4,9 @@
    import library, this one proves the other half of the contract: a host that
    owns its window and, on the full arm, its own GPU device, and hands them in
    through include/mr/mr_interop.h. That needs the two sides to share one SDL
-   runtime, so this target links the static form of the ABI; mr.dll embeds SDL
-   and a host that loads it has a second copy, whose handles mean nothing here.
+   runtime. The static form puts the library in the host image next to one
+   static SDL; the dynamic form has both sides import the same SDL3.dll
+   (M15-02). Either way a second, separately linked SDL copy would break it.
 
    Every arm ends with one PASS line on stdout and exit 0; a refusal arm prints
    the exact text it expected back from mr_get_last_error. */

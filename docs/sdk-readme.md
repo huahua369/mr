@@ -1,12 +1,14 @@
 # libmr C ABI SDK（0.1.0，Windows x64）
 
-这是 libmr 0.1.0 的 C 接口分发包，含**动态与静态两种形态**：动态形态是 `bin/mr.dll` + 导入库；静态形态是 `lib/static/` 下的一组静态库与 SDL3 头，供宿主把库直接链进自己的镜像。它不含 `mr.exe` 与样例资产。
+这是 libmr 0.1.0 的 C 接口分发包，含**动态与静态两种形态**：动态形态是 `bin/mr.dll` + 导入库，并带同一份 `bin/SDL3.dll`；静态形态是 `lib/static/` 下的一组静态库与 SDL3 头，供宿主把库直接链进自己的镜像。两种形态都能用 `MrDesc.interop` 交接宿主自建的 SDL 句柄，因为库里没有第二份 SDL。它不含 `mr.exe` 与样例资产。
 
 ## 目录
 
 ```text
-bin/mr.dll                 C ABI 动态库（静态 CRT，102 个导出，不导入 SDL）
-lib/mr.lib                 MSVC 导入库（动态形态）
+bin/mr.dll                 C ABI 动态库（静态 CRT，102 个导出，动态导入 SDL3）
+bin/SDL3.dll               动态形态共享的 SDL3 运行时
+lib/mr.lib                 MSVC 导入库（动态形态，链接 mr.dll）
+lib/SDL3.lib               MSVC 导入库（动态形态，链接 SDL3.dll）
 lib/static/mr_static.lib   门面静态库（capi.cpp）
 lib/static/mr_core.lib     渲染器静态库
 lib/static/SDL3-static.lib 静态 SDL3，与 mr_static 共用同一份运行时
@@ -16,7 +18,7 @@ lib/static/zstd.lib
 lib/static/astcenc-avx2-static.lib
 lib/static/draco.lib
 include/mr/mr.h            唯一的主公开头，纯 C11、纯 ASCII、零 SDL 类型
-include/mr/mr_interop.h    SDL 句柄交接头（静态形态下可用）
+include/mr/mr_interop.h    SDL 句柄交接头（两种形态都可用）
 include/mr/mr_version.h    配置期生成的版本与 ABI 宏
 include/SDL3/              静态形态所需的 SDL3 头（75 份）
 api-manifest.txt           102 个导出名的冻结清单
@@ -29,11 +31,11 @@ README.md                  本文件
 ## 动态形态
 
 1. 把 `include/mr` 加进 include 路径，链接 `lib/mr.lib`。
-2. 运行期把 `bin/mr.dll` 放在宿主可加载的位置（同目录或 PATH）。
+2. 运行期把 `bin/mr.dll` 与 `bin/SDL3.dll` 放在宿主可加载的位置（同目录或 PATH）；两者必须成对出现，`mr.dll` 按名字加载 `SDL3.dll`。
 3. 着色器默认从**宿主可执行文件目录下的 `shaders/`** 读取；不方便拷贝时用 `MrDesc.shader_dir` 指向本包的 `shaders/`。FFI 宿主必须显式给这一项。
 4. 资产路径由宿主决定：`MrDesc.asset_root` 或 `MrDesc.model_path`。
 
-动态形态的 `mr.dll` 静态链接了自己的 SDL 副本，因此**不能**接管宿主另建的 `SDL_Window*` / `SDL_GPUDevice*`；需要句柄交接时用下面的静态形态。
+需要 `MrDesc.interop` 句柄交接时，宿主自己链接 `lib/SDL3.lib`（与 `mr.dll` 加载的是同一个 `bin/SDL3.dll`），用该 SDL 创建 `SDL_Window*` / `SDL_GPUDevice*` 后交给 `MrInteropDesc`。宿主与库共处一个进程时只有一份 SDL 运行时，句柄因此有效；所有权仍归宿主，库只认领窗口用于呈现、绝不销毁宿主对象。`bin/SDL3.dll` 由 vcpkg 的 `x64-windows` 三元构建，目标机需要常规 VC++ 运行库（UCRT / `vcruntime140.dll`）。
 
 ## 静态形态
 

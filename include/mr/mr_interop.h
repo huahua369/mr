@@ -6,14 +6,12 @@
  * usable from a language binding with no SDL in its link closure.
  *
  * One runtime, not two. A handle only means something to the SDL copy that
- * created it, and the shared form of the library links SDL statically into
- * mr.dll, so a host that links the DLL owns a second SDL copy and a window it
- * created there is not an object the library's SDL can claim. The interop
- * surface is therefore for the static form -- the same facade and mr_core
- * linked into the host's image, so one SDL instance serves both -- and for a
- * host that already holds handles from that runtime. The census that keeps
- * mr.dll free of every SDL import is a promise about the DLL, not about this
- * header, and it is the reason the two forms differ here.
+ * created it, so the host and the library must call into the same one. The
+ * shared form does that by importing SDL3.dll rather than carrying its own SDL
+ * (M15-02): a host that links the same SDL3.dll the library loads can hand its
+ * window and device in. The static form does it the other way, linking the
+ * facade and the renderer into the host image next to one static SDL. Either
+ * way the rules below hold; two independently linked SDL copies never do.
  *
  * Ownership follows the ABI rule (M7-00 table 2): whoever allocates frees. The
  * library claims the window for the GPU device and releases that claim on

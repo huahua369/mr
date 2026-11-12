@@ -4939,6 +4939,20 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **这一轮证明了什么、没证明什么**：证明静态形态可以离开源码树交付，且宿主自建 SDL 窗口 / 设备在「库与宿主共用一份 SDL3」的静态形态下真的能交接——这正是 `mr_interop.h` 原先只能靠从源码链接才有的能力。没证明：动态形态的 interop（仍不支持）、跨编译器 / 跨 CRT（宿主必须 `/MT`，与包内静态库一致）、Linux / macOS 静态 SDK、SDL 版本错配（包内是 3.4.14 头 + 静态库，宿主必须用同一份）、签名 / 安装器与托管 CI。**环境**：标准 Release 树仍被外部 VS/CMake 配置反复改成 Debug + 项目内 vcpkg 三元，门禁第 ① 段的 cache 断言继续拦截；每次重建仍需临时改名静态三元的 `ktx.h`，构建后恢复。SDK 的 sha256 随 DLL / 静态库的链接时间戳变化，重建必须同批重钉文档。
 
+## M15-02 动态库共享 SDL（2026-11-12，作者指令「动态库时，用SDL动态库实现共享」）
+
+**这一档落什么**：M15-01 只让静态形态能交接宿主句柄，动态形态的 `mr.dll` 仍把 SDL 静态编进自己的镜像。本档把 `mr.dll` 改为动态链接 SDL3：同一进程里宿主与模块都调用包内的 `bin/SDL3.dll`，`SDL_Window*` / `SDL_GPUDevice*` 因此跨得过 C ABI。**冻结面不变**：公开面仍 102、`mr.h` 仍 95,194 B、着色器 `110 = 55 + 55`、`add_test(` 6、运行包 134 文件 / sha256 `345552fd…` / `bin/` 0 份 DLL；`mr.dll` 导出 `exported=102 missing=0 extra=0`，导入表 `imports=2`（KERNEL32.dll + SDL3.dll）、`sdl-module=1 sdl-imports=97 sdl=0`。
+
+**构建形态**：`CMakeLists.txt` 把 24 个源文件抽成 `MR_CORE_SOURCES`；`mr_core`（STATIC，静态 SDL）保持原样，`mr.exe`、6 个测试、`libmr_static` 与 SDK 的 `lib/static/mr_core.lib` 继续链它。Windows 下新增 `mr_core_dll`（同一批源 + `mr_sdl3_dynamic` 导入目标，指向 `VCPKG_INSTALLED_DIR/x64-windows/lib/SDL3.lib`），`libmr` 改链它；`libmr` POST_BUILD 把 `SDL3.dll` 拷到 `abi/`，`mr_capi` 与 `mr_api_host` 因此能加载。非 Windows 仍链 `mr_core`。SDK 安装规则新增 `bin/SDL3.dll`、`lib/SDL3.lib` 两条 `COMPONENT sdk`（11 → 13）。
+
+**SDK 形状**：**231 → 233 文件 / 25,914,648 B / sha256 `ac70e681…`**；`tools/check_sdk.py` 精确计数改成 233（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 110 着色器 + 30 许可 + 1 声明 + 1 README），并要求 `check_capi` 输出 `sdl-module=1`。
+
+**允许面变更**：`tools/check_capi.py` 从「DLL 零 SDL 导入」改为「唯一允许的 SDL 模块是 `SDL3.dll`」：不再拒绝该模块与来自它的 `SDL_*` 符号，但仍拒绝 SDL 导出名、公开头包含 SDL、其他 SDL 命名模块、来自非 SDL3 模块的 SDL 符号、重复的 `SDL3.dll` 导入，以及**完全没有** `SDL3.dll` 导入的模块（那意味着模块又带了自己的 SDL 副本）。selftest 同步覆盖这些形状。
+
+**门禁（`out/m15-00-verify.sh`，六段 + 4b + 4c，末行 `M15-00 verify: PASS`、`.exit` 0）**：新增 **4c 动态形态臂**——只用 SDK 的 `include/`、`lib/mr.lib`、`lib/SDL3.lib` 编译 `sample/interop/host.c`，运行时 PATH 指向 SDK 的 `bin/`（`mr.dll` 与 `SDL3.dll` 都在那里），`--device --frames 5`：`mr_interop_host: device: PASS`、`MrDesc 80 of 80, interop 24 of 24`、1280×720 截图 **3,686,538 B**、账本 `0 live`、0 条 `Validation Error`。第 ④ 段（纯动态 API 宿主 640×360 / 921,738 B）与 4b（静态形态）不变，第 ② 段 233 文件、第 ① 段 13 处 `COMPONENT sdk`。
+
+**这一轮证明了什么、没证明什么**：证明动态形态下宿主自建的 SDL 窗口 / 设备能跨过 C ABI，而运行包合同与静态形态都没有被牵动。没证明：Linux / macOS 的动态共享（`libmr.so` 的导出面仍待 version script）、`SDL3.dll` 的签名 / 安装器、跨 SDL 版本（宿主必须链接包内这一份）、托管 CI。**环境**：标准 Release 树再次被外部 VS/CMake 配置改成 manifest 模式，删树重建；重建首跑仍被静态三元的旧 `ktx.h` 遮挡，按惯例构建前临时改名、构建后恢复。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
