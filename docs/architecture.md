@@ -1248,6 +1248,8 @@ TAA 在本树可做，但不能直接替换默认的 MSAA 4×，因为现役有�
 
 **M16-03 注（2026-11-12）**：Vulkan 上跨提交读 TAA 历史纹理两跑不可复现——逐项排除了深度采样（灰度图两跑逐字节相同）、warm-up 帧数（1–8 均不一致）、每次提交后的 `SDL_WaitForGPUIdle`、`LOADOP_LOAD`、以及把场景与 resolve 拆成独立提交+逐次 fence；根因在 SDL_GPU 的 Vulkan 后端/驱动层，本轮不再下钻。捕获路径因此以确定性优先：`captureScreenshot` 先 `resetTaaHistory()`（历史无效、相位 0）再只渲染一帧，窗口路径保持时域累积。读数：Vulkan `--screenshot` 与 `--capture-at 16` 两跑 md5 均为 `F82F4A96128B4B3B789881F98868C9B1`，D3D12 `--capture-at 16` 两跑均为 `7B7F16204E0AFFF6FC8F3672B916DFBC`，账本 `0 live`；跨后端仍不同。逐条见清单「M16-03 Vulkan TAA 捕获确定性」，登记见 §12 第 104 条。
 
+**M16-04 注（2026-11-12，未落地）**：为让 Vulkan 捕获恢复时域累积又保持逐字节，试了两条路径并都回退——① 每槽增加一张只作拷贝目的地/采样源的 `taaHistory`（`SDL_CopyGPUTextureToTexture` 回拷，捕获跑 8 帧 warm-up），两跑 md5 仍不同（`CE6B1691…` / `B98B141E…`）；② 把 8 帧 warm-up 与捕获帧并进同一个 command buffer，历史读不再跨提交，两跑仍不同（`1A9C1AC7…` / `B78DA16D…`）。这说明根因既不只是「历史纹理曾是渲染目标」也不只是「跨提交」，剩余怀疑在 SDL_GPU Vulkan 对同一批目标反复「渲染目标 ↔ 采样源」切换的屏障/布局跟踪；未再下钻。源码回退后 `git diff` 为空，Vulkan 两跑恢复 `F82F4A96…`、账本 `0 live`；D3D12 复跑被环境挡住（`--driver d3d12` 设备创建失败，同机 Vulkan 正常），沿用 M16-03 的 `7B7F1620…` 读数。逐条见清单「M16-04 Vulkan TAA 捕获时域收敛尝试」。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
