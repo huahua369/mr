@@ -1332,6 +1332,10 @@ void Renderer::shutdown()
             bloomMip.reset();
         }
         frame.ldrColor.reset();
+        // M16-01: the ping-pong history pair belongs to the slot and has to go
+        // with the rest of its targets, or the device ledger exits non-zero.
+        frame.taaColor[0].reset();
+        frame.taaColor[1].reset();
         frame.fence.reset();
         frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
@@ -1382,6 +1386,7 @@ void Renderer::shutdown()
     shadowMap_.reset();
     shadowSampler_.reset();
     postSampler_.reset();
+    taaDepthSampler_.reset();
     oitPlaceholderWeights_.reset();
     oitPlaceholderAccum_.reset();
     bloomPlaceholder_.reset();
