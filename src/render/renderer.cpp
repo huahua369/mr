@@ -8269,7 +8269,7 @@ bool Renderer::runCubeFacePass(
     colorTarget.layer_or_depth_plane = face;
     // The fullscreen triangle covers every texel of this mip, so the previous
     // content is never read; DONT_CARE also keeps D3D12 on its fast clear path.
-    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
     SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
@@ -8301,7 +8301,7 @@ bool Renderer::runBrdfLutPass(SDL_GPUCommandBuffer* command, Uint32 size, std::s
 {
     SDL_GPUColorTargetInfo colorTarget{};
     colorTarget.texture = brdfLut_.get();
-    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
     SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
@@ -10743,16 +10743,27 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
     }
 
     applyPendingForwardPlusSwitch();
+
+    FrameResources& captureFrame = frames_[0];
+    // M16-03: a capture has to be byte-identical across runs, and a temporal
+    // history cannot promise that on every backend -- two Vulkan runs that read
+    // the previous submission's history texture differed by a few hundred
+    // pixels even after a full GPU idle. The window path keeps the normal
+    // accumulation; the capture path resets the history and phase, so its
+    // resolve is a deterministic single jittered frame.
+    if (taaEnabled_) {
+        resetTaaHistory();
+        logInfo("TAA capture: single frame (history reset)");
+    }
+
     SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
     if (!command) {
         error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
         return false;
     }
 
-    FrameResources& captureFrame = frames_[0];
     renderContent(command, captureFrame);
-    // M16-01: the capture runs the same resolve as the display path, so a
-    // `--taa` capture is the temporal image the window would have shown.
+    // M16-01: the capture runs the same resolve as the display path.
     SDL_GPUTexture* captureSource = captureFrame.hdrColor.get();
     if (taaEnabled_ && !config_.shadowMapDebug && captureFrame.taaColor[captureFrame.taaIndex]) {
         SDL_GPUTexture* taaTarget = captureFrame.taaColor[captureFrame.taaIndex].get();
