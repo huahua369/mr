@@ -4836,6 +4836,75 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **本轮零代码**：`git diff --name-only db34436 -- src include sample tests shaders assets CMakeLists.txt vcpkg.json tools` 为空；所有读数落 `out/m14-g0/`，不进仓库。评估本身取代路线表里「cooked 容器沿用已交付的评估稿」那半句：评估稿就是本节，结论是**砍**，触发条件见表 2。
 
+## 当前 C 接口能力评估（2026-11-12，仅评估、零代码；作者指令「评估目前C接口能力」）
+
+**结论先行**：公开面 **102 个导出、47 个公开结构 / 枚举、`include/mr/mr.h` 95,194 B 纯 ASCII**，对项目边界内的三类宿主——便利查看器、附加宿主（自带窗口 / 设备）、编辑器后端与游戏运行时——**能力完整**，不需要新增符号。缺的部分分两类：**边界外的故意不承诺**（UI / 输入映射 / 音频 / 脚本 VM / 资产烹饪）与**有代价的 opt-in**（拾取查询要求 `retain_geometry`、离屏视口至多 4 个、精灵单纹理批次）；没有一条是「宿主想做而库没给、宿主自己又做不到」的缺口。建议把公开面**冻结在 102**，出现具体宿主工作流缺口再按「一条能力 + 一条门禁」追加，不做投机性扩张。
+
+**表 0：102 个导出的能力分区**
+
+| 分区 | 数量 | 代表入口 | 宿主能做什么 |
+| --- | --- | --- | --- |
+| 生命周期 | 5 | `mr_create` / `mr_destroy` / `mr_begin_frame` / `mr_capture` / `mr_get_last_error` | 建 / 跑 / 销毁、截一张 BMP、取错误文本 |
+| 附加宿主与呈现 | 8 | `mr_push_event`、`mr_notify_resize/focus/minimize`、`mr_get_native_window/device`、`mr_set/get_present_mode` | 宿主自己的窗口与设备接入、事件注入、resize / 焦点 / 最小化、句柄借回、谁呈现 |
+| A 档旋钮 | 18 | `mr_set/get_post_params`、`shadow`、`ao`、`lod`、`playback`、`camera`、`diagnostics`、`batching`、`load_tuning` | 每帧安全的调参（曝光 / bloom / 阴影 / AO / LOD / 播放 / 相机 / 计时 / 合批 / 装载预算） |
+| B 档旋钮 | 10 | `mr_set/get_pass_toggle_params`、`scene_resource`、`animation`、`overlay`、`light_tuning` | 需要一次受控重建才生效的开关与资源尺寸 |
+| C 档旋钮 | 2 | `mr_set/get_pipeline_params` | 只在装载窗口成立的管线拓扑（MSAA / AO / 材质分层 / Forward+ / 导入灯） |
+| 动画与主相机 | 7 | `mr_select_animation`、`mr_get_animation_selection`、`mr_reset_animation`；`mr_set/get_camera_view`、`mr_reset_camera_view`、`mr_mark_camera_user_adjusted` | 选 clip / 读选择 / 复位；主相机位姿覆盖与复位 |
+| 场景装载与统计 | 5 | `mr_load_model`、`mr_is_scene_ready`、`mr_is_pending_load`、`mr_load_failed`、`mr_scene_stats` | 排队换载、问状态、读十个计数 |
+| 多源世界 | 5 | `mr_world_generation`、`mr_world_load_add/remove`、`mr_world_source_count/info` | 运行期增删源、稳定 source id、代际变化 |
+| 实体 | 5 | `mr_entity_count`、`mr_entity_get/set_transform`、`mr_entity_set/get_visible` | 节点局部 TRS 读写、可见性（含继承） |
+| 场景内省 | 5 | `mr_scene_node_count/info/name`、`mr_scene_primitive_count/info` | 节点 / 图元计数、名字、AABB、父节点、材质索引 |
+| 材质 | 7 | `mr_material_count/info/name/get_params/set_params`、`mr_scene_primitive_set/reset_material` | 材质反射与因子写、逐图元换材质引用 |
+| 查询 | 2 | `mr_query_ray`、`mr_query_box` | 最近三角形拾取、盒选（需 `retain_geometry`） |
+| 宿主线列表 | 2 | `mr_overlay_set_lines`、`mr_overlay_clear` | gizmo / 选择框 / 高亮线（世界空间、深度测试关） |
+| 灯 | 5 | `mr_light_count/get/set/add/remove` | 运行期灯参数、增删（导入前缀不可删） |
+| 离屏视口 | 8 | `mr_viewport_create/destroy/resize/set_view/render/get_color_texture/get_depth_texture/wait` | 至多 4 个离屏视口、正交 / 透视、颜色 / 深度纹理借出、等待 GPU |
+| 精灵 | 3 | `mr_sprite_set_texture/set_instances/clear` | 整批一个纹理、至多 65,536 个实例 |
+| 固定步长与系统 | 5 | `mr_set/get_tick_params`、`mr_system_register/unregister`、`mr_tick_count` | 0.001–0.1 s 固定步、每帧至多 64 tick、系统回调 |
+
+**表 1：宿主画像 × 能力**
+
+| 宿主 | 能否只靠 C 接口完成 | 用的面 | 缺口 |
+| --- | --- | --- | --- |
+| 便利查看器 | **能** | `create` / `begin_frame` / `destroy` / `capture` / `MrDesc.model_path` | 无 |
+| 附加宿主（自带窗口 / 设备） | **能** | `MrDesc.interop` + `mr_push_event` + 三个 `mr_notify_*` + `mr_get_native_*` + `present_mode` | 宿主自己负责窗口生命周期与事件采集（边界内） |
+| 编辑器后端 | **能** | 内省（节点 / 图元 / 材质）+ 实体变换 / 可见性 + 材质因子 / 换引用 + 射线 / 盒查询 + 线列表 + 4 视口 + 正交 + 颜色 / 深度纹理 | 拾取要 `retain_geometry`（CPU 几何 + BVH，见 表 3）；UI / gizmo 数学归宿主 |
+| 游戏运行时 | **能** | 主相机位姿 + 动画选择 / 播放 + 灯增删 + 精灵 + 固定步 `MrSystem` + 多源世界 + 统计 | 无物理 C API（宿主按 `mr_physics_step` 样例自建 Jolt，经 `mr_entity_set_transform` 回写） |
+| 物理宿主 | **能（宿主侧）** | `mr_system_register` + `MrTickContext` + `mr_entity_set_transform` | 物理世界、形状、求解器全在宿主；库承诺的只是 tick 与写通道（M10 冻结） |
+
+**表 2：不在 C 接口里的能力（故意不承诺 / 边界外）**
+
+| 能力 | 状态 | 理由 |
+| --- | --- | --- |
+| UI、文本、输入映射、gizmo 数学、撤销、场景树 | 不承诺 | 2026-11-03 边界：窗口、输入、交互、UI 全部归宿主 |
+| 音频、脚本 VM、动画图、ECS 存储、预制体 | 不承诺 | 不在渲染 / 物理封装范围；脚本由宿主语言 + FFI 承担 |
+| 资产烹饪 / cooked 容器 / 场景描述格式 | 不承诺 | M14-00 评估结论：G0 归因不达标，砍 |
+| 自定义着色器 / 管线 / 材质纹理运行期覆盖 | 不承诺 | 管线家族在装载窗口定型（`mr.h:17-18` 的不变式）；材质只开放因子与换引用 |
+| 骨架 / 关节读写、动画混合图 | 不承诺 | 只开放 clip 选择、播放参数与复位 |
+| 实体创建 / 销毁、逐图元变换 | 不承诺 | 实体来自装载；写入口只有节点局部 TRS 与可见性 |
+| 物理 C API | 不承诺 | 物理归宿主（M10-02 冻结），库只给 tick 回调与变换写 |
+| 多窗口、计算管线、光追、深度采样读回 | 不承诺 | 单渲染器单窗口；视口颜色 / 深度只以借用纹理交出，读回由宿主用 `mr_viewport_wait` + SDL_GPU 自己完成 |
+
+**表 3：公开面里的容量与代价（宿主必须知道的数）**
+
+| 项 | 上限 / 代价 | 依据 |
+| --- | --- | --- |
+| 离屏视口 | **4 个**，HOST 模式；每帧每视口至多渲染一次，每次重跑整条链（含阴影），一帧的代价是渲染的视口数 | `mr.h:1125-1159` |
+| 精灵批次 | **65,536** 实例 × 56 B，整批一个纹理；两级 in-flight 各 3.5 MiB | `mr.h:1793-1816` |
+| 宿主线列表 | **1,048,576** 顶点（32 B / 顶点，库侧 32 MiB） | `mr.h:1616-1630` |
+| 灯 | **1024** 条；导入灯占前缀且不可删；运行期灯不跨装载 | `mr.h:1835-1855` |
+| 多源世界 | **64 源**；增删是整表重合并 + 完整装载尾，写不跨增删 | `mr.h:1876-1905` |
+| 系统 / tick | 系统 **64** 条；每帧至多 **64** tick；固定步 **0.001–0.1 s** | `mr.h:1907-1996` |
+| 拾取查询 | 必须 `MrDesc.retain_geometry != 0`：保留 CPU 顶点 / 索引 / 图像 / morph 增量并建 BVH；否则 `MR_ERR_UNAVAILABLE`。31 源全量 CPU 几何实测 **45.22 MiB** | `mr.h:168-176`、M7-01 评估稿 |
+| `MrDesc` 尾字段 | `shader_dir` / `interop` / `retain_geometry` 三代，size-first；旧宿主按自己声明的跨度读 | `mr.h:155-208` |
+| 包体 / 导出 | `abi/mr.dll` 只在构建树；发布包 134 文件、0 导出 C 符号、`bin/` 0 DLL；普查 102/102/102 | M4-04 / M10-04 |
+
+**实测与证据**：两配置 `manifest=102 header=102 exported=102 missing=0 extra=0`、CTest `6/6` ×2、产物 `110 = 55 + 55`、包体 134 文件、许可 14 端口 / 30 份文本 / 156 资产；`mr.h` 95,194 B、纯 ASCII、零 SDL 类型（SDL 只在 `mr_interop.h` 里以 `void*` 出现）。12 条历史像素臂与 M9/M10 的 tick / step 臂是这些入口的现役行为证据；本轮按 M10-04 的收口读数复核，没有新构建、新门禁。
+
+**能力评估**：① **查看器 / 附加宿主**没有缺口——窗口、设备、事件、呈现模式、截图的闭环都在；② **编辑器后端**只有两个结构性约束：拾取的内存代价（`retain_geometry`）与 4 视口上限；两者都是已登记的 opt-in，而不是缺失；③ **游戏运行时**的相机、动画、灯、精灵、固定步与多源都在；物理按 M10 的「宿主自建世界 + 库给 tick / 写通道」执行，C 面没有物理符号是冻结决定而不是遗漏；④ **内容侧**的 cooked 容器与场景格式按 M14-00 砍掉，glTF / GLB + 多源合并 + 摆位是唯一入口；⑤ **资产与 UI / 脚本 / 音频**在边界外，宿主自备。**建议**：公开面冻结在 102；只有当某个具体宿主工作流「用现有入口 + 宿主代码」做不出来时才追加符号，并同批给出静态 / 普查 / 像素 / FFI 四类门禁；不做「先把面铺大」的投机性扩张。
+
+**这一轮证不了的事**：本轮没有新构建、没有新运行；表 1 的「能」是入口存在性 + 已归档门禁行为的组合判断，不是对某个真实宿主的端到端验收；4 视口、65,536 精灵、1 Mi 线、1024 灯这些上限只按头文件与既有门禁读数记录，没有逐项压到边界；`retain_geometry` 的 45.22 MiB 是 M7-01 的 31 源读数，不随本评估重测；跨平台（Linux / Metal）的 C 面行为仍只有 Windows 实测。**本轮零代码**：`git diff --name-only 7b86c08 -- src include sample tests shaders assets CMakeLists.txt vcpkg.json tools` 为空；读数落 `out/m14-g0/api-inventory2.txt`，不进仓库。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
