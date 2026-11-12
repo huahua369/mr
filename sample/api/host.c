@@ -27,7 +27,7 @@ static void usage(void)
         "                   [--visibility-gaps]\n"
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
-        "                   [--sprites] [--ticks]\n",
+        "                   [--sprites] [--ticks] [--structure]\n",
         stderr);
 }
 
@@ -3073,6 +3073,174 @@ static int visibility_gaps(MrRenderer* renderer)
     return 0;
 }
 
+/* Runtime scene-structure edits (M17-01). minimal_cube is the fixture: one
+ * node, one primitive. The arm adds an empty grouping node, duplicates the
+ * cube beside it, moves the copy under the group, translates the group, then
+ * removes the copy and the group. Counters prove the table grew without
+ * compacting, the copy drew, and the removed frame came back to the baseline;
+ * the gate compares the four BMPs byte for byte. */
+#define STRUCTURE_EXPECT(condition, message)                                  \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            fprintf(stderr, "mr_api_host: structure: %s\n", (message));       \
+            ++failures;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int structure_arm(MrRenderer* renderer, const char* capture)
+{
+    MrEntityTransform offset = MR_ENTITY_TRANSFORM_INIT;
+    MrSceneStats stats = MR_SCENE_STATS_INIT;
+    MrNodeInfo info = MR_NODE_INFO_INIT;
+    char baseCapture[512];
+    char duplicateCapture[512];
+    char shiftedCapture[512];
+    char removedCapture[512];
+    uint64_t generation0 = 0u;
+    uint64_t generation1 = 0u;
+    uint32_t count0 = 0u;
+    uint32_t count1 = 0u;
+    uint32_t baselineVisible = 0u;
+    uint32_t duplicateVisible = 0u;
+    uint32_t removedVisible = 0u;
+    uint32_t group = MR_ENTITY_INDEX_NONE;
+    uint32_t duplicate = MR_ENTITY_INDEX_NONE;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+
+    if (!wait_for_scene(renderer, "structure", &waited)) {
+        return 1;
+    }
+    if (mr_entity_count(renderer, &count0) != MR_OK ||
+        mr_world_generation(renderer, &generation0) != MR_OK) {
+        report("structure: the scene counts");
+        return 1;
+    }
+    STRUCTURE_EXPECT(count0 == 1u, "minimal_cube should hold exactly one node");
+    if (!run_frames(renderer, 2, "structure")) {
+        return 1;
+    }
+    if (mr_scene_stats(renderer, &stats) != MR_OK) {
+        report("structure: the baseline stats");
+        return 1;
+    }
+    baselineVisible = stats.visible_primitives;
+    STRUCTURE_EXPECT(baselineVisible > 0u, "the baseline frame drew no primitive");
+
+    if (capture) {
+        snprintf(baseCapture, sizeof(baseCapture), "%s.structure.base.bmp", capture);
+        if (mr_capture(renderer, baseCapture) != MR_OK) {
+            report("mr_capture (structure base)");
+            return 1;
+        }
+    }
+
+    STRUCTURE_EXPECT(mr_entity_add(renderer, MR_ENTITY_INDEX_NONE, NULL) ==
+            MR_ERR_INVALID_ARGUMENT, "an add with no out pointer was accepted");
+    ++refusals;
+    STRUCTURE_EXPECT(mr_entity_duplicate(renderer, 0u, NULL) ==
+            MR_ERR_INVALID_ARGUMENT, "a duplicate with no out pointer was accepted");
+    ++refusals;
+    STRUCTURE_EXPECT(mr_entity_add(renderer, count0, &group) ==
+            MR_ERR_INVALID_ARGUMENT, "an add past the table was accepted");
+    ++refusals;
+    STRUCTURE_EXPECT(mr_entity_remove(renderer, count0) ==
+            MR_ERR_INVALID_ARGUMENT, "a remove past the table was accepted");
+    ++refusals;
+    STRUCTURE_EXPECT(mr_entity_reparent(renderer, 0u, 0u) ==
+            MR_ERR_INVALID_ARGUMENT, "reparenting a node under itself was accepted");
+    ++refusals;
+
+    STRUCTURE_EXPECT(mr_entity_add(renderer, MR_ENTITY_INDEX_NONE, &group) == MR_OK,
+        "the grouping node was refused");
+    STRUCTURE_EXPECT(mr_entity_duplicate(renderer, 0u, &duplicate) == MR_OK,
+        "the cube duplicate was refused");
+    offset.translation[0] = 2.0f;
+    STRUCTURE_EXPECT(mr_entity_set_transform(renderer, duplicate, &offset) == MR_OK,
+        "moving the duplicate was refused");
+    if (!run_frames(renderer, 2, "structure")) {
+        return 1;
+    }
+    if (mr_scene_stats(renderer, &stats) != MR_OK) {
+        report("structure: the duplicate stats");
+        return 1;
+    }
+    duplicateVisible = stats.visible_primitives;
+    STRUCTURE_EXPECT(duplicateVisible > baselineVisible,
+        "the duplicate did not add a visible primitive");
+    if (capture) {
+        snprintf(duplicateCapture, sizeof(duplicateCapture),
+            "%s.structure.duplicate.bmp", capture);
+        if (mr_capture(renderer, duplicateCapture) != MR_OK) {
+            report("mr_capture (structure duplicate)");
+            return 1;
+        }
+    }
+
+    STRUCTURE_EXPECT(mr_entity_reparent(renderer, duplicate, group) == MR_OK,
+        "reparenting the duplicate was refused");
+    info.size = (uint32_t)sizeof(info);
+    STRUCTURE_EXPECT(mr_scene_node_info(renderer, duplicate, &info) == MR_OK &&
+            info.parent == group, "the parent read-back did not follow");
+    offset = (MrEntityTransform)MR_ENTITY_TRANSFORM_INIT;
+    offset.translation[0] = 1.5f;
+    STRUCTURE_EXPECT(mr_entity_set_transform(renderer, group, &offset) == MR_OK,
+        "moving the group was refused");
+    if (!run_frames(renderer, 2, "structure")) {
+        return 1;
+    }
+    if (capture) {
+        snprintf(shiftedCapture, sizeof(shiftedCapture),
+            "%s.structure.shifted.bmp", capture);
+        if (mr_capture(renderer, shiftedCapture) != MR_OK) {
+            report("mr_capture (structure shifted)");
+            return 1;
+        }
+    }
+
+    STRUCTURE_EXPECT(mr_entity_remove(renderer, duplicate) == MR_OK,
+        "removing the duplicate was refused");
+    STRUCTURE_EXPECT(mr_entity_remove(renderer, group) == MR_OK,
+        "removing the group was refused");
+    if (!run_frames(renderer, 2, "structure")) {
+        return 1;
+    }
+    if (mr_scene_stats(renderer, &stats) != MR_OK ||
+        mr_entity_count(renderer, &count1) != MR_OK ||
+        mr_world_generation(renderer, &generation1) != MR_OK) {
+        report("structure: the restored counts");
+        return 1;
+    }
+    removedVisible = stats.visible_primitives;
+    STRUCTURE_EXPECT(removedVisible == baselineVisible,
+        "the removed frame did not come back to the baseline");
+    STRUCTURE_EXPECT(count1 == count0 + 2u, "the removals compacted the node table");
+    STRUCTURE_EXPECT(generation1 == generation0,
+        "a structural edit moved the world generation");
+    info.size = (uint32_t)sizeof(info);
+    STRUCTURE_EXPECT(mr_scene_node_info(renderer, duplicate, &info) == MR_OK &&
+            (info.flags & 1u) == 0u, "the removed node is still in the scene");
+    if (capture) {
+        snprintf(removedCapture, sizeof(removedCapture),
+            "%s.structure.removed.bmp", capture);
+        if (mr_capture(renderer, removedCapture) != MR_OK) {
+            report("mr_capture (structure removed)");
+            return 1;
+        }
+    }
+    printf("mr_api_host: structure: nodes %u -> %u, visible %u -> %u -> %u, "
+        "generation %llu, guards refused %d call(s)\n",
+        (unsigned)count0, (unsigned)count1, (unsigned)baselineVisible,
+        (unsigned)duplicateVisible, (unsigned)removedVisible,
+        (unsigned long long)generation1, refusals);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: structure: FAIL (%d problem(s))\n", failures);
+        return failures;
+    }
+    printf("mr_api_host: structure: PASS\n");
+    return 0;
+}
 /* The imported-light arm (M12-03 batch E3). lights_showcase.glb is the fixture:
  * four lights in import order (directional key, two points, one spot) on nodes
  * 10..13. The arm reads the whole table, refuses every boundary the header
@@ -4874,6 +5042,7 @@ int main(int argc, char** argv)
     int want_world_sources = 0;
     int want_sprites = 0;
     int want_ticks = 0;
+    int want_structure = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -4952,6 +5121,10 @@ int main(int argc, char** argv)
         }
         if (strcmp(argument, "--visibility-gaps") == 0) {
             want_visibility_gaps = 1;
+            continue;
+        }
+        if (strcmp(argument, "--structure") == 0) {
+            want_structure = 1;
             continue;
         }
         if (strcmp(argument, "--lights") == 0) {
@@ -5219,6 +5392,11 @@ int main(int argc, char** argv)
     }
 
     if (want_visibility_gaps && visibility_gaps(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_structure && structure_arm(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

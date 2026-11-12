@@ -1254,6 +1254,16 @@ TAA 在本树可做，但不能直接替换默认的 MSAA 4×，因为现役有�
 
 **M16-06 注（2026-11-12）**：所谓「D3D12 设备创建失败」的根因是驱动名：SDL_GPU 的后端名是 `direct3d12`（`D3D12Driver = {"direct3d12", ...}`），`SDL_GPUSelectBackend` 逐字比较请求串，`--driver d3d12` 因不匹配直接返回 `SDL_HINT_GPU_DRIVER d3d12 unsupported!`，根本没走到设备创建。`gpu/device.cpp` 新增 `normalizedDriverName`，把 `d3d12`（大小写不敏感）映射为 `direct3d12` 并打印一行别名日志；CLI 与 `MrDesc.driver` 共用 `Device::create`，一处覆盖两条入口。读数：`--driver d3d12 --taa --msaa 1 --capture-at 16` 两跑 `7B7F1620…`，ctypes 探针以 `d3d12` 走 C ABI 三臂 PASS、账本 `0 live`；`--driver direct3d12` 回归不变；SDK 重打为 **237 文件 / 26,702,316 B / sha256 `443538f7…`**。逐条见清单「M16-06 D3D12 设备创建失败的根因与驱动名别名」。
 
+**M17-01 注（2026-11-12）**：场景结构编辑 v1 四项——新增空节点、复制整棵子树、删除子树、重挂——落在追加 + 墓碑模型上：节点表只追加，删除置 `inScene=false` 并禁用其图元，索引与 `MrEntityId` 在同一装载代内保持有效；复制只接受静态图元、共享原顶点 / 索引区间、副本为 LOD0 且不挂 MSFT_lod 链；重挂只改 `parent`，保留局部 TRS。渲染器在每次改表前 `waitForAllFences`，复制前按最终图元数重建实例缓冲并把 `pickGeometry_` / 材质基线等按图元索引的数组同步扩展；`buildDrawList` / 拾取 / 包围盒 / 阴影 / 统计均跳过 `enabled=false` 的图元；结构编辑不递增 `worldGeneration_`、不跨装载或 world 源变更存活。C ABI 追加 4 个符号（102 → 106，`mr.h` 98,763 B），`MR_ENTITY_INDEX_NONE` 是根父级哨兵；SDK 重打为 **237 文件 / 26,751,811 B / sha256 `77a7bf47…`**。读数：ctypes 与 C 宿主 `structure` 臂在两后端 PASS，`visible 1 -> 2 -> 1`、`base == removed`、`generation` 不变、账本 `0 live`。逐条见清单「M17-01 运行期场景结构编辑 v1」。
+
+### 5.69 场景结构编辑（M17-01，2026-11-12）
+
+四项运行期结构操作落在**追加 + 墓碑**模型上：`mr_entity_add` 在节点表尾追加一个空分组节点；`mr_entity_duplicate` 深拷贝一棵 `inScene` 子树及其静态图元，副本共享源的顶点 / 索引区间，节点与图元都追加在表尾；`mr_entity_remove` 把子树节点置 `in_scene=0`、把其图元置 `enabled=false`，不缩表也不迁移索引；`mr_entity_reparent` 只改 `parent`，保留节点局部 TRS，并把子树整体挪到 `nodeOrder` 末尾，保证 `composeWorldPose` 先算新父级。索引与 `MrEntityId` 在同一装载代内保持有效，`mr_world_generation` 不因编辑递增。
+
+渲染器在改表前 `waitForAllFences`；复制前整树预检（子树内任一图元 `skin >= 0 || morph >= 0` 即整次拒绝），按最终图元数提前重建每帧实例缓冲，并把 `primitiveLoadMaterial_` / `primitivePaletteOffsets_` / `morphBlockRanges_` / `pickGeometry_` 同步扩展到与图元表等长。绘制、拾取、包围盒、阴影拟合与统计都先判 `Primitive.enabled`；`mr_scene_primitive_info.flags` 的 bit3 报告被禁用的图元。灯不随节点删除移出表：运行时灯在所有者 `inScene=false` 后由灯循环跳过，导入灯保持原位，宿主用 `mr_light_remove` 清运行时灯。
+
+限制：不支持导入新几何 / 新建图元；副本只取 LOD0 且脱离 MSFT_lod 链；蒙皮与 morph 复制被拒；编辑不跨装载或 world 源变更存活；节点名复制后可能重复且没有改名入口；每次编辑会排空 GPU，可能阻塞一到两帧。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流
@@ -2253,6 +2263,8 @@ direct3d12  GPU: NVIDIA GeForce GTX 1650 (driver version 32.0.16.2101)
 105. **M16-05 C ABI TAA 动态开关（2026-11-12，0 新符号）**：`MrPassToggleParams` 追加尾部 `taa`（span 24 B，v0 仍 20 B），set 在 `taa=1` 且实况 MSAA ≠ 1 时整组拒绝；渲染器 `setTaaEnabled` 清历史/相位并在关闭时 `retireTargets` 回收 `taaColor`，着色器/管线/深度采样器改为 `ensureTaaResources` 的惰性创建，`setDebugView` 补 TAA 旁路与恢复。Vulkan ctypes 探针：msaa 1 开/关/再开落地、开关两次捕获 md5 不同、账本 `0 live`；msaa 4 拒绝且请求不落；v0 span 毒尾未被读写。冻结面 `mr.h` 95,901 B、SDK 237 / 26,700,690 B / `dfabc058…`、导出 102、CTest 6/6、`M15-00 verify: PASS`。**限制**：D3D12 受环境限制未实测；窗口收敛画质与 resize/换场景组合无量化臂。机制见 §5.68 的 M16-05 注，逐条见清单「M16-05 C ABI TAA 动态开关」。
 
 106. **M16-06 D3D12 驱动名别名（2026-11-12，0 新符号）**：D3D12 设备创建「失败」的根因是 `--driver d3d12` 与 SDL 后端名 `direct3d12` 不匹配（`SDL_GPUSelectBackend` 逐字比较，未到创建设备就返回）；`gpu/device.cpp` 的 `normalizedDriverName` 把 `d3d12`（大小写不敏感）映射为 `direct3d12`，CLI 与 `MrDesc.driver` 共用该入口。读数：`--driver d3d12 --taa --msaa 1 --capture-at 16` 两跑 `7B7F1620…`，ctypes 三臂 PASS、账本 `0 live`；`mr.h` 仍 95,901 B、导出 102、CTest 6/6；SDK 重打为 **237 文件 / 26,702,316 B / sha256 `443538f7…`**。M16-04/M16-05 的「环境」结论作废。机制见 §5.68 的 M16-06 注，逐条见清单「M16-06 D3D12 设备创建失败的根因与驱动名别名」。
+
+107. **M17-01 运行期场景结构编辑 v1（2026-11-12，4 新符号，102 → 106）**：新增 `mr_entity_add` / `mr_entity_duplicate` / `mr_entity_remove` / `mr_entity_reparent` 与 `MR_ENTITY_INDEX_NONE`；追加 + 墓碑（删除置 `in_scene=0`、图元 `enabled=false`，索引代内稳定），复制深拷贝子树且只接受静态图元（共享顶点 / 索引区间、副本 LOD0），重挂只改 `parent` 并保留局部 TRS。渲染器改表前 `waitForAllFences`，复制时按最终图元数重建实例缓冲并同步拾取几何 / 材质基线数组；结构编辑不递增 `worldGeneration`、不跨装载存活。读数：ctypes 与 C 宿主 `structure` 臂两后端 PASS（`visible 1 -> 2 -> 1`、`base == removed`、账本 `0 live`）；`mr.h` 98,763 B、SDK **237 / 26,751,811 B / `77a7bf47…`**、CTest 6/6。**限制**：无新几何导入、蒙皮 / morph 复制被拒、删除不删灯。机制见 §5.69 的 M17-01 注，逐条见清单「M17-01 运行期场景结构编辑 v1」。
 
 ## 13. 里程碑映射
 

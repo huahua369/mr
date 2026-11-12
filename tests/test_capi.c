@@ -311,6 +311,9 @@ _Static_assert(
 _Static_assert(
     MR_VIEWPORT_FORMAT_RGBA8_UNORM == 0 && MR_VIEWPORT_FORMAT_D32_FLOAT == 1,
     "MrViewportFormat names the two lent targets in a frozen order");
+_Static_assert(
+    MR_ENTITY_INDEX_NONE == UINT32_MAX,
+    "the structural-edit parent sentinel is the absent index");
 
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
@@ -508,6 +511,29 @@ static void testCaptureGuards(void)
     CHECK(mr_capture(0, "out/capi-never-written.bmp") == MR_ERR_INVALID_ARGUMENT);
     CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
     CHECK(strcmp(text, "mr_capture: renderer is null.") == 0);
+}
+
+/* M17-01: the four structural-edit entries answer the null-handle guard before
+ * any scene state, so the no-device arm covers them like the other handles. */
+static void testEntityStructureGuards(void)
+{
+    char text[128];
+
+    CHECK(mr_entity_add(0, MR_ENTITY_INDEX_NONE, 0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_add: renderer is null.") == 0);
+
+    CHECK(mr_entity_duplicate(0, 0, 0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_duplicate: renderer is null.") == 0);
+
+    CHECK(mr_entity_remove(0, 0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_remove: renderer is null.") == 0);
+
+    CHECK(mr_entity_reparent(0, 0, MR_ENTITY_INDEX_NONE) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_reparent: renderer is null.") == 0);
 }
 
 static void testNullHandleIsRejected(void)
@@ -844,6 +870,7 @@ int main(void)
     testCreateGuards();
     testInteropGuards();
     testNullHandleIsRejected();
+    testEntityStructureGuards();
     testNativeEntryNullHandles();
     testEntityEntryNullHandles();
     testViewportEntryNullHandles();

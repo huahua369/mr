@@ -1254,8 +1254,9 @@ extern "C"
      * owning SceneNode slot and UINT32_MAX when the primitive names none;
      * node_id carries the same statement in id form (MR_ENTITY_ID_NONE).
      *
-     * flags: bit0 skinned, bit1 morphed, bit2 material overridden; every other
-     * bit is zero.
+     * flags: bit0 skinned, bit1 morphed, bit2 material overridden, bit3
+     * disabled (M17-01: the owning node was tombstoned by mr_entity_remove);
+     * every other bit is zero.
      *
      * world_aabb is the box the last pose pass produced, which for a skinned
      * primitive is rebuilt from the joint palette. */
@@ -1283,6 +1284,10 @@ extern "C"
 /* mr_scene_primitive_info flags bit: a runtime material override is active
  * (M7-04). */
 #define MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE (1u << 2)
+
+/* mr_scene_primitive_info flags bit: the owning node was tombstoned by
+ * mr_entity_remove (M17-01), so the primitive is not drawn or picked. */
+#define MR_PRIMITIVE_INFO_DISABLED (1u << 3)
 
     /* One entry per material. alpha_mode publishes the internal AlphaMode
      * numbers: 0 opaque, 1 mask, 2 blend.
@@ -2007,6 +2012,59 @@ extern "C"
     MR_API MrResult mr_tick_count(
         MrRenderer* renderer,
         uint64_t* out_count);
+
+    /* ---------------------------------------------------------------------
+     * Runtime scene-structure edits (M17-01).
+     *
+     * Append-only: the node table never shifts. add appends an empty grouping
+     * node, duplicate deep-copies an existing subtree and its static
+     * primitives (the copies share the source's vertex/index ranges), remove
+     * tombstones the subtree -- in_scene becomes 0, its primitives stop
+     * drawing and picking, and the slots stay -- and reparent changes only the
+     * parent, keeping the node's own local TRS. An entity index and a
+     * MrEntityId therefore stay valid for the whole load generation; they do
+     * not survive a load or a world-source change. mr_world_generation does
+     * not move for an edit.
+     *
+     * Every edit drains the GPU before the tables change, so it may block for
+     * a frame or two. duplicate refuses the whole call with MR_ERR_UNAVAILABLE
+     * when the subtree owns a skinned or morphed primitive; the copies always
+     * draw the source's level 0 geometry and are not part of an MSFT_lod
+     * chain. A removed node keeps its index; mr_scene_node_count and
+     * mr_entity_count keep reporting the table size, and a node's flags report
+     * in_scene = 0. Removing a node does not remove its lights: a runtime
+     * light attached to a removed node goes dark but stays in the table for
+     * mr_light_remove, and imported lights are never removed.
+     * ------------------------------------------------------------------- */
+
+    /* The parent sentinel for mr_entity_add / mr_entity_reparent: a root. */
+#define MR_ENTITY_INDEX_NONE UINT32_MAX
+
+    /* Appends an empty node under parent (MR_ENTITY_INDEX_NONE for a root).
+     * The new index is written to out_entity. */
+    MR_API MrResult mr_entity_add(
+        MrRenderer* renderer,
+        uint32_t parent,
+        uint32_t* out_entity);
+
+    /* Deep-copies source's in-scene subtree and its static primitives. The new
+     * root's index is written to out_entity. */
+    MR_API MrResult mr_entity_duplicate(
+        MrRenderer* renderer,
+        uint32_t source,
+        uint32_t* out_entity);
+
+    /* Tombstones one node and its in-scene subtree. */
+    MR_API MrResult mr_entity_remove(
+        MrRenderer* renderer,
+        uint32_t entity);
+
+    /* Moves one node under new_parent (MR_ENTITY_INDEX_NONE for a root), keeping
+     * its local TRS. new_parent must not be inside the moved subtree. */
+    MR_API MrResult mr_entity_reparent(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t new_parent);
 
 #if defined(__cplusplus)
 }

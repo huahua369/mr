@@ -56,6 +56,25 @@ MrResult resultForFailure(const std::string& message)
     return MR_ERR_INTERNAL;
 }
 
+// M17-01: the structural-edit entries let the renderer own the capacity and
+// content refusals, then map its sentence to the public result code. Only the
+// device/fence failures are classified; every other sentence is an argument or
+// state refusal the edit itself names.
+MrResult structureFailure(const char* entry, const std::string& error)
+{
+    remember(std::string(entry) + ": " + error);
+    mr::logError("%s", g_lastError.c_str());
+    if (error.rfind("SDL_", 0) == 0) {
+        return resultForFailure(error);
+    }
+    if (error == "there is no imported scene." || error == "a load is pending." ||
+        error == "source subtree has a skinned or morphed primitive." ||
+        error.find("table is full") != std::string::npos) {
+        return MR_ERR_UNAVAILABLE;
+    }
+    return MR_ERR_INVALID_ARGUMENT;
+}
+
 struct Session
 {
     mr::Window window;
@@ -2384,7 +2403,8 @@ MR_API MrResult mr_scene_primitive_info(
         out_info->flags = (entry.skin >= 0 ? 1u : 0u) | (entry.morph >= 0 ? 2u : 0u) |
             (session->renderer.primitiveMaterialOverridden(primitive)
                 ? MR_PRIMITIVE_INFO_MATERIAL_OVERRIDE
-                : 0u);
+                : 0u) |
+            (entry.enabled ? 0u : MR_PRIMITIVE_INFO_DISABLED);
         out_info->node_id = node < 0
             ? MR_ENTITY_ID_NONE
             : entityIdOf(session->renderer.scene(), static_cast<std::size_t>(node));
@@ -3749,6 +3769,86 @@ MR_API MrResult mr_tick_count(MrRenderer* renderer, uint64_t* out_count)
         return MR_ERR_INVALID_ARGUMENT;
     }
     *out_count = session->tickCount;
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_add(
+    MrRenderer* renderer,
+    uint32_t parent,
+    uint32_t* out_entity)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_entity_add", renderer, out_entity, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (parent != MR_ENTITY_INDEX_NONE && parent > 0x7fffffffu) {
+        remember("mr_entity_add: parent is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const int parentIndex =
+        parent == MR_ENTITY_INDEX_NONE ? -1 : static_cast<int>(parent);
+    uint32_t index = 0;
+    std::string error;
+    if (!session->renderer.addEntityNode(parentIndex, index, error)) {
+        return structureFailure("mr_entity_add", error);
+    }
+    *out_entity = index;
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_duplicate(
+    MrRenderer* renderer,
+    uint32_t source,
+    uint32_t* out_entity)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_entity_duplicate", renderer, out_entity, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t index = 0;
+    std::string error;
+    if (!session->renderer.duplicateEntityNode(source, index, error)) {
+        return structureFailure("mr_entity_duplicate", error);
+    }
+    *out_entity = index;
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_remove(MrRenderer* renderer, uint32_t entity)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_entity_remove", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.removeEntityNode(entity, error)) {
+        return structureFailure("mr_entity_remove", error);
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_reparent(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t new_parent)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_entity_reparent", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (new_parent != MR_ENTITY_INDEX_NONE && new_parent > 0x7fffffffu) {
+        remember("mr_entity_reparent: new_parent is at or past the node table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const int parent = new_parent == MR_ENTITY_INDEX_NONE
+        ? -1
+        : static_cast<int>(new_parent);
+    std::string error;
+    if (!session->renderer.reparentEntityNode(entity, parent, error)) {
+        return structureFailure("mr_entity_reparent", error);
+    }
     return MR_OK;
 }
 

@@ -1007,6 +1007,9 @@ void Renderer::logSceneSummary(double importMs)
     std::size_t lod0Instances = 0;
     std::uint64_t totalLod0Triangles = 0;
     for (const asset::Primitive& primitive : scene_.primitives) {
+        if (!primitive.enabled) {
+            continue;
+        }
         if (primitive.skin >= 0) {
             ++skinnedPrimitiveCount;
         }
@@ -1718,14 +1721,25 @@ void Renderer::resetPoseToBind()
 
 void Renderer::recomputeSceneBounds()
 {
-    if (scene_.primitives.empty()) {
-        return;
+    bool any = false;
+    for (const asset::Primitive& primitive : scene_.primitives) {
+        if (!primitive.enabled) {
+            continue;
+        }
+        if (!any) {
+            scene_.boundsMin = primitive.boundsMin;
+            scene_.boundsMax = primitive.boundsMax;
+            any = true;
+        } else {
+            scene_.boundsMin = glm::min(scene_.boundsMin, primitive.boundsMin);
+            scene_.boundsMax = glm::max(scene_.boundsMax, primitive.boundsMax);
+        }
     }
-    scene_.boundsMin = scene_.primitives.front().boundsMin;
-    scene_.boundsMax = scene_.primitives.front().boundsMax;
-    for (std::size_t index = 1; index < scene_.primitives.size(); ++index) {
-        scene_.boundsMin = glm::min(scene_.boundsMin, scene_.primitives[index].boundsMin);
-        scene_.boundsMax = glm::max(scene_.boundsMax, scene_.primitives[index].boundsMax);
+    if (!any) {
+        // Every primitive was tombstoned by a structural edit: the scene has no
+        // geometry left to fit a camera or a shadow box to.
+        scene_.boundsMin = glm::vec3(0.0f);
+        scene_.boundsMax = glm::vec3(0.0f);
     }
 }
 
@@ -2488,6 +2502,9 @@ void Renderer::applyPoseDerivedState(bool refitShadow)
 {
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         asset::Primitive& primitive = scene_.primitives[index];
+        if (!primitive.enabled) {
+            continue;
+        }
         if (skinningEnabled_ && primitive.skin >= 0) {
             // The skinned path ignores the mesh node transform and rebuilds
             // its bounds from the palette below.
@@ -2542,9 +2559,16 @@ void Renderer::applyPoseDerivedState(bool refitShadow)
     refreshSkinPalettes();
     refreshMorphWeights();
 
-    for (asset::PunctualLight& light : scene_.lights) {
+    for (std::size_t lightIndex = 0; lightIndex < scene_.lights.size(); ++lightIndex) {
+        asset::PunctualLight& light = scene_.lights[lightIndex];
         if (light.node < 0 ||
             static_cast<std::size_t>(light.node) >= animationPose_.world.size()) {
+            continue;
+        }
+        // A runtime light attached to a node a structural edit removed goes
+        // dark; the imported key light is scene-level and keeps its last pose.
+        if (lightIndex >= importedLightCount_ &&
+            !scene_.nodes[static_cast<std::size_t>(light.node)].inScene) {
             continue;
         }
         const glm::mat4& world =
@@ -2695,6 +2719,334 @@ bool Renderer::entityVisible(std::size_t entity, bool& out) const
     return true;
 }
 
+void Renderer::collectSubtreeNodes(
+    std::size_t root,
+    std::vector<std::size_t>& out) const
+{
+    out.clear();
+    if (root >= scene_.nodes.size() || !scene_.nodes[root].inScene) {
+        return;
+    }
+    std::vector<std::vector<std::size_t>> children(scene_.nodes.size());
+    for (std::size_t index = 0; index < scene_.nodes.size(); ++index) {
+        const asset::SceneNode& node = scene_.nodes[index];
+        if (!node.inScene || node.parent < 0 ||
+            static_cast<std::size_t>(node.parent) >= scene_.nodes.size()) {
+            continue;
+        }
+        children[static_cast<std::size_t>(node.parent)].push_back(index);
+    }
+    out.push_back(root);
+    for (std::size_t index = 0; index < out.size(); ++index) {
+        for (const std::size_t child : children[out[index]]) {
+            out.push_back(child);
+        }
+    }
+}
+
+void Renderer::finishStructuralEdit()
+{
+    // The stamps below are the frame path's "what changed" channels: the
+    // visibility cache must rebuild, the light pools must reselect, and the
+    // temporal history belongs to the graph the edit replaced.
+    ++visibilityStamp_;
+    visibilityCache_.clear();
+    lightsDirty_ = true;
+    resetTaaHistory();
+}
+
+bool Renderer::addEntityNode(int parent, uint32_t& out, std::string& error)
+{
+    if (!sceneReady_) {
+        error = "there is no imported scene.";
+        return false;
+    }
+    if (pendingLoad()) {
+        error = "a load is pending.";
+        return false;
+    }
+    if (parent >= 0 && static_cast<std::size_t>(parent) >= scene_.nodes.size()) {
+        error = "parent is at or past the node table size.";
+        return false;
+    }
+    if (parent >= 0 && !scene_.nodes[static_cast<std::size_t>(parent)].inScene) {
+        error = "parent is not part of the scene.";
+        return false;
+    }
+    if (scene_.nodes.size() >= kMaxRuntimeNodes) {
+        error = "the node table is full (65536 entries).";
+        return false;
+    }
+    if (!waitForAllFences(error)) {
+        return false;
+    }
+
+    asset::SceneNode node;
+    node.parent = parent;
+    node.inScene = true;
+    const std::size_t index = scene_.nodes.size();
+    scene_.nodes.push_back(std::move(node));
+    scene_.nodeMorphWeights.emplace_back();
+    scene_.nodeOrder.push_back(static_cast<int>(index));
+    finishStructuralEdit();
+    out = static_cast<uint32_t>(index);
+    return true;
+}
+
+bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::string& error)
+{
+    if (!sceneReady_) {
+        error = "there is no imported scene.";
+        return false;
+    }
+    if (pendingLoad()) {
+        error = "a load is pending.";
+        return false;
+    }
+    if (source >= scene_.nodes.size()) {
+        error = "source is at or past the node table size.";
+        return false;
+    }
+    if (!scene_.nodes[source].inScene) {
+        error = "source is not part of the scene.";
+        return false;
+    }
+
+    std::vector<std::size_t> subtree;
+    collectSubtreeNodes(source, subtree);
+    std::vector<char> inSubtree(scene_.nodes.size(), 0);
+    for (const std::size_t node : subtree) {
+        inSubtree[node] = 1;
+    }
+
+    // Pre-flight: the whole copy is refused before anything moves, so a
+    // skinned/morphed subtree or a full table leaves the scene untouched.
+    std::vector<std::size_t> copiedPrimitives;
+    for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+        const asset::Primitive& primitive = scene_.primitives[index];
+        if (!primitive.enabled || primitive.node < 0 ||
+            static_cast<std::size_t>(primitive.node) >= inSubtree.size() ||
+            inSubtree[static_cast<std::size_t>(primitive.node)] == 0) {
+            continue;
+        }
+        if (primitive.skin >= 0 || primitive.morph >= 0) {
+            error = "source subtree has a skinned or morphed primitive.";
+            return false;
+        }
+        // A chain's deeper levels never draw untagged; the copy keeps only the
+        // root level and is untagged itself.
+        if (primitive.lod >= 0 && primitive.lodLevel != 0) {
+            continue;
+        }
+        copiedPrimitives.push_back(index);
+    }
+    if (scene_.nodes.size() + subtree.size() > kMaxRuntimeNodes) {
+        error = "the node table is full (65536 entries).";
+        return false;
+    }
+    if (scene_.primitives.size() + copiedPrimitives.size() > asset::kMaxPrimitives) {
+        error = "the primitive table is full (65536 entries).";
+        return false;
+    }
+
+    if (!waitForAllFences(error)) {
+        return false;
+    }
+    // Grow the per-frame instance stream before the tables change, so an
+    // allocation failure leaves the edit unapplied.
+    const std::size_t finalPrimitives =
+        scene_.primitives.size() + copiedPrimitives.size();
+    if (finalPrimitives * 2u > instanceCapacity_ &&
+        !createInstanceBuffers(finalPrimitives, error)) {
+        return false;
+    }
+
+    const std::size_t noRemap = scene_.nodes.size();
+    std::vector<std::size_t> remap(noRemap, noRemap);
+    std::vector<int> orderTail;
+    orderTail.reserve(subtree.size());
+    for (const std::size_t old : subtree) {
+        asset::SceneNode copy = scene_.nodes[old];
+        if (copy.parent >= 0 &&
+            static_cast<std::size_t>(copy.parent) < remap.size() &&
+            remap[static_cast<std::size_t>(copy.parent)] != noRemap) {
+            copy.parent = static_cast<int>(
+                remap[static_cast<std::size_t>(copy.parent)]);
+        }
+        const std::size_t index = scene_.nodes.size();
+        remap[old] = index;
+        scene_.nodes.push_back(std::move(copy));
+        scene_.nodeMorphWeights.emplace_back();
+        orderTail.push_back(static_cast<int>(index));
+    }
+    scene_.nodeOrder.insert(scene_.nodeOrder.end(), orderTail.begin(), orderTail.end());
+
+    const std::size_t firstNewPrimitive = scene_.primitives.size();
+    scene_.primitives.reserve(firstNewPrimitive + copiedPrimitives.size());
+    for (const std::size_t old : copiedPrimitives) {
+        asset::Primitive copy = scene_.primitives[old];
+        const std::size_t owner = static_cast<std::size_t>(copy.node);
+        copy.node = static_cast<int>(remap[owner]);
+        // The copy is static and always draws its root level: the source's
+        // palette, morph weights and chain membership do not transfer.
+        copy.skin = -1;
+        copy.morph = -1;
+        copy.morphWeightBase = 0;
+        copy.morphWeightCount = 0;
+        copy.jointBoundsMin.clear();
+        copy.jointBoundsMax.clear();
+        copy.lod = -1;
+        copy.lodLevel = 0;
+        copy.enabled = true;
+        scene_.primitives.push_back(std::move(copy));
+    }
+    const std::size_t appended = scene_.primitives.size() - firstNewPrimitive;
+    if (primitiveLoadMaterial_.size() == firstNewPrimitive) {
+        for (std::size_t index = firstNewPrimitive; index < scene_.primitives.size(); ++index) {
+            primitiveLoadMaterial_.push_back(scene_.primitives[index].material);
+        }
+    } else {
+        syncPrimitiveMaterialBaseline();
+    }
+    if (primitivePaletteOffsets_.size() == firstNewPrimitive) {
+        primitivePaletteOffsets_.insert(
+            primitivePaletteOffsets_.end(), appended, kNoSkinPalette);
+    }
+    if (morphBlockRanges_.size() == firstNewPrimitive) {
+        morphBlockRanges_.insert(morphBlockRanges_.end(), appended, MorphBlockRange{});
+    }
+    if (config_.retainGeometry) {
+        pickGeometry_.resize(scene_.primitives.size());
+        for (std::size_t index = firstNewPrimitive; index < scene_.primitives.size(); ++index) {
+            const asset::Primitive& primitive = scene_.primitives[index];
+            pickGeometry_[index].build(
+                scene_.vertices,
+                scene_.indices,
+                primitive.firstIndex,
+                primitive.indexCount);
+        }
+    }
+    instanceScratch_.reserve(instanceCapacity_);
+    finishStructuralEdit();
+    out = static_cast<uint32_t>(remap[source]);
+    return true;
+}
+
+bool Renderer::removeEntityNode(std::size_t node, std::string& error)
+{
+    if (!sceneReady_) {
+        error = "there is no imported scene.";
+        return false;
+    }
+    if (pendingLoad()) {
+        error = "a load is pending.";
+        return false;
+    }
+    if (node >= scene_.nodes.size()) {
+        error = "entity is at or past the node table size.";
+        return false;
+    }
+    if (!scene_.nodes[node].inScene) {
+        error = "entity is not part of the scene.";
+        return false;
+    }
+
+    std::vector<std::size_t> subtree;
+    collectSubtreeNodes(node, subtree);
+    if (!waitForAllFences(error)) {
+        return false;
+    }
+    std::vector<char> removed(scene_.nodes.size(), 0);
+    for (const std::size_t member : subtree) {
+        removed[member] = 1;
+    }
+    for (const std::size_t member : subtree) {
+        scene_.nodes[member].inScene = false;
+    }
+    for (asset::Primitive& primitive : scene_.primitives) {
+        if (primitive.node >= 0 &&
+            static_cast<std::size_t>(primitive.node) < removed.size() &&
+            removed[static_cast<std::size_t>(primitive.node)] != 0) {
+            primitive.enabled = false;
+        }
+    }
+    finishStructuralEdit();
+    return true;
+}
+
+bool Renderer::reparentEntityNode(std::size_t node, int newParent, std::string& error)
+{
+    if (!sceneReady_) {
+        error = "there is no imported scene.";
+        return false;
+    }
+    if (pendingLoad()) {
+        error = "a load is pending.";
+        return false;
+    }
+    if (node >= scene_.nodes.size()) {
+        error = "entity is at or past the node table size.";
+        return false;
+    }
+    if (!scene_.nodes[node].inScene) {
+        error = "entity is not part of the scene.";
+        return false;
+    }
+    if (newParent >= 0 && static_cast<std::size_t>(newParent) >= scene_.nodes.size()) {
+        error = "new_parent is at or past the node table size.";
+        return false;
+    }
+    if (newParent >= 0 && !scene_.nodes[static_cast<std::size_t>(newParent)].inScene) {
+        error = "new_parent is not part of the scene.";
+        return false;
+    }
+    // Walking the new parent's chain also catches newParent == node.
+    std::size_t walk = newParent >= 0
+        ? static_cast<std::size_t>(newParent)
+        : scene_.nodes.size();
+    std::size_t guard = 0;
+    while (walk < scene_.nodes.size()) {
+        if (walk == node) {
+            error = "new_parent is inside the moved subtree.";
+            return false;
+        }
+        if (guard++ > scene_.nodes.size()) {
+            error = "new_parent's parent chain does not terminate.";
+            return false;
+        }
+        const int parent = scene_.nodes[walk].parent;
+        walk = parent < 0 ? scene_.nodes.size() : static_cast<std::size_t>(parent);
+    }
+
+    if (!waitForAllFences(error)) {
+        return false;
+    }
+    scene_.nodes[node].parent = newParent;
+    // The moved subtree has to be composed after its new parent, which may have
+    // sat later in the old order.
+    std::vector<std::size_t> subtree;
+    collectSubtreeNodes(node, subtree);
+    std::vector<char> moved(scene_.nodes.size(), 0);
+    for (const std::size_t member : subtree) {
+        moved[member] = 1;
+    }
+    std::vector<int> tail;
+    tail.reserve(subtree.size());
+    for (const int ordered : scene_.nodeOrder) {
+        if (ordered >= 0 && static_cast<std::size_t>(ordered) < moved.size() &&
+            moved[static_cast<std::size_t>(ordered)] != 0) {
+            tail.push_back(ordered);
+        }
+    }
+    std::erase_if(scene_.nodeOrder, [&moved](int ordered) {
+        return ordered >= 0 && static_cast<std::size_t>(ordered) < moved.size() &&
+            moved[static_cast<std::size_t>(ordered)] != 0;
+    });
+    scene_.nodeOrder.insert(scene_.nodeOrder.end(), tail.begin(), tail.end());
+    finishStructuralEdit();
+    return true;
+}
+
 bool Renderer::setLightParams(std::size_t light, const LightValues& values)
 {
     if (light >= scene_.lights.size()) {
@@ -2811,7 +3163,7 @@ bool Renderer::nodeSnapshot(std::size_t node, NodeSnapshot& out) const
     // pose), so the parent links alone decide which node the box belongs to.
     bool hasBounds = false;
     for (const asset::Primitive& primitive : scene_.primitives) {
-        if (primitive.node < 0) {
+        if (!primitive.enabled || primitive.node < 0) {
             continue;
         }
         std::size_t owner = static_cast<std::size_t>(primitive.node);
@@ -5150,8 +5502,19 @@ bool Renderer::uploadGeometry(std::string& error)
 
 bool Renderer::createInstanceBuffers(std::string& error)
 {
+    if (!createInstanceBuffers(scene_.primitives.size(), error)) {
+        return false;
+    }
+    uploadedBytes_ += instanceCapacity_ *
+        static_cast<Uint32>(sizeof(shader::SceneDrawVS)) *
+        static_cast<Uint32>(frames_.size());
+    return true;
+}
+
+bool Renderer::createInstanceBuffers(std::size_t primitiveCount, std::string& error)
+{
     // Worst case: every primitive is both camera-visible and a shadow caster.
-    instanceCapacity_ = static_cast<std::uint32_t>(scene_.primitives.size()) * 2u;
+    instanceCapacity_ = static_cast<std::uint32_t>(primitiveCount) * 2u;
     const Uint32 byteSize =
         instanceCapacity_ * static_cast<Uint32>(sizeof(shader::SceneDrawVS));
 
@@ -5180,7 +5543,6 @@ bool Renderer::createInstanceBuffers(std::string& error)
         frame.instanceTransfer = gpu::TransferBuffer(device_->handle(), transfer);
     }
 
-    uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
     return true;
 }
 
@@ -7614,6 +7976,10 @@ bool Renderer::queryRay(const glm::vec3& origin, const glm::vec3& direction, Ray
             continue;
         }
         const asset::Primitive& primitive = scene_.primitives[index];
+        // A tombstoned primitive is not drawn, so it cannot be picked either.
+        if (!primitive.enabled) {
+            continue;
+        }
         // A primitive its LOD chain is not drawing stays out of the answer, on the
         // same predicate buildDrawList culls it with, so a query never reports a
         // surface the frame does not show.
@@ -7704,7 +8070,8 @@ std::size_t Renderer::queryBox(
     // their box is a point at the origin, and a marquee that selects it selects
     // something no frame draws.
     for (const asset::Primitive& primitive : scene_.primitives) {
-        if (primitive.node < 0 || static_cast<std::size_t>(primitive.node) >= nodeCount) {
+        if (!primitive.enabled || primitive.node < 0 ||
+            static_cast<std::size_t>(primitive.node) >= nodeCount) {
             continue;
         }
         std::size_t owner = static_cast<std::size_t>(primitive.node);
@@ -8589,6 +8956,14 @@ void Renderer::resolveLights(bool updateActivation)
     candidateSourceIndices.reserve(scene_.lights.size());
     for (std::size_t index = 0; index < scene_.lights.size(); ++index) {
         if (index == keyLightSourceIndex_) {
+            continue;
+        }
+        // A runtime light whose owner was tombstoned by a structural edit is
+        // skipped like the pose pass skips it; imported lights stay selectable.
+        if (index >= importedLightCount_ &&
+            scene_.lights[index].node >= 0 &&
+            static_cast<std::size_t>(scene_.lights[index].node) < scene_.nodes.size() &&
+            !scene_.nodes[static_cast<std::size_t>(scene_.lights[index].node)].inScene) {
             continue;
         }
         asset::PunctualLight light = scene_.lights[index];
@@ -11362,6 +11737,9 @@ void Renderer::buildDrawList(
 
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         const asset::Primitive& primitive = scene_.primitives[index];
+        if (!primitive.enabled) {
+            continue;
+        }
         // A hidden primitive leaves every list before the cull test runs, so it
         // counts as neither visible nor culled -- the header says the same.
         if (primitive.node >= 0 &&
