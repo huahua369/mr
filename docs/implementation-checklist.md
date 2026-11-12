@@ -4919,7 +4919,7 @@ Merge rejected: source[<i>] '<path>': <error>
 | 头 | `mr.h` 95,194 B、`mr_interop.h`、`mr_version.h`（ABI 0 / 0.1.0） | 前两份与仓库逐字节相同，版本头断言宏值 |
 | 许可 | 30 份 + `third-party-licenses.md` | 与运行包同一套 `LICENSES/` |
 | 运行包 | 134 文件 / sha256 `345552fd…` | 本档前后逐字节不变 |
-| 静态形态 | **不包含** | `mr_interop.h` 的宿主 SDL 句柄交接需要库与宿主共用一份 SDL；动态包给不了，README 明写 |
+| 静态形态 | M15-00 时**不包含**；M15-01 已补齐，M15-02 起动态形态也能交接 | `mr_interop.h` 的宿主 SDL 句柄交接要求库与宿主共用一份 SDL：M15-01 以包内静态形态满足；M15-02 让 `mr.dll` 导入包内 `SDL3.dll`，宿主链接同一个 `lib/SDL3.lib` 即可交接 |
 
 **门禁 `out/m15-00-verify.sh`（五段，末行 `M15-00 verify: PASS`、`.exit` 0；日志 `out/m15-00-verify.log`）**：① 静态——102 名 / `mr.h` 95,194 B、CMake 10 处 `COMPONENT sdk` 引用、运行包安装器 `--component Unspecified`、SDK 安装器 `--component sdk`，且 `CMakeCache.txt` 必须是 Release / `x64-windows-static` / manifest OFF（防止外部 VS 配置把标准树换成 Debug）；② 打包——两次 `out/m15-00-package-sdk.sh` 的 zip 逐字节相同，148 文件、110 着色器（55 + 55）；③ 形状——`check_sdk.py --require-docs` 核对 zip、release-notes 表、清单与 DLL 导出 / 导入表；④ 可用性——把 zip 解到干净目录，只用它的 `include/` 与 `lib/` 编译 `sample/api/host.c`，再只用它的 `bin/mr.dll` 与 `shaders/` 跑 `--driver direct3d12 --hidden 640x360 --frames 5`：exit 0、`ABI 0 | libmr 0.1.0`、截图 921,738 B、账本 `0 live`、0 条 `Validation Error`；⑤ 运行包 134 / sha 不变 + 三检查器 0 失败。
 
@@ -4927,7 +4927,7 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **环境偏离 / 登记**：① `out/build/x64-release` 在本档期间被一个外部 VS/CMake 配置**连续三次**改成 Debug + 项目内 vcpkg 三元（10:01、11:18、12:1x），每次都必须删树重建（MSVC 14.44.35207 + SDK 10.0.26100.0 + 经典树 + 本地 KTX 4.4.2 / Draco 1.5.7，零警告）；门禁第 ① 段因此加了一条 cache 断言，把「包装了 Debug 树」变成显式红而不是静默。② 每次重建仍需把静态三元 `include/ktx.h` 临时改名，构建后恢复；这是机器状态，不是仓库状态。③ SDK 的 sha256 随 DLL 的链接时间戳变化：同一构建两次打包相同，重建一次就换哈希；文档里的 `e2f65d7b…` 是最终那次构建的读数，重新构建必须同批重钉。④ 本档**没有**签 `mr.dll`、没有 SDK 的托管 CI、没有 Linux / macOS SDK、没有旧宿主对新 DLL 的兼容臂——这些都不在本档的证明范围。
 
-**这一轮证明了什么、没证明什么**：证明 C ABI 可以离开源码树交付——一个干净目录里的宿主只凭 SDK 的头、导入库、DLL 与着色器就能编译、链接、出图，且导出面仍是 102、DLL 不导入 SDL；运行包合同没有被 SDK 撑大。没证明：动态形态的 interop（宿主自建 SDL 句柄仍要静态形态，本包不含）、跨版本 ABI 兼容（宿主与 DLL 必须同一份头构建）、签名 / 校验 / 安装器、Linux / Metal SDK、托管 CI 首跑。开放项 11 至此关闭「分发形态」这一半，剩下的仍是外部动作：托管 CI、分支保护、干净 Windows 机器与签名工具链。
+**这一轮证明了什么、没证明什么**：证明 C ABI 可以离开源码树交付——一个干净目录里的宿主只凭 SDK 的头、导入库、DLL 与着色器就能编译、链接、出图，且导出面仍是 102、DLL 不导入 SDL；运行包合同没有被 SDK 撑大。没证明：动态形态的 interop（宿主自建 SDL 句柄仍要静态形态，本包不含）、跨版本 ABI 兼容（宿主与 DLL 必须同一份头构建）、签名 / 校验 / 安装器、Linux / Metal SDK、托管 CI 首跑。开放项 11 至此关闭「分发形态」这一半，剩下的仍是外部动作：托管 CI、分支保护、干净 Windows 机器与签名工具链。（**2026-11-12 M15-02 注**：本段「没证明：动态形态的 interop」是 M15-00 当轮的实况，原文保留；M15-01 先把静态形态放进包内，M15-02 再让 `mr.dll` 导入包内 `SDL3.dll`，动态形态的 `MrDesc.interop` 已可用，门禁第 4c 段是其证据。）
 
 ## M15-01 SDK 静态形态（2026-11-12，修复 interop 的静态形态限制）
 
@@ -4937,7 +4937,7 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **门禁（`out/m15-00-verify.sh`，五段 + 4b，末行 `M15-00 verify: PASS`、`.exit` 0）**：第 ② 段归档形状改成 **231 文件 / 110 着色器**；第 ③ 段 `check_sdk.py` 精确核对 8 个静态库名、75 份 SDL3 头、3 份公开头、清单 102 名、动态 DLL 的 `exported=102 missing=0 extra=0 sdl=0`，并核对 release-notes 的 231 件分解；新增 **4b 静态形态臂**——把 zip 解到干净目录，只用 `include/`（含 `include/SDL3`）与 `lib/static/` 以 `/MT` 编译 `sample/interop/host.c`，链接 `mr_static + mr_core + SDL3-static + glm + ktx + zstd + astcenc + draco` 与系统库，运行 `--device --frames 5`：`mr_interop_host: device: PASS`、`MrDesc 80 of 80, interop 24 of 24`、1280×720 截图 **3,686,538 B**、账本 `0 live`、0 条 `Validation Error`。动态形态的第 ④ 段仍只凭 SDK 编译运行 `sample/api/host.c`（640×360、921,738 B）。
 
-**这一轮证明了什么、没证明什么**：证明静态形态可以离开源码树交付，且宿主自建 SDL 窗口 / 设备在「库与宿主共用一份 SDL3」的静态形态下真的能交接——这正是 `mr_interop.h` 原先只能靠从源码链接才有的能力。没证明：动态形态的 interop（仍不支持）、跨编译器 / 跨 CRT（宿主必须 `/MT`，与包内静态库一致）、Linux / macOS 静态 SDK、SDL 版本错配（包内是 3.4.14 头 + 静态库，宿主必须用同一份）、签名 / 安装器与托管 CI。**环境**：标准 Release 树仍被外部 VS/CMake 配置反复改成 Debug + 项目内 vcpkg 三元，门禁第 ① 段的 cache 断言继续拦截；每次重建仍需临时改名静态三元的 `ktx.h`，构建后恢复。SDK 的 sha256 随 DLL / 静态库的链接时间戳变化，重建必须同批重钉文档。
+**这一轮证明了什么、没证明什么**：证明静态形态可以离开源码树交付，且宿主自建 SDL 窗口 / 设备在「库与宿主共用一份 SDL3」的静态形态下真的能交接——这正是 `mr_interop.h` 原先只能靠从源码链接才有的能力。没证明：动态形态的 interop（仍不支持）、跨编译器 / 跨 CRT（宿主必须 `/MT`，与包内静态库一致）、Linux / macOS 静态 SDK、SDL 版本错配（包内是 3.4.14 头 + 静态库，宿主必须用同一份）、签名 / 安装器与托管 CI。**环境**：标准 Release 树仍被外部 VS/CMake 配置反复改成 Debug + 项目内 vcpkg 三元，门禁第 ① 段的 cache 断言继续拦截；每次重建仍需临时改名静态三元的 `ktx.h`，构建后恢复。SDK 的 sha256 随 DLL / 静态库的链接时间戳变化，重建必须同批重钉文档。（**2026-11-12 M15-02 注**：本节「动态形态的 interop 仍不可用（设计如此）」与「没证明：动态形态的 interop（仍不支持）」是 M15-01 当轮的实况，原文保留；M15-02 已让 `mr.dll` 导入包内 `SDL3.dll`，动态形态的 `MrDesc.interop` 可用，门禁第 4c 段是其证据。）
 
 ## M15-02 动态库共享 SDL（2026-11-12，作者指令「动态库时，用SDL动态库实现共享」）
 
