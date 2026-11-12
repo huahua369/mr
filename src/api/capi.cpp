@@ -1176,14 +1176,27 @@ MR_API MrResult mr_set_pass_toggle_params(
             session)) {
         return MR_ERR_INVALID_ARGUMENT;
     }
+    // M16-05: TAA reprojects through the single-sample depth buffer, so a
+    // renderer whose pipelines were baked at 2/4/8 samples can never resolve
+    // it. The whole group is refused rather than applying the other four and
+    // leaving the requested pass unable to draw.
+    if (params->size >= MR_PASS_TOGGLE_PARAMS_TAA_SIZE && params->taa != 0u &&
+        session->renderer.msaaSamples() != 1) {
+        remember("mr_set_pass_toggle_params: taa requires MrDesc.msaa 1.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
     return applyKnob("mr_set_pass_toggle_params", [&] {
-        // The target gate runs at the start of every frame and reads these four
+        // The target gate runs at the start of every frame and reads these five
         // members, so this group is served without a scene load -- unlike every
         // other tier B group below.
         session->renderer.setBloomEnabled(params->bloom != 0u);
         session->renderer.setFxaaEnabled(params->fxaa != 0u);
         session->renderer.setOitEnabled(params->oit != 0u);
         session->renderer.setTransmissionEnabled(params->transmission != 0u);
+        if (params->size >= MR_PASS_TOGGLE_PARAMS_TAA_SIZE) {
+            session->renderer.setTaaEnabled(params->taa != 0u);
+        }
     });
 }
 
@@ -1204,6 +1217,11 @@ MR_API MrResult mr_get_pass_toggle_params(MrRenderer* renderer, MrPassTogglePara
         params->fxaa = value.fxaaRequested() ? 1u : 0u;
         params->oit = value.oitRequested() ? 1u : 0u;
         params->transmission = value.transmissionRequested() ? 1u : 0u;
+        // The tail is written only when the caller declared the span that
+        // carries it: a v0 host's struct ends at transmission.
+        if (params->size >= MR_PASS_TOGGLE_PARAMS_TAA_SIZE) {
+            params->taa = value.taaRequested() ? 1u : 0u;
+        }
     });
 }
 

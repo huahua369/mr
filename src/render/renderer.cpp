@@ -3297,6 +3297,40 @@ void Renderer::setTransmissionEnabled(bool enabled)
         transmissionEnabled_ ? "on" : "off");
 }
 
+void Renderer::setTaaEnabled(bool enabled)
+{
+    if (config_.taa == enabled) {
+        return;
+    }
+    config_.taa = enabled;
+    // The resolve needs a single-sample depth buffer to reproject through; a
+    // renderer created with MSAA 2/4/8 keeps the request but never the pass.
+    const bool refused = enabled && msaaSamples_ != 1;
+    taaEnabled_ = enabled && !refused && !debugShading(config_.debugView);
+    taaPhase_ = 0;
+    for (FrameResources& frame : frames_) {
+        frame.taaIndex = 0;
+        frame.taaHistoryValid = false;
+        frame.taaPrevViewProjection = glm::mat4(1.0f);
+    }
+    if (!taaEnabled_) {
+        // The pair only exists while the pass is on: leaving it resident would
+        // hold 16 B/px with nothing writing it, and a re-enable has to rebuild
+        // the depth target with SAMPLER anyway.
+        std::vector<gpu::Texture> retired;
+        retired.reserve(frames_.size() * 2);
+        for (FrameResources& frame : frames_) {
+            retired.push_back(std::move(frame.taaColor[0]));
+            retired.push_back(std::move(frame.taaColor[1]));
+        }
+        retireTargets(std::move(retired));
+    }
+    logInfo("Knob: TAA request %s (pass %s)%s",
+        enabled ? "on" : "off",
+        taaEnabled_ ? "on" : "off",
+        refused ? "; msaa must be 1" : "");
+}
+
 void Renderer::setSkinningEnabled(bool enabled)
 {
     if (config_.skinning == enabled) {
@@ -3376,14 +3410,24 @@ void Renderer::setDebugView(DebugView view)
     // The same two couplings initialize applies, replayed for the view that is
     // now current: a shading-replacing view bypasses three post passes and the
     // transmission channel, and leaving it restores what each request asked for.
+    const bool taaWasEnabled = taaEnabled_;
     if (debugShading(view)) {
         oitEnabled_ = false;
         bloomEnabled_ = false;
         fxaaEnabled_ = false;
+        // M16-05: a debug view must show the raw value, never a temporally
+        // blended one; the request stays in config_ and returns with the view.
+        taaEnabled_ = false;
     } else {
         oitEnabled_ = config_.oit;
         bloomEnabled_ = config_.bloom;
         fxaaEnabled_ = config_.fxaa;
+        taaEnabled_ = config_.taa && msaaSamples_ == 1;
+    }
+    if (taaEnabled_ != taaWasEnabled) {
+        // The frames the bypass drew never updated the history, so the first
+        // frame after the view flips starts a fresh cycle.
+        resetTaaHistory();
     }
     transmissionEnabled_ = config_.transmission &&
         !(debugShading(view) || config_.shadowMapDebug);
@@ -8202,7 +8246,57 @@ bool Renderer::createPostResources(std::string& error)
 
     // M16-01: the TAA resolve samples depth at the reprojected texel; nearest
     // filtering keeps two different silhouette depths from blending into one.
-    if (taaEnabled_ && !taaDepthSampler_) {
+    // M16-05: the sampler (and, after a runtime enable, the shaders and the
+    // pipeline) are created through the same helper the frame's target gate
+    // calls, so the two entry points cannot disagree.
+    if (!ensureTaaResources(error)) {
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::ensureTaaResources(std::string& error)
+{
+    if (!taaEnabled_) {
+        return true;
+    }
+
+    const std::string extension = device_->shaderExtension();
+    if (extension.empty()) {
+        error = "The GPU device does not expose a usable shader format.";
+        return false;
+    }
+    if (!taaVertexShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "taa.vert." + extension),
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            0,
+            taaVertexShader_,
+            error)) {
+        return false;
+    }
+    if (!taaFragmentShader_ && !device_->createShader(
+            joinPath(config_.shaderDir, "taa.frag." + extension),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            3,
+            1,
+            taaFragmentShader_,
+            error)) {
+        return false;
+    }
+    if (!taaPipeline_ && !createFullscreenPipeline(
+            taaVertexShader_.get(),
+            taaFragmentShader_.get(),
+            kHdrFormat,
+            "taa",
+            taaPipeline_,
+            error)) {
+        return false;
+    }
+
+    if (!taaDepthSampler_) {
         SDL_GPUSamplerCreateInfo info{};
         info.min_filter = SDL_GPU_FILTER_NEAREST;
         info.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -9578,6 +9672,13 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
 {
     if (width <= 0 || height <= 0) {
         return true;
+    }
+
+    // M16-05: a runtime enable creates the resolve shaders, pipeline and depth
+    // sampler here, on the frame's target gate, so a renderer created with the
+    // pass off keeps the historical object set until a host asks for it.
+    if (!ensureTaaResources(error)) {
+        return false;
     }
 
     bool targetsReady = true;
