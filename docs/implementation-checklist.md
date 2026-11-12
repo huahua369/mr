@@ -4929,6 +4929,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **这一轮证明了什么、没证明什么**：证明 C ABI 可以离开源码树交付——一个干净目录里的宿主只凭 SDK 的头、导入库、DLL 与着色器就能编译、链接、出图，且导出面仍是 102、DLL 不导入 SDL；运行包合同没有被 SDK 撑大。没证明：动态形态的 interop（宿主自建 SDL 句柄仍要静态形态，本包不含）、跨版本 ABI 兼容（宿主与 DLL 必须同一份头构建）、签名 / 校验 / 安装器、Linux / Metal SDK、托管 CI 首跑。开放项 11 至此关闭「分发形态」这一半，剩下的仍是外部动作：托管 CI、分支保护、干净 Windows 机器与签名工具链。
 
+## M15-01 SDK 静态形态（2026-11-12，修复 interop 的静态形态限制）
+
+**问题与选择**：`mr_interop.h` 的「只限静态形态」根因是 `mr.dll` 静态链接了自己的 SDL 副本，宿主另链的 `SDL_Window*` / `SDL_GPUDevice*` 跨不过去。彻底修只有两条路：把 `mr.dll` 改成动态链接 SDL3（推翻「DLL 零 SDL 导入」的冻结），或把静态形态直接放进 SDK。作者选了后者：**合同不动，SDK 附带静态形态**。运行包仍 134 文件 / sha256 `345552fd…`；`mr.dll` 仍零 SDL 导入；动态形态的 interop 仍不可用（设计如此），但宿主不再需要从源码构建静态形态。
+
+**SDK 新增内容**：`lib/static/` 下 8 个静态库——`mr_static.lib`（门面）、`mr_core.lib`（渲染器）、`SDL3-static.lib`、`glm.lib`、`ktx.lib`、`zstd.lib`、`astcenc-avx2-static.lib`、`draco.lib`；`include/SDL3/` 75 份 SDL3 头。SDK 由 **148 → 231 文件 / 25,769,437 B / sha256 `4f29a9fc…`**，公开面仍 102 导出、着色器仍 110 = 55 + 55、许可仍 30 份。`mr_static.lib` 与 `mr_core.lib` 由 CMake 的 `COMPONENT sdk` 安装；第三方静态库与 SDL3 头由 `out/m15-01-stage-static.py` 从 `abi\mr_interop_host.exe` 的真实链接行提取（不手写 vcpkg 路径），再进同一份确定性 zip。
+
+**门禁（`out/m15-00-verify.sh`，五段 + 4b，末行 `M15-00 verify: PASS`、`.exit` 0）**：第 ② 段归档形状改成 **231 文件 / 110 着色器**；第 ③ 段 `check_sdk.py` 精确核对 8 个静态库名、75 份 SDL3 头、3 份公开头、清单 102 名、动态 DLL 的 `exported=102 missing=0 extra=0 sdl=0`，并核对 release-notes 的 231 件分解；新增 **4b 静态形态臂**——把 zip 解到干净目录，只用 `include/`（含 `include/SDL3`）与 `lib/static/` 以 `/MT` 编译 `sample/interop/host.c`，链接 `mr_static + mr_core + SDL3-static + glm + ktx + zstd + astcenc + draco` 与系统库，运行 `--device --frames 5`：`mr_interop_host: device: PASS`、`MrDesc 80 of 80, interop 24 of 24`、1280×720 截图 **3,686,538 B**、账本 `0 live`、0 条 `Validation Error`。动态形态的第 ④ 段仍只凭 SDK 编译运行 `sample/api/host.c`（640×360、921,738 B）。
+
+**这一轮证明了什么、没证明什么**：证明静态形态可以离开源码树交付，且宿主自建 SDL 窗口 / 设备在「库与宿主共用一份 SDL3」的静态形态下真的能交接——这正是 `mr_interop.h` 原先只能靠从源码链接才有的能力。没证明：动态形态的 interop（仍不支持）、跨编译器 / 跨 CRT（宿主必须 `/MT`，与包内静态库一致）、Linux / macOS 静态 SDK、SDL 版本错配（包内是 3.4.14 头 + 静态库，宿主必须用同一份）、签名 / 安装器与托管 CI。**环境**：标准 Release 树仍被外部 VS/CMake 配置反复改成 Debug + 项目内 vcpkg 三元，门禁第 ① 段的 cache 断言继续拦截；每次重建仍需临时改名静态三元的 `ktx.h`，构建后恢复。SDK 的 sha256 随 DLL / 静态库的链接时间戳变化，重建必须同批重钉文档。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

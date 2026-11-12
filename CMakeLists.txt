@@ -658,13 +658,18 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md" DESTINA
 # the generated version header, the frozen symbol manifest, the shader products
 # the module loads at runtime, and the same license texts. COMPONENT sdk keeps
 # every rule out of an install that asks for "Unspecified" -- out/m4-04-install.bat
-# does, so the frozen run package cannot grow by accident. The static form is
-# not shipped: mr_interop.h only means something when the host and the library
-# resolve to one SDL runtime, which the DLL form cannot offer.
+# does, so the frozen run package cannot grow by accident. M15-01 also ships the
+# static form: mr_static.lib + mr_core.lib plus the third-party static archives
+# and the SDL3 headers, so a host can link the same SDL runtime and use
+# MrDesc.interop without building this tree. The third-party archives are staged
+# by out/m15-01-stage-static.py because their paths come from the active
+# toolchain, not from this project.
 install(TARGETS libmr
   RUNTIME DESTINATION bin COMPONENT sdk
   LIBRARY DESTINATION lib COMPONENT sdk
   ARCHIVE DESTINATION lib COMPONENT sdk)
+install(TARGETS mr_core libmr_static
+  ARCHIVE DESTINATION lib/static COMPONENT sdk)
 install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/include/mr/mr.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/mr/mr_interop.h"

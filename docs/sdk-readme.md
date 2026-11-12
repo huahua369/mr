@@ -1,15 +1,24 @@
 # libmr C ABI SDK（0.1.0，Windows x64）
 
-这是 libmr 0.1.0 的 C 接口分发包，**只含动态形态**：`bin/mr.dll` + 导入库 + 公开头 + 符号清单 + 运行时着色器 + 许可文本。它不含 `mr.exe`、样例资产，也不含自研静态形态 `mr_static.lib` 及其依赖。
+这是 libmr 0.1.0 的 C 接口分发包，含**动态与静态两种形态**：动态形态是 `bin/mr.dll` + 导入库；静态形态是 `lib/static/` 下的一组静态库与 SDL3 头，供宿主把库直接链进自己的镜像。它不含 `mr.exe` 与样例资产。
 
 ## 目录
 
 ```text
-bin/mr.dll                 C ABI 动态库（静态 CRT，102 个导出）
-lib/mr.lib                 MSVC 导入库
+bin/mr.dll                 C ABI 动态库（静态 CRT，102 个导出，不导入 SDL）
+lib/mr.lib                 MSVC 导入库（动态形态）
+lib/static/mr_static.lib   门面静态库（capi.cpp）
+lib/static/mr_core.lib     渲染器静态库
+lib/static/SDL3-static.lib 静态 SDL3，与 mr_static 共用同一份运行时
+lib/static/glm.lib         其余静态依赖：glm / ktx / zstd / astcenc / draco
+lib/static/ktx.lib
+lib/static/zstd.lib
+lib/static/astcenc-avx2-static.lib
+lib/static/draco.lib
 include/mr/mr.h            唯一的主公开头，纯 C11、纯 ASCII、零 SDL 类型
-include/mr/mr_interop.h    可选的 SDL 句柄交接头（只在本包之外有意义，见下）
+include/mr/mr_interop.h    SDL 句柄交接头（静态形态下可用）
 include/mr/mr_version.h    配置期生成的版本与 ABI 宏
+include/SDL3/              静态形态所需的 SDL3 头（75 份）
 api-manifest.txt           102 个导出名的冻结清单
 shaders/                   110 份着色器产物（55 DXIL + 55 SPIR-V）
 LICENSES/                  30 份逐字许可文本
@@ -17,22 +26,24 @@ third-party-licenses.md    第三方许可与声明
 README.md                  本文件
 ```
 
-## 使用
+## 动态形态
 
-1. 把 `include/mr` 加进编译器的 include 路径，链接 `lib/mr.lib`。
+1. 把 `include/mr` 加进 include 路径，链接 `lib/mr.lib`。
 2. 运行期把 `bin/mr.dll` 放在宿主可加载的位置（同目录或 PATH）。
-3. 着色器默认从**宿主可执行文件目录下的 `shaders/`** 读取；如果不方便拷贝，就在 `MrDesc.shader_dir` 指向本包的 `shaders/`。FFI 宿主（Python / C# 等）必须显式给这一项，因为可执行文件目录属于宿主。
-4. 资产路径由宿主决定：`MrDesc.asset_root` 或 `MrDesc.model_path`；本包不附带样例模型。
-5. `api-manifest.txt` 是导出面的冻结记录；`MR_ABI_VERSION` 为 0，语义是只加函数、只加结构体尾部字段。
+3. 着色器默认从**宿主可执行文件目录下的 `shaders/`** 读取；不方便拷贝时用 `MrDesc.shader_dir` 指向本包的 `shaders/`。FFI 宿主必须显式给这一项。
+4. 资产路径由宿主决定：`MrDesc.asset_root` 或 `MrDesc.model_path`。
 
-最小调用顺序：`mr_create` → 每帧 `mr_begin_frame` → 退出 `mr_destroy`；错误文本用 `mr_get_last_error` 取。
+动态形态的 `mr.dll` 静态链接了自己的 SDL 副本，因此**不能**接管宿主另建的 `SDL_Window*` / `SDL_GPUDevice*`；需要句柄交接时用下面的静态形态。
 
-## 重要限制
+## 静态形态
 
-- **动态形态不能接管宿主自建的 SDL 句柄**。`mr.dll` 静态链接了自己的 SDL 副本，宿主另链一份 SDL 创建的 `SDL_Window*` / `SDL_GPUDevice*` 不属于库内那份运行时；`mr/mr_interop.h` 描述的 `MrDesc.interop` 交接只适用于“库与宿主共用同一份 SDL”的静态形态。本 SDK 不包含静态形态。
-- 渲染功能面（相机、材质、灯、视口、精灵、固定步 tick 等）都在 `mr.h` 里；物理不是 C API，物理世界由宿主自建并经 `mr_system_register` + `mr_entity_set_transform` 接回。
-- 本包不含 GPU 调试层、资产编码器或着色器编译器；只有运行期字节码。
+1. 编译器用 `/MT`（静态 CRT，与包内静态库一致），include `include/`（这样 `#include <mr/mr.h>` 与 `#include <SDL3/SDL.h>` 都能解析）。
+2. 链接顺序：`mr_static.lib`、`mr_core.lib`、`SDL3-static.lib`、`glm.lib`、`ktx.lib`、`zstd.lib`、`astcenc-avx2-static.lib`、`draco.lib`，再补系统库：`kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8`。
+3. 静态形态与库共用同一份 SDL3：`MrDesc.interop` 可以接收宿主创建的 `SDL_Window*` 与 `SDL_GPUDevice*`（`MrInteropDesc`），所有权仍归宿主，库只认领窗口用于呈现、绝不销毁宿主对象。
+4. 事件与尺寸也由宿主负责：`mr_push_event`、`mr_notify_resize/focus/minimize`；若宿主自己呈现，在第一次成功的 `mr_begin_frame` 之前调用 `mr_set_present_mode(MR_PRESENT_HOST)`。
 
-## 许可
+静态形态的示例是仓库里的 `sample/interop/host.c`；SDK 门禁会用本包的头与静态库原样编译并运行它。
 
-`LICENSES/` 与 `third-party-licenses.md` 是本包所用第三方组件的逐字许可与声明。
+## 版本与许可
+
+`MR_ABI_VERSION` 为 0，语义是只加函数、只加结构体尾部字段；`api-manifest.txt` 是导出面的冻结记录。`LICENSES/` 与 `third-party-licenses.md` 是本包所用第三方组件的逐字许可与声明。

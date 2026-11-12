@@ -46,14 +46,14 @@ mr-0.1.0-windows-x64/
 
 ## C ABI SDK（0.1.0）
 
-第二件制品，与上面的运行包分开：运行包仍是 M4-04 冻结的 134 文件、零导出 C 符号；SDK 给嵌入 C 接口的宿主使用，只含动态形态。
+第二件制品，与上面的运行包分开：运行包仍是 M4-04 冻结的 134 文件、零导出 C 符号；SDK 给嵌入 C 接口的宿主使用，含动态与静态两种形态。
 
 | 项 | 值 |
 | --- | --- |
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
-| 字节 | `3,435,414` |
-| sha256 | `e2f65d7baabdc4d8ce11549f3442a5dcb3d7f7abc8b6e874e4e4b28b72c8a74e` |
-| 文件 | `148`（1 dll + 1 lib + 3 头 + 1 清单 + 110 着色器 + 30 许可 + 1 声明 + 1 README） |
+| 字节 | `25,769,437` |
+| sha256 | `4f29a9fc0d73f2544b2db44b61a331bcfd4ad054a7d5252b641118c19c4f3aad` |
+| 文件 | `231`（1 dll + 1 lib + 8 静态库 + 78 头 + 1 清单 + 110 着色器 + 30 许可 + 1 声明 + 1 README） |
 | 着色器 | `110` = `55` `.dxil` + `55` `.spv` |
 | 导出 | `102` |
 
@@ -62,10 +62,15 @@ mr-0.1.0-windows-x64/
 ```text
 mr-0.1.0-windows-x64-sdk/
   bin/mr.dll                 C ABI 动态库，静态 CRT，102 个导出
-  lib/mr.lib                 MSVC 导入库
+  lib/mr.lib                 MSVC 导入库（动态形态）
+  lib/static/mr_static.lib   门面静态库
+  lib/static/mr_core.lib     渲染器静态库
+  lib/static/SDL3-static.lib 静态 SDL3（与 mr_static 共用同一份运行时）
+  lib/static/glm.lib         其余静态依赖（ktx / zstd / astcenc / draco）
   include/mr/mr.h            主公开头（纯 C11、纯 ASCII、零 SDL 类型）
-  include/mr/mr_interop.h    SDL 句柄交接头（动态形态下不适用，见 README）
+  include/mr/mr_interop.h    SDL 句柄交接头（静态形态下可用）
   include/mr/mr_version.h    配置期生成的版本与 ABI 宏
+  include/SDL3/              静态形态所需的 SDL3 头（75 份）
   api-manifest.txt           102 个导出名的冻结清单
   shaders/                   110 份着色器产物（55 DXIL + 55 SPIR-V）
   LICENSES/                  30 份逐字许可文本
@@ -73,9 +78,9 @@ mr-0.1.0-windows-x64-sdk/
   README.md                  SDK 使用说明与限制
 ```
 
-包由 `bash out/m15-00-package-sdk.sh` 从同一棵 Release 构建经 `cmake --install --component sdk` 白名单落盘，再用 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同。运行包的安装脚本只取 `Unspecified` 组件，所以 SDK 的安装规则不会让 134 文件那份长大。
+包由 `bash out/m15-00-package-sdk.sh` 从同一棵 Release 构建经 `cmake --install --component sdk` 白名单落盘（我们的 8 个静态库由 CMake 安装，第三方静态库与 SDL3 头由 `out/m15-01-stage-static.py` 从 `mr_interop_host` 的真实链接行取），再用 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同。运行包的安装脚本只取 `Unspecified` 组件，所以 SDK 的安装规则不会让 134 文件那份长大。
 
-**限制**：SDK 只含动态形态，`MrDesc.interop` 的宿主自建 SDL 句柄交接需要静态形态（本包不含）；着色器默认从宿主可执行文件目录的 `shaders/` 读取，否则要显式给 `MrDesc.shader_dir`；本包不含样例资产与 `mr.exe`。
+**形态限制**：动态形态的 `mr.dll` 仍静态链接自己的 SDL 副本，不能接管宿主另建的 SDL 句柄；需要 `MrDesc.interop` 句柄交接时用包内静态形态（`lib/static/` + `include/SDL3/`，`/MT` 链接，链接顺序见 README）。着色器默认从宿主可执行文件目录的 `shaders/` 读取，否则要显式给 `MrDesc.shader_dir`；本包不含样例资产与 `mr.exe`。
 
 ## 运行要求
 
