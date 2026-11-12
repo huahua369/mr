@@ -44,6 +44,39 @@ mr-0.1.0-windows-x64/
 
 **2026-11-11 口径注（M10-02 物理 step 接线冻结）**：M10-02 只冻结、零代码。物理世界归宿主，经 M9 的 `mr_system_register` 接入，`mr.dll` 不新增任何物理符号；v1 只用 Jolt（`MR_PHYSICS_JOLT=ON` 时新增 `mr_physics_step` 样例目标），`MR_PHYSICS_NARROW` 仍只做探针；体只挂根节点、单位缩放、盒 / 球 / 胶囊三种宿主侧形状；dt 只取 `MrTickContext.fixed_dt_seconds`（样例 0.01 s / cap 8 / 120 tick），每 tick 后经 `mr_entity_set_transform` 回写、同帧折叠；装载代变化即重建体；单线程确定性只承诺同二进制同配置，Jolt 端口的 `CROSS_PLATFORM_DETERMINISTIC=OFF` 照旧。公开面仍 **102**、`mr.h` 95,194 B、着色器 `110 = 55 + 55`、CLI 79、`add_test(` 6、FROZEN 134、许可 14 / 30 / 156、CI 81 + 12 全部未动；发布包仍是 M4-04 冻结那一份（134 份 / 74 着色器 / sha256 `345552fd…`），本轮没有重新打包。M10-03 的八段门禁计划、风险与不承诺见[实施清单](implementation-checklist.md)「M10-02 物理 step 接线冻结」与[架构](architecture.md) §5.61、§12 第 93 条。
 
+## C ABI SDK（0.1.0）
+
+第二件制品，与上面的运行包分开：运行包仍是 M4-04 冻结的 134 文件、零导出 C 符号；SDK 给嵌入 C 接口的宿主使用，只含动态形态。
+
+| 项 | 值 |
+| --- | --- |
+| 包 | `mr-0.1.0-windows-x64-sdk.zip` |
+| 字节 | `3,435,414` |
+| sha256 | `e2f65d7baabdc4d8ce11549f3442a5dcb3d7f7abc8b6e874e4e4b28b72c8a74e` |
+| 文件 | `148`（1 dll + 1 lib + 3 头 + 1 清单 + 110 着色器 + 30 许可 + 1 声明 + 1 README） |
+| 着色器 | `110` = `55` `.dxil` + `55` `.spv` |
+| 导出 | `102` |
+
+包内布局（解压后顶层目录即 `mr-0.1.0-windows-x64-sdk/`）：
+
+```text
+mr-0.1.0-windows-x64-sdk/
+  bin/mr.dll                 C ABI 动态库，静态 CRT，102 个导出
+  lib/mr.lib                 MSVC 导入库
+  include/mr/mr.h            主公开头（纯 C11、纯 ASCII、零 SDL 类型）
+  include/mr/mr_interop.h    SDL 句柄交接头（动态形态下不适用，见 README）
+  include/mr/mr_version.h    配置期生成的版本与 ABI 宏
+  api-manifest.txt           102 个导出名的冻结清单
+  shaders/                   110 份着色器产物（55 DXIL + 55 SPIR-V）
+  LICENSES/                  30 份逐字许可文本
+  third-party-licenses.md    第三方许可与声明
+  README.md                  SDK 使用说明与限制
+```
+
+包由 `bash out/m15-00-package-sdk.sh` 从同一棵 Release 构建经 `cmake --install --component sdk` 白名单落盘，再用 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同。运行包的安装脚本只取 `Unspecified` 组件，所以 SDK 的安装规则不会让 134 文件那份长大。
+
+**限制**：SDK 只含动态形态，`MrDesc.interop` 的宿主自建 SDL 句柄交接需要静态形态（本包不含）；着色器默认从宿主可执行文件目录的 `shaders/` 读取，否则要显式给 `MrDesc.shader_dir`；本包不含样例资产与 `mr.exe`。
+
 ## 运行要求
 
 - Windows 10/11 x64，显卡驱动提供 Vulkan 1.x 或 D3D12。

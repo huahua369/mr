@@ -650,6 +650,37 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/" DESTINATION LICENSES)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md" DESTINATION .)
 
 # ---------------------------------------------------------------------------
+# C ABI SDK layout (M15-00)
+# ---------------------------------------------------------------------------
+# The run package above stays frozen at 134 files and remains the only
+# executable deliverable. The SDK is a second artifact for hosts that embed the
+# C surface: the shared module, its import library, the two public headers plus
+# the generated version header, the frozen symbol manifest, the shader products
+# the module loads at runtime, and the same license texts. COMPONENT sdk keeps
+# every rule out of an install that asks for "Unspecified" -- out/m4-04-install.bat
+# does, so the frozen run package cannot grow by accident. The static form is
+# not shipped: mr_interop.h only means something when the host and the library
+# resolve to one SDL runtime, which the DLL form cannot offer.
+install(TARGETS libmr
+  RUNTIME DESTINATION bin COMPONENT sdk
+  LIBRARY DESTINATION lib COMPONENT sdk
+  ARCHIVE DESTINATION lib COMPONENT sdk)
+install(FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/mr/mr.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/mr/mr_interop.h"
+  "${CMAKE_CURRENT_BINARY_DIR}/include/mr/mr_version.h"
+  DESTINATION include/mr
+  COMPONENT sdk)
+install(FILES "${CMAKE_BINARY_DIR}/api-manifest.txt" DESTINATION . COMPONENT sdk)
+install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders COMPONENT sdk)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/" DESTINATION LICENSES
+  COMPONENT sdk)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md"
+  DESTINATION . COMPONENT sdk)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/sdk-readme.md"
+  DESTINATION . RENAME README.md COMPONENT sdk)
+
+# ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
