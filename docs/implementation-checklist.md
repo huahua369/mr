@@ -5066,6 +5066,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：捕获取到的是单帧抖动图，不是窗口的收敛图；需要时序收敛证据时只能看窗口。Vulkan 历史纹理跨提交可复现的根因未定（SDL_GPU / 驱动），未对外提 issue。
 
+## M16-04 Vulkan TAA 捕获时域收敛尝试（2026-11-12，未落地，源码零变更）
+
+**目标**：让 Vulkan 捕获恢复 8 帧 warm-up 的时域累积，同时保持两跑逐字节。
+
+**尝试与读数**：① **专用拷贝历史纹理**——每槽新增一张只作拷贝目的地与采样源的 RGBA16F `taaHistory`（仅 `SAMPLER` usage），`renderTaa` 读它、写 `taaColor[taaIndex]`，同一命令缓冲用 `SDL_CopyGPUTextureToTexture` 回拷；捕获 8 帧 warm-up 逐帧提交 + fence 等待。Vulkan 两跑 md5 `CE6B1691FEEF0993DADA828050F11823` / `B98B141EB6461DBB1E66600050396839`，仍不一致。② **同一提交内 warm-up**——把 8 帧 warm-up 与捕获帧记录进同一个 command buffer，历史读不再跨提交，仍不一致：`1A9C1AC783425952BDE6B94383BD0359` / `B78DA16D1E01157083905688FCB7876E`。
+
+**结论**：不可复现的根因既不只是「历史纹理曾是渲染目标」，也不只是「跨提交」——在单提交内反复 `renderContent` + `renderTaa` 后读回该历史仍不可复现；剩余怀疑落在 SDL_GPU Vulkan 对同一批目标（`hdrColor` / `depth`）反复「渲染目标 ↔ 采样源」切换的屏障或布局跟踪上，未再下钻。
+
+**处置**：两条路径全部回退，保留 M16-03 现状（捕获 `resetTaaHistory()` 后单帧抖动），`git diff` 为空。Vulkan 复跑两跑恢复到 `F82F4A96128B4B3B789881F98868C9B1`（`out/m16-04r-vk-1/2.bmp`），账本 `0 live`。D3D12 复跑本轮被环境挡住：`--driver d3d12` 报 `SDL_HINT_GPU_DRIVER d3d12 unsupported!` 且设备创建失败（同机 Vulkan 正常、系统日志无 TDR 事件），M16-03 的 D3D12 读数 `7B7F16204E0AFFF6FC8F3672B916DFBC` 来自同一份源码 13:32 的实测，未被本轮改动。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
