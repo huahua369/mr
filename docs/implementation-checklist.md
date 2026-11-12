@@ -5074,7 +5074,7 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **结论**：不可复现的根因既不只是「历史纹理曾是渲染目标」，也不只是「跨提交」——在单提交内反复 `renderContent` + `renderTaa` 后读回该历史仍不可复现；剩余怀疑落在 SDL_GPU Vulkan 对同一批目标（`hdrColor` / `depth`）反复「渲染目标 ↔ 采样源」切换的屏障或布局跟踪上，未再下钻。
 
-**处置**：两条路径全部回退，保留 M16-03 现状（捕获 `resetTaaHistory()` 后单帧抖动），`git diff` 为空。Vulkan 复跑两跑恢复到 `F82F4A96128B4B3B789881F98868C9B1`（`out/m16-04r-vk-1/2.bmp`），账本 `0 live`。D3D12 复跑本轮被环境挡住：`--driver d3d12` 报 `SDL_HINT_GPU_DRIVER d3d12 unsupported!` 且设备创建失败（同机 Vulkan 正常、系统日志无 TDR 事件），M16-03 的 D3D12 读数 `7B7F16204E0AFFF6FC8F3672B916DFBC` 来自同一份源码 13:32 的实测，未被本轮改动。
+**处置**：两条路径全部回退，保留 M16-03 现状（捕获 `resetTaaHistory()` 后单帧抖动），`git diff` 为空。Vulkan 复跑两跑恢复到 `F82F4A96128B4B3B789881F98868C9B1`（`out/m16-04r-vk-1/2.bmp`），账本 `0 live`。D3D12 复跑本轮被环境挡住：`--driver d3d12` 报 `SDL_HINT_GPU_DRIVER d3d12 unsupported!` 且设备创建失败（同机 Vulkan 正常、系统日志无 TDR 事件），M16-03 的 D3D12 读数 `7B7F16204E0AFFF6FC8F3672B916DFBC` 来自同一份源码 13:32 的实测，未被本轮改动。（**M16-06 更正**：所谓「环境」是 `--driver d3d12` 写错了 SDL 后端名，正确名是 `direct3d12`；见下方 M16-06 节。）
 
 ## M16-05 C ABI TAA 动态开关（2026-11-12，作者指令「taa改成动态修改启用」）
 
@@ -5084,7 +5084,17 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **冻结面重钉**：`mr.h` 95,194 → **95,901 B**（仍是 ASCII、零 SDL 类型）；`out/m15-00-verify.sh` 的静态收口断言与注释同批改到 95,901；SDK 重打为 **237 文件 / 26,700,690 B / sha256 `dfabc058…`**（`mr.dll` 变化，着色器仍 114），release-notes 的 SDK 表与 `check_sdk --require-docs` 同批对齐。导出仍 **102**，运行包仍 134 文件 / `345552fd…`，CLI 80 个 flag、`add_test(` 6、许可普查 14 / 30 / 156 均未动。
 
-**没证明 / 限制**：本机 D3D12 设备创建仍失败（`SDL_HINT_GPU_DRIVER d3d12 unsupported!`，M16-04 记录的环境问题），动态开关只有 Vulkan 实测；窗口时域收敛画质、TAA 与 FXAA 叠加的观感、动态开启后的 resize/换场景组合没有量化臂；历史门禁里仍钉 `mr.h` 95,194 的 M7–M13 脚本未重钉（与 110/55 的旧账合并，整跑前需按 95,901 / 114 / 57 重钉）。
+**没证明 / 限制**：本机 D3D12 设备创建仍失败（`SDL_HINT_GPU_DRIVER d3d12 unsupported!`，M16-04 记录的环境问题），动态开关只有 Vulkan 实测；窗口时域收敛画质、TAA 与 FXAA 叠加的观感、动态开启后的 resize/换场景组合没有量化臂；历史门禁里仍钉 `mr.h` 95,194 的 M7–M13 脚本未重钉（与 110/55 的旧账合并，整跑前需按 95,901 / 114 / 57 重钉）。（**M16-06 更正**：D3D12 失败是驱动名写成 `d3d12` 所致，正确名 `direct3d12`；别名修复后动态开关已在 D3D12 上跑通，见下方 M16-06 节。）
+
+## M16-06 D3D12 设备创建失败的根因与驱动名别名（2026-11-12，作者指令「请修复 D3D12 设备创建失败的问题」）
+
+**根因**：不是驱动、DXGI、远程会话或显卡状态。M16-04/M16-05 的复跑用的是 `--driver d3d12`，而 SDL_GPU 的 D3D12 后端名是 `direct3d12`（`SDL_gpu_d3d12.c` 的 `D3D12Driver = { "direct3d12", ... }`）；`SDL_GPUSelectBackend` 把请求串与后端名逐字比较，不匹配就报 `SDL_HINT_GPU_DRIVER d3d12 unsupported!` 并在任何设备创建之前返回。同一二进制用 `--driver direct3d12` 一直正常：`GPU driver: direct3d12`、DXIL、账本 `0 live`。
+
+**修复**：`src/gpu/device.cpp` 增加 `normalizedDriverName`，把 `d3d12`（大小写不敏感）映射为 `direct3d12`，命中时打印 `Driver alias 'd3d12' mapped to 'direct3d12'`；CLI 与 C ABI 的 `MrDesc.driver` 共用 `Device::create`，因此一处修复覆盖两条入口。
+
+**读数**：`--driver d3d12 --taa --msaa 1 --capture-at 16` 两跑 md5 均 `7B7F16204E0AFFF6FC8F3672B916DFBC`（与 M16-03 的 D3D12 基线一致），日志含别名映射行与 `GPU driver: direct3d12`，账本 `0 live`；ctypes 探针用 `d3d12` 走 C ABI，msaa 1 开/关/再开、msaa 4 拒绝、v0 毒尾三臂全 PASS，三个生命周期账本 `0 live`。`--driver direct3d12` 回归未变；`mr.h` 仍 95,901 B、导出 102、CTest `6/6`；SDK 因 `mr.dll` 变化重打为 **237 文件 / 26,702,316 B / sha256 `443538f7…`**。
+
+**更正**：M16-04 与 M16-05 里「D3D12 被环境挡住」的结论作废，两处限制以本节为准；当时的 `out/m16-04r-d3d-*` 日志是同一个别名错误。
 
 ## 需尽早拍板的开放项
 
