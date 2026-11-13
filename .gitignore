@@ -363,5 +363,4 @@ MigrationBackup/
 FodyWeavers.xsd
 
 *.glb
-vcpkg_installed/
-/vcpkg_installed/vcpkg/compiler-file-hash-cache.json
+/vcpkg_installed/
