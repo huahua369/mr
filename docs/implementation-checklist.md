@@ -5106,7 +5106,7 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **读数**：ctypes `--arm structure` 在 D3D12 与 Vulkan 各 PASS（`nodes 1 -> 3`、可见图元 `1 -> 2 -> 1`、`generation stable`、morph 夹具复制被拒且表不变、账本 `0 live`）；C 宿主 `--structure` 两后端 PASS（`visible 1 -> 2 -> 1`、5 次守卫拒绝、`generation 1`、账本 `0 live`）；四张 BMP 中 `base == removed`、`duplicate` / `shifted` 与 base 不同（D3D12 md5：base/removed `D65A35FB…`、duplicate `3C8D2BA6…`、shifted `2B943367…`）。CTest `6/6`；`mr.h` 95,901 → **98,763 B**；SDK 重打为 **237 文件 / 26,751,811 B / sha256 `77a7bf47…`**，`release-notes` 表与 `check_sdk --require-docs` 同批对齐；`out/m15-00-verify.sh` 的 102 / 95,901 断言改到 106 / 98,763。导出 106、着色器 `114 = 57 + 57`、运行包 134 文件不变。
 
-**没证明 / 限制**：复制只支持静态图元且只取 LOD0，蒙皮 / morph 复制被拒；删除不删灯（运行时灯变暗、表项保留，宿主自行 `mr_light_remove`）；结构编辑不跨装载 / world 源变更存活，`worldGeneration` 不因编辑递增；节点名复制后可能重复且无改名入口；历史门禁的头字节 98,763 + 符号数 106 + guard family（query 18、handle 31）已统一重钉（`m7-02`…`m13-02` 共 16 份门禁加 `_static.py` / `_static4.py` / `m10-02-static.py` / `m8-07`）；`m9-02` 第 381-382 行对 M9-01 归档日志的 `mr.h 95194 bytes` / `guards: 5 + 52 + 16 + 29 = 102` needle 保持原样（历史 needle，不跟随）。
+**没证明 / 限制**：复制只支持静态图元且只取 LOD0，蒙皮 / morph 复制被拒；删除不删灯（运行时灯变暗、表项保留，宿主自行 `mr_light_remove`）；结构编辑不跨装载 / world 源变更存活，`worldGeneration` 不因编辑递增；节点名复制后可能重复且无改名入口；历史门禁的头字节 98,763 + 符号数 106 + guard family（query 18、handle 31）+ CMake 行号（register block start 454、`message(FATAL_ERROR` 列表 `[367, 668]`）已统一重钉（`m7-02`…`m13-02` 共 19 份门禁加 `_static.py` / `_static4.py` / `m10-02-static.py`）；`m9-02` 第 381-382 行对 M9-01 归档日志的 `mr.h 95194 bytes` / `guards: 5 + 52 + 16 + 29 = 102` needle 保持原样（历史 needle，不跟随）。
 
 ## 需尽早拍板的开放项
 
