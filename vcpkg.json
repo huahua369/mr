@@ -37,7 +37,20 @@
       "name": "directx-dxc",
       "host": true,
       "platform": "windows"
-    }
+    },
+    "nlohmann-json",
+    "stb",
+    "vulkan",
+    "vulkan-memory-allocator",
+    "icu",
+    {
+      "name": "harfbuzz",
+      "features": ["icu"]
+    },
+    "fontconfig",
+    "entt",
+    "clipper2",
+    "pkgconf"
   ],
   "default-features": [],
   "features": {

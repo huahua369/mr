@@ -386,6 +386,17 @@ else()
   set(MR_LIBMR_CORE mr_core)
 endif()
 
+# ---------------------------------------------------------------------------
+# vgui — embedded as a subdirectory.  We build it with the SDL3 backend and
+# editor kit, but never its samples or install rules; the host exe links the
+# static libs directly.  The submodule finds its own SDL3/glm/etc. targets
+# through vcpkg's CMake configs, which this project already configures.
+set(VGUI_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
+set(VGUI_INSTALL OFF CACHE BOOL "" FORCE)
+# editor kit is ON by default; chart is optional, keep ON for now (harfbuzz
+# already pulled in).
+add_subdirectory(external/vgui)
+
 # The CLI lives under sample/ because the host owns the window and the event
 # loop (M7-00 decision 2): this executable is an example host, not library code.
 add_executable(mr sample/app/main.cpp)
@@ -413,6 +424,22 @@ endif()
 if(MSVC)
   target_link_options(mr PRIVATE $<$<CONFIG:Release>:/MAP>)
 endif()
+
+# ---------------------------------------------------------------------------
+# mr_editor — scenario editor host, E01+ milestone.
+#
+# A single SDL3 window hosts both the mr renderer (attached form,
+# MR_PRESENT_HOST so mr hands back FBO textures) and the vgui editor kit
+# (shell/outliner/property/viewport/command_stack).  The exe links mr_core
+# and the two vgui static libs; no DLL mirror is shipped — the editor is
+# a self-contained dev tool that always uses the static CRT form.
+add_executable(mr_editor sample/editor/main.cpp)
+target_link_libraries(mr_editor
+  PRIVATE
+    mr_core
+    vgui::vgui
+    vgui::editor_kit
+)
 
 # Offline KTX2 fixture encoder; not linked into the runtime.
 add_executable(mr_ktx2_encode tools/ktx2_encode.cpp)
