@@ -329,6 +329,55 @@ std::string lightRecordText(const mr::asset::PunctualLight& l,
 
 } // namespace
 
+// ---- hasMatrix 节点的 TRS 读写（声明见头文件）---------------------------
+
+namespace {
+
+// 手工 T*R*S 分解（glTF 矩阵约定，不含 skew/透视）：平移取第 4 列，缩放取
+// 列长，旋转由归一化列构造（行列式为负先翻一列再转四元数）。
+void decomposeTrs(const glm::mat4& m, glm::vec3* translation, glm::quat* rotation,
+    glm::vec3* scale)
+{
+    const glm::vec3 colX(m[0]), colY(m[1]), colZ(m[2]);
+    glm::vec3 s(glm::length(colX), glm::length(colY), glm::length(colZ));
+    if (glm::determinant(m) < 0.0f)
+        s.x = -s.x;
+    const glm::mat3 linear(glm::normalize(colX) * (s.x < 0.0f ? -1.0f : 1.0f),
+        glm::normalize(colY), glm::normalize(colZ));
+    *translation = glm::vec3(m[3]);
+    *scale = s;
+    *rotation = glm::quat_cast(linear);
+}
+
+} // namespace
+
+bool readEditableTransform(mr::Renderer& renderer, std::size_t node,
+    mr::EntityTransform& out)
+{
+    if (node >= renderer.entityCount()
+        || !renderer.scene().nodes[node].inScene)
+        return false;
+    if (!renderer.scene().nodes[node].hasMatrix)
+        return renderer.entityTransform(node, out);
+    decomposeTrs(renderer.scene().nodes[node].localMatrix, &out.translation,
+        &out.rotation, &out.scale);
+    out.hasMatrix = true;
+    return true;
+}
+
+bool materializeEntityTransform(mr::Renderer& renderer, std::size_t node)
+{
+    if (node >= renderer.entityCount()
+        || !renderer.scene().nodes[node].inScene
+        || !renderer.scene().nodes[node].hasMatrix)
+        return false;
+    mr::EntityTransform t;
+    decomposeTrs(renderer.scene().nodes[node].localMatrix, &t.translation,
+        &t.rotation, &t.scale);
+    t.hasMatrix = false;
+    return renderer.setEntityTransform(node, t);
+}
+
 // -------------------------------------------------------------------------
 
 inspector_bridge::inspector_bridge(mr::Renderer& renderer,
@@ -391,7 +440,7 @@ void inspector_bridge::captureSnapshot()
         if (!renderer_.scene().nodes[node].inScene)
             continue;
         mr::EntityTransform transform;
-        if (renderer_.entityTransform(node, transform))
+        if (readEditableTransform(renderer_, node, transform))
             document_.transforms.emplace(node, transform);
     }
     for (std::size_t i = 0; i < renderer_.scene().materials.size(); ++i)
@@ -434,7 +483,7 @@ std::string inspector_bridge::transformFieldText(std::size_t node,
     const char* field) const
 {
     mr::EntityTransform t;
-    if (!renderer_.entityTransform(node, t))
+    if (!readEditableTransform(renderer_, node, t))
         return {};
     const std::string key(field);
     if (key == "translation")
@@ -459,8 +508,10 @@ std::string inspector_bridge::transformFieldText(std::size_t node,
 bool inspector_bridge::writeTransformField(std::size_t node,
     const char* field, const std::string& value, std::string& error)
 {
+    // matrix 编辑的节点先转成 TRS 表示，读写才与画面一致。
+    materializeEntityTransform(renderer_, node);
     mr::EntityTransform t;
-    if (!renderer_.entityTransform(node, t))
+    if (!readEditableTransform(renderer_, node, t))
     {
         error = "entity is not addressable";
         return false;

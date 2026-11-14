@@ -35,6 +35,17 @@ namespace vgui_editor_kit {
 }
 class outliner_bridge;
 
+// 读一个节点的可编辑 TRS：hasMatrix 节点现场分解 localMatrix（不写回，显示
+// 用），其余返回存储基线。Inspector 显示、装载快照与 gizmo 抓取共用——
+// 直接读 entityTransform 会让 matrix 编辑的节点显示导入默认值并跳位。
+bool readEditableTransform(mr::Renderer& renderer, std::size_t node,
+	mr::EntityTransform& out);
+
+// hasMatrix 节点一次性转为 TRS 表示（分解 localMatrix 并写回引擎，清
+// has_matrix）；其余节点原样返回 false。E05 拖拽 begin 与 Inspector 写入前
+// 调用，之后 TRS 读写与画面一致。
+bool materializeEntityTransform(mr::Renderer& renderer, std::size_t node);
+
 class inspector_bridge
 {
 public:
