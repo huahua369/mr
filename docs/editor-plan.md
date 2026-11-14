@@ -1,6 +1,6 @@
 # MR 场景编辑器规划
 
-> 状态：v0 规划冻结。**E01–E08 已落地**（E01–E02 2026-11-13、E03–E08 2026-11-14，见 `docs/implementation-checklist.md` 的 E01–E08 各节）。本文是 editor exe 的顶层设计，覆盖里程碑切分、模块边界、关键数据流和验证口径。
+> 状态：v0 规划冻结。**E01–E09 已落地**（E01–E02 2026-11-13、E03–E09 2026-11-14，见 `docs/implementation-checklist.md` 的 E01–E09 各节）。本文是 editor exe 的顶层设计，覆盖里程碑切分、模块边界、关键数据流和验证口径。
 >
 > 前置：仓库树（M17-01 之后）、`docs/editor-runtime-reassessment-2026-11-12.md`、`include/mr/mr.h`、`external/vgui/docs/editor_roadmap.md`。
 
