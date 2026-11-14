@@ -34,6 +34,7 @@ namespace vgui_editor_kit {
 	class editor_context;
 	class editor_shell;
 }
+class structure_editor;
 
 class outliner_bridge
 {
@@ -54,11 +55,18 @@ public:
 
 	// 显示名（override → 场景名 → "Node N"）；Inspector 的 Name 行读它。
 	std::string displayName(std::uint64_t id) const;
+	// E06：显示层 override 的外部维护——Add Empty 命名、Delete 撤销迁移。
+	void setDisplayName(std::uint64_t id, const std::string& name);
+	void clearDisplayName(std::uint64_t id);
 
 	// E04：重命名/可见性/结构编辑（复制、删除）之后触发；main.cpp 把它接到
 	// inspector_bridge::refreshGrid()，E05 的 gizmo 拖拽走同一入口。
 	using mutation_hook = std::function<void()>;
 	void set_mutation_hook(mutation_hook hook) { mutationHook_ = std::move(hook); }
+
+	// E06：右键 new_child/duplicate/remove 委托给 structure_editor（命令栈 +
+	// 拒绝提示）；未设置时保持 E03 内联行为。
+	void set_structure_facade(structure_editor* facade) { facade_ = facade; }
 
 private:
 	// vgui object_id = mr 节点索引 + 1（vgui 0 = invalid，而节点 0 合法）。
@@ -96,6 +104,7 @@ private:
 	std::unordered_map<std::uint64_t, std::string> nameOverrides_;
 	std::unordered_set<std::size_t> locked_;
 	mutation_hook mutationHook_;
+	structure_editor* facade_ = nullptr;
 
 	// 程序生成 16x16 图标（无外部资源），vgui 纹理归 vgui 上下文。
 	vgui_texture* iconCube_ = nullptr;
