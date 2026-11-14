@@ -5168,6 +5168,18 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：交互验收（拖轴/环/方块实时跟随、Ctrl+Z/Y 整段还原、吸附步距、空格切空间、多选相对运动）是作者手工项；非均匀父缩放下旋转/缩放映射为近似（无剪切表示，与 vgui 样例同口径）；祖先与后代同时被选会双重变换（样例同行为）；AABB 线框主/预览视口共享（引擎无线列表逐视口拆分）；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
 
+## E06 结构编辑（2026-11-14，作者指令「继续」）
+
+**落点**：新文件 `sample/editor/commands.{h,cpp}`（§7 交付物）——`structure_editor` 是结构编辑唯一入口：Add Empty（`addEntityNode`，无选中挂根，显示层 override "Empty"，选中新节点）、Duplicate（顶层去重逐个 `duplicateEntityNode`，选中复制根）、Delete（顶层过滤后先快照整棵墓碑子树——BFS 父先子后 {id, parent, TRS（readEditableTransform）, visible, 显示名}——再 `removeEntityNode`）。三个命令都是 `function_command` + 共享状态：Add 撤销 = 删新节点 / redo = 重 add + 重挂名；Duplicate 撤销 = 删复制根 / redo = 从源重复制；Delete 撤销 = 按快照重 add（父 id 解析）+ `setEntityTransform`/`setEntityVisible` + 显示名迁移 + 重选恢复根。**全栈共享 `idRemap_`（old→current）**：创建类命令写入、删除类命令先 `resolveId` 再动手——栈上相邻的 Delete.undo → Duplicate.undo 才能删到「同一逻辑子树现在的 id」。拒绝走三层提示（`vgui_toast_show` ERROR + `shell.set_status` + `console.append(warning)`，asset_browser 形态）。outliner_bridge：action handler 的 new_child/duplicate/remove 委托 facade（E03 内联路径保留为未接 facade 的后备）、`set_move_handler` 接拖放 reparent（kit 的 "Move node" 命令记 undo，宿主只执行：校验 → `reparentEntityNode` → refreshTree + scene_changed + notifyMutation + 账本 log；环由 kit 预拒 + handler 复检兜底）、公有 `setDisplayName`/`clearDisplayName`。main.cpp：facade 接线 + `edit.add_empty` 命令（enabled = 有场景；Edit 菜单为构建期绑定不入菜单，从 outliner 右键/注册表可达）+ `--selftest-structure`。
+
+**计划外引擎修复（登记）**：`src/render/renderer.cpp` `duplicateEntityNode` 的 remap 哨兵取 `noRemap = scene_.nodes.size()`，而**首个副本恰好落在该索引**——`remap[父] == noRemap` 恒假，导致子树根的所有子副本保留**原**父（复制根变孤儿、复制子树挂错位）。M17-01 门禁未覆盖（复制臂只验计数/BMP 差异，未验副本父子），E06 自测的 in-scene 计数对不上当场暴露。修复 = 哨兵改 `~size_t(0)`（三行，零符号/零 CMake 变化）；归档的 `out/m17-01-abi-duplicate.bmp` 是修复前证据、原样保留。CTest 6/6 复跑确认无回归。
+
+**读数**（`--selftest-structure`，in-scene 口径——entityCount 是 append-only 上界含墓碑）：默认模型 `add empty -> ok=1 count=12 (expected 12) selected=1`、`move under root 0 -> ok=1 parent=0`、`duplicate node 0 -> ok=1 count=14`、`delete copy -> ok=1 count=12 (expected 12)`、`undo chain 4 step(s) -> count=11 (expected 11)`，每步 `structure: ... | ledger 0 live`；morph 臂（`--model assets/models/morph_showcase.glb`，14 基节点）`duplicate node 0 -> ok=0 (expected refused) count=15`（`source subtree has a skinned or morphed primitive.` = MR_ERR_UNAVAILABLE，三层提示 + 表不变）、`undo chain 2 step(s) -> count=14`。E03/E04/E05 全部读数不变。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：`add_executable(mr_editor ...)` 再长 1 行 → `start 489 → 490`、`fatal [367, 703] → [367, 704]`（18 + 27 份 gate、`m10-04` 头注、`m10-01` 红臂）；静态段干跑（m11-08）全绿。
+
+**没证明 / 限制**：Delete 撤销只重建 TRS/可见/父子/显示名——图元、灯、锁定状态丢失（引擎墓碑无反向原语，计划明示口径）；reparent 兄弟序不可控（M17-01 子树挪 nodeOrder 末尾），outliner 兄弟序按节点表序；kit move_command 的 undo 直接用 object_id、不经 idRemap_（删除后重建的节点上做 Move 撤销会优雅 no-op）；Edit 菜单不注入新命令；morph 臂的 toast/console 提示无头不可见，读数取 WARNING 日志行；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

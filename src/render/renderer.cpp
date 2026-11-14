@@ -2861,8 +2861,13 @@ bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::strin
         return false;
     }
 
-    const std::size_t noRemap = scene_.nodes.size();
-    std::vector<std::size_t> remap(noRemap, noRemap);
+    // The "not copied" sentinel must not collide with a real index: the first
+    // copy always lands exactly at the pre-append table size, so a size-based
+    // sentinel made every child of the subtree root keep its ORIGINAL parent
+    // (the copy root stayed childless). M17-01 E6 fix, found by the E06
+    // editor selftest.
+    const std::size_t noRemap = ~std::size_t(0);
+    std::vector<std::size_t> remap(scene_.nodes.size(), noRemap);
     std::vector<int> orderTail;
     orderTail.reserve(subtree.size());
     for (const std::size_t old : subtree) {

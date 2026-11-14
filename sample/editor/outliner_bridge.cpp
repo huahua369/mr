@@ -2,9 +2,11 @@
 
 #include "outliner_bridge.h"
 
+#include "commands.h"
 #include "view_math.h"
 
 #include "core/log.h"
+#include "gpu/ledger.h"
 #include "render/renderer.h"
 
 #include <vgui/editor/editor_context.h>
@@ -214,6 +216,20 @@ std::string outliner_bridge::displayName(std::uint64_t id) const
     return {};
 }
 
+void outliner_bridge::setDisplayName(std::uint64_t id, const std::string& name)
+{
+    if (name.empty() || !hasNode(id))
+        return;
+    nameOverrides_[id] = name;
+    shell_.scene().scene_row_changed(id);
+}
+
+void outliner_bridge::clearDisplayName(std::uint64_t id)
+{
+    if (nameOverrides_.erase(id) != 0)
+        shell_.scene().scene_row_changed(id);
+}
+
 void outliner_bridge::refreshTree()
 {
     roots_.clear();
@@ -355,6 +371,10 @@ void outliner_bridge::wire()
         {
         case outliner_view::action::duplicate:
         {
+            // E06：命令栈 + 拒绝提示走 structure_editor；未接 facade 保持
+            // E03 内联路径。
+            if (facade_)
+                return facade_->duplicate(nodes);
             // 只复制集合里最顶层的节点；后代随子树一起复制。
             bool any = false;
             std::uint64_t lastCreated = invalid_object;
@@ -414,6 +434,8 @@ void outliner_bridge::wire()
         }
         case outliner_view::action::remove:
         {
+            if (facade_)
+                return facade_->remove(nodes);
             bool any = false;
             for (object_id id : nodes)
             {
@@ -444,10 +466,58 @@ void outliner_bridge::wire()
         case outliner_view::action::focus:
             return shell_.camera().focus_selection();
         case outliner_view::action::new_child:
-            return false; // E06 结构化编辑
+            // E06：Add Empty（无选中挂根），命令栈 + 选中由 facade 负责。
+            if (facade_)
+                return facade_->addEmpty(
+                    nodes.empty() ? invalid_object : nodes.front());
+            return false;
         default:
             return true; // rename / 可见性 / 锁定由 outliner 内部处理
         }
+    });
+
+    // ---- 拖放改父子（E06）：kit 记 "Move node" 命令负责 undo，宿主只执行 --
+    outliner.set_move_handler([this](object_id node, object_id parent,
+        std::size_t index) -> bool
+    {
+        (void)index; // M17-01 重挂把子树放 nodeOrder 末尾，兄弟序不可控
+        if (!hasNode(node))
+            return false;
+        int newParent = -1;
+        if (parent != invalid_object)
+        {
+            if (!hasNode(parent))
+                return false;
+            newParent = int(parent - 1);
+        }
+        const std::size_t nodeIndex = nodeFromId(node);
+        if (newParent >= 0 && std::size_t(newParent) == nodeIndex)
+            return false;
+        // 环复检（kit would_cycle 已预拒，undo/redo 路径在此兜底）。
+        for (std::size_t p = newParent >= 0 ? std::size_t(newParent) : 0;
+            newParent >= 0 && p < renderer_.entityCount();)
+        {
+            const int ancestor = renderer_.scene().nodes[p].parent;
+            if (ancestor < 0)
+                break;
+            if (std::size_t(ancestor) == nodeIndex)
+                return false;
+            p = std::size_t(ancestor);
+        }
+        std::string error;
+        if (!renderer_.reparentEntityNode(nodeIndex, newParent, error))
+        {
+            shell_.set_status("reparent refused: " + error);
+            mr::logWarn("structure: reparent node %d -> parent %d failed: %s",
+                int(nodeIndex), newParent, error.c_str());
+            return false;
+        }
+        refreshTree();
+        shell_.scene().scene_changed();
+        notifyMutation();
+        mr::logInfo("structure: reparent node %d -> parent %d | ledger %d live",
+            int(nodeIndex), newParent, mr::gpu::liveResourceCount(nullptr));
+        return true;
     });
 
     // ---- 行按钮：眼睛写 mr 可见性，锁定是宿主侧状态 ---------------------

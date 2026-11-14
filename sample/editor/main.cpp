@@ -19,6 +19,7 @@
 #include "outliner_bridge.h"
 #include "inspector_bridge.h"
 #include "gizmo_bridge.h"
+#include "commands.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -44,6 +45,7 @@ struct Options
     int frames = 0;       // 0 = run until Quit
     bool hidden = false;
     bool selftestPick = false;
+    bool selftestStructure = false;
     std::string model;
     std::string assetRoot;
 };
@@ -58,6 +60,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--frames") { if (i + 1 < argc) options.frames = std::stoi(argv[++i]); else return false; }
         else if (a == "--hidden") options.hidden = true;
         else if (a == "--selftest-pick") options.selftestPick = true;
+        else if (a == "--selftest-structure") options.selftestStructure = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -69,6 +72,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --frames N     exit after N frames (0 = run until Quit)\n"
                 "  --hidden       create the window hidden\n"
                 "  --selftest-pick fire one center-screen pick ray after load and log it\n"
+                "  --selftest-structure run the add/move/duplicate/delete/undo headless gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -322,6 +326,16 @@ int main(int argc, char** argv)
         shell.commands().set_shortcut("view.gizmo.local",
             vgui_editor_kit::command_shortcut::parse("Space"));
 
+        // E06：结构编辑走 structure_editor（命令栈 + 拒绝三层提示）。
+        structure_editor structure(renderer, shell, editor, bridge, ui);
+        bridge.set_structure_facade(&structure);
+        shell.commands().add("edit.add_empty", "Add Empty",
+            [&structure, &editor] { structure.addEmpty(editor.selection()); });
+        shell.commands().set_enabled("edit.add_empty", [&renderer] {
+            return renderer.worldGeneration() != 0;
+        });
+        shell.refresh_commands();
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -348,6 +362,8 @@ int main(int argc, char** argv)
             inspector.tick(options.selftestPick);
             // E05：选中 AABB 线框重建 + --selftest-pick 的 gizmo 闭环。
             gizmo.tick(options.selftestPick);
+            // E06：--selftest-structure 的 add/move/duplicate/delete/undo 闭环。
+            structure.tick(options.selftestStructure);
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();
