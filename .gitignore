@@ -364,3 +364,7 @@ FodyWeavers.xsd
 
 *.glb
 /vcpkg_installed/
+.zcode/
+.trae/
+.screenshots/
+.github/
