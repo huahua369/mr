@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 
 namespace {
@@ -1044,6 +1045,104 @@ void inspector_bridge::rebuildRows()
                 : "Outer Cone (cos)";
             addRow(desc, field);
         }
+    }
+
+    // ---- Animation：全局单 clip（评估文档口径）；切 clip 需重装载 --------
+    if (renderer_.hasAnimation())
+    {
+        constexpr const char* kCategory = "Animation";
+        const std::vector<mr::asset::Animation>& clips = renderer_.scene().animations;
+
+        // 通道命中选中节点子树的 clip（沿祖先链上溯判定）。
+        std::set<std::size_t> subtree{node};
+        for (std::size_t scan = 0; scan < subtree.size(); ++scan)
+        {
+            const std::size_t parent = *std::next(subtree.begin(), int(scan));
+            for (std::size_t i = 0; i < renderer_.entityCount(); ++i)
+                if (renderer_.scene().nodes[i].inScene
+                    && renderer_.scene().nodes[i].parent == int(parent))
+                    subtree.insert(i);
+        }
+        std::string touching;
+        for (const mr::asset::Animation& clip : clips)
+        {
+            const bool hits = std::any_of(clip.channels.begin(), clip.channels.end(),
+                [&](const mr::asset::AnimationChannel& channel)
+                {
+                    return channel.node >= 0
+                        && subtree.count(std::size_t(channel.node)) != 0;
+                });
+            if (hits)
+            {
+                if (!touching.empty())
+                    touching += ", ";
+                touching += clip.name.empty() ? "(unnamed)" : clip.name;
+            }
+        }
+
+        property_desc activeClip;
+        activeClip.id = "anim.active_clip";
+        activeClip.label = "Active Clip";
+        activeClip.type = property_type::enumeration;
+        activeClip.category = kCategory;
+        for (const mr::asset::Animation& clip : clips)
+            activeClip.choices.push_back(clip.name.empty() ? "(unnamed)" : clip.name);
+        activeClip.value = renderer_.animationName().empty() ? "(unnamed)"
+            : renderer_.animationName();
+        activeClip.read_only = true; // 切 clip 需重装载（引擎语义）
+        activeClip.tooltip = "clip switching re-loads the scene; select via --animation";
+        rows.push_back(std::move(activeClip));
+
+        property_desc touchingClips;
+        touchingClips.id = "anim.touching";
+        touchingClips.label = "Clips Touching Selection";
+        touchingClips.type = property_type::text;
+        touchingClips.category = kCategory;
+        touchingClips.value = touching.empty() ? "(none)" : touching;
+        touchingClips.read_only = true;
+        rows.push_back(std::move(touchingClips));
+
+        property_desc speed;
+        speed.id = "anim.speed";
+        speed.label = "Speed";
+        speed.type = property_type::number;
+        speed.category = kCategory;
+        speed.has_range = true;
+        speed.min_value = 0;
+        speed.max_value = 10;
+        speed.step = 0.1;
+        speed.value = formatFloat(renderer_.animationSpeed());
+        speed.tooltip = "0 holds the clip at the current position";
+        speed.get_value = [this]
+        { return formatFloat(renderer_.animationSpeed()); };
+        speed.set_value = [this](const std::string& value)
+        {
+            try
+            {
+                const double v = std::stod(value);
+                if (std::isfinite(v) && v >= 0 && v <= 10)
+                    renderer_.setAnimationSpeed(float(v));
+            }
+            catch (...)
+            {
+            }
+        };
+        rows.push_back(std::move(speed));
+
+        property_desc paused;
+        paused.id = "anim.paused";
+        paused.label = "Paused";
+        paused.type = property_type::boolean;
+        paused.category = kCategory;
+        paused.value = renderer_.animationPaused() ? "true" : "false";
+        paused.get_value = [this]
+        { return renderer_.animationPaused() ? "true" : "false"; };
+        paused.set_value = [this](const std::string& value)
+        {
+            if (value == "true" || value == "false")
+                renderer_.setAnimationPaused(value == "true");
+        };
+        rows.push_back(std::move(paused));
     }
 
     grid.set_properties(std::move(rows));

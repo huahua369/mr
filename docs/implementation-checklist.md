@@ -5192,6 +5192,18 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：交互验收（目录浏览/类型过滤、三路拖放、右键卸载、OS 文件导入）是作者手工项；挂载父所在源被并发卸载时挂载退化挂根；同路径重复装载 = 多个源；world 变更清命令栈（E06 撤销链不跨 world 变更）；缩略图占位；OS 文件拖视口偏差（见上）；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
 
+## E08 Timeline 与动画（2026-11-14，作者指令「继续」）
+
+**口径**：计划的 `mr_entity_clip_*` 逐实体 API 不存在——按评估文档裁定走**全局单 clip**（`MrPlaybackParams`：paused/loop/time/speed；`setAnimationSelection` 仅下次装载生效）；clip 枚举走 C++ 内部 `scene().animations`。工作项 3（Game 视图 tick 独立）归 E10。
+
+**落点**：新文件 `sample/editor/timeline_bridge.{h,cpp}`（§7 交付物）。**时钟归属**：编辑器不调 `mr_begin_frame`，`beginHostFrame` 只泵异步装载——引擎时间只在宿主调公开的 `advanceAnimation(delta)` 时前进（内部处理 paused/speed≤0/loop 包装）。桥每帧推进引擎时间 → `timeline.set_playhead(animationTime())` 镜像（kit 注释明确 external clock authoritative）；scrub（`playhead_listener`，拖动中逐帧触发）→ `seekAnimation`；timeline 播放/循环 UI（`change_listener`）→ `setAnimationPaused/Loop`；Inspector 行等引擎侧改动 → tick 反向同步 timeline 播放态（mismatch 才调）。轨道 = 活动 clip 的 channels 按 node 分组（每节点一条、**locked = true**——kit 拒绝 locked 轨道编辑 + `set_command_stack(nullptr)` 双保险，关键帧只读标记，value = 通道类型序号），`set_duration(animationDuration())`。`--selftest-timeline`。inspector_bridge 增 **Animation** 组：Active Clip（枚举只读，切 clip 需重装载）、Clips Touching Selection（通道命中选中节点子树的 clip 列表，祖先链判定）、Speed（0–10 可写）、Paused（可写）。
+
+**读数**（`--frames 300 --model assets/models/animation_showcase.glb --selftest-timeline`）：`clip 'showcase' duration 6.000 s | 5 track(s)`、`seek mid -> time=3.0000 (expected 3.0000)`、`paused advance x2 -> time=3.0000`、`resumed advance -> time=3.0167 (>3.0000)`、`scrub to quarter -> engine time=1.5000 (expected 1.5000)`、`ledger 0 live`。合跑四自检（pick/structure/asset/timeline）10 条断言零失败、`ledger ok: 0 live`。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：`add_executable(mr_editor ...)` 再长 1 行 → `start 491 → 492`、`fatal [367, 705] → [367, 706]`（18 + 27 份 gate、`m10-04` 头注、`m10-01` 红臂）；静态段干跑（m11-08）全绿。
+
+**没证明 / 限制**：交互验收（拖滑块视口同步、Space/单步、变速观感）是作者手工项；全局单 clip 无逐实体/图层/混合；切 clip 需重装载（Inspector 行只读，`--animation` 启动参数可达）；Inspector 的 Speed/Paused 行改动不主动刷 timeline 之外的行值（下次选中变化/重建时拉新）；动画 pose 不写实体基线——Inspector TRS 行显示静止基线（引擎语义）；工作项 3 归 E10；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
