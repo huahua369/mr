@@ -65,7 +65,7 @@ def check_ports(doc):
 
     rows = {}
     for line in section(doc, "## 1. ").splitlines():
-        m = RE.match(r"\| `([^`]+)` \| `([^`]+)` \| (\S+) \| `([^`]+)` \| ([\u2460\u2461\u2462]+) \| (.*?) \| (.*?) \| `([^`]+)` \|$", line)
+        m = RE.match(r"\| `([^`]+)` \| `([^`]+)` \| (\S+) \| `([^`]+)` \| ([\u2460\u2461\u2462\u2463]+) \| (.*?) \| (.*?) \| `([^`]+)` \|$", line)
         if m:
             rows[m.group(1)] = m.groups()[1:]
     if set(rows) != set(truth):

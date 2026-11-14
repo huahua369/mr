@@ -440,6 +440,9 @@ target_link_libraries(mr_editor
     vgui::vgui
     vgui::editor_kit
 )
+# The editor resolves shaders/ and assets/ next to its own exe, exactly like
+# the CLI does, so it shares the same staged runtime directory.
+add_dependencies(mr_editor mr_runtime_assets)
 
 # Offline KTX2 fixture encoder; not linked into the runtime.
 add_executable(mr_ktx2_encode tools/ktx2_encode.cpp)
