@@ -22,6 +22,7 @@
 #include "commands.h"
 #include "asset_bridge.h"
 #include "timeline_bridge.h"
+#include "view_math.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -60,6 +61,7 @@ struct Options
     bool selftestAsset = false;
     bool selftestTimeline = false;
     bool selftestFile = false;
+    bool selftestPlay = false;
     std::string model;
     std::string assetRoot;
 };
@@ -78,6 +80,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-asset") options.selftestAsset = true;
         else if (a == "--selftest-timeline") options.selftestTimeline = true;
         else if (a == "--selftest-file") options.selftestFile = true;
+        else if (a == "--selftest-play") options.selftestPlay = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -93,6 +96,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --selftest-asset  run the world-source mount/unmount headless gate\n"
                 "  --selftest-timeline run the clip playback/scrub headless gate\n"
                 "  --selftest-file     run the File-menu/layout headless gate\n"
+                "  --selftest-play     run the Play-mode fixed-step headless gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -453,6 +457,42 @@ int main(int argc, char** argv)
         std::uint64_t selftestFileBaseGen = 0;
         bool selftestFileDone = false;
 
+        // E10：Play 模式——Game 视口（PREVIEW 条带）+ 宿主侧固定步长 tick
+        // （advanceAnimation + flushRuntimeWrites 逐 tick，即 C ABI
+        // runFixedTicks 去掉系统注册；v0 无物理）。「Scene 暂停」= 编辑交互
+        // 锁定：单一动画时钟下 pose 级拆分不可达（双视口共享同一模拟，与
+        // Unity Scene/Game 同源口径一致）。
+        bool playing = false;
+        float playAccumulator = 0.0f;
+        constexpr float kPlayFixedDt = 1.0f / 60.0f;
+        constexpr int kPlayMaxStepsPerFrame = 8;
+        auto applyPlayState = [&]
+        {
+            renderer.setAnimationPaused(!playing);
+            shell.picking().set_enabled(!playing);
+            shell.gizmo().set_visible(!playing);
+        };
+        shell.commands().add("play.toggle", "Play",
+            [&]
+        {
+            playing = !playing;
+            applyPlayState();
+            shell.set_status(playing
+                ? "play mode: editing locked (fixed-step ticks)"
+                : "play mode: stopped (editing restored)");
+            mr::logInfo("play: %s", playing ? "started" : "stopped");
+        });
+        shell.commands().set_checked("play.toggle", [&playing] { return playing; });
+        shell.toolbar().add_command_button(shell.commands(), "play.toggle");
+        shell.refresh_commands();
+
+        int selftestPlayStep = 0;
+        bool selftestPlayDone = false;
+        int selftestPlayStartLedger = 0;
+        int selftestPlayStartFrame = 0;
+        int selftestPlayStopFrame = 0;
+        float selftestPlayFrozenTime = 0.0f;
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -486,7 +526,99 @@ int main(int argc, char** argv)
             // E07：world 变更轮询 + --selftest-asset 的装载/卸载闭环。
             assets.tick(options.selftestAsset);
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
-            timelineBridge.tick(delta, options.selftestTimeline);
+            // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
+            timelineBridge.tick(playing ? 0.0f : delta, options.selftestTimeline);
+
+            // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——
+            // 引擎 drop 语义）。
+            if (playing)
+            {
+                playAccumulator += delta;
+                int steps = 0;
+                while (playAccumulator >= kPlayFixedDt
+                    && steps < kPlayMaxStepsPerFrame)
+                {
+                    renderer.advanceAnimation(kPlayFixedDt);
+                    renderer.flushRuntimeWrites();
+                    playAccumulator -= kPlayFixedDt;
+                    ++steps;
+                }
+                if (steps == kPlayMaxStepsPerFrame)
+                    playAccumulator = 0.0f;
+            }
+
+            // E10：Game 视口（PREVIEW 条带）机位跟随 preview 相机——kit GAME
+            // VIEW 同口径，关闭 E02 的固定机位遗留。
+            if (previewViewport)
+            {
+                const auto previewState = shell.preview_camera().get_state();
+                mr::ViewportView previewLive;
+                previewLive.enabled = true;
+                previewLive.projection = 0;
+                previewLive.fovY = glm::radians(previewState.fov_deg);
+                previewLive.nearPlane = previewState.near_plane;
+                previewLive.farPlane = previewState.far_plane;
+                previewLive.position =
+                    view_math::toGlm(shell.preview_camera().position());
+                previewLive.target = view_math::toGlm(previewState.target);
+                previewLive.up = glm::vec3(0.0f, 1.0f, 0.0f);
+                std::string previewError;
+                renderer.setViewportView(*previewViewport, previewLive,
+                    previewError);
+            }
+
+            // E10：--selftest-play 的 Play/Stop/固定步长/编辑锁/账本闭环。
+            if (options.selftestPlay && !selftestPlayDone)
+            {
+                switch (selftestPlayStep)
+                {
+                case 0:
+                    if (renderer.worldGeneration() == 0)
+                        break;
+                    if (!renderer.hasAnimation())
+                    {
+                        mr::logInfo("selftest play: fixture has no animation — nothing to verify");
+                        selftestPlayDone = true;
+                        break;
+                    }
+                    shell.run_command("play.toggle");
+                    selftestPlayStartLedger = mr::gpu::liveResourceCount(nullptr);
+                    selftestPlayStartFrame = frame;
+                    selftestPlayStep = 1;
+                    break;
+                case 1:
+                    if (frame - selftestPlayStartFrame >= 30)
+                    {
+                        mr::logInfo("selftest play: after 30 frames time=%.3f paused=%d pickingEnabled=%d gizmoVisible=%d ledger=%d (start %d)",
+                            double(renderer.animationTime()),
+                            int(renderer.animationPaused()),
+                            int(shell.picking().enabled()),
+                            int(shell.gizmo().visible()),
+                            mr::gpu::liveResourceCount(nullptr),
+                            selftestPlayStartLedger);
+                        shell.run_command("play.toggle");
+                        selftestPlayFrozenTime = renderer.animationTime();
+                        selftestPlayStopFrame = frame;
+                        selftestPlayStep = 2;
+                    }
+                    break;
+                case 2:
+                    if (frame - selftestPlayStopFrame >= 10)
+                    {
+                        const int ledger = mr::gpu::liveResourceCount(nullptr);
+                        mr::logInfo("selftest play: stopped frozen time=%.3f (expected %.3f) pickingEnabled=%d gizmoVisible=%d ledger=%d (stable=%d)",
+                            double(renderer.animationTime()),
+                            double(selftestPlayFrozenTime),
+                            int(shell.picking().enabled()),
+                            int(shell.gizmo().visible()),
+                            ledger,
+                            int(ledger == selftestPlayStartLedger));
+                        mr::logInfo("selftest play: done");
+                        selftestPlayDone = true;
+                    }
+                    break;
+                }
+            }
 
             // E09：--selftest-file 的占位/重装载/布局往返闭环。
             if (options.selftestFile && !selftestFileDone)

@@ -58,15 +58,15 @@ void timeline_bridge::wire()
             renderer_.seekAnimation(float(time));
     });
 
-    // 播放/循环 UI → 引擎。
+    // 播放/循环 UI → 引擎。程序化同步（syncPlaybackFromEngine）期间抑制回
+    // 写，否则引擎侧改动会被 listener 翻回去。
     timeline.set_change_listener([this]
     {
+        if (syncingTimeline_)
+            return;
         const kit::timeline_view& timeline = shell_.timeline();
-        const bool enginePaused = renderer_.animationPaused();
-        if (timeline.playing() == enginePaused)
-            renderer_.setAnimationPaused(!timeline.playing());
-        if (timeline.loop() != renderer_.animationLoop())
-            renderer_.setAnimationLoop(timeline.loop());
+        renderer_.setAnimationPaused(!timeline.playing());
+        renderer_.setAnimationLoop(timeline.loop());
     });
 }
 
@@ -119,13 +119,23 @@ void timeline_bridge::rebuildTracks()
 
     timeline.set_duration(renderer_.animationDuration());
     timeline.set_frame_rate(kFrameRate);
-    timeline.set_loop(renderer_.animationLoop());
-    // 播放态从引擎同步（引擎在 pause/速度上可能被 Inspector 行改动）。
-    if (renderer_.animationPaused())
+    syncPlaybackFromEngine();
+}
+
+// 引擎 → timeline 的播放态同步（Inspector 行、Play 模式等引擎侧改动）+
+// playhead 镜像。全程 syncingTimeline_ 抑制 listener 的引擎回写——镜像每
+// 帧触发 notify_change，不抑制的话 listener 会在停止后把引擎翻回播放。
+void timeline_bridge::syncPlaybackFromEngine()
+{
+    kit::timeline_view& timeline = shell_.timeline();
+    syncingTimeline_ = true;
+    if (renderer_.animationPaused() || renderer_.animationSpeed() <= 0.0f)
         timeline.pause();
     else
         timeline.play();
+    timeline.set_loop(renderer_.animationLoop());
     timeline.set_playhead(renderer_.animationTime());
+    syncingTimeline_ = false;
 }
 
 // ---- 每帧 --------------------------------------------------------------
@@ -142,18 +152,17 @@ void timeline_bridge::tick(float delta, bool selftestTimeline)
     }
 
     // 引擎是唯一时钟：paused / speed≤0 / 循环包装都在 advanceAnimation 里。
+    // playhead 镜像单向（引擎 → timeline），全程抑制 listener 回写。
     renderer_.advanceAnimation(delta);
-    shell_.timeline().set_playhead(renderer_.animationTime());
+    syncPlaybackFromEngine();
 
-    // 引擎侧外部改动（Inspector 的 Paused/Speed 行）反向同步 timeline 播放
-    // 态；mismatch 才调，避免与 change_listener 互搏。
+    // 引擎侧外部改动（Inspector 的 Paused/Speed 行、E10 的 Play/Stop）反向
+    // 同步 timeline 播放态；mismatch 才调（内部抑制 listener 回写）。
     kit::timeline_view& timeline = shell_.timeline();
     const bool enginePlaying = !renderer_.animationPaused()
         && renderer_.animationSpeed() > 0.0f;
-    if (enginePlaying && !timeline.playing())
-        timeline.play();
-    else if (!enginePlaying && timeline.playing())
-        timeline.pause();
+    if (enginePlaying != timeline.playing())
+        syncPlaybackFromEngine();
 
     if (selftestPending_ && !selftestDone_ && renderer_.worldGeneration() != 0)
     {
