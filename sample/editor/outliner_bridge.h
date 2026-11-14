@@ -53,6 +53,9 @@ public:
 	// selftestPick 置真时，首次检测到场景装载就做一次中心射线自测并打日志。
 	void tick(mr::Viewport& mainViewport, bool selftestPick);
 
+	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
+	bool selftestFinished() const { return selftestDone_; }
+
 	// 显示名（override → 场景名 → "Node N"）；Inspector 的 Name 行读它。
 	std::string displayName(std::uint64_t id) const;
 	// E06：显示层 override 的外部维护——Add Empty 命名、Delete 撤销迁移。

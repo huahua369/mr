@@ -66,6 +66,9 @@ public:
 	// 拖拽都调这里；只在行值层面同步，不重建 schema。
 	void refreshGrid();
 
+	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
+	bool selftestFinished() const { return selftestDone_; }
+
 private:
 	// ---- scene_document：装载默认值快照（重置按钮的数据源）--------------
 	struct scene_document
