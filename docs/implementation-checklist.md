@@ -5134,6 +5134,18 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：`shell.preview_viewport()` 与主视口尺寸不同，mr 的共享中间目标（HDR/MSAA）每帧在两种尺寸间来回重建，`created 2014 / 30 帧` 就是这个代价（M11-06 E6 注释已预告「size difference is paid for twice」）；`depth_viewport` 未绑定；outliner 仍是 shell 的静态列表面板，未接 `mr_entity_*`；Inspector、Gizmo、结构编辑菜单、asset 拖入、timeline 全部留到 E03+；相机导航用 shell 内建的 V02 orbit camera，尚未把它的结果回写给 mr 的 `ViewportView`（当前是 mr 自动取景 + 固定预览机位）。
 
+## E03 Outliner 与选择同步（2026-11-14，作者指令「开始 E03 Outliner 和选择同步」）
+
+**拍板**：① 右键菜单「复制 / 删除」接**真实现**——mr 侧 `duplicateEntityNode` / `removeEntityNode` 已在 M17-01 落地，E06 只剩 Add Empty / Reparent / 拖拽 / 错误码矩阵；② 选中高亮用**屏幕空间选中框**（kit V03 的 `highlight_provider` 路径），`mr_overlay` 3D AABB 线框留给 E05 gizmo。（作者对两问未答复，按推荐默认执行并在计划里登记。）
+
+**落点**：新文件 `sample/editor/outliner_bridge.{h,cpp}`（§7 交付物表）。outliner 走 virtual row source：`roots_` / `children_` / `lightNodes_` 三个缓存，行枚举过滤 `inScene=0` 的 M17-01 墓碑；图标是程序生成 16×16 RGBA8 纹理（立方体 = 子树包围盒非退化、灯泡 = `lights[].node` 命中该节点、空点 = 纯节点），隐藏行灰显。identity = **节点索引 + 1**（vgui 0 = invalid，节点 0 合法）。视口三回调：点选 = `queryRay`（`geometryRetained()` 门卫；命中节点隐藏/锁定则丢弃）；框选只取**直接拥有图元**的节点（`primitives[].node`，与射线拾取同粒度）用子树包围盒投影求交；高亮 = 选中集逐个投影子树包围盒。射线/投影数学与 mr 渲染约定逐字一致（`lookAtRH` + `perspectiveRH_ZO`），前提是**每帧把轨道相机写回主视口 `ViewportView`**——E02 的「相机未回写」限制就此关闭；装载换代时轨道相机对场景包围盒取景，替代被写回覆盖掉的 mr 自动取景。`RendererConfig.retainGeometry = true` 是 `queryRay` 的存在前提。重命名 = 显示层 override 表（mr 无 `mr_entity_rename` 且符号冻结；换代即作废）；锁定 = 宿主侧集合（不可拾取，行仍可选）；可见性走 `setEntityVisible`。复制 / 删除 = 引擎调用 + `scene_changed()` + 选中集更新（多选去重：祖先已入队的后代跳过，避免重复副本）。`--selftest-pick`：装载后向视口中心发一条射线，打印命中与 outliner 选中——验收的无头读数。
+
+**读数**：`mr_editor --frames 30 --hidden` → `outliner: 10 root(s) / 11 in-scene node(s) (generation 1)`、`frames ran: 30`、`ledger ok: 0 live`、exit 0；`mr_editor --frames 60 --hidden --selftest-pick` → `selftest pick: center ray -> node 1 "Rough node"`、`selftest pick: outliner selection 1 -> Rough node`（中心射线命中 → `editor_context` 选中 → outliner `selection_objects()` 同名），exit 0。编译 0 warning；CTest `6/6`；`check_docs` 0 failures；`check_licenses` 0 failures（31 端口 / 47 LICENSES 不变——E03 零新依赖）。
+
+**连带重钉**：`add_executable(mr_editor ...)` 长出 3 行 → 历史门禁 CMake 行号断言 `start 484 → 487`、`fatal [367, 698] → [367, 701]`（27 份 gate 的 assert 常量、`m10-04` 头注读数）；`m10-01` 红臂 grep 原钉 `:601` 与现树本就不符（Jolt FATAL call 在 E03 前就落 698），本轮一并钉到 701 并同步段标题/失败文案。静态段干跑（m11-08 全段、m10-01 第一段）全绿。
+
+**没证明 / 限制**：交互验收（视口点选 → outliner 高亮、框选/Ctrl 多选两侧一致、眼睛隐藏、F2/双击重命名、右键复制/删除后树刷新、F 取景）是作者手工项，本轮交付的是无头读数与机制接线；重命名不进 mr（显示层），换代即丢；锁定不进 mr；框选/高亮对「部分出屏」的包围盒整盒放弃（与 vgui 样例同策略）；27 份历史门禁本轮只重钉 + 干跑静态段，未逐份整跑；E02 的 2014 texture churn 与 `depth_viewport` 未绑定维持原状。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
