@@ -37,6 +37,9 @@ public:
 	// 每帧：引擎时钟推进 + playhead 镜像 + generation 轮询（轨道重建）。
 	void tick(float delta, bool selftestTimeline);
 
+	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
+	bool selftestFinished() const { return selftestDone_; }
+
 private:
 	void rebuildTracks();
 	void syncPlaybackFromEngine();

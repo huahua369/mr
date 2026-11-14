@@ -46,6 +46,9 @@ public:
 	// 无头全链路；morph 夹具（--model morph_showcase.glb）下增加拒绝臂。
 	void tick(bool selftestStructure);
 
+	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
+	bool selftestFinished() const { return selftestDone_; }
+
 private:
 	struct node_snapshot
 	{

@@ -456,6 +456,32 @@ int main(int argc, char** argv)
         int selftestFileStep = 0;
         std::uint64_t selftestFileBaseGen = 0;
         bool selftestFileDone = false;
+        bool selftestPlayDone = false;
+
+        // 自检串行推进：异步 world-add（asset）与 requestModelLoad（file）
+        // 共用一个请求槽，「新请求替换在途请求」——并发交错会让先发的装载被
+        // 顶掉。按阶段链依次跑，上一阶段完成才放行下一阶段。
+        int selftestStage = 0;
+        auto selftestStageDone = [&](int stage)
+        {
+            switch (stage)
+            {
+            case 0: // pick（outliner + inspector + gizmo 三臂）
+                return !options.selftestPick
+                    || (bridge.selftestFinished() && inspector.selftestFinished()
+                        && gizmo.selftestFinished());
+            case 1:
+                return !options.selftestStructure || structure.selftestFinished();
+            case 2:
+                return !options.selftestAsset || assets.selftestFinished();
+            case 3:
+                return !options.selftestTimeline || timelineBridge.selftestFinished();
+            case 4:
+                return !options.selftestPlay || selftestPlayDone;
+            default:
+                return true;
+            }
+        };
 
         // E10：Play 模式——Game 视口（PREVIEW 条带）+ 宿主侧固定步长 tick
         // （advanceAnimation + flushRuntimeWrites 逐 tick，即 C ABI
@@ -487,7 +513,7 @@ int main(int argc, char** argv)
         shell.refresh_commands();
 
         int selftestPlayStep = 0;
-        bool selftestPlayDone = false;
+
         int selftestPlayStartLedger = 0;
         int selftestPlayStartFrame = 0;
         int selftestPlayStopFrame = 0;
@@ -515,19 +541,29 @@ int main(int argc, char** argv)
             // vgui：同步像素尺寸 -> 清画布 -> 推进 UI 树
             frames.begin_frame(delta);
 
+            // E03–E10：自检按阶段串行（见 selftestStageDone），非当前阶段
+            // 的旗标不投递；六个旗标并存时互不抢异步装载槽。
+            const bool pickStage = options.selftestPick && selftestStage == 0;
+            const bool structureStage = options.selftestStructure && selftestStage == 1;
+            const bool assetStage = options.selftestAsset && selftestStage == 2;
+            const bool timelineStage = options.selftestTimeline && selftestStage == 3;
+            const bool playStage = options.selftestPlay && selftestStage == 4;
+
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
-            bridge.tick(*viewport, options.selftestPick);
+            bridge.tick(*viewport, pickStage);
             // E04：装载快照换代轮询 + --selftest-pick 的 Inspector 闭环。
-            inspector.tick(options.selftestPick);
+            inspector.tick(pickStage);
             // E05：选中 AABB 线框重建 + --selftest-pick 的 gizmo 闭环。
-            gizmo.tick(options.selftestPick);
+            gizmo.tick(pickStage);
             // E06：--selftest-structure 的 add/move/duplicate/delete/undo 闭环。
-            structure.tick(options.selftestStructure);
+            structure.tick(structureStage);
             // E07：world 变更轮询 + --selftest-asset 的装载/卸载闭环。
-            assets.tick(options.selftestAsset);
+            assets.tick(assetStage);
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
-            timelineBridge.tick(playing ? 0.0f : delta, options.selftestTimeline);
+            timelineBridge.tick(playing ? 0.0f : delta, timelineStage);
+            while (selftestStage < 5 && selftestStageDone(selftestStage))
+                ++selftestStage;
 
             // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——
             // 引擎 drop 语义）。
@@ -568,7 +604,7 @@ int main(int argc, char** argv)
             }
 
             // E10：--selftest-play 的 Play/Stop/固定步长/编辑锁/账本闭环。
-            if (options.selftestPlay && !selftestPlayDone)
+            if (playStage && !selftestPlayDone)
             {
                 switch (selftestPlayStep)
                 {
@@ -620,8 +656,8 @@ int main(int argc, char** argv)
                 }
             }
 
-            // E09：--selftest-file 的占位/重装载/布局往返闭环。
-            if (options.selftestFile && !selftestFileDone)
+            // E09：--selftest-file 的占位/重装载/布局往返闭环（最后阶段）。
+            if (options.selftestFile && selftestStage >= 5 && !selftestFileDone)
             {
                 switch (selftestFileStep)
                 {

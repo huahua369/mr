@@ -45,6 +45,9 @@ public:
 	// --selftest-asset 闭环。
 	void tick(bool selftestAsset);
 
+	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
+	bool selftestFinished() const { return selftestDone_; }
+
 private:
 	// 跨代节点追踪：world 重合并后 id 全变，按 (sourceId, 源内偏移) 还原。
 	struct tracked_node

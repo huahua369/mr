@@ -53,6 +53,9 @@ public:
 	// 每帧调用：AABB 线列表重建 + --selftest-pick 自测。
 	void tick(bool selftestPick);
 
+	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
+	bool selftestFinished() const { return selftestDone_; }
+
 	// 拖拽预览/提交/撤销后重拉 Inspector 行值；main.cpp 接 inspector.refreshGrid()，
 	// E05 自测也走同一入口。
 	using refresh_hook = std::function<void()>;
