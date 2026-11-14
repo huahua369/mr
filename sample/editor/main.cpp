@@ -20,6 +20,7 @@
 #include "inspector_bridge.h"
 #include "gizmo_bridge.h"
 #include "commands.h"
+#include "asset_bridge.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -46,6 +47,7 @@ struct Options
     bool hidden = false;
     bool selftestPick = false;
     bool selftestStructure = false;
+    bool selftestAsset = false;
     std::string model;
     std::string assetRoot;
 };
@@ -61,6 +63,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--hidden") options.hidden = true;
         else if (a == "--selftest-pick") options.selftestPick = true;
         else if (a == "--selftest-structure") options.selftestStructure = true;
+        else if (a == "--selftest-asset") options.selftestAsset = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -73,6 +76,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --hidden       create the window hidden\n"
                 "  --selftest-pick fire one center-screen pick ray after load and log it\n"
                 "  --selftest-structure run the add/move/duplicate/delete/undo headless gate\n"
+                "  --selftest-asset  run the world-source mount/unmount headless gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -336,6 +340,10 @@ int main(int argc, char** argv)
         });
         shell.refresh_commands();
 
+        // E07：ASSETS 面板供数 + 多源装载/卸载 + 拖放挂载。
+        asset_bridge assets(renderer, shell, editor, ui, assetRoot);
+        assets.wire();
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -364,6 +372,8 @@ int main(int argc, char** argv)
             gizmo.tick(options.selftestPick);
             // E06：--selftest-structure 的 add/move/duplicate/delete/undo 闭环。
             structure.tick(options.selftestStructure);
+            // E07：world 变更轮询 + --selftest-asset 的装载/卸载闭环。
+            assets.tick(options.selftestAsset);
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();

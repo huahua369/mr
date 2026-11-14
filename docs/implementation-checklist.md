@@ -5180,6 +5180,18 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：Delete 撤销只重建 TRS/可见/父子/显示名——图元、灯、锁定状态丢失（引擎墓碑无反向原语，计划明示口径）；reparent 兄弟序不可控（M17-01 子树挪 nodeOrder 末尾），outliner 兄弟序按节点表序；kit move_command 的 undo 直接用 object_id、不经 idRemap_（删除后重建的节点上做 Move 撤销会优雅 no-op）；Edit 菜单不注入新命令；morph 臂的 toast/console 提示无头不可见，读数取 WARNING 日志行；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
 
+## E07 Asset 浏览器与装载（2026-11-14，作者指令「继续」）
+
+**落点**：新文件 `sample/editor/asset_bridge.{h,cpp}`（§7 交付物）。ASSETS 面板宿主供数三个虚拟目录：`world`（已装载源，type="Source"，条目 id 编码 `1001+sourceId`）、`models`（`assets/models/*.glb|gltf`，type="Model"）、`textures`（常见纹理扩展，type="Texture"）——`std::filesystem` 扫描 + name→全路径映射供拖放解析，类型过滤 `{"Source","Model","Texture"}`，缩略图占位（v0 允许），初始落 `world`。**装载状态机**：`addWorldSource(path)`（outId 立即返回）→ `tick()` 等 `!worldRequestPending()`：generation 未变 = 失败被丢弃（三层提示）；变了 = 落地——`worldSourceInfo` 取新源切片 `[firstNode, firstNode+nodeCount)`（= 旧表尾）、源内根 = 切片内 inScene 且父在切片外、**挂载父跨代追踪**（(sourceId, 源内偏移)，单源装载按 id 0 整表）→ `resolveTracked` 还原 → 源根逐个 `reparentEntityNode` 挂到父下（引擎装载路径无 parent 参数）→ 选中重指 + 账本 log。world 变更统一处理：E06 命令栈清空（结构编辑不跨 world 变更存活）+ 浏览器 `reload()`。拖放三路：outliner 资产行拖到某行 = 以该行为父挂载（`set_asset_drop_handler`，空区挂根）；浏览器行拖视口 = 挂根装载（`viewport_view::set_drop_listener`，asset kind）；OS 文件拖 ASSETS 面板根 = `set_import_handler`（.glb/.gltf 装载）。卸载：world 目录右键 Source → operation::remove → `removeWorldSource`（最后一个源引擎自拒；文件条目 read-only in v0）。**`--selftest-asset`**：选中 node 1 跨代追踪 → 装载 morph_showcase 为第二源 → 落地验证 → 卸载 → 源数回 1。
+
+**计划偏差（登记）**：计划工作项 2 的「视口悬停接收 SDL3 OS 文件拖入」在 kit 不可达——`viewport_drop_target` 只认 asset/scene_object（`external/vgui` 子模块 v0 不改），OS 文件改走 ASSETS 面板根导入（kit 原生 VGUI_DRAG_FILES 支持），视口拖入由「浏览器行拖视口」达成；验收「拖 glTF 到视口 → 出现实体组」满足。
+
+**读数**（`--selftest-asset`）：`tracked node 1 as (source 0, offset 0)` → `loading source #1: morph_showcase.glb` → `source #1 landed [11, 25) roots=12 parent=1 reparented=12 | ledger 0 live`（挂载父跨代还原为 id 1、源 12 根全部挂到它下）→ `removeWorldSource(#1) accepted` → `source count back to 1 | ledger 0 live` → `done`；`frames ran: 400`、`ledger ok: 0 live`（退出前 141 live = 多源合并的暂态缓冲，shutdown 释放）。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：`add_executable(mr_editor ...)` 再长 1 行 → `start 490 → 491`、`fatal [367, 704] → [367, 705]`（18 + 27 份 gate、`m10-04` 头注、`m10-01` 红臂）；静态段干跑（m11-08）全绿。
+
+**没证明 / 限制**：交互验收（目录浏览/类型过滤、三路拖放、右键卸载、OS 文件导入）是作者手工项；挂载父所在源被并发卸载时挂载退化挂根；同路径重复装载 = 多个源；world 变更清命令栈（E06 撤销链不跨 world 变更）；缩略图占位；OS 文件拖视口偏差（见上）；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
