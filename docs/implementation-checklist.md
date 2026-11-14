@@ -5146,6 +5146,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：交互验收（视口点选 → outliner 高亮、框选/Ctrl 多选两侧一致、眼睛隐藏、F2/双击重命名、右键复制/删除后树刷新、F 取景）是作者手工项，本轮交付的是无头读数与机制接线；重命名不进 mr（显示层），换代即丢；锁定不进 mr；框选/高亮对「部分出屏」的包围盒整盒放弃（与 vgui 样例同策略）；27 份历史门禁本轮只重钉 + 干跑静态段，未逐份整跑；E02 的 2014 texture churn 与 `depth_viewport` 未绑定维持原状。
 
+## E04 Inspector 与双向绑定（2026-11-14，作者指令「提交，继续」）
+
+**落点**：新文件 `sample/editor/inspector_bridge.{h,cpp}`（§7 交付物表）。PROPERTIES 面板（kit `property_grid`，命令栈 shell 已接）按选中实体类型重建行 schema：Name（**只读**——重命名留在 outliner 走同一 override，避免一格改动记两条 undo）→ Transform（translation/scale vector3、rotation 按 Euler 度数或四元数、`rotation_mode` 枚举切换行（延迟到下一帧 tick 重建，不在 commit 回调里改行表）、Visible 布尔）→ 每个被引用材质一个 category（**全量 19 组因子**：base_color RGBA + 5 个 RGB 颜色行 + 23 个标量行，id = `mat<slot>.<field>`）→ 每盏灯一组（type 只读枚举 + 5 个可写值，id = `light<slot>.<field>`）。写路径：TRS 走 `entityTransform`/`setEntityTransform`（宿主预校验非有限/零四元数，引擎拒绝落行错误红框）；材质经 `materialForWrite` 用成员指针直写字段——与 capi.cpp `storeMaterialParams` 同字段集、同「存字段、下一帧读」语义；灯走 `setLightParams`（宿主自校验：有限、非负、锥角 [0,1] 且 outer≤inner）；可见性 `setEntityVisible` + outliner 眼睛同步。材质因子是线性空间，颜色行做 linear↔sRGB 换算。多选：`set_multi_targets` + multi getter/setter，槽位号进行 id（各 target 映射自己的第 slot 个材质/灯），不适用跳过、值异自动 "(mixed)"、一次 undo。**重置** = kit 的 `default_value`/`has_default`（每行 R 按钮 + reset_all），默认值来自 bridge 内 `scene_document` 快照（generation 变化全量重抓：每节点 EntityTransform + 每材质/灯记录副本）。outliner_bridge 增 `set_mutation_hook`（重命名/可见性/复制/删除后触发 → `inspector.refreshGrid()` 重拉行值），E05 gizmo 拖拽将调同一入口。`--selftest-pick` 扩展 Inspector 闭环：选中后 commit translation.y+0.5 → `entityTransform` 读回 → undo 还原。
+
+**读数**：`mr_editor --frames 30 --hidden` → `outliner: 10 root(s) / 11 in-scene node(s) (generation 1)`、`inspector: defaults snapshot for generation 1 (11 transform(s), 10 material(s), 0 light(s))`、`frames ran: 30`、`ledger ok: 0 live`、exit 0；`mr_editor --frames 90 --hidden --selftest-pick` → E03 两行读数 + `selftest inspector: 34 row(s) for "Rough node"`（name + Transform 5 行 + 单材质 29 行因子）+ `translation y 0, 1, 0 -> 0, 1.5, 0 | commit=1 readback 1.5 (expected 1.5)` + `undo -> readback y=1 (expected 1)`，exit 0。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：`add_executable(mr_editor ...)` 再长 1 行 → 历史门禁 `start 487 → 488`、`fatal [367, 701] → [367, 702]`（18 + 27 份 gate、`m10-04` 头注、`m10-01` 红臂 grep/标题/文案）；静态段干跑（m11-08）全绿。
+
+**没证明 / 限制**：fixture 无 `KHR_lights_punctual`（0 light），Light 面板与灯写校验只有代码路径、无运行读数；交互验收（拖 vector_editor 实时动、Ctrl+Z 一条命令、多选混合态、R/reset_all、Euler↔四元数切换）是作者手工项；`hasMatrix` 节点读出的是导入默认 TRS（引擎语义），首写后转 TRS；材质共享——改一处影响全部引用实体；transmission 写入不能新建装载期未路由的 pass；`attenuation_distance` 的 +inf 以 `+inf` 文本往返；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

@@ -17,6 +17,7 @@
 #include "render/renderer.h"
 
 #include "outliner_bridge.h"
+#include "inspector_bridge.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -303,6 +304,12 @@ int main(int argc, char** argv)
         outliner_bridge bridge(renderer, shell, editor, ui);
         bridge.wire();
 
+        // E04：Inspector 双向绑定（Transform/Material/Light/可见性 + 多选 +
+        // 装载默认快照）。outliner 的重命名/可见性/结构编辑触发行值重拉。
+        inspector_bridge inspector(renderer, shell, editor, bridge, ui);
+        inspector.wire();
+        bridge.set_mutation_hook([&inspector] { inspector.refreshGrid(); });
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -325,6 +332,8 @@ int main(int argc, char** argv)
 
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
             bridge.tick(*viewport, options.selftestPick);
+            // E04：装载快照换代轮询 + --selftest-pick 的 Inspector 闭环。
+            inspector.tick(options.selftestPick);
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();
