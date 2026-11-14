@@ -21,6 +21,7 @@
 #include "gizmo_bridge.h"
 #include "commands.h"
 #include "asset_bridge.h"
+#include "timeline_bridge.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -48,6 +49,7 @@ struct Options
     bool selftestPick = false;
     bool selftestStructure = false;
     bool selftestAsset = false;
+    bool selftestTimeline = false;
     std::string model;
     std::string assetRoot;
 };
@@ -64,6 +66,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-pick") options.selftestPick = true;
         else if (a == "--selftest-structure") options.selftestStructure = true;
         else if (a == "--selftest-asset") options.selftestAsset = true;
+        else if (a == "--selftest-timeline") options.selftestTimeline = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -77,6 +80,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --selftest-pick fire one center-screen pick ray after load and log it\n"
                 "  --selftest-structure run the add/move/duplicate/delete/undo headless gate\n"
                 "  --selftest-asset  run the world-source mount/unmount headless gate\n"
+                "  --selftest-timeline run the clip playback/scrub headless gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -344,6 +348,10 @@ int main(int argc, char** argv)
         asset_bridge assets(renderer, shell, editor, ui, assetRoot);
         assets.wire();
 
+        // E08：时间轴（引擎唯一时钟，timeline 镜像 playhead）+ 只读关键帧标记。
+        timeline_bridge timelineBridge(renderer, shell, editor, bridge);
+        timelineBridge.wire();
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -374,6 +382,8 @@ int main(int argc, char** argv)
             structure.tick(options.selftestStructure);
             // E07：world 变更轮询 + --selftest-asset 的装载/卸载闭环。
             assets.tick(options.selftestAsset);
+            // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
+            timelineBridge.tick(delta, options.selftestTimeline);
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();

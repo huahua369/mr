@@ -440,6 +440,7 @@ add_executable(mr_editor
   sample/editor/gizmo_bridge.cpp
   sample/editor/commands.cpp
   sample/editor/asset_bridge.cpp
+  sample/editor/timeline_bridge.cpp
 )
 target_link_libraries(mr_editor
   PRIVATE
