@@ -1,11 +1,10 @@
-// sample/editor/main.cpp — E02 视口嵌入
+// sample/editor/main.cpp — E03 Outliner 与选择同步
 //
-// 里程碑目标：
-//   1. vgui SDL3 后端负责窗口 + SDL_GPUDevice + UI 帧循环
-//   2. mr 用 Device::adopt() 接管同一个 device，Host 模式离屏渲染
-//   3. mr viewport 颜色纹理经 vgui_sdl3_texture_create_native() 桥接为
-//      vgui_texture，贴到 editor_shell 的 viewport 面板上
-//   4. 相机导航（V02 orbit camera）由 editor_shell 内建提供
+// 里程碑目标（E01 脚手架 + E02 视口嵌入之上）：
+//   1. outliner 接 mr 场景树（outliner_bridge 的 virtual row source）
+//   2. 视口左键 queryRay 点选 / 框选，选中集在 outliner 与视口间双向同步
+//   3. vgui 轨道相机每帧写回 mr 主视口（拾取射线与渲染同相机）
+//   4. 行内重命名（显示层）、可见/锁定切换、右键复制/删除/聚焦
 //   5. 主循环 + 账本 0 live
 //
 // 关键约束：两个库共用一个 SDL_Window 与一个 SDL_GPUDevice。mr 只在
@@ -16,6 +15,8 @@
 #include "gpu/ledger.h"
 #include "platform/window.h"
 #include "render/renderer.h"
+
+#include "outliner_bridge.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -40,6 +41,7 @@ struct Options
     int height = 800;
     int frames = 0;       // 0 = run until Quit
     bool hidden = false;
+    bool selftestPick = false;
     std::string model;
     std::string assetRoot;
 };
@@ -53,16 +55,18 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--height") { if (i + 1 < argc) options.height = std::stoi(argv[++i]); else return false; }
         else if (a == "--frames") { if (i + 1 < argc) options.frames = std::stoi(argv[++i]); else return false; }
         else if (a == "--hidden") options.hidden = true;
+        else if (a == "--selftest-pick") options.selftestPick = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
         {
             std::fputs(
-                "mr_editor — E02 viewport (mr host texture inside vgui editor shell)\n"
+                "mr_editor — E03 outliner + selection sync (mr host texture inside vgui editor shell)\n"
                 "  --width N      window width (default 1280)\n"
                 "  --height N     window height (default 800)\n"
                 "  --frames N     exit after N frames (0 = run until Quit)\n"
                 "  --hidden       create the window hidden\n"
+                "  --selftest-pick fire one center-screen pick ray after load and log it\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -205,6 +209,8 @@ int main(int argc, char** argv)
     rendererConfig.shaderDir = shaderDir;
     rendererConfig.assetRoot = assetRoot;
     rendererConfig.modelPath = modelPath;
+    // E03 拾取前提：保留 CPU 几何，queryRay/queryBox 才有路径可走。
+    rendererConfig.retainGeometry = true;
 
     mr::Renderer renderer;
     if (!renderer.initialize(device, form->window, rendererConfig, error))
@@ -292,6 +298,11 @@ int main(int argc, char** argv)
         shell.build();
         mr::logInfo("editor shell built | dock panels + orbit camera ready");
 
+        // E03：outliner 数据源 + 视口拾取 + 相机写回。bridge 声明在 shell
+        // 之后，析构先于 shell/vgui_destroy（它持有的回调捕获 this）。
+        outliner_bridge bridge(renderer, shell, editor, ui);
+        bridge.wire();
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -311,6 +322,9 @@ int main(int argc, char** argv)
 
             // vgui：同步像素尺寸 -> 清画布 -> 推进 UI 树
             frames.begin_frame(delta);
+
+            // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
+            bridge.tick(*viewport, options.selftestPick);
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();

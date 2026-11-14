@@ -433,7 +433,10 @@ endif()
 # (shell/outliner/property/viewport/command_stack).  The exe links mr_core
 # and the two vgui static libs; no DLL mirror is shipped — the editor is
 # a self-contained dev tool that always uses the static CRT form.
-add_executable(mr_editor sample/editor/main.cpp)
+add_executable(mr_editor
+  sample/editor/main.cpp
+  sample/editor/outliner_bridge.cpp
+)
 target_link_libraries(mr_editor
   PRIVATE
     mr_core
