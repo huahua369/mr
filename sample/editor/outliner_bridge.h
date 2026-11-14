@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,6 +52,14 @@ public:
 	// selftestPick 置真时，首次检测到场景装载就做一次中心射线自测并打日志。
 	void tick(mr::Viewport& mainViewport, bool selftestPick);
 
+	// 显示名（override → 场景名 → "Node N"）；Inspector 的 Name 行读它。
+	std::string displayName(std::uint64_t id) const;
+
+	// E04：重命名/可见性/结构编辑（复制、删除）之后触发；main.cpp 把它接到
+	// inspector_bridge::refreshGrid()，E05 的 gizmo 拖拽走同一入口。
+	using mutation_hook = std::function<void()>;
+	void set_mutation_hook(mutation_hook hook) { mutationHook_ = std::move(hook); }
+
 private:
 	// vgui object_id = mr 节点索引 + 1（vgui 0 = invalid，而节点 0 合法）。
 	static std::uint64_t idFromNode(std::size_t node) { return node + 1; }
@@ -68,8 +77,9 @@ private:
 	bool nodeVisible(std::size_t node) const;      // 节点自身开关
 	bool nodeEffectiveVisible(std::size_t node) const; // 含祖先
 	bool nodeLocked(std::size_t node) const;
-	bool nodeHasGeometry(std::size_t node) const;   // 子树包围盒非退化
-	std::string displayName(std::uint64_t id) const;
+	bool nodeHasGeometry(std::size_t node) const;   // 子树有图元（包围盒非退化）
+
+	void notifyMutation();
 
 	void buildIcons();
 	void destroyIcons();
@@ -85,6 +95,7 @@ private:
 	std::unordered_set<std::size_t> lightNodes_;
 	std::unordered_map<std::uint64_t, std::string> nameOverrides_;
 	std::unordered_set<std::size_t> locked_;
+	mutation_hook mutationHook_;
 
 	// 程序生成 16x16 图标（无外部资源），vgui 纹理归 vgui 上下文。
 	vgui_texture* iconCube_ = nullptr;

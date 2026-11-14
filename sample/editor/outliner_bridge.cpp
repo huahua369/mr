@@ -251,6 +251,12 @@ bool outliner_bridge::nodeHasGeometry(std::size_t node) const
     return glm::dot(extent, extent) > 1e-12f;
 }
 
+void outliner_bridge::notifyMutation()
+{
+    if (mutationHook_)
+        mutationHook_();
+}
+
 std::string outliner_bridge::displayName(std::uint64_t id) const
 {
     const auto overrideIt = nameOverrides_.find(id);
@@ -396,6 +402,7 @@ void outliner_bridge::wire()
             return false;
         nameOverrides_[id] = name;
         shell_.scene().scene_row_changed(id);
+        notifyMutation(); // Inspector 的 Name 行跟着刷
         return true;
     });
 
@@ -460,6 +467,7 @@ void outliner_bridge::wire()
                     context_.set_selection(lastCreated);
                 shell_.set_status("duplicated " + std::to_string(nodes.size())
                     + " node(s)");
+                notifyMutation();
             }
             return any;
         }
@@ -488,6 +496,7 @@ void outliner_bridge::wire()
                 context_.clear_selection();
                 shell_.set_status("deleted " + std::to_string(nodes.size())
                     + " node(s)");
+                notifyMutation();
             }
             return any;
         }
@@ -505,7 +514,10 @@ void outliner_bridge::wire()
     {
         const std::size_t node = nodeFromId(id);
         if (hasNode(id))
+        {
             renderer_.setEntityVisible(node, state);
+            notifyMutation(); // Inspector 的 Visibility 行跟着刷
+        }
     });
     outliner.set_lock_listener([this](object_id id, bool locked)
     {
