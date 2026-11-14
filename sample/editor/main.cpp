@@ -18,6 +18,7 @@
 
 #include "outliner_bridge.h"
 #include "inspector_bridge.h"
+#include "gizmo_bridge.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -310,6 +311,17 @@ int main(int argc, char** argv)
         inspector.wire();
         bridge.set_mutation_hook([&inspector] { inspector.refreshGrid(); });
 
+        // E05：gizmo（W/E/R 由 shell 命令注册，kit 画手柄）+ 选中 AABB 线框。
+        // 拖拽 preview/commit/undo 都经 refresh hook 同步 Inspector。
+        gizmo_bridge gizmo(renderer, shell, editor, ui);
+        gizmo.wire();
+        gizmo.set_refresh_hook([&inspector] { inspector.refreshGrid(); });
+        // 计划钉的吸附默认：平移 1 m（旋转 15° / 缩放 0.1 是 kit 默认），
+        // View 菜单 view.grid.* 可调；空格切换世界/局部空间。
+        shell.snap().translate_step = 1.0f;
+        shell.commands().set_shortcut("view.gizmo.local",
+            vgui_editor_kit::command_shortcut::parse("Space"));
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -334,6 +346,8 @@ int main(int argc, char** argv)
             bridge.tick(*viewport, options.selftestPick);
             // E04：装载快照换代轮询 + --selftest-pick 的 Inspector 闭环。
             inspector.tick(options.selftestPick);
+            // E05：选中 AABB 线框重建 + --selftest-pick 的 gizmo 闭环。
+            gizmo.tick(options.selftestPick);
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();

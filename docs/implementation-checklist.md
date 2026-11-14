@@ -5156,6 +5156,18 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：fixture 无 `KHR_lights_punctual`（0 light），Light 面板与灯写校验只有代码路径、无运行读数；交互验收（拖 vector_editor 实时动、Ctrl+Z 一条命令、多选混合态、R/reset_all、Euler↔四元数切换）是作者手工项；`hasMatrix` 节点读出的是导入默认 TRS（引擎语义），首写后转 TRS；材质共享——改一处影响全部引用实体；transmission 写入不能新建装载期未路由的 pass；`attenuation_distance` 的 +inf 以 `+inf` 文本往返；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
 
+## E05 Gizmo 与选中 AABB 线框（2026-11-14，作者指令「继续」）
+
+**拍板**：gizmo 方案取计划推荐项——kit `viewport_gizmo`（手柄绘制/命中/拖拽状态机/Esc 取消/增量吸附全在 kit，W/E/R 是 shell 既有命令快捷键 editor_shell.cpp:481-496），宿主只装 frame/projection/ray + transform handler + 命令栈。
+
+**落点**：新文件 `sample/editor/gizmo_bridge.{h,cpp}`（§7 交付物）+ 共享数学头 `sample/editor/view_math.h`（E03 outliner_bridge 的射线/投影手写矩阵抽出为 inline 函数，`lookAtRH + perspectiveRH_ZO` 与 renderer.cpp:11553 同约定，E03 拾取与 E05 gizmo 共用零漂移）。gizmo 四回调：`frame_provider`（枢轴 = 选中集子树包围盒并集中心，退化退回位置均值；轴按 `gizmo().space()` 解析 world/local/parent/screen——screen 取相机基、axis[2] 视线反向保右手系）；`projection`/`ray_provider` 走 view_math；`transform_handler` 按 begin/preview/commit/cancel：begin 逐选中节点 `materializeEntityTransform` 后抓快照（局部 TRS + 父世界矩阵 + 世界位置/旋转），preview 从快照**绝对重放**（无漂移，实体下一帧跟随），commit 推一条 `function_command("Translate/Rotate/Scale", after, before)` + `refresh_commands()`，cancel 还原。相对运动：平移 = 世界增量经父世界线性逆进局部 TRS；旋转 = 世界位置绕枢轴转 + 世界旋转左乘（父旋转送回局部）；缩放 = 位置沿帧轴收放 + 因子按「最近局部轴」映射进局部缩放。**AABB 线框**：每帧按选中集 `nodeSnapshot` 子树包围盒重建 12 棱 + 8 角内向刻线（72 顶点/节点）→ `setHostLines`（世界空间、深度测试关、tonemap 前、主/预览视口共享；无选中转换沿才 `clearHostLines` 防缓冲抖动）。吸附按计划钉平移 1 m（`shell.snap().translate_step = 1.0f`，旋转 15°/缩放 0.1 为 kit 默认，View 菜单可调）；空格 = `view.gizmo.local` 快捷键（原命令无键位）。**E04 跟进**：inspector_bridge 增 `readEditableTransform`（hasMatrix 节点现场分解 localMatrix 显示，不写回）与 `materializeEntityTransform`（写回引擎清 `has_matrix`）自由函数，Inspector 显示/快照/写入与 gizmo begin 共用——matrix 编辑节点不再显示导入默认值/跳位；gizmo 拖拽 preview/commit/undo 经 refresh hook 同步 Inspector。`--selftest-pick` 扩展 gizmo 闭环：程序化 begin → translate(+0.25,0,0) → commit → undo。
+
+**读数**：`mr_editor --frames 30 --hidden` → E03/E04 读数不变、`frames ran: 30`、`ledger ok: 0 live`、exit 0；`mr_editor --frames 90 --hidden --selftest-pick` → E03/E04 全部读数 + `selftest gizmo: 72 host line vertices on selection`（12 棱 24 + 8 角 48）+ `selftest gizmo: translate commit -> readback x=0.25 (expected 0.25)` + `selftest gizmo: undo -> readback x=0 (expected 0)`，exit 0（退出前 `mr ledger: 124 live` = 线列表缓冲，shutdown 释放）。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：`add_executable(mr_editor ...)` 再长 1 行 → `start 488 → 489`、`fatal [367, 702] → [367, 703]`（18 + 27 份 gate、`m10-04` 头注、`m10-01` 红臂）；静态段干跑（m11-08）全绿。
+
+**没证明 / 限制**：交互验收（拖轴/环/方块实时跟随、Ctrl+Z/Y 整段还原、吸附步距、空格切空间、多选相对运动）是作者手工项；非均匀父缩放下旋转/缩放映射为近似（无剪切表示，与 vgui 样例同口径）；祖先与后代同时被选会双重变换（样例同行为）；AABB 线框主/预览视口共享（引擎无线列表逐视口拆分）；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

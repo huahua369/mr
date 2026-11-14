@@ -2,6 +2,8 @@
 
 #include "outliner_bridge.h"
 
+#include "view_math.h"
+
 #include "core/log.h"
 #include "render/renderer.h"
 
@@ -25,11 +27,6 @@ using vgui_editor_kit::camera_vec3;
 using vgui_editor_kit::invalid_object;
 using vgui_editor_kit::object_id;
 using vgui_editor_kit::outliner_view;
-
-glm::vec3 toGlm(camera_vec3 v)
-{
-    return glm::vec3(v.x, v.y, v.z);
-}
 
 // ---- 程序生成 16x16 类型图标（立方体 / 灯 / 纯节点），无外部资源 ---------
 
@@ -122,62 +119,6 @@ icon_pixels makeEmptyIcon()
     plotCircle(px, 8.0f, 8.0f, 3.0f, 150, 160, 175);
     plotPixel(px, 8, 8, 150, 160, 175);
     return px;
-}
-
-// 视口坐标 → 射线。约定与 mr 渲染一致（lookAtRH + perspectiveRH_ZO，
-// fov 为垂直视场角），相机状态来自 shell 的轨道相机。
-bool screenRay(const vgui_editor_kit::viewport_camera& camera, float x, float y,
-    float width, float height, glm::vec3* origin, glm::vec3* direction)
-{
-    if (width <= 0 || height <= 0 || !origin || !direction)
-        return false;
-    const camera_state state = camera.get_state();
-    const float nx = (x / float(width)) * 2.0f - 1.0f;
-    const float ny = 1.0f - (y / float(height)) * 2.0f;
-    const float tanHalf = std::tan(glm::radians(state.fov_deg) * 0.5f);
-    const float aspect = float(width) / float(height);
-    *origin = toGlm(camera.position());
-    *direction = glm::normalize(toGlm(camera.forward())
-        + toGlm(camera.right()) * (nx * tanHalf * aspect)
-        + toGlm(camera.up()) * (ny * tanHalf));
-    return true;
-}
-
-// 世界 AABB（8 角）投影成 content 局部屏幕矩形 {minX, minY, maxX, maxY}。
-// 任一角在相机平面后方即放弃（近似投影不可靠），与 vgui 样例同一策略。
-bool projectBounds(const vgui_editor_kit::viewport_camera& camera,
-    float width, float height, const glm::vec3& bmin, const glm::vec3& bmax,
-    glm::vec4* out)
-{
-    if (width <= 0 || height <= 0 || !out)
-        return false;
-    const camera_state state = camera.get_state();
-    const glm::mat4 view = glm::lookAtRH(toGlm(camera.position()),
-        toGlm(state.target), glm::vec3(0.0f, 1.0f, 0.0f));
-    const glm::mat4 projection = glm::perspectiveRH_ZO(
-        glm::radians(state.fov_deg), float(width) / float(height),
-        state.near_plane, state.far_plane);
-    const glm::mat4 vp = projection * view;
-
-    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
-    for (int i = 0; i < 8; ++i)
-    {
-        const glm::vec3 corner(i & 1 ? bmax.x : bmin.x,
-            i & 2 ? bmax.y : bmin.y, i & 4 ? bmax.z : bmin.z);
-        const glm::vec4 clip = vp * glm::vec4(corner, 1.0f);
-        if (clip.w <= 1e-4f)
-            return false;
-        const float sx = ((clip.x / clip.w) * 0.5f + 0.5f) * width;
-        const float sy = (1.0f - ((clip.y / clip.w) * 0.5f + 0.5f)) * height;
-        if (!std::isfinite(sx) || !std::isfinite(sy))
-            return false;
-        minX = std::min(minX, sx);
-        maxX = std::max(maxX, sx);
-        minY = std::min(minY, sy);
-        maxY = std::max(maxY, sy);
-    }
-    *out = glm::vec4(minX, minY, maxX, maxY);
-    return true;
 }
 
 // 隐藏行的灰显色（对称 RGB，字节序无关）；0 = 默认色。
@@ -537,7 +478,7 @@ void outliner_bridge::wire()
         if (!renderer_.geometryRetained())
             return invalid_object; // retainGeometry 未开，射线通路不存在
         glm::vec3 origin(0.0f), direction(0.0f);
-        if (!screenRay(shell_.camera(), query.x, query.y, float(query.width),
+        if (!view_math::screenRay(shell_.camera(), query.x, query.y, float(query.width),
                 float(query.height), &origin, &direction))
             return invalid_object;
         mr::RayHit hit;
@@ -574,7 +515,7 @@ void outliner_bridge::wire()
             if (!renderer_.nodeSnapshot(node, snapshot))
                 continue;
             glm::vec4 rect(0.0f);
-            if (!projectBounds(shell_.camera(), float(query.width),
+            if (!view_math::projectAabb(shell_.camera(), float(query.width),
                     float(query.height), snapshot.boundsMin, snapshot.boundsMax,
                     &rect))
                 continue;
@@ -601,7 +542,7 @@ void outliner_bridge::wire()
             if (!renderer_.nodeSnapshot(node, snapshot))
                 continue;
             glm::vec4 rect(0.0f);
-            if (!projectBounds(shell_.camera(), width, height,
+            if (!view_math::projectAabb(shell_.camera(), width, height,
                     snapshot.boundsMin, snapshot.boundsMax, &rect))
                 continue;
             vgui_editor_kit::selection_box item;
@@ -674,8 +615,8 @@ void outliner_bridge::tick(mr::Viewport& mainViewport, bool selftestPick)
     view.fovY = glm::radians(state.fov_deg);
     view.nearPlane = state.near_plane;
     view.farPlane = state.far_plane;
-    view.position = toGlm(camera.position());
-    view.target = toGlm(state.target);
+    view.position = view_math::toGlm(camera.position());
+    view.target = view_math::toGlm(state.target);
     view.up = glm::vec3(0.0f, 1.0f, 0.0f);
     std::string error;
     if (!renderer_.setViewportView(mainViewport, view, error))
@@ -690,7 +631,7 @@ void outliner_bridge::tick(mr::Viewport& mainViewport, bool selftestPick)
 
         selftestDone_ = true;
         glm::vec3 origin(0.0f), direction(0.0f);
-        if (screenRay(camera, (w - 1.0f) * 0.5f, (h - 1.0f) * 0.5f, w, h,
+        if (view_math::screenRay(camera, (w - 1.0f) * 0.5f, (h - 1.0f) * 0.5f, w, h,
                 &origin, &direction))
         {
             mr::RayHit hit;

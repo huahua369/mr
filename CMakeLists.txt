@@ -437,6 +437,7 @@ add_executable(mr_editor
   sample/editor/main.cpp
   sample/editor/outliner_bridge.cpp
   sample/editor/inspector_bridge.cpp
+  sample/editor/gizmo_bridge.cpp
 )
 target_link_libraries(mr_editor
   PRIVATE
