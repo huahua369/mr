@@ -153,6 +153,18 @@ def table(entries):
 def main():
     check = "--check" in sys.argv[1:]
     entries = collect()
+    # A port that installs several features gets one status block per feature
+    # (ICU does), all pointing at the same share/<port>/copyright. Deduplicate
+    # by target so the census, the byte total and the write count all count one
+    # file once.
+    seen = set()
+    unique = []
+    for entry in entries:
+        if entry["target"] in seen:
+            continue
+        seen.add(entry["target"])
+        unique.append(entry)
+    entries = unique
     if "--table" in sys.argv[1:]:
         sys.stdout.write(table(entries))
         return 0

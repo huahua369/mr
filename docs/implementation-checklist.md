@@ -5108,6 +5108,32 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：复制只支持静态图元且只取 LOD0，蒙皮 / morph 复制被拒；删除不删灯（运行时灯变暗、表项保留，宿主自行 `mr_light_remove`）；结构编辑不跨装载 / world 源变更存活，`worldGeneration` 不因编辑递增；节点名复制后可能重复且无改名入口；历史门禁的头字节 98,763 + 符号数 106 + guard family（query 18、handle 31）+ CMake 行号（register block start 454、`message(FATAL_ERROR` 列表 `[367, 668]`）已统一重钉（`m7-02`…`m13-02` 共 19 份门禁加 `_static.py` / `_static4.py` / `m10-02-static.py`）；`m9-02` 第 381-382 行对 M9-01 归档日志的 `mr.h 95194 bytes` / `guards: 5 + 52 + 16 + 29 = 102` needle 保持原样（历史 needle，不跟随）。
 
+## E01 场景编辑器脚手架（2026-11-13，作者指令「新建一个 exe 实现场景编辑器，参照 unity 基本功能，先规划文档」）
+
+**规划**：`docs/editor-plan.md`（E01–E10，v0 冻结）。边界沿用能力评估：mr 库侧零新符号，编辑器只消费现有公共面（M11 视口/拾取/gizmo/精灵 + M17-01 结构编辑）；宿主不碰动态拾取、纹理热替换、着色器热重载、物理求解；只做 Windows。
+
+**落点**：`external/vgui` 作为 git submodule（含嵌套 `third_party/ovg`，`git submodule update --init --recursive` 才完整）；`vcpkg.json` 增加 vgui 闭包（`nlohmann-json` / `stb` / `vulkan-headers` / `icu` / `harfbuzz[icu]` / `fontconfig` / `clipper2` / `pkgconf`）；主 `CMakeLists.txt` 加 `add_subdirectory(external/vgui)`（`VGUI_BUILD_SAMPLES=OFF`）与 `add_executable(mr_editor sample/editor/main.cpp)`，链接 `mr_core + vgui::vgui + vgui::editor_kit`，并 `add_dependencies(mr_editor mr_runtime_assets)` 让 shaders/assets 与 CLI 共用一个 staging 目录。
+
+**读数**：99 目标全绿；`mr_editor --frames 100` 输出 `Window created: 1280x720` / `vgui headless context + editor kit ready` / `frames ran: 100` / `ledger ok: 0 live`，exit 0。
+
+**限制**：E01 只到「三组件同进程共存」，vgui 走 headless（`vgui_create(nullptr, 16.0f)`）以避开与 mr 在同一 `SDL_Window` 上各建一套 `SDL_GPUDevice`；真视口在 E02。
+
+## E02 视口嵌入（2026-11-13，作者指令「开始 E02 视口嵌入」）
+
+**关键约束**：两库共用**一个** `SDL_Window` 与**一个** `SDL_GPUDevice`。实现取「vgui 建、mr 接管」：`app_mgr::init_gpu(true)` 创建设备 → `mr::gpu::Device::adopt(backend->device, form->window, config, error)`（`deviceOwned_=false`，`destroy()` 只释放窗口 claim 与账本，不销毁设备）→ `Renderer::initialize` → `setPresentMode(PresentMode::Host)`。swapchain 只在 vgui 的 `multiwindow_host::end_frame()` 里 acquire/present，mr 的 Host 帧只写自己的 viewport 颜色目标。
+
+**纹理桥**：`mr::Viewport::color` 建时带 `SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER`、格式 `R8G8B8A8_UNORM`，正好对上 vgui 的 `VGUI_TEXTURE_FORMAT_RGBA8`。宿主每帧 `vgui_sdl3_texture_create_native(ui, backend->vgctx, viewport->color.get(), w, h, RGBA8)`（或 resize 时 `..._update_native`）→ `viewport_view::set_texture()`。桥接状态机返回 `0=ok / 1=unchanged / <0=失败阶段`，**不能**把 unchanged 当失败（首版就是踩这个坑退出的）。
+
+**帧循环**：`backend->get_event()` → `multiwindow_host::begin_frame(delta)` → `shell.viewport().poll_resize()` 取布局尺寸 → `renderer.resizeViewport` / `beginHostFrame` → `renderViewport(主)` → `renderViewport(预览)` → `waitViewport` → 两次桥接 → `draw_all()` → `end_frame()`。两个视口共享一个 host frame（M11-06 E6 语义），`hostFence_` 只记最后一次提交。
+
+**读数**：`mr_editor --frames 30` → `frames ran: 30`、`GPU resource ledger: 0 live (created 2014, released 2014, peak 157)`、`ledger ok: 0 live`、exit 0。窗口截图（`out/e02-window-dual.png`）确认：vgui dock 完整（菜单/工具栏/OUTLINER/VIEWPORT/PROPERTIES/PREVIEW/状态栏），主 VIEWPORT 显示 mr 渲染的 PBR 场景（金属球、格纹立方体、齿轮盘、地面阴影、天空 IBL），下方小视口显示**另一机位**的同一场景，depth 视口留空。E02a 另有 `out/e02-frame2.bmp` 直接读回 `Viewport::color` 的像素（355 个颜色桶），证明离屏链路在 vgui 介入前就已正确。
+
+**清理顺序**（会崩的地方）：`editor_context` / `editor_shell` / `multiwindow_host` 必须在 `vgui_destroy(ui)` **之前**析构 → 用内层作用域包住；`binding.release()` 须在 `delete backend` 之前（`vgpu_texture_fini_native` 还要用 `vgctx`）；`app_mgr::~app_mgr()` 自己会 `shutdown()` + `SDL_Quit()`，宿主不要再调一次。
+
+**连带重钉**：`add_subdirectory(vgui)` + `mr_editor` 两段让 `CMakeLists.txt` 长出 30 行，历史门禁的 CMake 行号断言随之 `start 454 → 484`、`fatal [367, 668] → [367, 698]`（30 份 gate 已改）；`m10-02-static.py` 的输出文案同步。许可证闭包从 14 → 31 端口、LICENSES 从 30 → 47 份（`docs/third-party-licenses.md` 新增**第 ④ 层「进入 `mr_editor.exe`」**，`tools/check_licenses.py` 的正则扩到 `[\u2460-\u2463]`，`tools/collect_licenses.py` 按 target 去重——ICU 的多个 feature 块曾让普查重复计一行）。
+
+**没证明 / 限制**：`shell.preview_viewport()` 与主视口尺寸不同，mr 的共享中间目标（HDR/MSAA）每帧在两种尺寸间来回重建，`created 2014 / 30 帧` 就是这个代价（M11-06 E6 注释已预告「size difference is paid for twice」）；`depth_viewport` 未绑定；outliner 仍是 shell 的静态列表面板，未接 `mr_entity_*`；Inspector、Gizmo、结构编辑菜单、asset 拖入、timeline 全部留到 E03+；相机导航用 shell 内建的 V02 orbit camera，尚未把它的结果回写给 mr 的 `ViewportView`（当前是 mr 自动取景 + 固定预览机位）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

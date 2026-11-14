@@ -1,19 +1,33 @@
-// sample/editor/main.cpp — E01 脚手架：mr + vgui + SDL3 三合一启动骨架
+// sample/editor/main.cpp — E02 视口嵌入
 //
-// 本轮目标只有一个：三个组件能共存、能启动、能正确退出、账本 0 live。
-// mr 只走到 SDL 初始化（和 sample/app 共享 SDL3 运行时），还没创建 Device /
-// Renderer —— 真渲染集成在 E02。vgui 用 headless context（无 backend），
-// 避免在同一个 SDL_Window 上再开一套 SDL_GPU device 跟 mr 冲突。
+// 里程碑目标：
+//   1. vgui SDL3 后端负责窗口 + SDL_GPUDevice + UI 帧循环
+//   2. mr 用 Device::adopt() 接管同一个 device，Host 模式离屏渲染
+//   3. mr viewport 颜色纹理经 vgui_sdl3_texture_create_native() 桥接为
+//      vgui_texture，贴到 editor_shell 的 viewport 面板上
+//   4. 相机导航（V02 orbit camera）由 editor_shell 内建提供
+//   5. 主循环 + 账本 0 live
+//
+// 关键约束：两个库共用一个 SDL_Window 与一个 SDL_GPUDevice。mr 只在
+// Host 模式提交自己的 viewport 帧，swapchain 由 vgui 的 end_frame 独占。
 
 #include "core/log.h"
+#include "gpu/device.h"
 #include "gpu/ledger.h"
 #include "platform/window.h"
+#include "render/renderer.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <vgui/backend/vgui_multiwindow.h>
+#include <vgui/backend/vgui_sdl3.h>
+#include <vgui/editor/editor_context.h>
+#include <vgui/editor/editor_shell.h>
+#include <vgui/editor/viewport_view.h>
 #include <vgui/vgui.h>
-#include <vgui/editor/vgui_editor_kit.h>
+
+#include <glm/glm.hpp>
 
 #include <cstdio>
 #include <string>
@@ -23,9 +37,11 @@ namespace {
 struct Options
 {
     int width = 1280;
-    int height = 720;
-    int frames = 0;      // 0 = run until Quit
+    int height = 800;
+    int frames = 0;       // 0 = run until Quit
     bool hidden = false;
+    std::string model;
+    std::string assetRoot;
 };
 
 bool parseOptions(int argc, char** argv, Options& options)
@@ -33,31 +49,75 @@ bool parseOptions(int argc, char** argv, Options& options)
     for (int i = 1; i < argc; ++i)
     {
         std::string_view a = argv[i];
-        auto take = [&](auto& dest) {
-            if (i + 1 >= argc) return false;
-            dest = std::stoi(argv[++i]);
-            return true;
-        };
-        if (a == "--width") { if (!take(options.width)) return false; }
-        else if (a == "--height") { if (!take(options.height)) return false; }
-        else if (a == "--frames") { if (!take(options.frames)) return false; }
-        else if (a == "--hidden") { options.hidden = true; }
-        else if (a == "--help" || a == "-?") {
+        if (a == "--width") { if (i + 1 < argc) options.width = std::stoi(argv[++i]); else return false; }
+        else if (a == "--height") { if (i + 1 < argc) options.height = std::stoi(argv[++i]); else return false; }
+        else if (a == "--frames") { if (i + 1 < argc) options.frames = std::stoi(argv[++i]); else return false; }
+        else if (a == "--hidden") options.hidden = true;
+        else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
+        else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
+        else if (a == "--help" || a == "-?")
+        {
             std::fputs(
-                "mr_editor — E01 scaffold\n"
-                "  --width N   window width (default 1280)\n"
-                "  --height N  window height (default 720)\n"
-                "  --frames N  exit after N frames (0 = run until Quit)\n"
-                "  --hidden    start hidden\n", stdout);
+                "mr_editor — E02 viewport (mr host texture inside vgui editor shell)\n"
+                "  --width N      window width (default 1280)\n"
+                "  --height N     window height (default 800)\n"
+                "  --frames N     exit after N frames (0 = run until Quit)\n"
+                "  --hidden       create the window hidden\n"
+                "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
+                "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
         }
-        else {
-            std::fprintf(stderr, "unknown arg: %s\n", argv[i]);
-            return false;
-        }
+        else { std::fprintf(stderr, "unknown arg: %s\n", argv[i]); return false; }
     }
     return true;
 }
+
+// Keeps the vgui_texture that borrows the mr viewport's SDL_GPUTexture in
+// sync. mr rebuilds the colour target on resize, so the native pointer has
+// to be re-registered at the same time; otherwise the old handle dangles.
+struct host_texture_binding
+{
+    vgui_texture* texture = nullptr;
+    SDL_GPUTexture* source = nullptr;
+    int width = 0;
+    int height = 0;
+
+    void release()
+    {
+        if (texture) {
+            vgui_texture_destroy(texture);
+            texture = nullptr;
+        }
+        source = nullptr;
+        width = 0;
+        height = 0;
+    }
+
+    // 0 = ok, 1 = unchanged, negative = failure stage
+    int sync(vgui_context* ui, vgpu_ctx_t* gpu, vgui_editor_kit::viewport_view& surface,
+        SDL_GPUTexture* next, int nextWidth, int nextHeight)
+    {
+        if (!ui || !gpu || !next || nextWidth <= 0 || nextHeight <= 0)
+            return -1;
+        if (texture && source == next && width == nextWidth && height == nextHeight)
+            return 1;
+
+        if (!texture) {
+            texture = vgui_sdl3_texture_create_native(ui, gpu, next,
+                nextWidth, nextHeight, VGUI_TEXTURE_FORMAT_RGBA8);
+            if (!texture)
+                return -2;
+            surface.set_texture(texture);
+        } else if (!vgui_sdl3_texture_update_native(texture, gpu, next,
+                       nextWidth, nextHeight, VGUI_TEXTURE_FORMAT_RGBA8)) {
+            return -3;
+        }
+        source = next;
+        width = nextWidth;
+        height = nextHeight;
+        return 0;
+    }
+};
 
 } // namespace
 
@@ -73,7 +133,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    mr::logInfo("mr_editor E01 | SDL %d.%d.%d (%s)",
+    mr::logInfo("mr_editor E02 | SDL %d.%d.%d (%s)",
         SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_MICRO_VERSION, SDL_GetRevision());
 #ifdef NDEBUG
     mr::logInfo("Runtime: Release | assertions off");
@@ -82,77 +142,269 @@ int main(int argc, char** argv)
 #endif
 
     int exitCode = 0;
+    std::string error;
+
+    // ---- vgui 后端：窗口 + SDL_GPUDevice + UI 帧循环 ----
+    app_mgr* backend = new app_mgr();
+    font_familys_t* familys = new_font_family(backend->font_ctx,
+        "Segoe UI,Microsoft YaHei,Tahoma,Arial", nullptr);
+    ovg_ctx_cb* cb = new_ctx_cb();
+
+    if (!backend->init_gpu(true))
     {
-        // ---- SDL_Window（宿主拥有，跟 sample/app 同一条创建路径）----
-        mr::Window window;
-        std::string error;
-        mr::WindowConfig wc;
-        wc.width = options.width;
-        wc.height = options.height;
-        wc.hidden = options.hidden;
-        wc.title = "mr editor | E01 scaffold";
-        if (!window.create(wc, error))
-        {
-            mr::logError("Window creation failed: %s", error.c_str());
-            SDL_Quit();
-            return 1;
-        }
+        mr::logError("vgui init_gpu failed");
+        delete_font_family(familys);
+        free_ctx_cb(cb);
+        delete backend;
+        SDL_Quit();
+        return 1;
+    }
+    mr::logInfo("vgui GPU device: %s", SDL_GetGPUDeviceDriver(backend->device));
 
-        // ---- vgui headless context（无 SDL3 backend，纯 C API）----
-        // font_family = NULL 表示用内置默认字体（DejaVuSans，vgui 自带）。
-        vgui_context* ui = vgui_create(nullptr, 16.0f);
-        if (!ui)
-        {
-            mr::logError("vgui_create failed");
-            SDL_Quit();
-            return 1;
-        }
-        vgui_context_set_size(ui, options.width, options.height);
+    os_window* form = backend->create("mr editor | E02 viewport",
+        options.width, options.height, 0, true);
+    if (!form)
+    {
+        mr::logError("vgui window creation failed");
+        backend->shutdown();
+        delete_font_family(familys);
+        free_ctx_cb(cb);
+        delete backend;
+        SDL_Quit();
+        return 1;
+    }
+    if (options.hidden)
+        SDL_HideWindow(form->window);
 
-        // editor_context is a C++ class in namespace vgui_editor_kit.
+    // ---- mr 接管同一个 GPU device ----
+    mr::gpu::Device device;
+    mr::gpu::DeviceConfig deviceConfig;
+    deviceConfig.vsync = true;
+    if (!device.adopt(backend->device, form->window, deviceConfig, error))
+    {
+        mr::logError("Device::adopt failed: %s", error.c_str());
+        backend->shutdown();
+        delete_font_family(familys);
+        free_ctx_cb(cb);
+        delete backend;
+        SDL_Quit();
+        return 1;
+    }
+
+    // ---- mr Renderer + Host 模式 + 离屏 viewport ----
+    const std::string basePath = mr::Window::basePath();
+    const std::string assetRoot = options.assetRoot.empty() ? basePath : options.assetRoot;
+    const std::string shaderDir = mr::joinPath(basePath, "shaders");
+    const std::string modelPath = options.model.empty()
+        ? mr::joinPath(assetRoot, "assets/models/pbr_showcase.glb")
+        : options.model;
+    mr::logInfo("Shader dir: %s", shaderDir.c_str());
+    mr::logInfo("Model: %s", modelPath.c_str());
+
+    mr::RendererConfig rendererConfig;
+    rendererConfig.shaderDir = shaderDir;
+    rendererConfig.assetRoot = assetRoot;
+    rendererConfig.modelPath = modelPath;
+
+    mr::Renderer renderer;
+    if (!renderer.initialize(device, form->window, rendererConfig, error))
+    {
+        mr::logError("Renderer init failed: %s", error.c_str());
+        device.destroy();
+        backend->shutdown();
+        delete_font_family(familys);
+        free_ctx_cb(cb);
+        delete backend;
+        SDL_Quit();
+        return 1;
+    }
+    renderer.setPresentMode(mr::PresentMode::Host);
+
+    mr::Viewport* viewport = renderer.createViewport(options.width, options.height, error);
+    if (!viewport)
+    {
+        mr::logError("createViewport failed: %s", error.c_str());
+        renderer.shutdown();
+        device.destroy();
+        backend->shutdown();
+        delete_font_family(familys);
+        free_ctx_cb(cb);
+        delete backend;
+        SDL_Quit();
+        return 1;
+    }
+
+    // 第二视口（shell 的 PREVIEW 面板）：不同机位，验证多视口共享一帧。
+    mr::Viewport* previewViewport = renderer.createViewport(512, 288, error);
+    if (!previewViewport)
+        mr::logError("second viewport failed (preview panel stays empty): %s", error.c_str());
+
+    // 初始相机：稍微抬高看向原点，场景装载完成后 mr 会按包围盒自动取景。
+    mr::ViewportView view;
+    view.enabled = true;
+    view.projection = 0;
+    view.fovY = glm::radians(45.0f);
+    view.nearPlane = 0.1f;
+    view.farPlane = 1000.0f;
+    view.position = glm::vec3(0.0f, 3.0f, 8.0f);
+    view.target = glm::vec3(0.0f);
+    view.up = glm::vec3(0.0f, 1.0f, 0.0f);
+    renderer.setViewportView(*viewport, view, error);
+
+    if (previewViewport)
+    {
+        // 预览机位：从侧上方观察同一场景，一眼能看出是两个独立相机。
+        mr::ViewportView previewView = view;
+        previewView.position = glm::vec3(7.0f, 5.0f, 2.0f);
+        previewView.target = glm::vec3(0.0f, 1.0f, 0.0f);
+        renderer.setViewportView(*previewViewport, previewView, error);
+    }
+
+    // ---- vgui UI：editor_context + editor_shell ----
+    vgui_context* ui = vgui_create(familys, 16.0f);
+    if (!ui)
+    {
+        mr::logError("vgui_create failed");
+        renderer.destroyViewport(viewport, error);
+        renderer.shutdown();
+        device.destroy();
+        backend->shutdown();
+        delete_font_family(familys);
+        free_ctx_cb(cb);
+        delete backend;
+        SDL_Quit();
+        return 1;
+    }
+    vgui_context_set_size(ui, options.width, options.height);
+
+    form->sync_ui_scale(true);
+
+    host_texture_binding binding;
+    host_texture_binding previewBinding;
+    FpsCounter fps;
+    bool running = true;
+    int frame = 0;
+    {
+        // UI objects live in this scope so they are destroyed before
+        // vgui_destroy(ui). Their widgets belong to the vgui context.
         vgui_editor_kit::editor_context editor(ui);
-        mr::logInfo("vgui headless context + editor kit ready");
+        vgui_editor_kit::editor_shell shell(editor);
+        shell.build();
+        mr::logInfo("editor shell built | dock panels + orbit camera ready");
 
-        // ---- 主循环：100 帧或等 Quit ----
-        bool running = true;
-        int frame = 0;
+        multiwindow_host frames(backend, cb);
+        if (!frames.attach(form, ui))
+        {
+            mr::logError("multiwindow_host::attach failed");
+            running = false;
+        }
+
+        // ---- 主循环 ----
         while (running)
         {
-            SDL_Event event;
-            while (SDL_PollEvent(&event))
-            {
-                if (event.type == SDL_EVENT_QUIT)
-                    running = false;
-                else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED
-                         && event.window.windowID == SDL_GetWindowID(window.handle()))
-                    running = false;
-            }
+            const float delta = fps.tick();
 
-            // vgui 每帧更新（无 backend，vgui 会在 headless 模式下跳过绘制）。
-            // 第 1 帧强制 size 刷新，后续帧跳过（vgui 内部做了脏检查）。
-            vgui_update(ui, 0.016f);
-            frame++;
-
-            if (options.frames > 0 && frame >= options.frames)
+            if (backend->get_event() < 0)
+                running = false;
+            if (form->pending_close)
                 running = false;
 
-            // 释放 CPU，不是 tick-driven 所以固定 16ms。
-            if (running)
-                SDL_Delay(16);
-        }
-        mr::logInfo("frames ran: %d", frame);
+            // vgui：同步像素尺寸 -> 清画布 -> 推进 UI 树
+            frames.begin_frame(delta);
 
-        // ---- 清理（editor_context 栈析构；vgui_context C API 显式释放）----
-        vgui_destroy(ui);
+            // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
+            auto& surface = shell.viewport();
+            surface.poll_resize();
+            int renderWidth = 0;
+            int renderHeight = 0;
+            surface.get_render_size(&renderWidth, &renderHeight);
+            if (renderWidth > 0 && renderHeight > 0)
+            {
+                if (viewport->width != renderWidth || viewport->height != renderHeight)
+                    renderer.resizeViewport(*viewport, renderWidth, renderHeight);
+
+                if (!renderer.beginHostFrame(error))
+                {
+                    mr::logError("beginHostFrame failed: %s", error.c_str());
+                    running = false;
+                }
+                else
+                {
+                    // 主视口 + 预览视口共用同一个 host frame（M11-06 E6）。
+                    bool rendered = renderer.renderViewport(*viewport, error);
+
+                    auto& previewSurface = shell.preview_viewport();
+                    previewSurface.poll_resize();
+                    int previewW = 0;
+                    int previewH = 0;
+                    previewSurface.get_render_size(&previewW, &previewH);
+                    if (rendered && previewViewport && previewW > 0 && previewH > 0)
+                    {
+                        if (previewViewport->width != previewW
+                            || previewViewport->height != previewH)
+                            renderer.resizeViewport(*previewViewport, previewW, previewH);
+                        rendered = renderer.renderViewport(*previewViewport, error);
+                    }
+
+                    if (!rendered || !renderer.waitViewport(error))
+                    {
+                        mr::logError("viewport render failed: %s", error.c_str());
+                        running = false;
+                    }
+                    else
+                    {
+                        const int syncState = binding.sync(ui, backend->vgctx, surface,
+                            viewport->color.get(), viewport->targetWidth, viewport->targetHeight);
+                        if (syncState < 0)
+                        {
+                            mr::logError("host texture bridge failed: state=%d at %dx%d",
+                                syncState, viewport->targetWidth, viewport->targetHeight);
+                            running = false;
+                        }
+
+                        if (previewViewport && previewW > 0 && previewH > 0)
+                        {
+                            const int previewState = previewBinding.sync(ui, backend->vgctx,
+                                previewSurface, previewViewport->color.get(),
+                                previewViewport->targetWidth, previewViewport->targetHeight);
+                            if (previewState < 0)
+                                mr::logWarn("preview texture bridge failed: state=%d", previewState);
+                        }
+                    }
+                }
+            }
+
+            // vgui：录制所有窗口 -> 单 command buffer 提交
+            frames.draw_all();
+            frames.end_frame();
+
+            ++frame;
+            if (options.frames > 0 && frame >= options.frames)
+                running = false;
+        }
     }
+    mr::logInfo("frames ran: %d | mr ledger: %d live", frame, device.liveResourceCount());
+
+    // ---- 清理（顺序：UI 已在上面析构 -> 纹理桥 -> mr -> vgui）----
+    previewBinding.release();
+    binding.release();
+    if (previewViewport)
+        renderer.destroyViewport(previewViewport, error);
+    renderer.destroyViewport(viewport, error);
+    renderer.shutdown();
+    device.destroy();
+    vgui_destroy(ui);
+    form->viewport->ui = nullptr;
+    delete_font_family(familys);
+    free_ctx_cb(cb);
+    delete backend;
 
     SDL_Quit();
 
-    // ---- 账本：mr_core 的 liveResourceCount 按 device 绑定（E01 还没创建
-    // Device，所以 nullptr 桶应该是空的；vgui 的资源由 vgui 内部释放）。----
-    if (mr::gpu::liveResourceCount(nullptr) != 0)
+    const int live = mr::gpu::liveResourceCount(nullptr);
+    if (live != 0)
     {
-        mr::logError("leak: live resources = %d (expected 0)", mr::gpu::liveResourceCount(nullptr));
+        mr::logError("leak: %d live resources after shutdown (expected 0)", live);
         exitCode = 1;
     }
     else

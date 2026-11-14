@@ -16,34 +16,52 @@
 
 ## 1. 安装闭包
 
-14 个端口（`vcpkg.json` 的 7 个直接依赖 + 传递依赖 + 两个 host 工具 + 两个 vcpkg helper）。表的版本与 SPDX 两列取自 `--table` 模式的原样输出，不是手写。
+31 个端口（`vcpkg.json` 的 15 个直接依赖 + 传递依赖 + 两个 host 工具 + vcpkg helper）。④ 这一层是 E01/E02 引入编辑器宿主 `mr_editor.exe` 时新增的（vgui 及其字体/矢量闭包），它**不进 `mr.exe`**，因此不改变发布包的声明范围。表的版本与 SPDX 两列取自 `--table` 模式的原样输出，不是手写。
 
 | 端口 | 三元组 | 版本 | vcpkg 聚合 SPDX | 去向 | 进入方式 | 主页 | 声明文本 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| `brotli` | `x64-windows-static` | 1.2.0 | `MIT` | ④ | brotlidec/brotlicommon.lib，fontconfig 的传递依赖 | https://github.com/google/brotli | `LICENSES/brotli.txt` |
+| `bzip2` | `x64-windows-static` | 1.0.8#6 | `bzip2-1.0.6` | ④ | bz2.lib，freetype/fontconfig 的传递依赖 | https://sourceware.org/bzip2/ | `LICENSES/bzip2.txt` |
+| `clipper2` | `x64-windows-static` | 2.0.1 | `BSL-1.0` | ④ | Clipper2/Clipper2Z.lib，vgui 的 2D 布尔运算（pkg-config 探针取用） | http://www.angusj.com/clipper2 | `LICENSES/clipper2.txt` |
 | `directx-dxc` | `x64-windows` | 2026-05-27 | `LicenseRef-vcpkg-null` | ②③ | mr_dxil_validate 的头文件 + 运行期加载 dxcompiler.dll/dxil.dll；构建期 DXIL 验证 | https://github.com/microsoft/DirectXShaderCompiler | `LICENSES/directx-dxc.txt` |
+| `dirent` | `x64-windows-static` | 1.26 | `MIT` | ④ | 头文件，vgui_sdl3.cpp 的目录遍历 shim | https://github.com/tronkko/dirent | `LICENSES/dirent.txt` |
 | `draco` | `x64-windows-static` | 1.5.7#1 | `Apache-2.0` | ①② | draco.lib；编码侧另进 mr_draco_encode | https://github.com/google/draco | `LICENSES/draco.txt` |
 | `egl-registry` | `x64-windows-static` | 2025-05-27 | `Apache-2.0` | ③ | opengl-registry 的依赖，本项目未 include | https://github.com/KhronosGroup/EGL-Registry | `LICENSES/egl-registry.txt` |
+| `expat` | `x64-windows-static` | 2.8.3 | `MIT` | ④ | libexpatMT.lib，fontconfig 的 XML 解析依赖 | https://github.com/libexpat/libexpat | `LICENSES/expat.txt` |
+| `fontconfig` | `x64-windows-static` | 2.17.1#2 | `MIT` | ④ | fontconfig.lib，vgui 的字体匹配 | https://www.freedesktop.org/wiki/Software/fontconfig | `LICENSES/fontconfig.txt` |
+| `freetype` | `x64-windows-static` | 2.14.3 | `(FTL OR GPL-2.0-or-later)` | ④ | freetype.lib，harfbuzz/fontconfig 的字体栅格化 | https://www.freetype.org/ | `LICENSES/freetype.txt` |
 | `glm` | `x64-windows-static` | 1.0.3 | `MIT` | ① | glm.lib + 头文件 | https://glm.g-truc.net | `LICENSES/glm.txt` |
+| `gperf` | `x64-windows` | 3.3 | `GPL-3.0-or-later` | ③ | fontconfig/harfbuzz 构建期的完美哈希生成器 | https://www.gnu.org/software/gperf/ | `LICENSES/gperf.txt` |
+| `harfbuzz` | `x64-windows-static` | 14.3.1 | `MIT AND MIT-Modern-Variant` | ④ | harfbuzz/harfbuzz-raster.lib（ICU 集成），vgui 文本整形 | https://github.com/harfbuzz/harfbuzz | `LICENSES/harfbuzz.txt` |
+| `icu` | `x64-windows-static` | 78.3#2 | `ICU` | ④ | icuuc/icudt.lib，harfbuzz 的 Unicode 数据 | https://icu.unicode.org/home | `LICENSES/icu.txt` |
 | `ktx` | `x64-windows-static` | 4.4.2 | `LicenseRef-vcpkg-null` | ①② | ktx.lib（内含 Basis Universal 转码/编码、ETC、miniz）与 astcenc-avx2-static.lib；编码侧另进 mr_ktx2_encode | https://github.com/KhronosGroup/KTX-Software | `LICENSES/ktx.txt + LICENSES/ktx/*.txt` |
+| `libpng` | `x64-windows-static` | 1.6.58 | `libpng-2.0` | ④ | libpng16.lib，freetype 的 PNG 字体位图 | https://github.com/pnggroup/libpng | `LICENSES/libpng.txt` |
 | `nlohmann-json` | `x64-windows-static` | 3.12.0#2 | `MIT` | ① | 头文件，tinygltf 携带的 json.hpp | https://github.com/nlohmann/json | `LICENSES/nlohmann-json.txt` |
 | `opengl-registry` | `x64-windows-static` | 2026-08-03 | `NOASSERTION` | ③ | ktx 端口拖入的头，本项目未 include | https://github.com/KhronosGroup/OpenGL-Registry | `LICENSES/opengl-registry.txt` |
-| `sdl3` | `x64-windows-static` | 3.4.14 | `Apache-2.0 AND BSD-3-Clause AND MIT AND Zlib` | ① | SDL3-static.lib 静态链接进 exe | https://www.libsdl.org | `LICENSES/sdl3.txt` |
+| `pkgconf` | `x64-windows-static` | 3.0.3 | `LicenseRef-vcpkg-null` | ③ | vgui 的 pkg_check_modules 用它探测 Clipper2 | https://github.com/pkgconf/pkgconf | `LICENSES/pkgconf.txt` |
+| `sdl3` | `x64-windows-static` | 3.4.14 | `Apache-2.0 AND BSD-3-Clause AND MIT AND Zlib` | ① | SDL3-static.lib 静态链接进 mr.exe 与 mr_editor.exe | https://www.libsdl.org | `LICENSES/sdl3.txt` |
 | `shader-slang` | `x64-windows` | 2026.7.1#1 | `LicenseRef-vcpkg-null` | ③ | slangc 只在构建期编译着色器 | https://github.com/shader-slang/slang | `LICENSES/shader-slang.txt` |
 | `stb` | `x64-windows-static` | 2024-07-29#1 | `(MIT OR CC-PDDC)` | ① | 头文件，tinygltf 携带的 stb_image* | https://github.com/nothings/stb | `LICENSES/stb.txt` |
 | `tinygltf` | `x64-windows-static` | 3.0.0#1 | `BSL-1.0 AND MIT AND Zlib` | ① | 头文件，仅 src/asset/tinygltf_impl.cpp 定义实现 | https://github.com/syoyo/tinygltf | `LICENSES/tinygltf.txt` |
 | `vcpkg-cmake` | `x64-windows` | 2025-08-07 | `MIT` | ③ | vcpkg 构建 helper 端口 | — | `LICENSES/vcpkg-cmake.txt` |
 | `vcpkg-cmake-config` | `x64-windows` | 2026-07-21 | `MIT` | ③ | vcpkg 构建 helper 端口 | — | `LICENSES/vcpkg-cmake-config.txt` |
+| `vcpkg-cmake-get-vars` | `x64-windows` | 2025-05-29 | `MIT` | ③ | vcpkg 构建 helper 端口 | — | `LICENSES/vcpkg-cmake-get-vars.txt` |
+| `vcpkg-make` | `x64-windows` | 2026-07-09 | `LicenseRef-vcpkg-null` | ③ | vcpkg 构建 helper 端口（Makefile 型端口） | — | `LICENSES/vcpkg-make.txt` |
+| `vcpkg-tool-meson` | `x64-windows` | 1.9.0#10 | `Apache-2.0` | ③ | vcpkg 的 Meson 前端（fontconfig 构建） | https://github.com/mesonbuild/meson | `LICENSES/vcpkg-tool-meson.txt` |
+| `vulkan-headers` | `x64-windows-static` | 1.4.357.0 | `(Apache-2.0 OR MIT)` | ④ | 头文件，vgui_sdl3.cpp 编译期需要 vulkan/vulkan.h（不链接 loader） | https://github.com/KhronosGroup/Vulkan-Headers | `LICENSES/vulkan-headers.txt` |
+| `zlib` | `x64-windows-static` | 1.3.2#2 | `Zlib` | ④ | zs.lib，libpng/freetype 的 deflate | https://www.zlib.net/ | `LICENSES/zlib.txt` |
 | `zstd` | `x64-windows-static` | 1.5.7 | `(BSD-3-Clause OR GPL-2.0-only)` | ① | zstd.lib | https://facebook.github.io/zstd/ | `LICENSES/zstd.txt` |
 
-## 2. 三层去向
+## 2. 四层去向
 
 声明义务跟着「代码进到哪」走。
 
 - **① 进入 `mr.exe`**：静态链接六个库——`SDL3-static.lib`、`glm.lib`、`ktx.lib`、`zstd.lib`、`astcenc-avx2-static.lib`、`draco.lib`（由 ninja 的 `bin\mr.exe` 链接行读出，门禁每次现场解析，不靠记忆）；外加三份以头文件形式编进 `mr_core.lib` 的库：`tinygltf`、它携带的 `json.hpp`（nlohmann-json）与 `stb_image*`——只有 `src/asset/tinygltf_impl.cpp` 一个翻译单元定义 `TINYGLTF_IMPLEMENTATION`，其余 TU 只见声明。
 - **② 只进入随构建产出的工具 exe**：`mr_ktx2_encode`（KTX 编码侧）、`mr_draco_encode`（Draco 编码侧）、`mr_dxil_validate`（DXC 头文件 + 运行期加载 `dxcompiler.dll`/`dxil.dll`）。这三份是离线夹具与构建期验证工具，不属于发布包。
 - **③ 只在构建期**：`shader-slang`（`slangc`）、`directx-dxc`、`vcpkg` 本体与 `vcpkg-cmake`/`vcpkg-cmake-config`、`opengl-registry`/`egl-registry`（KTX 端口拖进来的 Khronos 头，本项目一个都没有 `#include`）。构建期工具对其产物不构成义务：`slangc` 编出的 DXIL/SPIR-V 不是被链接的 Slang 代码，`dxc` 的验证结果同理。
+- **④ 进入 `mr_editor.exe`**：E01/E02 起编辑器宿主链接了 vgui，`harfbuzz`（+`harfbuzz-raster`）、`freetype`、`fontconfig`、`icu`、`brotli`、`bzip2`、`libpng`、`zlib`、`expat`、`clipper2` 十个库静态链接进这个 exe（由 `bin\mr_editor.exe` 的链接行读出）；`dirent` 与 `vulkan-headers` 是编译期头文件（后者供 `vgui_sdl3.cpp` 的 `vulkan/vulkan.h`）。编辑器是开发工具，不随 `mr-<version>-windows-x64.zip` 发布，所以这一层只影响源码树的合规，不影响发布物。
 
-实测 `out/build/x64-release/bin` 下 **0 个 `.dll`**：静态 CRT（`CMAKE_MSVC_RUNTIME_LIBRARY = MultiThreaded`）+ 六个静态 `.lib`，运行期不加载任何第三方二进制，因此声明范围只覆盖被链接进 exe 的库。`dxcompiler.dll`/`dxil.dll` 只在构建期由 `mr_dxil_validate` 装载，不随包交付。
+实测 `out/build/x64-release/bin` 下 `mr.exe` / `mr_editor.exe` 两个 exe、**0 个 `.dll`**：静态 CRT（`CMAKE_MSVC_RUNTIME_LIBRARY = MultiThreaded`）+ 六个静态 `.lib`，运行期不加载任何第三方二进制，因此声明范围只覆盖被链接进 exe 的库。`dxcompiler.dll`/`dxil.dll` 只在构建期由 `mr_dxil_validate` 装载，不随包交付。
 
 ## 3. 许可取支与义务
 
@@ -63,19 +81,59 @@
 | Slang | 2026.7.1#1 | 构建期工具，Apache-2.0 WITH LLVM-exception；编译产物不被其许可主张 | — | `LICENSES/shader-slang.txt` 仅供审计 |
 | OpenGL / EGL Registry | 2026-08-03 / 2025-05-27 | Khronos 逐文件声明（端口聚合为 `NOASSERTION`），构建期头文件且本项目未 include | — | 两份 `LICENSES/*.txt` 仅供审计 |
 | vcpkg-cmake / vcpkg-cmake-config | 2025-08-07 / 2026-07-21 | MIT，构建期 helper 端口 | — | 两份 `LICENSES/*.txt` 仅供审计 |
+| HarfBuzz | 14.3.1 | **MIT**（聚合里的 MIT-Modern-Variant 来自其捆绑的 Khmer 断词数据） | 保留声明 | `LICENSES/harfbuzz.txt` |
+| FreeType | 2.14.3 | **FTL**，明确**不采用** GPL-2.0-or-later 支 | 保留声明；二进制制品须标注 FreeType 出处 | `LICENSES/freetype.txt`（两份文本都在，取支写在本文） |
+| Fontconfig | 2.17.1#2 | MIT | 保留声明 | `LICENSES/fontconfig.txt` |
+| ICU | 78.3#2 | **ICU License**（宽松，非 GPL 的 Unicode 双许可支） | 保留声明 | `LICENSES/icu.txt` |
+| Brotli | 1.2.0 | MIT | 保留声明 | `LICENSES/brotli.txt` |
+| bzip2 | 1.0.8#6 | **bzip2-1.0.6**（BSD 型，含「不得虚假署名」条款） | 保留声明 | `LICENSES/bzip2.txt` |
+| libpng | 1.6.58 | **libpng-2.0** | 保留声明；若修改须标注 | `LICENSES/libpng.txt` |
+| zlib | 1.3.2#2 | **Zlib** | 不得虚假署名；改动版本须标注 | `LICENSES/zlib.txt` |
+| Expat | 2.8.3 | MIT | 保留声明 | `LICENSES/expat.txt` |
+| Clipper2 | 2.0.1 | **BSL-1.0** | 保留声明 | `LICENSES/clipper2.txt` |
+| dirent | 1.26 | MIT | 保留声明 | `LICENSES/dirent.txt` |
+| gperf | 3.3 | **GPL-3.0-or-later**，构建期工具：它生成的 C 表不被 GPL 主张 | — | `LICENSES/gperf.txt` 仅供审计 |
+| pkgconf | 3.0.3 | ISC 型（端口聚合为 `LicenseRef-vcpkg-null`），构建期探针 | — | `LICENSES/pkgconf.txt` 仅供审计 |
+| vcpkg-cmake-get-vars / vcpkg-make / vcpkg-tool-meson | 2025-05-29 / 2026-07-09 / 1.9.0#10 | MIT / vcpkg 无声明 / Apache-2.0，均为构建期 helper | — | 三份 `LICENSES/*.txt` 仅供审计 |
 
 我们**不修改任何上游源码**，因此 Apache-2.0 的「说明修改」义务没有实际触发项；如果将来打补丁，必须在补丁处登记并同时改这张表。
 
 ## 4. LICENSES/ 普查
 
-30 份文件、493,986 字节，每份与安装树的来源**逐字节相同**（门禁做 `cmp`），sha256 钉在这里，改一个字都要同时改本文：
+47 份文件、631,828 字节，每份与安装树的来源**逐字节相同**（门禁做 `cmp`），sha256 钉在这里，改一个字都要同时改本文：
 
 ```
+3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94  LICENSES/brotli.txt
+c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3  LICENSES/bzip2.txt
+c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/clipper2.txt
 27a49e35d1da96eba18fba54bc882667ff0ff8c0254f16f2b6e165d605ba7df8  LICENSES/directx-dxc.txt
+2f414f6c48e8c25ffb5d03cddd6043b3b613187f758d0a6964ca2ad7ed749e50  LICENSES/dirent.txt
 d3709b0fb4b8a94bbb1d02b8a2e484f258b0d9c5c5a01f940391f3fe662cd1a4  LICENSES/draco.txt
 5d77554ffc974ce346430a01a30be8176ca5c46fb1b53a7233291195ded592d3  LICENSES/egl-registry.txt
+31b15de82aa19a845156169a17a5488bf597e561b2c318d159ed583139b25e87  LICENSES/expat.txt
+51a51aa9823704fd90bccc616cdd17ebabb5b2b3e9cbde886ca02c7002288067  LICENSES/fontconfig.txt
+cf82ed29473c1fd8e137fd34250f89eebf2bee9e126fa004286dd25495d5c654  LICENSES/freetype.txt
 62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3  LICENSES/glm.txt
+8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903  LICENSES/gperf.txt
+dcdaea4ee055d39e2037762f1ad47df9a6b13ee03e5b7135ccf21ed778118333  LICENSES/harfbuzz.txt
+e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af  LICENSES/icu.txt
 0f92b4ce771585dfebc963ede074a30b4431b9e327911db44097d83ccf372128  LICENSES/ktx.txt
+bdb0a645ea18c60507d0368379b1ac5474b92255fcc2d115e07486a7672ba526  LICENSES/libpng.txt
+46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603  LICENSES/nlohmann-json.txt
+c56ffb0cc40bd972c1b2d4759828b89f7860471f5ba52eedde7a4ddb4664cef5  LICENSES/opengl-registry.txt
+055a265b839672a62f590869b0a1f8e4f5147e8f073c9ba77b17b8d7ad653966  LICENSES/pkgconf.txt
+a07a67f78bbeea16b26fae318f516dc381723c714d8a3bf1329b18250477617f  LICENSES/sdl3.txt
+365130e19ce9e030124a02319023ba8a79f740b216fdd7ab8bdef293ffeca607  LICENSES/shader-slang.txt
+bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.txt
+2ae461f8c8b78ed77c14e9c3b7e353ba277e44cb3dbfb5a6d380f76f2ae081a2  LICENSES/tinygltf.txt
+04b60f99a43bfd7fefdc8364b24aac704a2160cef969b75ba6a38b62dc4c4b70  LICENSES/vcpkg-cmake-config.txt
+1ee376fc340e0aa6ad6a3581c94126e741468705096ac92263048a21daa86460  LICENSES/vcpkg-cmake-get-vars.txt
+1ee376fc340e0aa6ad6a3581c94126e741468705096ac92263048a21daa86460  LICENSES/vcpkg-cmake.txt
+a016cb0f66f4aca928d93608f34ba342ecaff292c652793113c8b007bb7b1ad9  LICENSES/vcpkg-make.txt
+1ee376fc340e0aa6ad6a3581c94126e741468705096ac92263048a21daa86460  LICENSES/vcpkg-tool-meson.txt
+95ad366d23fadf701d355bc45fb8b82ae2d700239471d35d41286ac3b08ff903  LICENSES/vulkan-headers.txt
+e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2  LICENSES/zlib.txt
+434dca949c6da7c500413aef694539fe37f867dd1a94d83d4ed1d260194e2660  LICENSES/zstd.txt
 44b0a56e80b41a1b0a6bd1292515e806539fd97b30be54c2719e6c763190ab57  LICENSES/ktx/Apache-2.0.txt
 9f213b0e6f1b624e6b16c379486a77368a911f8cec17d9ebe4b859487adc79a4  LICENSES/ktx/BSD-1-Clause.txt
 b992a2e547b7ec8f02dc5d67fe3887d441f5749d31865ce2d6d835e52f0c4292  LICENSES/ktx/BSD-2-Clause.txt
@@ -92,15 +150,6 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8  LICENSES/ktx/LicenseRef-fmt.txt
 8f25018489d6fe0dec34a352314c38dc146247b7de65735790f4398a92afa84b  LICENSES/ktx/MIT.txt
 2259b985e96b3fec86eae5afc92e05691d9540073b3fb91cc06c120c507be9a0  LICENSES/ktx/Zlib.txt
-46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603  LICENSES/nlohmann-json.txt
-c56ffb0cc40bd972c1b2d4759828b89f7860471f5ba52eedde7a4ddb4664cef5  LICENSES/opengl-registry.txt
-a07a67f78bbeea16b26fae318f516dc381723c714d8a3bf1329b18250477617f  LICENSES/sdl3.txt
-365130e19ce9e030124a02319023ba8a79f740b216fdd7ab8bdef293ffeca607  LICENSES/shader-slang.txt
-bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63  LICENSES/stb.txt
-2ae461f8c8b78ed77c14e9c3b7e353ba277e44cb3dbfb5a6d380f76f2ae081a2  LICENSES/tinygltf.txt
-04b60f99a43bfd7fefdc8364b24aac704a2160cef969b75ba6a38b62dc4c4b70  LICENSES/vcpkg-cmake-config.txt
-1ee376fc340e0aa6ad6a3581c94126e741468705096ac92263048a21daa86460  LICENSES/vcpkg-cmake.txt
-434dca949c6da7c500413aef694539fe37f867dd1a94d83d4ed1d260194e2660  LICENSES/zstd.txt
 ```
 
 `LICENSES/<端口>.txt` 的文件名就是 vcpkg 端口标识符，可机械推导，因此漏项会被门禁发现；`LICENSES/` 里也不允许出现未列出的文件。KTX 的 16 份捆绑文本按 REUSE 原名保留在 `LICENSES/ktx/`，其中若干份（CC-BY、Kodak、PNGSuite、商标条款）覆盖的是上游仓库里的数据与工具文件、并非 `ktx.lib` 的链接成员——本项目**不做逐对象归属判断**，整套交付，属明知冗余的保守做法，登记在架构 §12。
