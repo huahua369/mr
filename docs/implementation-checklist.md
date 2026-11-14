@@ -5214,6 +5214,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：交互验收（拖面板重启恢复观感、Ctrl+O 原生对话框选文件）是作者手工项；Save/Save As 永久占位；「New」无空场景可达（引擎口径）；布局文件不含窗口矩形恢复；Open 为整世界替换非追加；27 份历史门禁本轮零重钉（CMake 未动）。
 
+## E10 Game 视口 + Play 模式（2026-11-14，作者指令「继续」；v0 收官里程碑，无新文件——§7「同上迭代」）
+
+**口径**：两处计划-现实差距按引擎事实裁定——① `mr_set_tick_params` 无 `enable_animation` 字段且 tick 机制只在 C ABI Session（facade 无对应面）→ 编辑器走**宿主侧固定步长累加器**：Play 时每帧把 delta 分成 `1/60` 步（max 8 步/帧、余量丢弃——引擎 drop 语义），逐步 `advanceAnimation(kFixedDt)` + `flushRuntimeWrites()`（= runFixedTicks 去掉系统注册，全部公开 API；v0 无物理，§1.2 边界）；② 「Scene 暂停时 Game 仍在动」在单一动画时钟/单一 pose 表下不可达（两个 renderViewport 读同一 `animationPose_`；Unity 的 Scene/Game 也共享同一模拟）→ **重述为「Play = 编辑交互锁定」**：拾取（`picking.set_enabled(false)`）与 gizmo（`set_visible(false)`，取消在拖拽）关闭、场景相机保持可导航，双视口共享同一播放模拟、各自机位。
+
+**落点**：main.cpp——`play.toggle` 可勾选命令（`set_checked` 反映状态）+ toolbar 按钮（`add_command_button` 绑命令）；Play ON：`setAnimationPaused(false)` + 编辑锁；Stop：`setAnimationPaused(true)`（冻结当前时间——「暂停 tick」口径）+ 编辑恢复；主循环：`timelineBridge.tick(playing ? 0 : delta)`（Play 时固定步长路径独占时钟，delta=0 为引擎无操作）+ 累加器 tick；**Game 视口机位跟随 `preview_camera`**（每帧写回 previewViewport 的 `ViewportView`，kit GAME VIEW 同口径——关闭 E02 的「preview 固定机位」遗留）。**E08 跟进（登记）**：timeline_bridge 的引擎 ↔ timeline 双向同步曾互搏（playhead 镜像每帧触发 `notify_change`，listener 的翻转条件会在 Play 停止后把引擎翻回播放、`--selftest-play` 的冻结检查当场暴露）→ 重构为 `syncPlaybackFromEngine()`：镜像 + 播放态 + 循环全程 `syncingTimeline_` 抑制 listener 回写，scrub 仍经 playhead_listener 生效。`--selftest-play`。
+
+**读数**（`--frames 400 --model assets/models/animation_showcase.glb --selftest-play`）：`play: started` → 30 帧后 `time=0.310 paused=0 pickingEnabled=0 gizmoVisible=0 ledger=0` → `play: stopped` → `stopped frozen time=0.310 (expected 0.310) pickingEnabled=1 gizmoVisible=1 ledger=0 (stable=1)`（冻结逐位一致、编辑恢复、账本稳定）→ `done | ledger 0 live`。五自检合跑（pick/structure/asset/timeline/play）零失败、`ledger ok: 0 live`。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。**CMake 零行变化 → 静态门禁零重钉**（连续第二轮）。
+
+**没证明 / 限制**：交互验收（Play 按钮按下态、双视口同播观感、拖拽锁定、preview 相机导航）是作者手工项；物理求解器不接（v1）；pose 级 Scene/Game 拆分不可达（引擎事实，v1 方向：逐会话时钟或 seek 镜像）；深度视口仍未绑定（E02 遗留）；Game 机位 = preview 相机（无场景相机节点）；27 份历史门禁本轮零重钉（CMake 未动）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

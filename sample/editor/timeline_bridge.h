@@ -39,6 +39,7 @@ public:
 
 private:
 	void rebuildTracks();
+	void syncPlaybackFromEngine();
 	void runSelftest();
 
 	mr::Renderer& renderer_;
@@ -47,6 +48,9 @@ private:
 	outliner_bridge& outliner_;
 
 	std::uint64_t seenGeneration_ = 0;
+	// kit 的 change_listener 对程序化 pause()/play() 同样触发——置位期间
+	// 抑制「timeline → 引擎」回写，否则双向同步互搏（E10 停止后复播的根因）。
+	bool syncingTimeline_ = false;
 
 	bool selftestPending_ = false;
 	bool selftestDone_ = false;
