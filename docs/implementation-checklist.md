@@ -5204,6 +5204,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：交互验收（拖滑块视口同步、Space/单步、变速观感）是作者手工项；全局单 clip 无逐实体/图层/混合；切 clip 需重装载（Inspector 行只读，`--animation` 启动参数可达）；Inspector 的 Speed/Paused 行改动不主动刷 timeline 之外的行值（下次选中变化/重建时拉新）；动画 pose 不写实体基线——Inspector TRS 行显示静止基线（引擎语义）；工作项 3 归 E10；27 份历史门禁重钉 + 干跑静态段、未逐份整跑。
 
+## E09 布局持久化 + File 菜单（2026-11-14，作者指令「继续」；无新文件，main.cpp 迭代——§7「同上迭代」）
+
+**口径**：两处计划-实现差距按现实裁定并登记——① shell API 是 `save_layout(path)/load_layout(path)`（非 restore_layout；磁盘与路径归宿主），路径落 `SDL_GetPrefPath("mr", "mr_editor")/layout.json`（≈ %APPDATA%）；② 「New = 清空 world」不可实现（引擎禁删最后一个源）→ New = `requestModelLoad(当前模型)` 整表重载回装载默认；「Open = mr_world_load_add 后清旧源」→ `requestModelLoad(path)` 本身即 resetSources 的整世界替换（追加语义在 E07 拖放挂载里）。Save/Save As 占位（§6 风险行：无序列化 API，glTF 回写非 v0）。
+
+**落点**：main.cpp——启动 `shell.load_layout`（失败自动回退默认布局，log 成功/回退两态）；主循环正常退出后、UI 作用域内存活期 `shell.save_layout`（`--frames` 无头跑同样生效）；`set_document_handlers`：New = 重载 currentModel（`shared_ptr<string>`，Open 更新）、Open = `vgui::open_file`（glTF/GLB 过滤，callback 自 vgui_update 投递；`file_dialog_available()==0` 时状态栏提示走 `--model`）、Save/SaveAs = toast + 状态栏「not supported in v0」+ log、Exit = 共享 `atomic_bool` → 主循环 `running=false` → 正常 teardown + 账本门禁。`--selftest-file`：`file.save` 占位 log → `file.new` 重装载（generation++、源数不变）→ 布局 save/load 往返。
+
+**读数**：RUN1（无文件）`layout: no usable file (cannot open layout file) — using defaults` + `layout: saved <PrefPath>/mr_editor/layout.json`（`SDL_GetPrefPath("mr","mr_editor")`，机器路径不进文档）；RUN2 **`layout: loaded <PrefPath>/mr_editor/layout.json`**（跨重启恢复）+ 保存；`--selftest-file`：`file: save requested — scene serialization is not supported in v0`、`new reloaded -> generation 2, sources 1`、`layout round trip saved=1 loaded=1`、`ledger ok: 0 live`。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。**CMake 零行变化 → 静态门禁零重钉**（E01–E08 以来首次）。
+
+**没证明 / 限制**：交互验收（拖面板重启恢复观感、Ctrl+O 原生对话框选文件）是作者手工项；Save/Save As 永久占位；「New」无空场景可达（引擎口径）；布局文件不含窗口矩形恢复；Open 为整世界替换非追加；27 份历史门禁本轮零重钉（CMake 未动）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

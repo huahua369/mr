@@ -31,14 +31,23 @@
 #include <vgui/editor/editor_context.h>
 #include <vgui/editor/editor_shell.h>
 #include <vgui/editor/viewport_view.h>
+#include <vgui/file_dialog.h>
 #include <vgui/vgui.h>
 
 #include <glm/glm.hpp>
 
+#include <atomic>
 #include <cstdio>
+#include <memory>
 #include <string>
 
 namespace {
+
+std::string fileNameForLog(const std::string& path)
+{
+    const std::size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
 
 struct Options
 {
@@ -50,6 +59,7 @@ struct Options
     bool selftestStructure = false;
     bool selftestAsset = false;
     bool selftestTimeline = false;
+    bool selftestFile = false;
     std::string model;
     std::string assetRoot;
 };
@@ -67,6 +77,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-structure") options.selftestStructure = true;
         else if (a == "--selftest-asset") options.selftestAsset = true;
         else if (a == "--selftest-timeline") options.selftestTimeline = true;
+        else if (a == "--selftest-file") options.selftestFile = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -81,6 +92,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --selftest-structure run the add/move/duplicate/delete/undo headless gate\n"
                 "  --selftest-asset  run the world-source mount/unmount headless gate\n"
                 "  --selftest-timeline run the clip playback/scrub headless gate\n"
+                "  --selftest-file     run the File-menu/layout headless gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -352,6 +364,95 @@ int main(int argc, char** argv)
         timeline_bridge timelineBridge(renderer, shell, editor, bridge);
         timelineBridge.wire();
 
+        // E09：布局持久化（启动恢复 / 退出保存）+ File 菜单宿主动作。
+        std::string layoutPath;
+        {
+            char* pref = SDL_GetPrefPath("mr", "mr_editor");
+            if (pref)
+            {
+                layoutPath = std::string(pref) + "layout.json";
+                SDL_free(pref);
+            }
+        }
+        if (!layoutPath.empty())
+        {
+            std::string layoutError;
+            if (shell.load_layout(layoutPath, &layoutError))
+                mr::logInfo("layout: loaded %s", layoutPath.c_str());
+            else
+                mr::logInfo("layout: no usable file (%s) — using defaults",
+                    layoutError.c_str());
+        }
+
+        // File 菜单宿主动作：New/Open = 整世界重载（引擎禁删最后一个源，
+        // requestModelLoad 即 resetSources 的替换语义）；Save 占位；Exit 走
+        // 正常 teardown + 账本门禁。
+        auto currentModel = std::make_shared<std::string>(modelPath);
+        auto exitRequested = std::make_shared<std::atomic_bool>(false);
+        auto notify = [&shell, ui](const std::string& message, bool warn)
+        {
+            vgui_toast_options options;
+            vgui_toast_options_default(&options);
+            options.level = warn ? VGUI_TOAST_WARNING : VGUI_TOAST_INFO;
+            options.duration = 3.0f;
+            vgui_toast_show(ui, message.c_str(), &options);
+            shell.set_status(warn ? "file: " + message + " (not supported in v0)"
+                                  : "file: " + message);
+        };
+        vgui_editor_kit::document_handlers handlers;
+        handlers.new_document = [&renderer, &shell, currentModel, notify]
+        {
+            if (renderer.requestModelLoad(*currentModel, 0))
+                notify("new document: reloading " + fileNameForLog(*currentModel), false);
+            else
+                notify("new document: reload request refused", true);
+        };
+        handlers.open_document = [&renderer, &shell, currentModel, notify, ui]
+        {
+            if (!vgui::file_dialog_available())
+            {
+                notify("native file dialog unavailable — pass --model", true);
+                return;
+            }
+            vgui::file_dialog_options options;
+            options.title = "Open Model";
+            options.filters = {{"glTF", "*.gltf;*.glb"}, {"All files", "*"}};
+            vgui::open_file(options,
+                [&renderer, &shell, currentModel, notify](
+                    const vgui::file_dialog_result& result)
+                {
+                    if (result.cancelled())
+                        return;
+                    if (result.failed() || !result.ok())
+                    {
+                        notify("open failed: " + result.error, true);
+                        return;
+                    }
+                    *currentModel = result.path();
+                    if (renderer.requestModelLoad(*currentModel, 0))
+                        notify("open: loading " + fileNameForLog(*currentModel), false);
+                    else
+                        notify("open: load request refused", true);
+                });
+        };
+        handlers.save_document = [notify]
+        {
+            mr::logInfo("file: save requested — scene serialization is not supported in v0");
+            notify("scene serialization is not supported in v0", true);
+        };
+        handlers.save_document_as = [notify]
+        { notify("scene serialization is not supported in v0", true); };
+        handlers.exit_editor = [exitRequested]
+        {
+            *exitRequested = true;
+            mr::logInfo("file: exit requested");
+        };
+        shell.set_document_handlers(std::move(handlers));
+
+        int selftestFileStep = 0;
+        std::uint64_t selftestFileBaseGen = 0;
+        bool selftestFileDone = false;
+
         multiwindow_host frames(backend, cb);
         if (!frames.attach(form, ui))
         {
@@ -365,6 +466,8 @@ int main(int argc, char** argv)
             const float delta = fps.tick();
 
             if (backend->get_event() < 0)
+                running = false;
+            if (exitRequested->load())
                 running = false;
             if (form->pending_close)
                 running = false;
@@ -384,6 +487,41 @@ int main(int argc, char** argv)
             assets.tick(options.selftestAsset);
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             timelineBridge.tick(delta, options.selftestTimeline);
+
+            // E09：--selftest-file 的占位/重装载/布局往返闭环。
+            if (options.selftestFile && !selftestFileDone)
+            {
+                switch (selftestFileStep)
+                {
+                case 0:
+                    if (renderer.worldGeneration() != 0)
+                    {
+                        selftestFileBaseGen = renderer.worldGeneration();
+                        shell.run_command("file.save");
+                        shell.run_command("file.new");
+                        selftestFileStep = 1;
+                    }
+                    break;
+                case 1:
+                    if (!renderer.worldRequestPending()
+                        && renderer.worldGeneration() != selftestFileBaseGen)
+                    {
+                        mr::logInfo("selftest file: new reloaded -> generation %llu, sources %d",
+                            (unsigned long long)renderer.worldGeneration(),
+                            int(renderer.worldSourceCount()));
+                        std::string roundTripError;
+                        const bool saved = !layoutPath.empty()
+                            && shell.save_layout(layoutPath, &roundTripError);
+                        const bool loaded = saved
+                            && shell.load_layout(layoutPath, &roundTripError);
+                        mr::logInfo("selftest file: layout round trip saved=%d loaded=%d (%s)",
+                            int(saved), int(loaded),
+                            layoutPath.empty() ? "no pref path" : layoutPath.c_str());
+                        selftestFileDone = true;
+                    }
+                    break;
+                }
+            }
 
             // 面板布局给出渲染尺寸后，mr 按它调整 viewport 并渲染一帧。
             auto& surface = shell.viewport();
@@ -454,6 +592,16 @@ int main(int argc, char** argv)
             ++frame;
             if (options.frames > 0 && frame >= options.frames)
                 running = false;
+        }
+
+        // E09：退出前保存布局（shell 仍存活；--frames 无头跑同样生效）。
+        {
+            std::string saveError;
+            if (shell.save_layout(layoutPath, &saveError))
+                mr::logInfo("layout: saved %s", layoutPath.c_str());
+            else
+                mr::logWarn("layout: save failed: %s",
+                    layoutPath.empty() ? "no pref path" : saveError.c_str());
         }
     }
     mr::logInfo("frames ran: %d | mr ledger: %d live", frame, device.liveResourceCount());
