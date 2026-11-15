@@ -64,6 +64,7 @@ struct Options
     bool selftestFile = false;
     bool selftestPlay = false;
     bool selftestSerialize = false;
+    bool selftestClips = false;
     std::string model;
     std::string assetRoot;
 };
@@ -84,6 +85,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-file") options.selftestFile = true;
         else if (a == "--selftest-play") options.selftestPlay = true;
         else if (a == "--selftest-serialize") options.selftestSerialize = true;
+        else if (a == "--selftest-clips") options.selftestClips = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -556,6 +558,8 @@ int main(int argc, char** argv)
                 return !options.selftestFile || selftestFileDone;
             case 6:
                 return !options.selftestSerialize || documents.selftestFinished();
+            case 7:
+                return !options.selftestClips || timelineBridge.clipsFinished();
             default:
                 return true;
             }
@@ -627,6 +631,7 @@ int main(int argc, char** argv)
             const bool timelineStage = options.selftestTimeline && selftestStage == 3;
             const bool playStage = options.selftestPlay && selftestStage == 4;
             const bool serializeStage = options.selftestSerialize && selftestStage == 6;
+            const bool clipsStage = options.selftestClips && selftestStage == 7;
 
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
             bridge.tick(*viewport, pickStage);
@@ -640,8 +645,8 @@ int main(int argc, char** argv)
             assets.tick(assetStage);
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
-            timelineBridge.tick(playing ? 0.0f : delta, timelineStage);
-            while (selftestStage < 6 && selftestStageDone(selftestStage))
+            timelineBridge.tick(playing ? 0.0f : delta, timelineStage, clipsStage);
+            while (selftestStage < 7 && selftestStageDone(selftestStage))
                 ++selftestStage;
 
             // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——

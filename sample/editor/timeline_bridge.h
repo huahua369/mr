@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "render/renderer.h"
 
@@ -35,10 +36,13 @@ public:
 	void wire();
 
 	// 每帧：引擎时钟推进 + playhead 镜像 + generation 轮询（轨道重建）。
-	void tick(float delta, bool selftestTimeline);
+	// 选中实体有 clip 绑定时（v1.2），playhead/scrub/播放态驱动该实体的槽；
+	// 否则驱动全局时钟（现状）。
+	void tick(float delta, bool selftestTimeline, bool selftestClips);
 
 	// --selftest-* 的串行推进用：本桥的自检是否已完成（或本就未请求）。
 	bool selftestFinished() const { return selftestDone_; }
+	bool clipsFinished() const { return clipsDone_; }
 
 private:
 	void rebuildTracks();
@@ -57,4 +61,10 @@ private:
 
 	bool selftestPending_ = false;
 	bool selftestDone_ = false;
+	void runClipsSelftest();
+
+	bool clipsPending_ = false;
+	bool clipsDone_ = false;
+	int clipsStep_ = 0;
+	std::vector<float> clipsBaseline_; // 绑定时刻的世界矩阵采样（平展）
 };

@@ -1080,18 +1080,141 @@ void inspector_bridge::rebuildRows()
             }
         }
 
+        // v1.2：逐实体绑定——选中实体可绑到命中子树的任一 clip（含 "(global)"
+        // = 解绑回全局时钟）。绑定后追加该实体自己的 Time/Speed/Paused 行。
+        std::size_t boundClip = 0;
+        const bool bound = renderer_.entityClipBound(node, boundClip);
+
         property_desc activeClip;
         activeClip.id = "anim.active_clip";
         activeClip.label = "Active Clip";
         activeClip.type = property_type::enumeration;
         activeClip.category = kCategory;
+        activeClip.choices.push_back("(global)");
         for (const mr::asset::Animation& clip : clips)
             activeClip.choices.push_back(clip.name.empty() ? "(unnamed)" : clip.name);
-        activeClip.value = renderer_.animationName().empty() ? "(unnamed)"
-            : renderer_.animationName();
-        activeClip.read_only = true; // 切 clip 需重装载（引擎语义）
-        activeClip.tooltip = "clip switching re-loads the scene; select via --animation";
+        activeClip.choice_values.push_back("__global__");
+        for (std::size_t clip = 0; clip < clips.size(); ++clip)
+            activeClip.choice_values.push_back(std::to_string(clip));
+        activeClip.value = bound ? std::to_string(boundClip) : "__global__";
+        activeClip.tooltip = "bind this entity's subtree to a clip (v1.2 mixer)";
+        activeClip.get_value = [this, node, bound, boundClip]
+        {
+            std::size_t current = 0;
+            const bool nowBound = renderer_.entityClipBound(node, current);
+            if (nowBound)
+                return std::to_string(current);
+            return bound && current == boundClip ? std::to_string(boundClip)
+                                                 : std::string("__global__");
+        };
+        activeClip.set_value = [this, node](const std::string& value)
+        {
+            if (value == "__global__")
+            {
+                renderer_.unbindEntityClip(node);
+                return;
+            }
+            try
+            {
+                renderer_.bindEntityClip(node, std::stoul(value));
+            }
+            catch (...)
+            {
+            }
+        };
         rows.push_back(std::move(activeClip));
+
+        if (bound)
+        {
+            float slotTime = 0.0f;
+            float slotSpeed = 1.0f;
+            bool slotPaused = false;
+            bool slotLoop = true;
+            renderer_.entityClipTime(node, slotTime);
+            renderer_.entityClipPlayback(node, slotSpeed, slotPaused, slotLoop);
+            property_desc clipTime;
+            clipTime.id = "anim.clip_time";
+            clipTime.label = "Clip Time";
+            clipTime.type = property_type::number;
+            clipTime.category = kCategory;
+            clipTime.step = 0.05;
+            clipTime.value = formatFloat(slotTime);
+            clipTime.get_value = [this, node]
+            {
+                float t = 0;
+                renderer_.entityClipTime(node, t);
+                return formatFloat(t);
+            };
+            clipTime.set_value = [this, node](const std::string& value)
+            {
+                try
+                {
+                    renderer_.seekEntityClip(node, std::stof(value));
+                }
+                catch (...)
+                {
+                }
+            };
+            rows.push_back(std::move(clipTime));
+
+            property_desc clipSpeed;
+            clipSpeed.id = "anim.clip_speed";
+            clipSpeed.label = "Clip Speed";
+            clipSpeed.type = property_type::number;
+            clipSpeed.category = kCategory;
+            clipSpeed.has_range = true;
+            clipSpeed.min_value = 0;
+            clipSpeed.max_value = 10;
+            clipSpeed.step = 0.1;
+            clipSpeed.value = formatFloat(slotSpeed);
+            clipSpeed.tooltip = "per-entity playback speed (0 holds)";
+            clipSpeed.get_value = [this, node]
+            {
+                float speed = 1.0f;
+                bool paused = false, loop = true;
+                renderer_.entityClipPlayback(node, speed, paused, loop);
+                return formatFloat(speed);
+            };
+            clipSpeed.set_value = [this, node](const std::string& value)
+            {
+                try
+                {
+                    float speed = 1.0f;
+                    bool paused = false, loop = true;
+                    renderer_.entityClipPlayback(node, speed, paused, loop);
+                    renderer_.setEntityClipPlayback(node, float(std::stod(value)),
+                        paused, loop);
+                }
+                catch (...)
+                {
+                }
+            };
+            rows.push_back(std::move(clipSpeed));
+
+            property_desc clipPaused;
+            clipPaused.id = "anim.clip_paused";
+            clipPaused.label = "Clip Paused";
+            clipPaused.type = property_type::boolean;
+            clipPaused.category = kCategory;
+            clipPaused.value = slotPaused ? "true" : "false";
+            clipPaused.get_value = [this, node]
+            {
+                float speed = 1.0f;
+                bool paused = false, loop = true;
+                renderer_.entityClipPlayback(node, speed, paused, loop);
+                return paused ? "true" : "false";
+            };
+            clipPaused.set_value = [this, node](const std::string& value)
+            {
+                if (value != "true" && value != "false")
+                    return;
+                float speed = 1.0f;
+                bool paused = false, loop = true;
+                renderer_.entityClipPlayback(node, speed, paused, loop);
+                renderer_.setEntityClipPlayback(node, speed, value == "true", loop);
+            };
+            rows.push_back(std::move(clipPaused));
+        }
 
         property_desc touchingClips;
         touchingClips.id = "anim.touching";

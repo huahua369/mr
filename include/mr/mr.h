@@ -2066,6 +2066,72 @@ extern "C"
         uint32_t entity,
         uint32_t new_parent);
 
+    /* ---------------------------------------------------------------------
+     * Per-entity animation bindings (batch M18-01).
+     *
+     * A binding pins one scene node (and the subtree it owns) to one loaded
+     * animation clip at its own clock: the clip's channels targeting inside
+     * that subtree override the baseline at the binding's time, while the
+     * global clip (mr_select_animation / mr_set_playback_params) skips the
+     * subtree. Nodes outside any binding keep following the global clip.
+     * Bindings carry their own time, speed, loop and paused state; every
+     * scene install (load or world-source change) re-numbers node indices and
+     * clears all bindings, so hosts re-bind after mr_world_generation
+     * changes. Structural edits are append-only and keep bindings alive; a
+     * tombstoned node's binding simply stops evaluating until the node is
+     * restored.
+     * ------------------------------------------------------------------- */
+
+    /* One clip that visibly moves the subtree of the queried entity:
+     * clip_index addresses the load's animation table (mr_select_animation
+     * picks among the same list) and duration is that clip's length in
+     * seconds. */
+    typedef struct MrEntityClipInfo
+    {
+        uint32_t size;
+        uint32_t clip_index;
+        float duration;
+    } MrEntityClipInfo;
+
+#define MR_ENTITY_CLIP_INFO_V0_SIZE MR_FIELD_SPAN(MrEntityClipInfo, duration)
+
+    /* Reports up to `capacity` clips whose channels target inside the
+     * entity's subtree, in load order, and writes the total (which may exceed
+     * capacity) to out_count. Refused with MR_ERR_INVALID_ARGUMENT for an
+     * entity the scene does not reach. */
+    MR_API MrResult mr_entity_clip_info(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t capacity,
+        MrEntityClipInfo* out_clips,
+        uint32_t* out_count);
+
+    /* Pins the entity's subtree to one clip at time zero, speed one, playing
+     * and looping. Rebinding an already-bound entity replaces its clip and
+     * rewinds. Refused with MR_ERR_UNAVAILABLE while a load is pending or the
+     * scene has no animation clips, and MR_ERR_INVALID_ARGUMENT for an
+     * unreachable entity or an out-of-range clip index. */
+    MR_API MrResult mr_entity_clip_bind(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t clip_index);
+
+    /* Seeks and drives the entity's bound clip: time wraps into the clip by
+     * the running frame's rule, speed clamps to 0..10, 0 holds the position.
+     * Refused with MR_ERR_INVALID_ARGUMENT for an entity without a binding
+     * (mr_entity_clip_bind first) or a non-finite time. */
+    MR_API MrResult mr_entity_clip_set_playback(
+        MrRenderer* renderer,
+        uint32_t entity,
+        const MrPlaybackParams* params);
+
+    /* Removes the entity's binding; its subtree returns to the global clip
+     * (or the static pose when no global clip is selected). Returns
+     * MR_ERR_INVALID_ARGUMENT for an entity without a binding. */
+    MR_API MrResult mr_entity_clip_unbind(
+        MrRenderer* renderer,
+        uint32_t entity);
+
 #if defined(__cplusplus)
 }
 #endif

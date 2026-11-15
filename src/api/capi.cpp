@@ -3852,4 +3852,128 @@ MR_API MrResult mr_entity_reparent(
     return MR_OK;
 }
 
+// Per-entity animation bindings (batch M18-01). A binding owns the bound
+// node's subtree; the four entries below are the facade's slot surface with
+// the same load-pending and range guards the structure batch uses.
+
+MR_API MrResult mr_entity_clip_info(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t capacity,
+    MrEntityClipInfo* out_clips,
+    uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_entity_clip_info", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_count = 0;
+    if (entity >= session->renderer.entityCount()
+        || !session->renderer.scene().nodes[entity].inScene) {
+        remember("mr_entity_clip_info: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const std::vector<std::size_t> clips =
+        session->renderer.entityTouchingClips(entity);
+    *out_count = static_cast<uint32_t>(clips.size());
+    if (out_clips == nullptr) {
+        return MR_OK; // capacity probe
+    }
+    const uint32_t written = std::min<uint32_t>(capacity, *out_count);
+    for (uint32_t index = 0; index < written; ++index) {
+        out_clips[index].size = sizeof(MrEntityClipInfo);
+        out_clips[index].clip_index = clips[index];
+        out_clips[index].duration =
+            session->renderer.scene().animations[clips[index]].duration;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_bind(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t clip_index)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_entity_clip_bind", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.hasAnimation()) {
+        remember("mr_entity_clip_bind: the scene has no animation clips.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (session->renderer.worldRequestPending() || session->renderer.pendingLoad()) {
+        remember("mr_entity_clip_bind: a load is pending.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (entity >= session->renderer.entityCount()
+        || !session->renderer.scene().nodes[entity].inScene) {
+        remember("mr_entity_clip_bind: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (clip_index >= session->renderer.scene().animations.size()) {
+        remember("mr_entity_clip_bind: clip_index is at or past the animation table size.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.bindEntityClip(entity, clip_index)) {
+        return structureFailure("mr_entity_clip_bind", "bind refused.");
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_set_playback(
+    MrRenderer* renderer,
+    uint32_t entity,
+    const MrPlaybackParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_entity_clip_set_playback", renderer, params,
+            MR_PLAYBACK_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (entity >= session->renderer.entityCount()
+        || !session->renderer.scene().nodes[entity].inScene) {
+        remember("mr_entity_clip_set_playback: entity is not part of the scene.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const float speed = std::clamp(params->speed, 0.0f, 10.0f);
+    const bool loop = params->loop != 0u;
+    const bool paused = params->paused != 0u;
+    if (!session->renderer.setEntityClipPlayback(entity, speed, paused, loop)) {
+        remember("mr_entity_clip_set_playback: entity has no clip binding (mr_entity_clip_bind first).");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    // The seek runs last, exactly like mr_set_playback_params, so the binding
+    // resumes into its new position with the state this call just stored.
+    if (!session->renderer.seekEntityClip(entity, params->time)) {
+        remember("mr_entity_clip_set_playback: seek refused.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_unbind(
+    MrRenderer* renderer,
+    uint32_t entity)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_entity_clip_unbind", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.unbindEntityClip(entity)) {
+        remember("mr_entity_clip_unbind: entity has no clip binding.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
 }

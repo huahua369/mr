@@ -369,6 +369,9 @@ if(WIN32)
       "mr.dll links SDL3.dll so the module and its host can share one SDL runtime "
       "(MrDesc.interop); install SDL3 for the x64-windows triplet.")
   endif()
+  # The env-derived candidate can carry backslashes; a raw "\s" inside the path
+  # breaks the generated cmake_install.cmake's string escapes at install time.
+  cmake_path(SET MR_SDL3_DYNAMIC_ROOT NORMALIZE "${MR_SDL3_DYNAMIC_ROOT}")
   add_library(mr_sdl3_dynamic UNKNOWN IMPORTED)
   set_target_properties(mr_sdl3_dynamic PROPERTIES
     IMPORTED_LOCATION "${MR_SDL3_DYNAMIC_ROOT}/lib/SDL3.lib"
@@ -600,7 +603,11 @@ set(MR_CAPI_SYMBOLS
   mr_entity_add
   mr_entity_duplicate
   mr_entity_remove
-  mr_entity_reparent)
+  mr_entity_reparent
+  mr_entity_clip_info
+  mr_entity_clip_bind
+  mr_entity_clip_set_playback
+  mr_entity_clip_unbind)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

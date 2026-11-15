@@ -95,4 +95,35 @@ void evaluateAnimationPose(
     float time,
     AnimationPose& pose);
 
+// Layered-clip mixer (v1.2). One pose = baseline, then each layer's channel
+// overrides at its own time, then a single world compose. A layer with an
+// empty `nodes` covers every node its channels target; layers listed later
+// overwrite earlier ones on overlapping nodes. `animation` may be null —
+// that layer contributes nothing (kept so callers can address layers
+// uniformly).
+struct AnimationLayer
+{
+    const Animation* animation = nullptr;
+    float time = 0.0f;
+    std::vector<int> nodes;
+};
+
+void evaluateLayeredPose(
+    const Scene& scene,
+    const AnimationLayer* layers,
+    std::size_t count,
+    AnimationPose& pose);
+
+// Layered-clip support (v1.2). Applies `animation`'s channel overrides at
+// `time` onto an already-initialized pose, but only for the nodes in `nodes`
+// (channels targeting anything else are skipped). The caller composes world
+// matrices once after all layers landed. `nodes` empty means every node the
+// channels target — the same node set `evaluateAnimationPose` would write.
+void applyAnimationChannels(
+    const Scene& scene,
+    const Animation& animation,
+    float time,
+    const std::vector<int>& nodes,
+    AnimationPose& pose);
+
 }

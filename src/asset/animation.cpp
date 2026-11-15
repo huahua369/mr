@@ -298,10 +298,46 @@ void evaluateAnimationPose(
     AnimationPose& pose)
 {
     initializePose(scene, pose);
+    applyAnimationChannels(scene, animation, time, {}, pose);
+    composeWorldPose(scene, pose);
+}
+
+void evaluateLayeredPose(
+    const Scene& scene,
+    const AnimationLayer* layers,
+    std::size_t count,
+    AnimationPose& pose)
+{
+    initializePose(scene, pose);
+    for (std::size_t index = 0; index < count; ++index) {
+        const AnimationLayer& layer = layers[index];
+        if (layer.animation == nullptr) {
+            continue;
+        }
+        applyAnimationChannels(scene, *layer.animation, layer.time, layer.nodes,
+            pose);
+    }
+    composeWorldPose(scene, pose);
+}
+
+void applyAnimationChannels(
+    const Scene& scene,
+    const Animation& animation,
+    float time,
+    const std::vector<int>& nodes,
+    AnimationPose& pose)
+{
     const std::size_t nodeCount = scene.nodes.size();
+    const bool filter = !nodes.empty();
+    const auto wanted = [&nodes](int node) {
+        return std::find(nodes.begin(), nodes.end(), node) != nodes.end();
+    };
 
     for (const AnimationChannel& channel : animation.channels) {
         if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= nodeCount) {
+            continue;
+        }
+        if (filter && !wanted(channel.node)) {
             continue;
         }
         const std::size_t node = static_cast<std::size_t>(channel.node);
@@ -333,8 +369,6 @@ void evaluateAnimationPose(
             break;
         }
     }
-
-    composeWorldPose(scene, pose);
 }
 
 }
