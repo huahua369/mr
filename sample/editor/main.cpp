@@ -23,6 +23,7 @@
 #include "asset_bridge.h"
 #include "timeline_bridge.h"
 #include "scene_document.h"
+#include "physics_bridge.h"
 #include "view_math.h"
 
 #include <SDL3/SDL.h>
@@ -65,6 +66,7 @@ struct Options
     bool selftestPlay = false;
     bool selftestSerialize = false;
     bool selftestClips = false;
+    bool selftestPhysics = false;
     std::string model;
     std::string assetRoot;
 };
@@ -86,6 +88,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-play") options.selftestPlay = true;
         else if (a == "--selftest-serialize") options.selftestSerialize = true;
         else if (a == "--selftest-clips") options.selftestClips = true;
+        else if (a == "--selftest-physics") options.selftestPhysics = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -533,6 +536,12 @@ int main(int argc, char** argv)
         std::uint64_t selftestFileBaseGen = 0;
         bool selftestFileDone = false;
         bool selftestPlayDone = false;
+        int selftestPhysicsStep = 0;
+        bool selftestPhysicsDone = false;
+        int selftestPhysicsStartFrame = 0;
+        int selftestPhysicsStopFrame = 0;
+        float selftestPhysicsStartY = 0.0f;
+        float selftestPhysicsRestY = 0.0f;
 
         // 自检串行推进：异步 world-add（asset）与 requestModelLoad（file）
         // 共用一个请求槽，「新请求替换在途请求」——并发交错会让先发的装载被
@@ -560,10 +569,16 @@ int main(int argc, char** argv)
                 return !options.selftestSerialize || documents.selftestFinished();
             case 7:
                 return !options.selftestClips || timelineBridge.clipsFinished();
+            case 8:
+                return !options.selftestPhysics || selftestPhysicsDone;
             default:
                 return true;
             }
         };
+
+        // v1.3：Play 模式的物理世界（MR_PHYSICS_JOLT=ON 构建才有真实世界；
+        // OFF 为 stub，Play 退化为动画-only）。
+        physics_bridge physics(renderer, shell, editor, bridge);
 
         // E10：Play 模式——Game 视口（PREVIEW 条带）+ 宿主侧固定步长 tick
         // （advanceAnimation + flushRuntimeWrites 逐 tick，即 C ABI
@@ -584,6 +599,10 @@ int main(int argc, char** argv)
             [&]
         {
             playing = !playing;
+            if (playing)
+                physics.playStart();
+            else
+                physics.playStop();
             applyPlayState();
             shell.set_status(playing
                 ? "play mode: editing locked (fixed-step ticks)"
@@ -632,6 +651,7 @@ int main(int argc, char** argv)
             const bool playStage = options.selftestPlay && selftestStage == 4;
             const bool serializeStage = options.selftestSerialize && selftestStage == 6;
             const bool clipsStage = options.selftestClips && selftestStage == 7;
+            const bool physicsStage = options.selftestPhysics && selftestStage == 8;
 
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
             bridge.tick(*viewport, pickStage);
@@ -646,7 +666,7 @@ int main(int argc, char** argv)
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
             timelineBridge.tick(playing ? 0.0f : delta, timelineStage, clipsStage);
-            while (selftestStage < 7 && selftestStageDone(selftestStage))
+            while (selftestStage < 8 && selftestStageDone(selftestStage))
                 ++selftestStage;
 
             // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——
@@ -658,6 +678,7 @@ int main(int argc, char** argv)
                 while (playAccumulator >= kPlayFixedDt
                     && steps < kPlayMaxStepsPerFrame)
                 {
+                    physics.playTick(kPlayFixedDt); // M9 顺序：系统 → 动画 → 折叠
                     renderer.advanceAnimation(kPlayFixedDt);
                     renderer.flushRuntimeWrites();
                     playAccumulator -= kPlayFixedDt;
@@ -689,6 +710,67 @@ int main(int argc, char** argv)
 
             // v1.1：--selftest-serialize 的快照写/重装载/应用闭环（stage 6）。
             documents.tick(serializeStage);
+            // v1.3：--selftest-physics 的落体/还原闭环（stage 8）。
+            if (physicsStage && !selftestPhysicsDone)
+            {
+                switch (selftestPhysicsStep)
+                {
+                case 0:
+                    if (renderer.worldGeneration() == 0)
+                        break;
+                    if (!physics.available())
+                    {
+                        mr::logInfo("selftest physics: built without MR_PHYSICS_JOLT — skipped");
+                        selftestPhysicsDone = true;
+                        break;
+                    }
+                    shell.run_command("play.toggle");
+                    selftestPhysicsStartFrame = frame;
+                    {
+                        const std::uint64_t bodyNode = physics.debugFirstBodyNode();
+                        mr::NodeSnapshot snapshot;
+                        if (bodyNode != 0
+                            && renderer.nodeSnapshot(std::size_t(bodyNode - 1),
+                                snapshot))
+                            selftestPhysicsStartY = snapshot.world[3][1];
+                    }
+                    selftestPhysicsStep = 1;
+                    break;
+                case 1:
+                {
+                    const std::uint64_t bodyNode = physics.debugFirstBodyNode();
+                    if (bodyNode == 0)
+                    {
+                        mr::logInfo("selftest physics: no dynamic body — FAIL");
+                        shell.run_command("play.toggle");
+                        selftestPhysicsDone = true;
+                        break;
+                    }
+                    if (frame - selftestPhysicsStartFrame < 120)
+                        break;
+                    mr::NodeSnapshot snapshot;
+                    if (renderer.nodeSnapshot(std::size_t(bodyNode - 1), snapshot))
+                        mr::logInfo("selftest physics: after 120 ticks body node %d y=%.3f (start %.3f, fell=%d)",
+                            int(bodyNode - 1), double(snapshot.world[3][1]),
+                            double(selftestPhysicsStartY),
+                            int(snapshot.world[3][1] < selftestPhysicsStartY));
+                    shell.run_command("play.toggle");
+                    selftestPhysicsStopFrame = frame;
+                    selftestPhysicsStep = 2;
+                    break;
+                }
+                case 2:
+                    if (frame - selftestPhysicsStopFrame >= 10)
+                    {
+                        mr::logInfo("selftest physics: stopped | bodies=%d | ledger %d live",
+                            physics.debugBodyCount(),
+                            mr::gpu::liveResourceCount(nullptr));
+                        mr::logInfo("selftest physics: done");
+                        selftestPhysicsDone = true;
+                    }
+                    break;
+                }
+            }
 
             // E10：--selftest-play 的 Play/Stop/固定步长/编辑锁/账本闭环。
             if (playStage && !selftestPlayDone)
