@@ -448,6 +448,7 @@ add_executable(mr_editor
   sample/editor/asset_bridge.cpp
   sample/editor/timeline_bridge.cpp
   sample/editor/scene_document.cpp
+  sample/editor/physics_bridge.cpp
 )
 target_link_libraries(mr_editor
   PRIVATE
@@ -728,6 +729,11 @@ if(MR_PHYSICS_JOLT)
   add_executable(mr_physics_step sample/physics/step_host.cpp)
   target_link_libraries(mr_physics_step PRIVATE libmr_static Jolt::Jolt mr_build_options)
   add_dependencies(mr_physics_step mr_shaders mr_runtime_assets)
+
+  # v1.3: the editor's Play mode runs the same host-side Jolt world (a
+  # physics_bridge pimpl; the default OFF tree keeps the license census still).
+  target_link_libraries(mr_editor PRIVATE Jolt::Jolt)
+  target_compile_definitions(mr_editor PRIVATE MR_EDITOR_PHYSICS=1)
 endif()
 
 # ---------------------------------------------------------------------------
