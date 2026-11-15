@@ -51,17 +51,17 @@ mr-0.1.0-windows-x64/
 | 项 | 值 |
 | --- | --- |
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
-| 字节 | `26,751,811` |
-| sha256 | `77a7bf47b0eb290522b8950cb26984b2183ec94acd91ab27dad190e4247f5648` |
-| 文件 | `237`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 114 着色器 + 30 许可 + 1 声明 + 1 README） |
+| 字节 | `47,019,376` |
+| sha256 | `84b03ff2c85f605df32481d4cb3d20b8a2190cd4a2de0d7e9ef74cb5415e89c0` |
+| 文件 | `254`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 114 着色器 + 47 许可 + 1 声明 + 1 README） |
 | 着色器 | `114` = `57` `.dxil` + `57` `.spv` |
-| 导出 | `106` |
+| 导出 | `110` |
 
 包内布局（解压后顶层目录即 `mr-0.1.0-windows-x64-sdk/`）：
 
 ```text
 mr-0.1.0-windows-x64-sdk/
-  bin/mr.dll                 C ABI 动态库，静态 CRT，102 个导出，动态导入 SDL3
+  bin/mr.dll                 C ABI 动态库，静态 CRT，110 个导出，动态导入 SDL3
   bin/SDL3.dll               动态形态共享的 SDL3 运行时
   lib/mr.lib                 MSVC 导入库（动态形态，链接 mr.dll）
   lib/SDL3.lib               MSVC 导入库（动态形态，链接 SDL3.dll）
@@ -73,9 +73,9 @@ mr-0.1.0-windows-x64-sdk/
   include/mr/mr_interop.h    SDL 句柄交接头（两种形态都可用）
   include/mr/mr_version.h    配置期生成的版本与 ABI 宏
   include/SDL3/              静态形态所需的 SDL3 头（75 份）
-  api-manifest.txt           102 个导出名的冻结清单
+  api-manifest.txt           110 个导出名的冻结清单
   shaders/                   114 份着色器产物（57 DXIL + 57 SPIR-V）
-  LICENSES/                  30 份逐字许可文本
+  LICENSES/                  47 份逐字许可文本
   third-party-licenses.md    第三方许可与声明
   README.md                  SDK 使用说明与限制
 ```

@@ -2295,6 +2295,9 @@ bool Renderer::initializeAnimation(std::string& error)
     animationPaused_ = config_.animationPaused;
     animationLoop_ = config_.animationLoop;
     animationPose_ = asset::AnimationPose{};
+    // v1.2：重合并/重装载会重编号节点索引——逐实体槽按索引寻址，换代即作废
+    //（宿主在装载后按新表重新绑定）。
+    animationSlots_.clear();
     resetPoseToBind();
     primitiveWindingSigns_.clear();
     windingChangeWarned_ = false;
@@ -2487,14 +2490,70 @@ bool Renderer::initializeAnimation(std::string& error)
     return true;
 }
 
-void Renderer::applyAnimationTime(float time)
+void Renderer::applyMixerPose(float globalTime)
 {
-    if (animationIndex_ < 0) {
+    // 层表：全局 clip 一层（跳过被槽子树独占的节点），逐槽一层（各自子树 +
+    // 各自时钟）。无槽时与单 clip 评估逐位一致。
+    std::vector<asset::AnimationLayer> layers;
+    std::vector<int> covered;
+    for (const AnimationSlot& slot : animationSlots_) {
+        if (slot.node >= scene_.nodes.size() || !scene_.nodes[slot.node].inScene
+            || slot.clip >= scene_.animations.size()) {
+            continue;
+        }
+        std::vector<std::size_t> subtree;
+        collectSubtreeNodes(slot.node, subtree);
+        for (const std::size_t member : subtree) {
+            covered.push_back(static_cast<int>(member));
+        }
+    }
+    if (animationIndex_ >= 0) {
+        asset::AnimationLayer global;
+        global.animation = &scene_.animations[static_cast<std::size_t>(animationIndex_)];
+        global.time = globalTime;
+        if (!covered.empty()) {
+            std::vector<int> remaining;
+            const int nodeCount = static_cast<int>(scene_.nodes.size());
+            for (int i = 0; i < nodeCount; ++i) {
+                if (std::find(covered.begin(), covered.end(), i) == covered.end()) {
+                    remaining.push_back(i);
+                }
+            }
+            global.nodes = std::move(remaining);
+        }
+        layers.push_back(std::move(global));
+    }
+    for (const AnimationSlot& slot : animationSlots_) {
+        if (slot.node >= scene_.nodes.size() || !scene_.nodes[slot.node].inScene
+            || slot.clip >= scene_.animations.size()) {
+            continue;
+        }
+        std::vector<std::size_t> subtree;
+        collectSubtreeNodes(slot.node, subtree);
+        std::vector<int> nodes;
+        nodes.reserve(subtree.size());
+        for (const std::size_t member : subtree) {
+            nodes.push_back(static_cast<int>(member));
+        }
+        asset::AnimationLayer layer;
+        layer.animation = &scene_.animations[slot.clip];
+        layer.time = slot.time;
+        layer.nodes = std::move(nodes);
+        layers.push_back(std::move(layer));
+    }
+    if (layers.empty()) {
+        asset::evaluateScenePose(scene_, animationPose_);
         return;
     }
-    const asset::Animation& animation =
-        scene_.animations[static_cast<std::size_t>(animationIndex_)];
-    asset::evaluateAnimationPose(scene_, animation, time, animationPose_);
+    asset::evaluateLayeredPose(scene_, layers.data(), layers.size(), animationPose_);
+}
+
+void Renderer::applyAnimationTime(float time)
+{
+    if (animationIndex_ < 0 && animationSlots_.empty()) {
+        return;
+    }
+    applyMixerPose(time);
     applyPoseDerivedState(true);
 }
 
@@ -2659,12 +2718,10 @@ void Renderer::flushEntityTransforms()
         }
     }
 
-    if (animationIndex_ >= 0) {
+    if (animationIndex_ >= 0 || !animationSlots_.empty()) {
         // Paused playback still evaluates: the write changes the baseline under
         // the clip, and the current time is the pose the frame would have drawn.
-        const asset::Animation& animation =
-            scene_.animations[static_cast<std::size_t>(animationIndex_)];
-        asset::evaluateAnimationPose(scene_, animation, animationTime_, animationPose_);
+        applyMixerPose(animationTime_);
     } else {
         asset::evaluateScenePose(scene_, animationPose_);
     }
@@ -3336,10 +3393,164 @@ void Renderer::resetAnimation()
     seekAnimation(0.0f);
 }
 
+// ---- v1.2：逐实体动画绑定（槽）------------------------------------------
+
+Renderer::AnimationSlot* Renderer::findSlot(std::size_t entity)
+{
+    for (AnimationSlot& slot : animationSlots_) {
+        if (slot.node == entity) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+bool Renderer::bindEntityClip(std::size_t entity, std::size_t clip)
+{
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene
+        || clip >= scene_.animations.size()) {
+        return false;
+    }
+    if (AnimationSlot* slot = findSlot(entity)) {
+        slot->clip = clip;
+        slot->time = 0.0f;
+    } else {
+        animationSlots_.push_back(AnimationSlot{entity, clip, 0.0f, 1.0f, false, true});
+    }
+    applyMixerPose(animationTime_);
+    applyPoseDerivedState(true);
+    return true;
+}
+
+bool Renderer::unbindEntityClip(std::size_t entity)
+{
+    const auto it = std::find_if(animationSlots_.begin(), animationSlots_.end(),
+        [entity](const AnimationSlot& slot) { return slot.node == entity; });
+    if (it == animationSlots_.end()) {
+        return false;
+    }
+    animationSlots_.erase(it);
+    applyAnimationTime(animationTime_);
+    return true;
+}
+
+bool Renderer::seekEntityClip(std::size_t entity, float time)
+{
+    AnimationSlot* slot = findSlot(entity);
+    if (!slot || slot->clip >= scene_.animations.size()) {
+        return false;
+    }
+    const float duration = scene_.animations[slot->clip].duration;
+    slot->time = asset::wrapAnimationTime(time, duration, slot->loop);
+    applyMixerPose(animationTime_);
+    applyPoseDerivedState(true);
+    return true;
+}
+
+bool Renderer::setEntityClipPlayback(std::size_t entity, float speed, bool paused,
+    bool loop)
+{
+    AnimationSlot* slot = findSlot(entity);
+    if (!slot) {
+        return false;
+    }
+    slot->speed = std::clamp(speed, 0.0f, 10.0f);
+    slot->paused = paused;
+    slot->loop = loop;
+    return true;
+}
+
+bool Renderer::entityClipBound(std::size_t entity, std::size_t& outClip) const
+{
+    for (const AnimationSlot& slot : animationSlots_) {
+        if (slot.node == entity) {
+            outClip = slot.clip;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Renderer::entityClipTime(std::size_t entity, float& outTime) const
+{
+    for (const AnimationSlot& slot : animationSlots_) {
+        if (slot.node == entity) {
+            outTime = slot.time;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Renderer::entityClipPlayback(std::size_t entity, float& outSpeed,
+    bool& outPaused, bool& outLoop) const
+{
+    for (const AnimationSlot& slot : animationSlots_) {
+        if (slot.node == entity) {
+            outSpeed = slot.speed;
+            outPaused = slot.paused;
+            outLoop = slot.loop;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::size_t> Renderer::entityTouchingClips(std::size_t entity) const
+{
+    std::vector<std::size_t> out;
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        return out;
+    }
+    std::vector<std::size_t> subtree;
+    collectSubtreeNodes(entity, subtree);
+    for (std::size_t clip = 0; clip < scene_.animations.size(); ++clip) {
+        const bool touches = std::any_of(
+            scene_.animations[clip].channels.begin(),
+            scene_.animations[clip].channels.end(),
+            [&subtree](const asset::AnimationChannel& channel) {
+                return channel.node >= 0 && std::find(subtree.begin(),
+                    subtree.end(), static_cast<std::size_t>(channel.node))
+                    != subtree.end();
+            });
+        if (touches) {
+            out.push_back(clip);
+        }
+    }
+    return out;
+}
+
+bool Renderer::advanceSlots(float deltaSeconds)
+{
+    bool moved = false;
+    for (AnimationSlot& slot : animationSlots_) {
+        if (slot.paused || slot.speed <= 0.0f
+            || slot.clip >= scene_.animations.size()) {
+            continue;
+        }
+        const float duration =
+            scene_.animations[slot.clip].duration;
+        const float next = asset::advanceAnimationTime(
+            slot.time, duration, deltaSeconds, slot.speed, slot.loop);
+        if (next != slot.time) {
+            slot.time = next;
+            moved = true;
+        }
+    }
+    return moved;
+}
+
 void Renderer::advanceAnimation(float deltaSeconds)
 {
+    // 槽先推进（各自 speed/paused/loop），随后全局时钟的一次 mixer 应用
+    // 连带把新槽时间画出来；全局停走时槽移动仍需一次应用。
+    const bool slotsMoved = advanceSlots(deltaSeconds);
     if (animationIndex_ < 0 || animationPaused_ || animationSpeed_ <= 0.0f ||
         animationDuration_ <= 0.0f) {
+        if (slotsMoved) {
+            applyMixerPose(animationTime_);
+            applyPoseDerivedState(true);
+        }
         return;
     }
     const float next = asset::advanceAnimationTime(
@@ -3348,7 +3559,7 @@ void Renderer::advanceAnimation(float deltaSeconds)
         deltaSeconds,
         animationSpeed_,
         animationLoop_);
-    if (next == animationTime_) {
+    if (next == animationTime_ && !slotsMoved) {
         return;
     }
     animationTime_ = next;

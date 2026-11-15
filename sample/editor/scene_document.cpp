@@ -278,6 +278,23 @@ bool scene_document::save(const std::string& path)
     }
     doc["lights"] = std::move(lights);
 
+    json slots = json::array();
+    for (std::size_t i = 0; i < renderer_.entityClipSlotCount(); ++i)
+    {
+        mr::Renderer::AnimationSlot slot;
+        if (!renderer_.entitySlotAt(i, slot))
+            continue;
+        json entry;
+        entry["node"] = slot.node;
+        entry["clip"] = slot.clip;
+        entry["time"] = slot.time;
+        entry["speed"] = slot.speed;
+        entry["paused"] = slot.paused;
+        entry["loop"] = slot.loop;
+        slots.push_back(std::move(entry));
+    }
+    doc["slots"] = std::move(slots);
+
     std::ofstream file(path, std::ios::binary);
     if (!file)
     {
@@ -599,6 +616,24 @@ void scene_document::applyPendingInner()
     // 结构改完先重建 outliner 投影（restoreLock/可见性行 UI 打的是最新投影），
     // 再经 mutation 钩子同步 Inspector。
     outliner_.refreshAfterStructureChange();
+    // G：逐实体 clip 绑定恢复（槽节点 = 快照 index，形状校验后稳定）。
+    if (doc.contains("slots"))
+        for (const json& entry : doc["slots"])
+        {
+            const std::size_t node = entry["node"].get<std::size_t>();
+            const std::size_t clip = entry["clip"].get<std::size_t>();
+            if (node >= renderer_.entityCount()
+                || clip >= renderer_.scene().animations.size())
+                continue;
+            if (!renderer_.bindEntityClip(node, clip))
+                continue;
+            float speed = entry["speed"].get<float>();
+            bool paused = entry["paused"].get<bool>();
+            bool loop = entry["loop"].get<bool>();
+            renderer_.setEntityClipPlayback(node, speed, paused, loop);
+            renderer_.seekEntityClip(node, entry["time"].get<float>());
+        }
+
     context_.commands().clear(); // world 变更语义：撤销不跨 Save/Open
     if (refreshHook_)
         refreshHook_();

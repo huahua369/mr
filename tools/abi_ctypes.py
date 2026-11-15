@@ -964,6 +964,19 @@ _PLAIN_FUNCTIONS = {
     "mr_entity_remove": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
     "mr_entity_reparent": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                              ctypes.c_uint32]),
+    # M18-01: the per-entity animation face. The info entry fills a struct
+    # array plus a count, bind/unbind take the entity alone, and playback
+    # reuses the size-first MrPlaybackParams POD.
+    "mr_entity_clip_info": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.c_uint32,
+                                              ctypes.c_void_p,
+                                              ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_entity_clip_bind": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.c_uint32]),
+    "mr_entity_clip_set_playback": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                      ctypes.c_uint32,
+                                                      ctypes.c_void_p]),
+    "mr_entity_clip_unbind": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
     # M11-01 E1: the editor-backend face. The three descriptor entries take a
     # struct pointer, the two getters report one, and the opaque viewport handle
     # crosses as void* exactly like MrRenderer does.

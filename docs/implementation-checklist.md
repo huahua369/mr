@@ -5240,6 +5240,24 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：灯臂无 fixture 覆盖（pbr 无灯，序列化含灯但自检未验）；交互验收（Ctrl+S/Ctrl+O 全流程）是作者手工项；快照与源文件绑定（源变更拒载）；无跨版本迁移（version 字段预留）；glTF 导出继续占位；撤销不跨 Save/Open；动画态/时间轴视图态不入快照；多源快照（E07 挂载后的 world）的 save 已支持、open 多源还原走 vector 装载但自检未覆盖多源组合。
 
+## v1.2 逐实体动画 API（2026-11-15，作者指令「继续 逐实体动画 API」；E08 计划原形落地，引擎公共面 106 → 110 符号）
+
+**语义拍板**：绑定实体 E 到 clip C = E 的**子树被 C 独占**（子树内节点从基线取值 + C 的通道覆盖；全局 clip 的通道跳过该子树——被绑子树完全归 C）；无绑定节点跟随全局 clip（现状不变）；槽序冲突后绑覆盖。重合并/重装载重编号节点索引 → 槽清空（引擎语义，宿主重绑）；结构编辑 append-only 槽存活；被墓碑节点的槽停评估。
+
+**引擎落点**：`src/asset/animation.{h,cpp}` 拆出 `applyAnimationChannels(scene, animation, time, nodes, pose)`（通道循环 + `nodes` 过滤，空 = 全部）+ 新 `evaluateLayeredPose(scene, AnimationLayer*, count, pose)`（initializePose → 逐层 → 单次 composeWorldPose）；`src/render/renderer.{h,cpp}` 增 `AnimationSlot {node, clip, time, speed, paused, loop}` + `animationSlots_` + 公开面 `bindEntityClip/unbindEntityClip/seekEntityClip/setEntityClipPlayback/entityClipBound/entityClipTime/entityClipPlayback/entityTouchingClips` + 私有 `applyMixerPose(globalTime)`（层表：全局 clip 层跳过槽覆盖子树 + 逐槽层）与 `advanceSlots`；`applyAnimationTime` 与 `flushEntityTransforms` 两处生产点改走 mixer；`advanceAnimation` 槽先推进（各自 speed/paused/loop）全局后应用；`initializeAnimation` 清槽（重编号语义）。
+
+**C ABI（M18-01 批，106 → 110）**：`mr.h` 尾部新节「Per-entity animation bindings」——`MrEntityClipInfo {size, clip_index, duration}`（V0 span 12）+ `mr_entity_clip_info`（枚举命中实体子树的 clip，capacity probe 语义）/ `mr_entity_clip_bind` / `mr_entity_clip_set_playback`（复用 MrPlaybackParams，seek 最后——与 mr_set_playback_params 同形）/ `mr_entity_clip_unbind`。capi.cpp 走 beginHandle/beginQuery/beginGroup + remember 拒绝文案（无场景/装载中 → MR_ERR_UNAVAILABLE；越界/未绑定 → MR_ERR_INVALID_ARGUMENT）。镜像：`tools/abi_ctypes.py` 四绑定（size-first POD 按 mr_viewport_set_view 惯例走 c_void_p——MrPlaybackParams/MrEntityClipInfo 无真类，spec 表只收 knob 型组的教训记一笔）+ `tests/test_capi.c` MrEntityClipInfo V0 静态断言 + 空句柄拒绝五连。
+
+**编辑器落点**：Inspector Animation 组升级——Active Clip 行改**可写**（choices = "(global)" + 命中子树 clip；选择 = bind/unbind）；绑定后追加 Clip Time（seekEntityClip）/ Clip Speed / Clip Paused 行（`entityClipPlayback` 读回）。timeline_bridge：选中实体有绑定时 playhead/scrub/播放态驱动该实体槽（`seekEntityClip`/`entityClipPlayback`），否则全局——change_listener 与 tick 镜像都按绑定分流。scene_document 快照格式加 `"slots"`（v1.1 快照向后兼容）+ apply 相 G 恢复绑定。`--selftest-clips`（自检链 stage 7）。
+
+**调试战记**：① 合跑帧预算——stage 链越长前面阶段吃帧越多，900 帧不够八阶段（1500 帧全通）；② 合跑的 clips 臂要求动画 fixture（`hasAnimation` 门），默认 pbr 模型下静默跳过（有日志无断言）；③ `AnimationSlot` 是嵌套类——类外定义需 `Renderer::AnimationSlot` 限定；④ capi 的 `beginQuery` 是四参（含 out 空检查），无 out 的 bind/unbind 走 `beginHandle`；⑤ **环境性破坏修复**：VCPKG_ROOT 迁移后 `MR_SDL3_DYNAMIC_ROOT` 带反斜杠写进 cmake_install.cmake → install 时 `\s` 非法转义、SDK 打包崩 → CMakeLists 加 `cmake_path(... NORMALIZE)` 归一化。
+
+**读数**：`--frames 600 --model assets/models/animation_showcase.glb --selftest-clips` → `A(node 2 clip0) moves=1 deterministic=1 | B(node 4 clip1) moves=1 | independent=1`、`unbind A -> pose changed=1`、**`selftest clips: PASS | ledger 0 live`**。八自检合跑（animation fixture，1500 帧）0 FAIL/MISMATCH、`ledger ok: 0 live`。`check_capi --manifest --dll`：**manifest=110 header=110 exported=110** PASS；`abi_ctypes` PASS；`check_sdk --require-docs` PASS（SDK 重发 **254 文件 / 47,019,376 B / sha256 84b03ff2… / 导出 110**——254 与 47 许可是 E02 许可证闭包的既有漂移同批修正）。编译 0 warning；CTest 6/6。
+
+**连带重钉**：CMake +6 行（4 符号 + 2 归一化）→ `start 497 → 500`、`fatal [367, 711] → [367, 718]`（27 份 gate）；符号增长类同批：`m15-00` 106→110 + mr.h 98,763→101,909 B、`m11-01` len(frozen) 106→110、`m9-01`/`m10-04` 符号尾改三段式（M9 五 + M17 四 + M18 四）+ 块行 406→500 + 字节数、`m12-01` len 106→110 + `names[83:]` 有界化、`m7-07` 97/97/97 → 110/110/110（**70aded0 的④⑤类债同批清偿**）；干跑 m11-08/m9-01 静态段全绿。
+
+**没证明 / 限制**：交互验收（Inspector 绑定行、timeline 双模式）是作者手工项；槽语义 = 子树独占后绑覆盖（无混合/交叉淡入淡出，M3-01 冻结口径延续）；重合并清槽（宿主重绑）；被绑实体 TRS 写入仍只写基线（clip 通道覆盖显示）；morph 多槽合并已由切片写法保证、自检未专项覆盖；release-notes 包内布局散文块的历史 102 漂移同批修正到 110；M7–M13 门禁的多层陈旧针（70aded0 ①②③类）已在本轮全部改到现行值，整跑转绿待下一轮门禁马拉松。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

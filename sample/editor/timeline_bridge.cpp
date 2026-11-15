@@ -54,6 +54,13 @@ void timeline_bridge::wire()
     // 循环模式包装。静止帧的 set_playhead 镜像走不到这个分支（时间相同）。
     timeline.set_playhead_listener([this](double time)
     {
+        const std::uint64_t selected = context_.selection();
+        std::size_t boundClip = 0;
+        if (selected != 0 && renderer_.entityClipBound(selected - 1, boundClip))
+        {
+            renderer_.seekEntityClip(selected - 1, float(time));
+            return;
+        }
         if (std::fabs(float(time) - renderer_.animationTime()) > 1e-4f)
             renderer_.seekAnimation(float(time));
     });
@@ -65,6 +72,17 @@ void timeline_bridge::wire()
         if (syncingTimeline_)
             return;
         const kit::timeline_view& timeline = shell_.timeline();
+        const std::uint64_t selected = context_.selection();
+        std::size_t boundClip = 0;
+        if (selected != 0 && renderer_.entityClipBound(selected - 1, boundClip))
+        {
+            float speed = 1.0f;
+            bool paused = false, loop = true;
+            renderer_.entityClipPlayback(selected - 1, speed, paused, loop);
+            renderer_.setEntityClipPlayback(selected - 1, speed,
+                !timeline.playing(), timeline.loop());
+            return;
+        }
         renderer_.setAnimationPaused(!timeline.playing());
         renderer_.setAnimationLoop(timeline.loop());
     });
@@ -140,9 +158,10 @@ void timeline_bridge::syncPlaybackFromEngine()
 
 // ---- 每帧 --------------------------------------------------------------
 
-void timeline_bridge::tick(float delta, bool selftestTimeline)
+void timeline_bridge::tick(float delta, bool selftestTimeline, bool selftestClips)
 {
     selftestPending_ = selftestPending_ || selftestTimeline;
+    clipsPending_ = clipsPending_ || selftestClips;
 
     const std::uint64_t generation = renderer_.worldGeneration();
     if (generation != seenGeneration_)
@@ -151,10 +170,34 @@ void timeline_bridge::tick(float delta, bool selftestTimeline)
         rebuildTracks();
     }
 
-    // 引擎是唯一时钟：paused / speed≤0 / 循环包装都在 advanceAnimation 里。
-    // playhead 镜像单向（引擎 → timeline），全程抑制 listener 回写。
+    // 引擎是唯一时钟：paused / speed≤0 / 循环包装都在 advanceAnimation 里
+    //（v1.2 起槽时钟也在其中推进）。playhead 镜像单向（引擎 → timeline），
+    // 全程抑制 listener 回写。
     renderer_.advanceAnimation(delta);
     syncPlaybackFromEngine();
+
+    // v1.2：选中实体绑定 clip 时，timeline 镜像该实体的槽时钟。
+    const std::uint64_t selected = context_.selection();
+    if (selected != 0)
+    {
+        std::size_t boundClip = 0;
+        if (renderer_.entityClipBound(selected - 1, boundClip))
+        {
+            float slotTime = 0.0f;
+            float speed = 1.0f;
+            bool paused = false, loop = true;
+            renderer_.entityClipTime(selected - 1, slotTime);
+            renderer_.entityClipPlayback(selected - 1, speed, paused, loop);
+            syncingTimeline_ = true;
+            shell_.timeline().set_playhead(slotTime);
+            shell_.timeline().set_loop(loop);
+            if (paused)
+                shell_.timeline().pause();
+            else
+                shell_.timeline().play();
+            syncingTimeline_ = false;
+        }
+    }
 
     // 引擎侧外部改动（Inspector 的 Paused/Speed 行、E10 的 Play/Stop）反向
     // 同步 timeline 播放态；mismatch 才调（内部抑制 listener 回写）。
@@ -169,6 +212,85 @@ void timeline_bridge::tick(float delta, bool selftestTimeline)
         selftestDone_ = true;
         runSelftest();
     }
+
+    if (clipsPending_ && !clipsDone_ && renderer_.worldGeneration() != 0
+        && renderer_.hasAnimation())
+        runClipsSelftest();
+}
+
+// ---- --selftest-clips：双实体各自绑定不同 clip、各自时钟 ----------------
+
+void timeline_bridge::runClipsSelftest()
+{
+    // 找两个被动画通道命中的在场景节点（showcase 的 clip 驱动多个节点）。
+    std::vector<std::size_t> animated;
+    for (const mr::asset::AnimationChannel& channel :
+        renderer_.scene().animations.front().channels)
+        if (channel.node >= 0 && renderer_.scene().nodes[channel.node].inScene
+            && std::find(animated.begin(), animated.end(),
+                   std::size_t(channel.node)) == animated.end())
+            animated.push_back(std::size_t(channel.node));
+    if (animated.size() < 2 || renderer_.scene().animations.size() < 2)
+    {
+        mr::logInfo("selftest clips: need 2 animated nodes and 2 clips — got %d/%d",
+            int(animated.size()), int(renderer_.scene().animations.size()));
+        clipsDone_ = true;
+        return;
+    }
+    const std::size_t nodeA = animated[0];
+    const std::size_t nodeB = animated[1];
+
+    if (!renderer_.bindEntityClip(nodeA, 0) || !renderer_.bindEntityClip(nodeB, 1))
+    {
+        mr::logInfo("selftest clips: bind refused");
+        clipsDone_ = true;
+        return;
+    }
+    auto sampleWorld = [&](std::size_t node, std::vector<float>& out)
+    {
+        mr::NodeSnapshot snapshot;
+        out.clear();
+        if (renderer_.nodeSnapshot(node, snapshot))
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    out.push_back(snapshot.world[r][c]);
+    };
+
+    const float halfA = renderer_.scene().animations[0].duration * 0.5f;
+    const float halfB = renderer_.scene().animations[1].duration * 0.5f;
+    std::vector<float> a0, aMid, a0Again, b0, bMid;
+    renderer_.seekEntityClip(nodeA, 0.0f);
+    sampleWorld(nodeA, a0);
+    renderer_.seekEntityClip(nodeA, halfA);
+    sampleWorld(nodeA, aMid);
+    renderer_.seekEntityClip(nodeA, 0.0f);
+    sampleWorld(nodeA, a0Again);
+    renderer_.seekEntityClip(nodeB, 0.0f);
+    sampleWorld(nodeB, b0);
+    renderer_.seekEntityClip(nodeB, halfB);
+    sampleWorld(nodeB, bMid);
+
+    const bool aMoves = a0 != aMid;
+    const bool aDeterministic = a0 == a0Again;
+    const bool bMoves = b0 != bMid;
+    const bool independent = a0 != b0;
+    mr::logInfo("selftest clips: A(node %d clip0) moves=%d deterministic=%d | B(node %d clip1) moves=%d | independent=%d",
+        int(nodeA), int(aMoves), int(aDeterministic), int(nodeB), int(bMoves),
+        int(independent));
+
+    std::vector<float> aBound;
+    renderer_.seekEntityClip(nodeA, halfA);
+    sampleWorld(nodeA, aBound);
+    renderer_.unbindEntityClip(nodeA);
+    std::vector<float> aUnbound;
+    sampleWorld(nodeA, aUnbound);
+    mr::logInfo("selftest clips: unbind A -> pose changed=%d (global clip takes over)",
+        int(aBound != aUnbound));
+
+    const bool ok = aMoves && aDeterministic && bMoves && independent;
+    mr::logInfo("selftest clips: %s | ledger %d live", ok ? "PASS" : "FAIL",
+        mr::gpu::liveResourceCount(nullptr));
+    clipsDone_ = true;
 }
 
 // ---- --selftest-timeline ------------------------------------------------

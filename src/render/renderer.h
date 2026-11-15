@@ -731,6 +731,43 @@ public:
     void seekAnimation(float time);
     void resetAnimation();
     void advanceAnimation(float deltaSeconds);
+
+    // Per-entity animation bindings (v1.2). A slot pins one scene node to one
+    // clip at its own clock; the slot owns the node's whole subtree (channels
+    // targeting inside it follow the slot's clip, the global clip skips the
+    // subtree; unbound nodes keep following the global clip). Slots carry their
+    // own time/speed/paused/loop and are cleared whenever a scene install
+    // re-numbers node indices (initializeAnimation).
+    struct AnimationSlot
+    {
+        std::size_t node = 0;
+        std::size_t clip = 0;
+        float time = 0.0f;
+        float speed = 1.0f;
+        bool paused = false;
+        bool loop = true;
+    };
+    bool bindEntityClip(std::size_t entity, std::size_t clip);
+    bool unbindEntityClip(std::size_t entity);
+    bool seekEntityClip(std::size_t entity, float time);
+    bool setEntityClipPlayback(std::size_t entity, float speed, bool paused, bool loop);
+    bool entityClipBound(std::size_t entity, std::size_t& outClip) const;
+    bool entityClipTime(std::size_t entity, float& outTime) const;
+    bool entityClipPlayback(std::size_t entity, float& outSpeed, bool& outPaused,
+        bool& outLoop) const;
+    std::size_t entityClipSlotCount() const { return animationSlots_.size(); }
+    // v1.2: slot-table enumeration for serialization (snapshot save).
+    bool entitySlotAt(std::size_t slotIndex, AnimationSlot& out) const
+    {
+        if (slotIndex >= animationSlots_.size()) {
+            return false;
+        }
+        out = animationSlots_[slotIndex];
+        return true;
+    }
+    // v1.2: the clips whose channels target inside the entity's subtree, in
+    // load order — what mr_entity_clip_info publishes.
+    std::vector<std::size_t> entityTouchingClips(std::size_t entity) const;
     // Fixed-step fold (M9-01): consumes the entity and light write flags the
     // same way the top of renderContent does, so a step that wrote either table
     // is applied before the next system of the same tick runs. A frame driven
@@ -1419,6 +1456,12 @@ private:
     // with (visibility stamp, light reselect, TAA history).
     void collectSubtreeNodes(std::size_t root, std::vector<std::size_t>& out) const;
     void finishStructuralEdit();
+    // v1.2: the layered-clip mixer. Builds the layer table (global clip over
+    // nodes no slot owns, then one layer per slot over its own subtree) and
+    // evaluates it into animationPose_; per-slot clocks advance in advanceSlots.
+    void applyMixerPose(float globalTime);
+    bool advanceSlots(float deltaSeconds);
+    AnimationSlot* findSlot(std::size_t entity);
     bool createFullscreenPipeline(
         SDL_GPUShader* vertexShader,
         SDL_GPUShader* fragmentShader,
@@ -2144,6 +2187,7 @@ private:
     // flushEntityTransforms. Cleared again at the load tail, so a write never
     // outlives the scene it addressed.
     bool entityTransformsDirty_ = false;
+    std::vector<AnimationSlot> animationSlots_;
     // Set by a runtime light write (M12-03 E3); consumed at most once per drawn
     // frame, and a skipped frame leaves it pending.
     bool lightsDirty_ = false;

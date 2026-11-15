@@ -314,6 +314,9 @@ _Static_assert(
 _Static_assert(
     MR_ENTITY_INDEX_NONE == UINT32_MAX,
     "the structural-edit parent sentinel is the absent index");
+_Static_assert(
+    MR_ENTITY_CLIP_INFO_V0_SIZE == 12,
+    "MrEntityClipInfo v0 spans size, clip_index and duration");
 
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
@@ -534,6 +537,14 @@ static void testEntityStructureGuards(void)
     CHECK(mr_entity_reparent(0, 0, MR_ENTITY_INDEX_NONE) == MR_ERR_INVALID_ARGUMENT);
     CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
     CHECK(strcmp(text, "mr_entity_reparent: renderer is null.") == 0);
+
+    CHECK(mr_entity_clip_info(0, 0, 0, 0, 0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_entity_clip_info: renderer is null.") == 0);
+
+    CHECK(mr_entity_clip_bind(0, 0, 0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_entity_clip_set_playback(0, 0, 0) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_entity_clip_unbind(0, 0) == MR_ERR_INVALID_ARGUMENT);
 }
 
 static void testNullHandleIsRejected(void)

@@ -8,7 +8,7 @@ frozen run package, so this checker pins its own counts instead of touching
 check_docs' M4-04 FROZEN table.
 
 Checks:
-  * exact file set / counts (237 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib +
+  * exact file set / counts (254 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib +
     8 static archives + 3 headers + 75 SDL3 headers + 1 manifest + 114 shaders
     + 30 licenses + 1 declaration + 1 README), no extras;
   * headers and README byte-equal to the tree; version header says ABI 0 / 0.1.0;
@@ -121,9 +121,9 @@ def main():
     }
     expected = {"dll": 1, "lib": 1, "sdl_dll": 1, "sdl_lib": 1, "static_lib": 8,
                 "header": 3, "sdl_header": 75, "manifest": 1, "shader": 114,
-                "license": 30, "declaration": 1, "readme": 1}
-    if len(relative) != 237:
-        fail("sdk has %d files, expected 237" % len(relative))
+                "license": 47, "declaration": 1, "readme": 1}
+    if len(relative) != 254:
+        fail("sdk has %d files, expected 254" % len(relative))
     for key, value in expected.items():
         if counts[key] != value:
             fail("sdk %s count %d != %d" % (key, counts[key], value))
@@ -140,9 +140,9 @@ def main():
         if any(forbidden in name for name in relative):
             fail("sdk carries a forbidden entry: %s" % forbidden)
     if not problems:
-        ok("files: 237 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + "
+        ok("files: 254 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + "
            "8 static archives + 3 public headers + 75 SDL3 headers + 1 manifest + "
-           "114 shaders + 30 licenses + 1 declaration + 1 README")
+           "114 shaders + 47 licenses + 1 declaration + 1 README")
 
     for name, source in (("include/mr/mr.h", HEADER),
                          ("include/mr/mr_interop.h", INTEROP),
@@ -216,7 +216,7 @@ def main():
                                    (r"(\d+) SDL3\.dll", 1), (r"(\d+) SDL3\.lib", 1),
                                    (r"(\d+) 静态库", 8), (r"(\d+) 头", 78),
                                    (r"(\d+) 清单", 1), (r"(\d+) 着色器", 114),
-                                   (r"(\d+) 许可", 30), (r"(\d+) 声明", 1),
+                                   (r"(\d+) 许可", 47), (r"(\d+) 声明", 1),
                                    (r"(\d+) README", 1)):
                 hit = re.search(pattern, found.group(2))
                 if not hit or int(hit.group(1)) != value:
