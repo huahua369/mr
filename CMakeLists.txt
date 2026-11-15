@@ -433,6 +433,9 @@ endif()
 # (shell/outliner/property/viewport/command_stack).  The exe links mr_core
 # and the two vgui static libs; no DLL mirror is shipped — the editor is
 # a self-contained dev tool that always uses the static CRT form.
+# The scene snapshot (v1.1) serializes with nlohmann/json; the imported
+# target is directory-scoped to external/vgui, so the root re-finds it.
+find_package(nlohmann_json CONFIG REQUIRED)
 add_executable(mr_editor
   sample/editor/main.cpp
   sample/editor/outliner_bridge.cpp
@@ -441,12 +444,14 @@ add_executable(mr_editor
   sample/editor/commands.cpp
   sample/editor/asset_bridge.cpp
   sample/editor/timeline_bridge.cpp
+  sample/editor/scene_document.cpp
 )
 target_link_libraries(mr_editor
   PRIVATE
     mr_core
     vgui::vgui
     vgui::editor_kit
+    nlohmann_json::nlohmann_json
 )
 # The editor resolves shaders/ and assets/ next to its own exe, exactly like
 # the CLI does, so it shares the same staged runtime directory.

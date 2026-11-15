@@ -5226,6 +5226,20 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **v0 收官门禁普查（2026-11-14 晚，作者「继续」指令）**：把 E03–E06 各节登记的「27 份历史门禁只重钉未整跑」债升级为精确台账。第一轮整跑（驱动 `out/e10-closure-gates.txt`，逐份日志 `out/mXX-verify-e10-rerun.log`）：**25 份跑完全红、m9-01 中途卡死停跑、m9-02 未达——0 绿**。红因五类 + 两类链式依赖：① shader 普查针 `manifest=110 dxil=55 spv=55`（现行 `114/57/57`，M13/M16/M17 加着色器后未回头重钉，28 份文件命中）——本轮已把债范围内 27 份全部改到 `114/57/57`；② CLI 表面 `flags = 79`（现行 80）——27 份已改；③ 许可证普查 `14 ports, 30 files`（现行 31/47，**E02 重钉就漏掉的更老债**）——27 份已改；④ 符号尾断言（M9 时代的「最后符号」清单，M17-01 四符号合法追加在其后）+ 块起始行 `406` 时代钉（现行 492）——m10-04 / m12-01 等，**未修**（每份断言形状各异）；⑤ 符号计数普查 `97/97/97`（M7 时代）→ 106——m7-07，**未修**。链式依赖：m11-08 读 m11-07 的当轮结果（静态闭包已过，等 m11-07 绿）；m10-04 读归档的 m10-03 证据（需 m10-03 先绿再归档）；m10-03 首轮撞上共享构建树的瞬时 mr.exe 冲突（需独占跑）；m9-01 卡死（其自带的两阶段重钉机写出 24 份候选后停摆，待查）。**结论**：这不是 E03–E06 重钉的债——是 M11/M13/M17/E02 四轮演进从未回头重钉 M7–M13 门禁的**存量债**；清偿 = 逐份法证级重钉（符号尾/块行/普查/归档证据四层）+ 依赖序整跑，约「E02 形态」的里程碑级工程，待拍板。本轮已落地的部分：三类机械针（①②③）在 27 份范围内全部修正，第二轮整跑待续。
 
+## v1.1 场景序列化（2026-11-15，作者指令「继续 场景序列化」；计划 §1.3 裁定形态「场景快照 JSON」落地，§2.1 的 scene_document 盒子成真文件）
+
+**拍板**：自有 JSON 快照（非 glTF 回写——技术栈行的「导出占位」继续占位）。快照 = 已装载源列表 + 全部运行期编辑的完备状态（结构增删改父、TRS、可见性、显示名、锁定、材质 19 因子组、灯 5 值），与源文件绑定。
+
+**落点**：新文件 `sample/editor/scene_document.{h,cpp}`（nlohmann/json——vgui 的 `find_package` 目标目录级，根 CMakeLists 补 `find_package` + 链接行）。**save**：全量倾出（节点表含墓碑、TRS 走 readEditableTransform、显示名存 override 原文、锁存宿主侧状态；材质/灯全表）。**open**：读 JSON → `requestModelLoad(vector<string>)`（多源按序合并、resetSources）→ pending-apply 状态机等落地。**apply 分相**：形状校验（表大小 = 快照基线槽 + 追加数、in-scene 口径排除追加）→ A 墓碑移除（顶层根）→ B 运行期追加按 index 序重 add（old→new 父映射，E06 模式）→ C 基线 reparent 差分 → D TRS/可见性 diff（matrix 节点 materialize 后写回 = 视觉无损）→ E 显示名/锁恢复 → F 材质/灯逐字段 diff → `refreshAfterStructureChange()`（**新增 outliner_bridge 公有方法**：重建行缓存 + 树投影 + mutation 钩子——apply 重加节点的行 UI 必须打最新投影）→ 命令栈清空（world 变更语义）。try/catch 包裹（json 异常 → 三层提示，杜绝裸崩）。outliner_bridge 增 `displayOverride`/`isLocked`/`restoreLock` 访问器。File 菜单：Save = 快照路径已定则直写、否则走 Save As 对话框（`vgui::save_file`，filter `*.mrscene`）；Open 对话框三 filter（.mrscene/.glTF/All）按扩展名分流；New 按当前文档类型分流（快照重应用 / 模型重载）。`--selftest-serialize`（自检链 stage 6）。
+
+**调试战记（三轮定位两类崩）**：① 合跑中 asset 门 FAIL → 六自检并发时 asset 的异步 world-add 被 file 的 requestModelLoad 顶掉（引擎「新请求替换在途请求」）→ 自检改**阶段串行**（各桥 `selftestFinished()` + main 阶段链，closure 提交 a598c08）；② 序列化自检两项崩：in-scene 形状校验误把追加节点算进基线对比（修正口径）+ `attenuation_distance` 的无穷大经 nlohmann dump → JSON null → 应用侧读回 float 抛 type_error.302 裸崩（修：非有限值序列化为 null、应用侧按字段语义还原为无穷、diff 把 null/inf 视为等价）+ 快照应用后 outliner 投影过期导致行 UI 打空（修：`refreshAfterStructureChange`）。中途的 exit=139 系 .h/.cpp 编辑序列不一致的中间态构建，最终完整构建干净。
+
+**读数**（`--frames 600 --hidden --selftest-serialize`）：`saved snapshot mrscene-selftest.mrscene (12 nodes, 10 materials, 0 lights)` → `reloaded to defaults (generation 2, count 11)` → apply A–F 全相 → `restored added node 11 parent=1 trs=[1.00 2.00 3.00] visible=0`、`name='Serialized' locked=1 metallic=0.420 node5visible=0` → **`ALL RESTORED`**、`ledger ok: 0 live`；连跑两次 exit=0 非偶发。合跑七自检（+serialize）全绿。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：CMake +4 行（注释 + find_package + 源文件 + 链接）→ `start 492 → 497`、`fatal [367, 706] → [367, 711]`（18 + 27 份 gate、`m10-04` 头注、`m10-01` 红臂）；静态段干跑（m11-08）全绿。期间门禁马拉松中断留下的半建构建树由全量重恢复（CTest 一度 6/6 Not Run → 全量 build 后 6/6 绿）。
+
+**没证明 / 限制**：灯臂无 fixture 覆盖（pbr 无灯，序列化含灯但自检未验）；交互验收（Ctrl+S/Ctrl+O 全流程）是作者手工项；快照与源文件绑定（源变更拒载）；无跨版本迁移（version 字段预留）；glTF 导出继续占位；撤销不跨 Save/Open；动画态/时间轴视图态不入快照；多源快照（E07 挂载后的 world）的 save 已支持、open 多源还原走 vector 装载但自检未覆盖多源组合。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

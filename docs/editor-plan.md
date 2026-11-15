@@ -1,6 +1,6 @@
 # MR 场景编辑器规划
 
-> 状态：**v0 全部里程碑（E01–E10）已落地**（E01–E02 2026-11-13、E03–E10 2026-11-14，见 `docs/implementation-checklist.md` 的 E01–E10 各节）。本文是 editor exe 的顶层设计，覆盖里程碑切分、模块边界、关键数据流和验证口径；v1 方向（场景序列化/glTF 回写、逐实体动画、物理接入、Game 视口 pose 级拆分）见各节「没证明 / 限制」。
+> 状态：**v0 全部里程碑（E01–E10）已落地**（E01–E02 2026-11-13、E03–E10 2026-11-14，见 `docs/implementation-checklist.md` 的 E01–E10 各节）；**v1.1 场景序列化已落地**（2026-11-15）。本文是 editor exe 的顶层设计，覆盖里程碑切分、模块边界、关键数据流和验证口径；v1 剩余方向（glTF 回写、逐实体动画、物理接入、Game 视口 pose 级拆分）与历史门禁清偿债见各节「没证明 / 限制」。
 >
 > 前置：仓库树（M17-01 之后）、`docs/editor-runtime-reassessment-2026-11-12.md`、`include/mr/mr.h`、`external/vgui/docs/editor_roadmap.md`。
 

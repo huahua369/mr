@@ -58,9 +58,18 @@ public:
 
 	// 显示名（override → 场景名 → "Node N"）；Inspector 的 Name 行读它。
 	std::string displayName(std::uint64_t id) const;
+	// 显示层 override 原文（无 override 返回空）——场景序列化的存/取用。
+	std::string displayOverride(std::uint64_t id) const
+	{
+		const auto it = nameOverrides_.find(id);
+		return it != nameOverrides_.end() ? it->second : std::string();
+	}
 	// E06：显示层 override 的外部维护——Add Empty 命名、Delete 撤销迁移。
 	void setDisplayName(std::uint64_t id, const std::string& name);
 	void clearDisplayName(std::uint64_t id);
+	// 锁（宿主侧状态）的读取与恢复——场景序列化用。
+	bool isLocked(std::uint64_t id) const { return locked_.count(nodeFromId(id)) != 0; }
+	void restoreLock(std::uint64_t id, bool locked);
 
 	// E04：重命名/可见性/结构编辑（复制、删除）之后触发；main.cpp 把它接到
 	// inspector_bridge::refreshGrid()，E05 的 gizmo 拖拽走同一入口。
@@ -70,6 +79,10 @@ public:
 	// E06：右键 new_child/duplicate/remove 委托给 structure_editor（命令栈 +
 	// 拒绝提示）；未设置时保持 E03 内联行为。
 	void set_structure_facade(structure_editor* facade) { facade_ = facade; }
+
+	// v1.1：外部（scene_document 快照应用）改完引擎结构后调用——重建行缓存
+	// + 树投影 + mutation 钩子。任何打到过期投影的行 UI 调用都会落空。
+	void refreshAfterStructureChange();
 
 private:
 	// vgui object_id = mr 节点索引 + 1（vgui 0 = invalid，而节点 0 合法）。
