@@ -230,6 +230,25 @@ void outliner_bridge::clearDisplayName(std::uint64_t id)
         shell_.scene().scene_row_changed(id);
 }
 
+void outliner_bridge::restoreLock(std::uint64_t id, bool locked)
+{
+    const std::size_t node = nodeFromId(id);
+    if (!hasNode(id))
+        return;
+    if (locked)
+        locked_.insert(node);
+    else
+        locked_.erase(node);
+    shell_.scene().set_object_locked(id, locked);
+}
+
+void outliner_bridge::refreshAfterStructureChange()
+{
+    refreshTree();
+    shell_.scene().scene_changed();
+    notifyMutation();
+}
+
 void outliner_bridge::refreshTree()
 {
     roots_.clear();

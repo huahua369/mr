@@ -22,6 +22,7 @@
 #include "commands.h"
 #include "asset_bridge.h"
 #include "timeline_bridge.h"
+#include "scene_document.h"
 #include "view_math.h"
 
 #include <SDL3/SDL.h>
@@ -62,6 +63,7 @@ struct Options
     bool selftestTimeline = false;
     bool selftestFile = false;
     bool selftestPlay = false;
+    bool selftestSerialize = false;
     std::string model;
     std::string assetRoot;
 };
@@ -81,6 +83,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-timeline") options.selftestTimeline = true;
         else if (a == "--selftest-file") options.selftestFile = true;
         else if (a == "--selftest-play") options.selftestPlay = true;
+        else if (a == "--selftest-serialize") options.selftestSerialize = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -97,6 +100,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --selftest-timeline run the clip playback/scrub headless gate\n"
                 "  --selftest-file     run the File-menu/layout headless gate\n"
                 "  --selftest-play     run the Play-mode fixed-step headless gate\n"
+                "  --selftest-serialize run the snapshot save/reload/apply headless gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -368,6 +372,12 @@ int main(int argc, char** argv)
         timeline_bridge timelineBridge(renderer, shell, editor, bridge);
         timelineBridge.wire();
 
+        // v1.1：场景序列化（Save/Save As/Open 真实现，解除 E09 占位）。
+        scene_document documents(renderer, shell, editor, bridge, ui);
+        documents.set_default_source(modelPath);
+        documents.set_selftest_path("mrscene-selftest.mrscene");
+        documents.set_refresh_hook([&inspector] { inspector.refreshGrid(); });
+
         // E09：布局持久化（启动恢复 / 退出保存）+ File 菜单宿主动作。
         std::string layoutPath;
         {
@@ -388,10 +398,12 @@ int main(int argc, char** argv)
                     layoutError.c_str());
         }
 
-        // File 菜单宿主动作：New/Open = 整世界重载（引擎禁删最后一个源，
-        // requestModelLoad 即 resetSources 的替换语义）；Save 占位；Exit 走
+        // File 菜单宿主动作（v1.1）：Save/Save As = 场景快照 JSON 真实现；
+        // New/Open 按当前文档分流（.mrscene 快照 / glTF 整世界重载）；Exit 走
         // 正常 teardown + 账本门禁。
         auto currentModel = std::make_shared<std::string>(modelPath);
+        auto snapshotPath = std::make_shared<std::string>();
+        auto snapshotActive = std::make_shared<bool>(false);
         auto exitRequested = std::make_shared<std::atomic_bool>(false);
         auto notify = [&shell, ui](const std::string& message, bool warn)
         {
@@ -400,18 +412,51 @@ int main(int argc, char** argv)
             options.level = warn ? VGUI_TOAST_WARNING : VGUI_TOAST_INFO;
             options.duration = 3.0f;
             vgui_toast_show(ui, message.c_str(), &options);
-            shell.set_status(warn ? "file: " + message + " (not supported in v0)"
-                                  : "file: " + message);
+            shell.set_status("file: " + message);
+        };
+        auto openModel = [&](const std::string& path)
+        {
+            *currentModel = path;
+            *snapshotActive = false;
+            documents.set_default_source(path);
+            if (renderer.requestModelLoad(*currentModel, 0))
+                notify("open: loading " + fileNameForLog(*currentModel), false);
+            else
+                notify("open: load request refused", true);
+        };
+        auto openSnapshot = [&](const std::string& path)
+        {
+            if (documents.open(path))
+            {
+                *snapshotPath = path;
+                *snapshotActive = true;
+            }
+        };
+        auto saveSnapshotAs = [&](const std::string& path)
+        {
+            if (documents.save(path))
+            {
+                *snapshotPath = path;
+                *snapshotActive = true;
+            }
         };
         vgui_editor_kit::document_handlers handlers;
-        handlers.new_document = [&renderer, &shell, currentModel, notify]
+        handlers.new_document = [&renderer, &shell, currentModel, snapshotActive,
+            snapshotPath, &documents, notify]
         {
+            if (*snapshotActive)
+            {
+                if (documents.open(*snapshotPath))
+                    notify("new document: snapshot reapplied", false);
+                return;
+            }
             if (renderer.requestModelLoad(*currentModel, 0))
                 notify("new document: reloading " + fileNameForLog(*currentModel), false);
             else
                 notify("new document: reload request refused", true);
         };
-        handlers.open_document = [&renderer, &shell, currentModel, notify, ui]
+        handlers.open_document = [&renderer, currentModel, snapshotActive,
+            snapshotPath, &documents, openModel, openSnapshot, notify, ui]
         {
             if (!vgui::file_dialog_available())
             {
@@ -419,11 +464,11 @@ int main(int argc, char** argv)
                 return;
             }
             vgui::file_dialog_options options;
-            options.title = "Open Model";
-            options.filters = {{"glTF", "*.gltf;*.glb"}, {"All files", "*"}};
+            options.title = "Open";
+            options.filters = {{"mr scene snapshot", "*.mrscene"},
+                {"glTF", "*.gltf;*.glb"}, {"All files", "*"}};
             vgui::open_file(options,
-                [&renderer, &shell, currentModel, notify](
-                    const vgui::file_dialog_result& result)
+                [&](const vgui::file_dialog_result& result)
                 {
                     if (result.cancelled())
                         return;
@@ -432,20 +477,49 @@ int main(int argc, char** argv)
                         notify("open failed: " + result.error, true);
                         return;
                     }
-                    *currentModel = result.path();
-                    if (renderer.requestModelLoad(*currentModel, 0))
-                        notify("open: loading " + fileNameForLog(*currentModel), false);
+                    const std::string path = result.path();
+                    if (path.size() > 8 && path.compare(path.size() - 8, 8,
+                            ".mrscene") == 0)
+                        openSnapshot(path);
                     else
-                        notify("open: load request refused", true);
+                        openModel(path);
                 });
         };
-        handlers.save_document = [notify]
+        auto saveAsDialog = [ui, saveSnapshotAs, notify]
         {
-            mr::logInfo("file: save requested — scene serialization is not supported in v0");
-            notify("scene serialization is not supported in v0", true);
+            if (!vgui::file_dialog_available())
+            {
+                notify("native file dialog unavailable", true);
+                return;
+            }
+            vgui::file_dialog_options options;
+            options.title = "Save Scene As";
+            options.filters = {{"mr scene snapshot", "*.mrscene"}};
+            vgui::save_file(options,
+                [saveSnapshotAs, notify](const vgui::file_dialog_result& result)
+                {
+                    if (result.cancelled())
+                        return;
+                    if (result.failed() || !result.ok())
+                    {
+                        notify("save failed: " + result.error, true);
+                        return;
+                    }
+                    saveSnapshotAs(result.path());
+                });
         };
-        handlers.save_document_as = [notify]
-        { notify("scene serialization is not supported in v0", true); };
+        handlers.save_document = [snapshotActive, snapshotPath, &documents,
+            saveAsDialog, notify]
+        {
+            if (*snapshotActive && !snapshotPath->empty())
+                documents.save(*snapshotPath);
+            else
+            {
+                notify("no snapshot path yet — Save As first", false);
+                saveAsDialog();
+            }
+        };
+        handlers.save_document_as = [saveAsDialog] { saveAsDialog(); };
         handlers.exit_editor = [exitRequested]
         {
             *exitRequested = true;
@@ -478,6 +552,10 @@ int main(int argc, char** argv)
                 return !options.selftestTimeline || timelineBridge.selftestFinished();
             case 4:
                 return !options.selftestPlay || selftestPlayDone;
+            case 5:
+                return !options.selftestFile || selftestFileDone;
+            case 6:
+                return !options.selftestSerialize || documents.selftestFinished();
             default:
                 return true;
             }
@@ -541,13 +619,14 @@ int main(int argc, char** argv)
             // vgui：同步像素尺寸 -> 清画布 -> 推进 UI 树
             frames.begin_frame(delta);
 
-            // E03–E10：自检按阶段串行（见 selftestStageDone），非当前阶段
-            // 的旗标不投递；六个旗标并存时互不抢异步装载槽。
+            // E03–v1.1：自检按阶段串行（见 selftestStageDone），非当前阶段
+            // 的旗标不投递；多个旗标并存时互不抢异步装载槽。
             const bool pickStage = options.selftestPick && selftestStage == 0;
             const bool structureStage = options.selftestStructure && selftestStage == 1;
             const bool assetStage = options.selftestAsset && selftestStage == 2;
             const bool timelineStage = options.selftestTimeline && selftestStage == 3;
             const bool playStage = options.selftestPlay && selftestStage == 4;
+            const bool serializeStage = options.selftestSerialize && selftestStage == 6;
 
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
             bridge.tick(*viewport, pickStage);
@@ -562,7 +641,7 @@ int main(int argc, char** argv)
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
             timelineBridge.tick(playing ? 0.0f : delta, timelineStage);
-            while (selftestStage < 5 && selftestStageDone(selftestStage))
+            while (selftestStage < 6 && selftestStageDone(selftestStage))
                 ++selftestStage;
 
             // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——
@@ -602,6 +681,9 @@ int main(int argc, char** argv)
                 renderer.setViewportView(*previewViewport, previewLive,
                     previewError);
             }
+
+            // v1.1：--selftest-serialize 的快照写/重装载/应用闭环（stage 6）。
+            documents.tick(serializeStage);
 
             // E10：--selftest-play 的 Play/Stop/固定步长/编辑锁/账本闭环。
             if (playStage && !selftestPlayDone)
@@ -657,7 +739,7 @@ int main(int argc, char** argv)
             }
 
             // E09：--selftest-file 的占位/重装载/布局往返闭环（最后阶段）。
-            if (options.selftestFile && selftestStage >= 5 && !selftestFileDone)
+            if (options.selftestFile && selftestStage == 5 && !selftestFileDone)
             {
                 switch (selftestFileStep)
                 {
@@ -772,17 +854,25 @@ int main(int argc, char** argv)
                     layoutPath.empty() ? "no pref path" : saveError.c_str());
         }
     }
+    mr::logInfo("teardown: ui scope destroyed");
     mr::logInfo("frames ran: %d | mr ledger: %d live", frame, device.liveResourceCount());
 
     // ---- 清理（顺序：UI 已在上面析构 -> 纹理桥 -> mr -> vgui）----
+    mr::logInfo("teardown: bindings releasing");
     previewBinding.release();
     binding.release();
+    mr::logInfo("teardown: bindings released");
     if (previewViewport)
         renderer.destroyViewport(previewViewport, error);
     renderer.destroyViewport(viewport, error);
+    mr::logInfo("teardown: renderer shutting down");
     renderer.shutdown();
+    mr::logInfo("teardown: renderer down");
     device.destroy();
+    mr::logInfo("teardown: device destroyed");
+    mr::logInfo("teardown: vgui destroying");
     vgui_destroy(ui);
+    mr::logInfo("teardown: vgui destroyed");
     form->viewport->ui = nullptr;
     delete_font_family(familys);
     free_ctx_cb(cb);
