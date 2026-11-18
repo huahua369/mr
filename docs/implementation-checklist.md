@@ -5250,13 +5250,29 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **编辑器落点**：Inspector Animation 组升级——Active Clip 行改**可写**（choices = "(global)" + 命中子树 clip；选择 = bind/unbind）；绑定后追加 Clip Time（seekEntityClip）/ Clip Speed / Clip Paused 行（`entityClipPlayback` 读回）。timeline_bridge：选中实体有绑定时 playhead/scrub/播放态驱动该实体槽（`seekEntityClip`/`entityClipPlayback`），否则全局——change_listener 与 tick 镜像都按绑定分流。scene_document 快照格式加 `"slots"`（v1.1 快照向后兼容）+ apply 相 G 恢复绑定。`--selftest-clips`（自检链 stage 7）。
 
-**调试战记**：① 合跑帧预算——stage 链越长前面阶段吃帧越多，900 帧不够八阶段（1500 帧全通）；② 合跑的 clips 臂要求动画 fixture（`hasAnimation` 门），默认 pbr 模型下静默跳过（有日志无断言）；③ `AnimationSlot` 是嵌套类——类外定义需 `Renderer::AnimationSlot` 限定；④ capi 的 `beginQuery` 是四参（含 out 空检查），无 out 的 bind/unbind 走 `beginHandle`；⑤ **环境性破坏修复**：VCPKG_ROOT 迁移后 `MR_SDL3_DYNAMIC_ROOT` 带反斜杠写进 cmake_install.cmake → install 时 `\s` 非法转义、SDK 打包崩 → CMakeLists 加 `cmake_path(... NORMALIZE)` 归一化。
+**调试战记**：① 合跑帧预算——stage 链越长前面阶段吃帧越多，900 帧不够八阶段（1500 帧全通）；② 合跑的 clips 臂要求动画 fixture（`hasAnimation` 门），默认 pbr 模型下静默跳过（有日志无断言）；③ `AnimationSlot` 是嵌套类——类外定义需 `Renderer::AnimationSlot` 限定；④ capi 的 `beginQuery` 是四参（含 out 空检查），无 out 的 bind/unbind 走 `beginHandle`；⑤ **环境性破坏修复**：VCPKG_ROOT 迁移到新盘符后 `MR_SDL3_DYNAMIC_ROOT` 带反斜杠写进 cmake_install.cmake → install 时 `\s` 非法转义、SDK 打包崩 → CMakeLists 加 `cmake_path(... NORMALIZE)` 归一化。
 
 **读数**：`--frames 600 --model assets/models/animation_showcase.glb --selftest-clips` → `A(node 2 clip0) moves=1 deterministic=1 | B(node 4 clip1) moves=1 | independent=1`、`unbind A -> pose changed=1`、**`selftest clips: PASS | ledger 0 live`**。八自检合跑（animation fixture，1500 帧）0 FAIL/MISMATCH、`ledger ok: 0 live`。`check_capi --manifest --dll`：**manifest=110 header=110 exported=110** PASS；`abi_ctypes` PASS；`check_sdk --require-docs` PASS（SDK 重发 **254 文件 / 47,019,376 B / sha256 84b03ff2… / 导出 110**——254 与 47 许可是 E02 许可证闭包的既有漂移同批修正）。编译 0 warning；CTest 6/6。
 
 **连带重钉**：CMake +6 行（4 符号 + 2 归一化）→ `start 497 → 500`、`fatal [367, 711] → [367, 718]`（27 份 gate）；符号增长类同批：`m15-00` 106→110 + mr.h 98,763→101,909 B、`m11-01` len(frozen) 106→110、`m9-01`/`m10-04` 符号尾改三段式（M9 五 + M17 四 + M18 四）+ 块行 406→500 + 字节数、`m12-01` len 106→110 + `names[83:]` 有界化、`m7-07` 97/97/97 → 110/110/110（**70aded0 的④⑤类债同批清偿**）；干跑 m11-08/m9-01 静态段全绿。
 
 **没证明 / 限制**：交互验收（Inspector 绑定行、timeline 双模式）是作者手工项；槽语义 = 子树独占后绑覆盖（无混合/交叉淡入淡出，M3-01 冻结口径延续）；重合并清槽（宿主重绑）；被绑实体 TRS 写入仍只写基线（clip 通道覆盖显示）；morph 多槽合并已由切片写法保证、自检未专项覆盖；release-notes 包内布局散文块的历史 102 漂移同批修正到 110；M7–M13 门禁的多层陈旧针（70aded0 ①②③类）已在本轮全部改到现行值，整跑转绿待下一轮门禁马拉松。
+
+## v1.3 物理接入（2026-11-18，作者指令「继续 物理接入」；M10-02 冻结契约的编辑器落地，库侧零改动）
+
+**语义拍板**：物理世界归宿主（本桥自建 Jolt PhysicsSystem，v1.3 不经 `mr_system_register`——编辑器不用 C ABI Session，固定步长循环是宿主的）；一体一节点（只挂根 + 单位缩放）；盒形状 = 子树世界包围盒的**保守包围盒近似**（v1 简化登记：非网格碰撞、无描述符 UI）；clip 驱动过滤（子树含通道目标节点的根不建体，M10-02 行 7）；贴地根（包围盒底贴场景最低面）建**静态**体（环境不坠落）；动态体 Play 起步**抬升 1.2 m 落下**（M10-03 drop 形态）；Stop = 还原 Play 前基线（Unity 语义 + 样例 restore 臂同形）；dt 只取 Play 的固定步长。
+
+**落点**：新文件 `sample/editor/physics_bridge.{h,cpp}`（pimpl 编译期双形态——Jolt 头全部挡在 .cpp 的 `#ifdef MR_EDITOR_PHYSICS` 内）。ON 形态（`MR_PHYSICS_JOLT=ON` + `MR_EDITOR_PHYSICS=1`）：Jolt v5.6.0 三件套 + Scenario（2 物体层/2 宽相层，接口成员先于 system——M10-00 生命周期教训）+ `TempAllocatorImpl 16MB` + `JobSystemSingleThreaded`；`playStart` 枚举合格根（单位缩放 + 子树包围盒非退化 + 非 clip 驱动）建动态体（阻尼 0、形状 = 子树包围盒半长）+ 贴地根建静态体 + 地面盒（顶面 = 场景包围盒 minY）+ 基线变换抓取；`playTick(dt)`：`system.Update(dt, 1)` → 逐动态体读位姿 → `setEntityTransform`（平移 = 基线 + 体位移 delta、旋转 = 体旋转、缩放保留、错误计数——冻结行 8/11）；`playStop`：基线还原 + 拆体。写回用 delta 平移而非绝对体心（体中心与根原点的初始偏移在 delta 里抵消）。main.cpp：`play.toggle` 接 playStart/playStop；固定步长循环 `physics.playTick(kPlayFixedDt)` 插在 `advanceAnimation` **之前**（M9 顺序：系统 → 动画 → 折叠）；`--selftest-physics`（自检链 stage 8）。CMake：`if(MR_PHYSICS_JOLT)` 块内 mr_editor 链 `Jolt::Jolt` + `MR_EDITOR_PHYSICS=1` 定义（+3 行）。
+
+**ON/OFF 双树**：ON 验证用独立 binaryDir `out/build/x64-release-jolt-editor`（`out/v13-on-editor.bat`：MR_PHYSICS_JOLT=ON + `CMAKE_PREFIX_PATH=out/vcpkg_installed_jolt/x64-windows-static`——复用 M10-00 的隔离 jolt 根，默认清单安装与许可普查 47/254 不动）。默认 OFF 树零行为变化（physics_bridge = stub，Play 退化为动画-only）。
+
+**调试战记**：① `AnimationSlot` 式嵌套类限定（`Renderer::AnimationSlot`）与 `beginQuery` 四参签名各踩一次（M18-01 同形教训）；② pimpl 双形态下 ON 方法体误用 `renderer_` 成员（桥只持 impl_）→ 统一归一化 `impl.renderer/impl.outliner` 路由；③ `mr::EntityTransform` 的字段是 `hasMatrix`（bool）不是 C ABI POD 的 `has_matrix`；④ **VCPKG_ROOT 迁移的环境性破坏**：`MR_SDL3_DYNAMIC_ROOT` 带反斜杠（`<盘>:\sdkcpkg/...`）写进 cmake_install.cmake → install 时 `\s` 非法转义、SDK 打包崩 → CMakeLists 加 `cmake_path(... NORMALIZE)`（v1.2 已带入，本轮归档）；⑤ 用户中途自行提交 `b92d99e "r"`（v1.3 中间态），其行位布局与我的重钉估值（503/721）差 2 行 → 以实测 501/719 为准重钉。
+
+**读数**：ON 树 `--frames 900 --hidden --selftest-physics` → `physics: world built | 8 dynamic body(s), ground y=0.00`（8 = 单位缩放几何根；贴地根建静态体）→ `after 120 ticks body node 4 y=-0.070 (start 1.100, fell=1)`（动态体下落 1.17 m 后触地，~7 cm 沉入 = AABB 保守盒近似）→ `stopped | bodies=0 | ledger 0 live`、exit=0。OFF 树八自检合跑 0 FAIL、`ledger ok: 0 live`；ON 树 physics 自检独立 PASS。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：CMake +3 行（v1.3 编辑器物理链接）→ `start 500 → 501`、`fatal [367, 718] → [367, 719]`（实测值为准——用户提交 `b92d99e` 的行位布局与 503/721 估值差 2，干跑复核后按 501/719 重钉 27 份 gate）。
+
+**没证明 / 限制**：交互验收（Play 下物体坠落观感、Game 视口同步）是作者手工项；AABB 盒近似（v1 简化）；物理结果不留盘（Stop 还原）；非 clip 驱动过滤按子树含通道目标判定；Jolt 世界只在 Play 存在（编辑态无物理预览）；贴地判定阈值 0.1 m；多源世界的 body 重建（generation 轮询）未在编辑器 Play 流分相处理（Play 内不换世界）；joltphysics 许可只在 ON 配置普查。
 
 ## 需尽早拍板的开放项
 
