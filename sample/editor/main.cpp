@@ -15,6 +15,7 @@
 #include "gpu/ledger.h"
 #include "platform/window.h"
 #include "render/renderer.h"
+#include "asset/gltf_write.h"
 
 #include "outliner_bridge.h"
 #include "inspector_bridge.h"
@@ -67,6 +68,7 @@ struct Options
     bool selftestSerialize = false;
     bool selftestClips = false;
     bool selftestPhysics = false;
+    bool selftestExport = false;
     std::string model;
     std::string assetRoot;
 };
@@ -89,6 +91,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-serialize") options.selftestSerialize = true;
         else if (a == "--selftest-clips") options.selftestClips = true;
         else if (a == "--selftest-physics") options.selftestPhysics = true;
+        else if (a == "--selftest-export") options.selftestExport = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -541,7 +544,10 @@ int main(int argc, char** argv)
         int selftestPhysicsStartFrame = 0;
         int selftestPhysicsStopFrame = 0;
         float selftestPhysicsStartY = 0.0f;
-        float selftestPhysicsRestY = 0.0f;
+        int selftestExportStep = 0;
+        bool selftestExportDone = false;
+        std::string exportPathInUse;
+        std::string selftestExportError;
 
         // 自检串行推进：异步 world-add（asset）与 requestModelLoad（file）
         // 共用一个请求槽，「新请求替换在途请求」——并发交错会让先发的装载被
@@ -571,6 +577,8 @@ int main(int argc, char** argv)
                 return !options.selftestClips || timelineBridge.clipsFinished();
             case 8:
                 return !options.selftestPhysics || selftestPhysicsDone;
+            case 9:
+                return !options.selftestExport || selftestExportDone;
             default:
                 return true;
             }
@@ -611,6 +619,43 @@ int main(int argc, char** argv)
         });
         shell.commands().set_checked("play.toggle", [&playing] { return playing; });
         shell.toolbar().add_command_button(shell.commands(), "play.toggle");
+        // v1.4：glTF 回写导出（File 菜单为构建期绑定不入菜单——快捷键/注册表可达）。
+        shell.commands().add("file.export_gltf", "Export glTF...",
+            [&renderer, &shell, ui, currentModel]
+        {
+            if (renderer.worldGeneration() == 0)
+            {
+                shell.set_status("export: no scene loaded");
+                return;
+            }
+            if (!vgui::file_dialog_available())
+            {
+                shell.set_status("export: native file dialog unavailable");
+                return;
+            }
+            vgui::file_dialog_options options;
+            options.title = "Export glTF";
+            options.filters = {{"glTF", "*.gltf"}, {"All files", "*"}};
+            vgui::save_file(options,
+                [&renderer, &shell, ui, currentModel](
+                    const vgui::file_dialog_result& result)
+                {
+                    if (result.cancelled())
+                        return;
+                    if (result.failed() || !result.ok())
+                    {
+                        shell.set_status("export failed: " + result.error);
+                        return;
+                    }
+                    std::string exportError;
+                    if (mr::asset::writeGltf(renderer.scene(), result.path(), exportError))
+                        shell.set_status("export: wrote " + fileNameForLog(result.path()));
+                    else
+                        shell.set_status("export failed: " + exportError);
+                });
+        });
+        shell.commands().set_shortcut("file.export_gltf",
+            vgui_editor_kit::command_shortcut::parse("Ctrl+Shift+E"));
         shell.refresh_commands();
 
         int selftestPlayStep = 0;
@@ -652,6 +697,7 @@ int main(int argc, char** argv)
             const bool serializeStage = options.selftestSerialize && selftestStage == 6;
             const bool clipsStage = options.selftestClips && selftestStage == 7;
             const bool physicsStage = options.selftestPhysics && selftestStage == 8;
+            const bool exportStage = options.selftestExport && selftestStage == 9;
 
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
             bridge.tick(*viewport, pickStage);
@@ -666,7 +712,7 @@ int main(int argc, char** argv)
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
             timelineBridge.tick(playing ? 0.0f : delta, timelineStage, clipsStage);
-            while (selftestStage < 8 && selftestStageDone(selftestStage))
+            while (selftestStage < 9 && selftestStageDone(selftestStage))
                 ++selftestStage;
 
             // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——
@@ -822,6 +868,69 @@ int main(int argc, char** argv)
                         selftestPlayDone = true;
                     }
                     break;
+                }
+            }
+
+            // v1.4：--selftest-export 的导出/重导入/逐项验证闭环（stage 9）。
+            if (exportStage && !selftestExportDone)
+            {
+                switch (selftestExportStep)
+                {
+                case 0:
+                    if (renderer.worldGeneration() == 0)
+                        break;
+                    exportPathInUse = "gltf-export-selftest.gltf";
+                    if (!mr::asset::writeGltf(renderer.scene(), exportPathInUse,
+                            selftestExportError))
+                    {
+                        mr::logInfo("selftest export: write failed: %s",
+                            selftestExportError.c_str());
+                        selftestExportDone = true;
+                        break;
+                    }
+                    selftestExportStep = 1;
+                    break;
+                case 1:
+                {
+                    // 重导入并逐项验证（headless loadGltf，无渲染器依赖）。
+                    mr::asset::Scene reimported;
+                    std::string loadError;
+                    if (!mr::asset::loadGltf(exportPathInUse, -1, reimported, loadError))
+                    {
+                        mr::logInfo("selftest export: reimport failed: %s", loadError.c_str());
+                        selftestExportDone = true;
+                        break;
+                    }
+                    const std::size_t nodes = std::count_if(
+                        renderer.scene().nodes.begin(), renderer.scene().nodes.end(),
+                        [](const mr::asset::SceneNode& n) { return n.inScene; });
+                    std::size_t vertices = 0, indices = 0;
+                    for (const mr::asset::Primitive& primitive : renderer.scene().primitives)
+                        if (primitive.enabled
+                            && (primitive.lod < 0 || primitive.lodLevel == 0))
+                        {
+                            vertices += primitive.vertexCount;
+                            indices += primitive.indexCount;
+                        }
+                    float metallic = 0.0f;
+                    if (!renderer.scene().materials.empty())
+                        metallic = renderer.scene().materials.front().metallicFactor;
+                    const bool countOk = reimported.nodes.size() == nodes
+                        && reimported.vertices.size() == vertices
+                        && reimported.indices.size() == indices;
+                    float reMetallic = -1.0f;
+                    if (!reimported.materials.empty())
+                        reMetallic = reimported.materials.front().metallicFactor;
+                    mr::logInfo("selftest export: nodes %d->%d verts %d->%d indices %d->%d | metallic %.3f->%.3f | %s",
+                        int(nodes), int(reimported.nodes.size()), int(vertices),
+                        int(reimported.vertices.size()), int(indices),
+                        int(reimported.indices.size()), double(metallic),
+                        double(reMetallic),
+                        countOk && std::fabs(reMetallic - metallic) < 1e-6f
+                            ? "ROUND-TRIP OK" : "MISMATCH");
+                    selftestExportDone = true;
+                }
+                break;
                 }
             }
 
