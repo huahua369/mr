@@ -336,11 +336,14 @@ set(MR_CORE_SOURCES
   src/render/cull.cpp
   src/render/mip.cpp
   src/render/renderer.cpp
+  src/asset/gltf_write.cpp
 )
 add_library(mr_core STATIC ${MR_CORE_SOURCES})
 target_include_directories(mr_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(mr_core SYSTEM PRIVATE "${MR_TINYGLTF_INCLUDE_DIR}")
-target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm KTX::ktx draco::draco)
+# v1.4: the glTF writer (src/asset/gltf_write.cpp) serializes with
+# nlohmann/json — header-only, so this stays an include-path link.
+target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::glm KTX::ktx draco::draco nlohmann_json::nlohmann_json)
 
 # ---------------------------------------------------------------------------
 # The DLL form shares the host's SDL (M15-02)

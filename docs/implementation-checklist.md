@@ -5274,6 +5274,20 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：交互验收（Play 下物体坠落观感、Game 视口同步）是作者手工项；AABB 盒近似（v1 简化）；物理结果不留盘（Stop 还原）；非 clip 驱动过滤按子树含通道目标判定；Jolt 世界只在 Play 存在（编辑态无物理预览）；贴地判定阈值 0.1 m；多源世界的 body 重建（generation 轮询）未在编辑器 Play 流分相处理（Play 内不换世界）；joltphysics 许可只在 ON 配置普查。
 
+## v1.4 glTF 回写导出（2026-11-18，作者指令「继续glTF 回写导出」；技术栈行的「导出占位」解除）
+
+**拍板**：写器落库侧（`src/asset/gltf_write.{h,cpp}`，`mr::asset::writeGltf(scene, gltfPath, error)`），零 C ABI 变化（编辑器直调 C++ 面 + `renderer.scene()`）；`.gltf` + 同名 `.bin` 两文件；mr_core PRIVATE 链 `nlohmann_json`（header-only include-path 链接）。
+
+**v1 导出面**：节点层级（in-scene；TRS 或 matrix；墓碑不导出；children 经 old→export 映射）+ mesh（同节点图元聚合多 primitive；POSITION/TEXCOORD_0/NORMAL + 非零 TANGENT + 非白 COLOR_0 按值推断；indices 切片**按 primitive.baseVertex 重定基**——scene.indices 是全局顶点空间，重导入 baseVertex=0 恰好还原）+ 材质（全因子 + alphaMode/MASK+alphaCutoff/BLEND + doubleSided + unlit/ior/specular/clearcoat/sheen/anisotropy/iridescence/transmission/volume/dispersion/emissive_strength 扩展按 has* 旗标 + 22 槽纹理 1:1 映射 + KHR_texture_transform 按非恒等）+ images/samplers（sourceKey 外部文件 → 相对 URI；.ktx2 → KHR_texture_basisu；**内嵌 GLB 图像不导出**——资产层无 PNG 编码器）+ skins（joints + IBM）+ KHR_lights_punctual（锥角 acos 还原 + inner ≥ outer 钳制 + node 链接）。**v1 不导出**：动画/变形目标/LOD 链（登记）。
+
+**调试战记**：round-trip 自检连抓两个写器真 bug——① 首写按规范对象形 `{"indices": {"accessor": N}}`，自家导入器（vcpkg tinygltf v2.9 nlohmann 后端）的 ParsePrimitive 对 "indices" 只认**裸整数**（全仓 fixture/模型均为整数形方言）→ 改写方言形；② scene.indices 是全局顶点空间，未按 baseVertex 重定基 → mesh[1] "index 1225 is outside the POSITION range" → 导出侧减 baseVertex。另：`TextureTransform` 的 isIdentity 是自由函数非成员；nlohmann `json::array(json{...})` 单参不构成初始化列表（须 `array({...})`）。
+
+**读数**（`--frames 600 --hidden --selftest-export`）：`nodes 11->11 verts 3763->3763 indices 20868->20868 | metallic 1.000->1.000 | ROUND-TRIP OK`、`ledger ok: 0 live`；合跑（九自检，2500 帧）0 FAIL/MISMATCH——export 阶段在 serialize 之后运行，连运行期新增节点与 0.42 材质改写都正确往返（12 nodes / metallic 0.420→0.420）。timeline 无动画分支修复（clips 臂无动画 fixture 时优雅跳过——此前 stage 7 永久阻塞）。编译 0 warning；CTest `6/6`；`check_docs` / `check_licenses` 0 failures。
+
+**连带重钉**：CMake +2 行（gltf_write.cpp 源 + nlohmann 链接注释与行）→ `start 501 → 504`、`fatal [367, 719] → [367, 722]`（27 份 gate）；干跑 m11-08 全绿。
+
+**没证明 / 限制**：第三方查看器人工验收待做；内嵌 GLB 图像/动画/变形/LOD/蒙皮不导出（v1 登记）；TANGENT/COLOR_0 按值推断；导出不含运行期外新增的相机/extras；timeline 无动画分支修复属 E08 收尾（clips 臂死锁阻塞 stage 7）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

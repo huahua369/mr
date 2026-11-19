@@ -213,9 +213,16 @@ void timeline_bridge::tick(float delta, bool selftestTimeline, bool selftestClip
         runSelftest();
     }
 
-    if (clipsPending_ && !clipsDone_ && renderer_.worldGeneration() != 0
-        && renderer_.hasAnimation())
-        runClipsSelftest();
+    if (clipsPending_ && !clipsDone_ && renderer_.worldGeneration() != 0)
+    {
+        if (!renderer_.hasAnimation())
+        {
+            mr::logInfo("selftest clips: fixture has no animation clip — nothing to verify");
+            clipsDone_ = true;
+        }
+        else
+            runClipsSelftest();
+    }
 }
 
 // ---- --selftest-clips：双实体各自绑定不同 clip、各自时钟 ----------------
