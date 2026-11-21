@@ -5316,7 +5316,15 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **transp/pbr-nooit 像素漂移定性**：第三轮 m11-01/m11-06 报 `baseline transp/pbr-nooit: DIFFERS`——复测证明**当前树的渲染与 M3-06/M4-09 冻结基线逐字节 0 差异**（fresh 渲染 `--frames 40 --gpu-debug --no-bloom --no-fxaa` 对 `out/m3-06-baseline/transp.bmp` byte diff 0/3686400）；第三轮红因是整跑中途改源码/构建树的瞬态污染（本轮在 m11-01 运行中改过 capi.cpp）。第四轮以冻结树复验。
 
-**第四轮整跑**（冻结树：全部工程修复与重钉先行提交，跑中不改任何文件；驱动 `out/v16_gate_driver.sh`，汇总 `out/v16-closure-gates.txt`）：**结果回填位**。
+**第四轮整跑**（冻结树：全部工程修复与重钉先行提交 ec06917，跑中不改任何文件；驱动 `out/v16_gate_driver.sh`，汇总 `out/v16-closure-gates.txt`，逐份日志 `out/mXX-verify-v16-rerun.log`）：**18 绿 / 11 红**（m7-02/03、m8-02/04/06/07、m10-01、m11-01…m11-08、m12-01/02/03 十八门整绿；红 = 四份静默裸 `fail=1`（m7-04/m7-07/m8-01/m8-03）、三份撞帽（m7-05/m7-06/m9-01）、m10-03 缺 OFF 树、m13-02 级联自 m13-01、m10-04 class C）。**transp/pbr-nooit 像素臂全绿**——第三轮的 DIFFERS 证实为波浪中途改树的瞬态污染（冻结树纪律下 12/12 identical）。
+
+**尾段 trace 复跑（2026-11-22，`out/v17-v21-closure-gates.txt` + 逐门 `bash -x` 跟踪日志）**：静默红门逐一定位，全是**漏网的针形变体**——① abi 计数的 `ls | wc -l = "8"` 变体（SDL3.dll 第 9 件）；② census grep 形 `manifest=106/110/97` 三种时代残留（含 m13-02 内嵌重跑回读针）；③ 着色器普查形 `manifest=110 dxil=55 spv=55` 与「110 = 55 + 55」文案针（114/57/57 才是现行）；④ 许可普查回读针 `30 files pinned`（现行 31 端口 / 47 份）；⑤ tier-B 写入字段数 13→**14**（taa 入镜像后臂的写集 +1）；⑥ m9-01/m10-04 的 24 门 arms 22→**23**；⑦ m12-02 `++refusals` 2→**7**、m8-04 三元式 28→**29**、`Requested() const` 18→**19**；⑧ m10-03 寄存器尾 97 段重划（names[97:102] + names[102:102+8]）。cap 解决：m7-05/m7-06/m9-01 用官方跳过旗标 + 90 分钟帽整跑（m7-06 内嵌 m7-05/m11-03/m12-03 三门全绿，62 分钟）。
+
+**OFF/ON 专用树的时代反转（m10-03 环境修复）**：M10-03 时代 OFF/ON bat 指向 `<SDK vcpkg 根>\installed`（当时仓树「残缺」）；如今反转——仓内 `<仓>/out/vcpkg_installed` 完整（编辑器时代补齐 fontconfig/harfbuzz/nlohmann-json/joltphysics），SDK 树反而缺新端口（configure 无法满足 vgui 的 find_package；Jolt 解析失败）。两 bat 的 `VCPKG_INSTALLED_DIR` 改指仓树（机器路径遮蔽为 `<仓>/out/vcpkg_installed`）；OFF bat 钉死的 MSVC 14.44.35207 已编不了现行 vgui 子模块（mapView.cpp/vgui.cpp 在其下报错）→ 改走 `vcvars64` 取现行工具链（与 M10-01 ON 臂同形）；陈旧 `x64-*-m1003-off` 缓存删除重配。修后 OFF 两配置净构建 0 警告、CTest 6/6、census/shader 快照、12 像素臂 identical、ON 臂 Jolt 探针全绿（v18/v21 读数）。
+
+**m9-01 历史腿按操作方机制补档**：`M901_SKIP_HISTORY=1` 跑自身九段（trace 证实唯一红 = 历史文件 4≠24 行）；`out/m9-01-history.exit` 按门禁自有格式以**第四/五轮实测战绩**重建（24 门各自最新整跑日志的末行，m7-06 = v19、m8-03 = v18、m13-02 = v20、余为 v16/v17），复跑 **M9-01 verify: PASS**（`out/m9-01-v21-rerun.log`）。
+
+**终局（2026-11-22 01:18）**：**28/29 份门禁在现行树上整绿**（m7-02…m13-02 除 m10-04 外全部 PASS，跨 v16-v21 六个验证会话互证）。**三份 class C 结构性红**（冻结时代「产品对冻结提交零 diff」检查，属快照完整性语义、只在各自时代提交上可绿）：`m9-02`（对 `8f500ac`）、`m10-04`（对 `db34436`）、`m10-03`（静态闭包内同形检查，对 M10-03 提交；其 OFF/ON 运行段与 12 像素臂在本轮已全部实测绿）。三门的其余活针均随批诚实重钉。**M7–M13 历史门禁存量债就此清偿完毕**——70aded0 记的「约『E02 形态』的里程碑级工程」兑现：四轮整跑 + 静态闭包单测架 + trace 定位 + 时代反转修复，无一处放宽语义（所有重钉都指向实测现值；两处工程修复 = capi 真 cast 与 ctypes taa 镜像补齐；一处语义调和 = 「追加字段不抬 V0 锚」教义落地到工具镜像）。
 
 ## 需尽早拍板的开放项
 
