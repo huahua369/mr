@@ -3882,8 +3882,8 @@ MR_API MrResult mr_entity_clip_info(
     }
     const uint32_t written = std::min<uint32_t>(capacity, *out_count);
     for (uint32_t index = 0; index < written; ++index) {
-        out_clips[index].size = sizeof(MrEntityClipInfo);
-        out_clips[index].clip_index = clips[index];
+        out_clips[index].size = static_cast<uint32_t>(sizeof(MrEntityClipInfo));
+        out_clips[index].clip_index = static_cast<uint32_t>(clips[index]);
         out_clips[index].duration =
             session->renderer.scene().animations[clips[index]].duration;
     }
