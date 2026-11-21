@@ -5288,6 +5288,36 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：第三方查看器人工验收待做；内嵌 GLB 图像/动画/变形/LOD/蒙皮不导出（v1 登记）；TANGENT/COLOR_0 按值推断；导出不含运行期外新增的相机/extras；timeline 无动画分支修复属 E08 收尾（clips 臂死锁阻塞 stage 7）。
 
+## 历史门禁第二轮整跑 + 时代针清偿（2026-11-20，作者指令「继续」；70aded0 存量债的第二阶段）
+
+**第二轮整跑**（驱动 `out/v14_gate_driver.sh`，汇总 `out/v14-closure-gates.txt`，逐份日志 `out/mXX-verify-v14-rerun.log`，逐份 15 分钟超时；2026-11-20 08:29–11:54）：**27 份全部跑完、0 绿**——第一轮（70aded0）修的三类机械针（着色器普查 114/57/57、CLI 80、许可 31/47）确实不再红，但每份门底下还压着**更深层**的时代针，首轮修的三类只是表层。红因逐门定性如下（法证见各份 `-v14-rerun.log`）：
+
+| 类 | 门 | 红因（实测） |
+|---|---|---|
+| A. 活寄存器行数针 106→110 | m7-02 / m7-03 / m8-02 / m8-03 / m8-04 / m8-06 / m8-07 / m11-01…m11-06（13 份） | `[ "$lines" = "106" ]`（M13-02 时代统一抬到 106，v1.2 M18-01 加四符号后未回头；失败文案「the register is not 89 rows」是 M8 时代措辞残留） |
+| B. census 形状/ctypes 绑定数针 | m9-01（`106/106/106` + `106 symbol(s) bound`）、m7-07（`97/97/97` + `97 symbol(s) bound`，M7 时代） | 同上时代债，数值各时代各异 |
+| C. 归档回显针被误抬 | m10-04 | 两条普查回显针写 `manifest=106`，但归档 `out/m10-03-verify.log`（11-11 18:27 原件）实测 **manifest=102**——M10-02/03 时代公开面就是 102（清单 M10-02 节「公开面 102」作证）；某轮重钉把回显针误当活针抬到 106。修法：**回显针改回 102 以归档原文为准** |
+| D. 时代内容针 | m13-01（`SYMBOLS` 406→**504**、`FATAL` 606→**722**、`mr.h` 98763→**101909** B、`_Static_assert` 59→**61**、CLI 79→**80**、着色器 110/55/55→**114/57/57**、md5 OK 110→**114**）、m10-01/m10-03（活产物 55→**57**、快照断言 110/114→**114/118**、红臂 FATAL 行 711→**722**）、m11-08（`len(names)` 106→110）、m12-01（行数 106→110） | M13/M17/v1.x 演进从未回头 |
+| E. 结构/环境类 | m10-01（窄相专用树 `x64-*-narrow` 的 C 编译器 try-compile 失败——陈旧缓存；**删树重配**）、m7-07（debug 树 `abi/` 缺 `mr_api_host/mr_capi_tests/mr_interop_host` 三件——**补建目标**）、m10-03（专用 `m1003-off` 树需独占长跑，15 分钟帽不够——**单列 60 分钟帽**） | 环境债而非针债 |
+| F. 冻结时代门（结构性红） | m9-02 | 「产品文件对 M9-01 提交 `8f500ac` 零 diff」——v1.1–v1.4 改了 `src/`/`sample/`/`CMakeLists.txt` 后**结构性不可能为零**；此门是快照完整性门的语义，只在其时代提交上可绿。**登记为永久红（class C），不再修针**；其活针（106/98763 等）仍随批修正保持诚实 |
+| 链式 | m7-04→m7-02、m11-07→m7-02、m11-08→m11-07、m12-04→m12-03、m13-02→m13-01 | 依赖门先绿，链条自解 |
+
+**着色器快照补档**（本轮发现的新欠账）：`out/m6-03-shader-md5.txt` 实测 114 行 = 110 活行 + 4 条退役 `ibl_env`，而活产物 114 = 57+57——差集恰为 **4 条 `taa.{vert,frag}.{dxil,spv}` 新活行从未补档**、0 条摘要变化、退役集精确 4 行（实测 `out/live-md5.txt` 对快照差集）。补档 → **118 行 = 114 活 + 4 退役**；六份门的 md5 OK 计数针 110→**114**（m11-05/06/07、m12-01/02、m13-01、m7-00）。
+
+**本轮重钉清单**（全部 sed 落在 gitignored `out/mXX-verify.sh`，共 30 份）：① 13 份类 A + 27 份 python `len(names)/len(frozen)` 断言 106→110；② m9-01 / m7-07 的 census+ctypes 针；③ m10-04 回显针 106→102；④ m13-01 七处时代针（上表 D）；⑤ m10-01/m10-03 的活产物/快照/红臂针；⑥ 六份 + m7-00 的 md5 OK 110→114；⑦ m7-04 / m7-05 的 `--expect-products 110 dxil 55 spv 55` → 114/57/57；⑧ `mr.h` 字节 98763→101909（14 份）。环境修复：删两棵陈旧窄相树、debug 树补建三宿主。
+
+**第三轮整跑**（驱动 `out/v15_gate_driver.sh`，汇总 `out/v15-closure-gates.txt`，逐份日志 `out/mXX-verify-v15-rerun.log`；29 门依赖序，m10-03 单列 60 分钟帽）：**0/29**——但红因全部下沉一层：第二轮修的三类针只是表层，每份门的**静态闭包**里还压着 3–6 处时代针（寄存器尾名单、FATAL 行对、mr.h 字节、`_Static_assert`/applyKnob/Knob 日志/ctypes 绑定计数、守卫三族计数与名单、结构体清单、TIER_B 字段表……）。
+
+**静态闭包清偿（2026-11-21，「静态闭包单测架」法——把每门首段 python 块抽出独立秒级运行，逐断言定位）**：27/29 门的静态闭包全部转绿；唯一例外 m10-04（见下）。逐层清单（全部实测现值）：`MR_CAPI_SYMBOLS` 块起始 **510**、FATAL 行对 **[370, 728]**（vgui 消音块 +6 行平移，见下）、`mr.h` **101909** B 纯 ASCII、`_Static_assert` **61**、`applyKnob` **68**、renderer.cpp `Knob:` 日志 **39**、ctypes `_PLAIN_FUNCTIONS`/`bindings` **78**、守卫三族 **span 54 站点 / unique 53 / query 19 / handle 33**（名单追加 `mr_entity_clip_set_playback`/`mr_entity_add`/`mr_entity_duplicate`/`mr_entity_clip_info`）、结构体清单 +`MrEntityClipInfo`（41 项）、`MrPassToggleParams` 字段 +`taa`（M16-05 追加）、CMake 端口依赖 **17**（v1.4 加 nlohmann-json）、`jolt` 行 **14** / `narrow` 行 **7**、vgui ovg 第三方警告消音后净构建 **0 警告**、着色器快照 **118 行**、m9-01/m10-04 的 24 门 arms **23**、渲染器 flush 切片 `evaluateAnimationPose(` → `applyMixerPose(`（v1.2 混音器改名）、`applyPoseDerivedState(true);` ×**4**、`initializePose/composeWorldPose` ×**3**、`Requested() const` ×**19**、`? 1u : 0u;` ×**29**、`++refusals` ×**7**、m12-02 gaps 段等。
+
+**本轮工程修复（非针）**：① **vgui ovg 第三方警告消音**——`external/vgui/third_party/ovg/ovg_renderer_sdl3.cpp` 的 C4267/C4838 共 6 条（SDL3 后端、libovg+libvgui 各编一次）是 vgui 子模块演进带入的，子模块不动 → CMakeLists 在 `add_subdirectory(external/vgui)` 后对两目标 `target_compile_options(/wd4267 /wd4838)`（+6 行 → `start 504→510`、`fatal 722→728`，全部行号钉按平移重锁），**净构建 0 警告语义恢复**；② **capi.cpp 两处真 C4267**——M18-01 的 `mr_entity_clip_info` 循环里 `sizeof` 与 `clip_index = clips[index]` 的 size_t→uint32_t 收缩，显式 `static_cast` 修复（v1.4 的「0 警告」口径在增量构建下漏检，净构建现形）；③ **tools/abi_ctypes.py 的 MrPassToggleParams 镜像补 `taa`**——v1.x 加字段后 FFI 镜像从未跟上（sizeof 24 > span 20），tier-b 臂预检查从 `!= span` 改 `< span`（**「追加字段不抬 V0 锚」教义**：头文件 span 宏仍锚 transmission，追加字段活在 V0 跨度之外；taa 的判别写 taa=1 需要 msaa==1，属 M16-05 自己的臂，tier-b 往返写 0 并注释登记）。
+
+**冻结时代门登记（class C，结构性红、不再修）**：`m9-02` 与 `m10-04` 各有「产品文件对冻结提交（`8f500ac` / `db34436`）零 diff」段——v1.1–v1.4 动过 `src/`/`sample/`/`tools/`/`CMakeLists.txt` 后**结构性不可能为零**；此段是快照完整性语义，只在其时代提交上可绿。两门的其余活针仍随批诚实重钉。m10-04 的归档回显针（`out/m10-03-verify.log` 原文 manifest=**102**）已按归档原文改回。
+
+**transp/pbr-nooit 像素漂移定性**：第三轮 m11-01/m11-06 报 `baseline transp/pbr-nooit: DIFFERS`——复测证明**当前树的渲染与 M3-06/M4-09 冻结基线逐字节 0 差异**（fresh 渲染 `--frames 40 --gpu-debug --no-bloom --no-fxaa` 对 `out/m3-06-baseline/transp.bmp` byte diff 0/3686400）；第三轮红因是整跑中途改源码/构建树的瞬态污染（本轮在 m11-01 运行中改过 capi.cpp）。第四轮以冻结树复验。
+
+**第四轮整跑**（冻结树：全部工程修复与重钉先行提交，跑中不改任何文件；驱动 `out/v16_gate_driver.sh`，汇总 `out/v16-closure-gates.txt`）：**结果回填位**。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

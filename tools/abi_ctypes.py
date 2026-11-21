@@ -352,8 +352,13 @@ _GROUPS_TIER_B = [
             ("fxaa", ctypes.c_uint32),
             ("oit", ctypes.c_uint32),
             ("transmission", ctypes.c_uint32),
+            # M16-05 appended taa beyond the V0 span: the mirror carries the full
+            # struct (sizeof 24 > span 20) and the write below stays 0 -- the
+            # discriminating taa=1 write needs MrDesc.msaa == 1, which is
+            # M16-05's own arm territory, not the tier-b round trip.
+            ("taa", ctypes.c_uint32),
         ],
-        {"bloom": 0, "fxaa": 0, "oit": 0, "transmission": 0},
+        {"bloom": 0, "fxaa": 0, "oit": 0, "transmission": 0, "taa": 0},
         "pass_toggle",
         (),
     ),
@@ -3961,9 +3966,12 @@ def run_tier_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     # number; a tail append or a reorder breaks one and this is where an FFI host
     # learns about it without compiling anything.
     for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES_TIER_A:
-        if ctypes.sizeof(struct) != span:
+        if ctypes.sizeof(struct) < span:
+            # Appended fields may push the mirror past the V0 span (the header
+            # keeps the anchor at the original last field so old hosts keep
+            # working); a mirror SMALLER than the span is the real hazard.
             print(f"abi_ctypes: FAIL {name} mirrors to {ctypes.sizeof(struct)} byte(s), "
-                  f"not the header span {span}")
+                  f"smaller than the header span {span}")
             failures += 1
     if failures:
         return failures
@@ -4406,9 +4414,12 @@ def run_tier_b_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     failures = 0
 
     for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES_TIER_B:
-        if ctypes.sizeof(struct) != span:
+        if ctypes.sizeof(struct) < span:
+            # Appended fields may push the mirror past the V0 span (the header
+            # keeps the anchor at the original last field so old hosts keep
+            # working); a mirror SMALLER than the span is the real hazard.
             print(f"abi_ctypes: FAIL {name} mirrors to {ctypes.sizeof(struct)} byte(s), "
-                  f"not the header span {span}")
+                  f"smaller than the header span {span}")
             failures += 1
     if failures:
         return failures
@@ -4595,9 +4606,12 @@ def run_tier_c_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     failures = 0
 
     for name, span, struct, _changes, _setter, _getter, _required in _GROUP_TYPES_TIER_C:
-        if ctypes.sizeof(struct) != span:
+        if ctypes.sizeof(struct) < span:
+            # Appended fields may push the mirror past the V0 span (the header
+            # keeps the anchor at the original last field so old hosts keep
+            # working); a mirror SMALLER than the span is the real hazard.
             print(f"abi_ctypes: FAIL {name} mirrors to {ctypes.sizeof(struct)} byte(s), "
-                  f"not the header span {span}")
+                  f"smaller than the header span {span}")
             failures += 1
     if failures:
         return failures

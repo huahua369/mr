@@ -402,6 +402,12 @@ set(VGUI_INSTALL OFF CACHE BOOL "" FORCE)
 # editor kit is ON by default; chart is optional, keep ON for now (harfbuzz
 # already pulled in).
 add_subdirectory(external/vgui)
+# The vendored ovg SDL3 renderer (third_party/ovg, compiled into both libovg
+# and libvgui) emits two narrowing-warning families (C4267/C4838) under the
+# SDL3 backend; the submodule ships as-is, so quiet those two IDs on its two
+# targets only -- mr's own targets keep the full warning set.
+target_compile_options(libovg PRIVATE /wd4267 /wd4838)
+target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
 
 # The CLI lives under sample/ because the host owns the window and the event
 # loop (M7-00 decision 2): this executable is an example host, not library code.
