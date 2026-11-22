@@ -476,6 +476,22 @@ public:
     std::size_t entityCount() const { return scene_.nodes.size(); }
     bool entityTransform(std::size_t entity, EntityTransform& out) const;
     bool setEntityTransform(std::size_t entity, const EntityTransform& transform);
+    // Runtime pose layer (v1.5 Scene/Game split). While active, pose evaluation
+    // seeds overridden nodes from the layer instead of the node table, so a
+    // simulation drives what the frame draws while `entityTransform` keeps
+    // reporting -- and `setEntityTransform` keeps writing -- the edited pose
+    // the editor owns. Clearing the layer restores the edited pose by
+    // construction. The layer dies with the scene generation (load tail), the
+    // same way the clip slots and every other runtime write do.
+    bool beginRuntimePose(std::string& error);
+    bool endRuntimePose();
+    bool runtimePoseActive() const { return runtimePoseActive_; }
+    std::size_t runtimePoseOverrideCount() const { return runtimeOverrides_.size(); }
+    bool setEntityRuntimeTransform(std::size_t entity, const EntityTransform& transform);
+    // The one pose-dirty choke point (v1.5): the edited write, the runtime
+    // override write and the layer clear all end here, so the channel stays a
+    // single flag consumed once by flushEntityTransforms.
+    void markEntityTransformsDirty();
     // Runtime visibility (M12-02 E2). The write stores the node's own flag; the
     // read returns the effective answer -- this node and every ancestor. A
     // hidden primitive leaves the draw, shadow and transmission lists before the
@@ -2185,8 +2201,20 @@ private:
     std::vector<std::int8_t> primitiveWindingSigns_;
     // Set by a successful setEntityTransform and consumed once by
     // flushEntityTransforms. Cleared again at the load tail, so a write never
-    // outlives the scene it addressed.
+    // outlives the scene it addressed. Runtime-pose writes (v1.5) set the same
+    // flag: both writers end in one pose re-derivation, and the derivation
+    // sources -- node table for the edited baseline, runtimeOverrides_ for the
+    // simulation -- decide which values the frame draws.
     bool entityTransformsDirty_ = false;
+    // Runtime pose layer (v1.5 Scene/Game split). While active, the pose
+    // evaluators seed from these overrides instead of the node table for their
+    // nodes, so a simulation (physics) drives what the frame draws without
+    // ever writing the edited SceneNode TRS the editor owns. Clearing the
+    // layer restores the edited pose by construction -- there is nothing to
+    // re-write. Dies with the scene generation at the load tail, exactly like
+    // the clip slots and every other runtime write.
+    std::vector<asset::PoseOverride> runtimeOverrides_;
+    bool runtimePoseActive_ = false;
     std::vector<AnimationSlot> animationSlots_;
     // Set by a runtime light write (M12-03 E3); consumed at most once per drawn
     // frame, and a skipped frame leaves it pending.

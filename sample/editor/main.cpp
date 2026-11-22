@@ -30,6 +30,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <cmath>
+
 #include <vgui/backend/vgui_multiwindow.h>
 #include <vgui/backend/vgui_sdl3.h>
 #include <vgui/editor/editor_context.h>
@@ -544,6 +546,10 @@ int main(int argc, char** argv)
         int selftestPhysicsStartFrame = 0;
         int selftestPhysicsStopFrame = 0;
         float selftestPhysicsStartY = 0.0f;
+        // v1.5：编辑层不变式的对照值（Play 前经 Save 同款取值路径抓一次）。
+        bool selftestPhysicsEditedValid = false;
+        mr::EntityTransform selftestPhysicsEdited;
+        std::uint64_t selftestPhysicsBodyNode = 0;
         int selftestExportStep = 0;
         bool selftestExportDone = false;
         std::string exportPathInUse;
@@ -591,8 +597,9 @@ int main(int argc, char** argv)
         // E10：Play 模式——Game 视口（PREVIEW 条带）+ 宿主侧固定步长 tick
         // （advanceAnimation + flushRuntimeWrites 逐 tick，即 C ABI
         // runFixedTicks 去掉系统注册；v0 无物理）。「Scene 暂停」= 编辑交互
-        // 锁定：单一动画时钟下 pose 级拆分不可达（双视口共享同一模拟，与
-        // Unity Scene/Game 同源口径一致）。
+        // 锁定。v1.5：pose 级拆分在**数据层**达成——模拟写运行期姿态层，
+        // 编辑 TRS 不动，Stop 按构造恢复（Unity 数据语义；双视口仍共享模拟
+        // 画面）；结构命令在 Play 中拒绝（节点索引是体/层的寻址键）。
         bool playing = false;
         float playAccumulator = 0.0f;
         constexpr float kPlayFixedDt = 1.0f / 60.0f;
@@ -602,6 +609,7 @@ int main(int argc, char** argv)
             renderer.setAnimationPaused(!playing);
             shell.picking().set_enabled(!playing);
             shell.gizmo().set_visible(!playing);
+            structure.set_play_locked(playing);
         };
         shell.commands().add("play.toggle", "Play",
             [&]
@@ -613,8 +621,8 @@ int main(int argc, char** argv)
                 physics.playStop();
             applyPlayState();
             shell.set_status(playing
-                ? "play mode: editing locked (fixed-step ticks)"
-                : "play mode: stopped (editing restored)");
+                ? "play mode: editing locked (fixed-step ticks, edited pose preserved)"
+                : "play mode: stopped (edited pose restored)");
             mr::logInfo("play: %s", playing ? "started" : "stopped");
         });
         shell.commands().set_checked("play.toggle", [&playing] { return playing; });
@@ -779,6 +787,17 @@ int main(int argc, char** argv)
                             && renderer.nodeSnapshot(std::size_t(bodyNode - 1),
                                 snapshot))
                             selftestPhysicsStartY = snapshot.world[3][1];
+                        // v1.5：抓编辑层对照值（Save 的同款取值路径）。
+                        selftestPhysicsBodyNode = bodyNode;
+                        selftestPhysicsEditedValid =
+                            bodyNode != 0
+                            && readEditableTransform(renderer,
+                                std::size_t(bodyNode - 1), selftestPhysicsEdited);
+                        if (selftestPhysicsEditedValid)
+                            mr::logInfo("selftest physics: edited TRS baseline at (%.3f, %.3f, %.3f)",
+                                double(selftestPhysicsEdited.translation[0]),
+                                double(selftestPhysicsEdited.translation[1]),
+                                double(selftestPhysicsEdited.translation[2]));
                     }
                     selftestPhysicsStep = 1;
                     break;
@@ -787,7 +806,12 @@ int main(int argc, char** argv)
                     const std::uint64_t bodyNode = physics.debugFirstBodyNode();
                     if (bodyNode == 0)
                     {
-                        mr::logInfo("selftest physics: no dynamic body — FAIL");
+                        // 无动态体有两种因：clip 驱动场景（合法——合跑用动画
+                        // 夹具时物理臂即此形，优雅跳过）与无几何（真失败）。
+                        const bool animated = !renderer.scene().animations.empty();
+                        mr::logInfo("selftest physics: no dynamic body (%s) — %s",
+                            animated ? "every root is clip-driven" : "no geometry",
+                            animated ? "skipped" : "FAIL");
                         shell.run_command("play.toggle");
                         selftestPhysicsDone = true;
                         break;
@@ -800,6 +824,25 @@ int main(int argc, char** argv)
                             int(bodyNode - 1), double(snapshot.world[3][1]),
                             double(selftestPhysicsStartY),
                             int(snapshot.world[3][1] < selftestPhysicsStartY));
+                    // v1.5 断言①③：模拟驱动 120 tick 后，编辑层（entityTransform
+                    // 与 Save 的 readEditableTransform 同一存储）仍逐分量等于
+                    // Play 前的对照值。
+                    {
+                        mr::EntityTransform now;
+                        const bool readOk = readEditableTransform(renderer,
+                            std::size_t(bodyNode - 1), now);
+                        bool held = readOk && selftestPhysicsEditedValid
+                            && now.translation == selftestPhysicsEdited.translation
+                            && now.rotation == selftestPhysicsEdited.rotation
+                            && now.scale == selftestPhysicsEdited.scale
+                            && now.hasMatrix == selftestPhysicsEdited.hasMatrix;
+                        mr::logInfo("selftest physics: edited TRS held through play = %d (runtime layer overrides=%u, active=%d)",
+                            int(held),
+                            unsigned(renderer.runtimePoseOverrideCount()),
+                            int(renderer.runtimePoseActive()));
+                        if (!held)
+                            mr::logWarn("selftest physics: edited TRS DRIFTED during play — FAIL");
+                    }
                     shell.run_command("play.toggle");
                     selftestPhysicsStopFrame = frame;
                     selftestPhysicsStep = 2;
@@ -808,9 +851,22 @@ int main(int argc, char** argv)
                 case 2:
                     if (frame - selftestPhysicsStopFrame >= 10)
                     {
+                        mr::NodeSnapshot snapshot;
+                        float restoredY = 0.0f;
+                        const bool snapOk = selftestPhysicsBodyNode != 0
+                            && renderer.nodeSnapshot(std::size_t(selftestPhysicsBodyNode - 1),
+                                snapshot);
+                        if (snapOk)
+                            restoredY = snapshot.world[3][1];
                         mr::logInfo("selftest physics: stopped | bodies=%d | ledger %d live",
                             physics.debugBodyCount(),
                             mr::gpu::liveResourceCount(nullptr));
+                        // v1.5 断言④：Stop 后层已清、姿态按构造回编辑值。
+                        mr::logInfo("selftest physics: edited pose restored = %d (dy=%.5f, runtime layer active=%d)",
+                            int(!renderer.runtimePoseActive() && snapOk
+                                && std::fabs(restoredY - selftestPhysicsStartY) < 1.0e-4f),
+                            double(restoredY - selftestPhysicsStartY),
+                            int(renderer.runtimePoseActive()));
                         mr::logInfo("selftest physics: done");
                         selftestPhysicsDone = true;
                     }

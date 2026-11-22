@@ -5326,6 +5326,20 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **终局（2026-11-22 01:18）**：**28/29 份门禁在现行树上整绿**（m7-02…m13-02 除 m10-04 外全部 PASS，跨 v16-v21 六个验证会话互证）。**三份 class C 结构性红**（冻结时代「产品对冻结提交零 diff」检查，属快照完整性语义、只在各自时代提交上可绿）：`m9-02`（对 `8f500ac`）、`m10-04`（对 `db34436`）、`m10-03`（静态闭包内同形检查，对 M10-03 提交；其 OFF/ON 运行段与 12 像素臂在本轮已全部实测绿）。三门的其余活针均随批诚实重钉。**M7–M13 历史门禁存量债就此清偿完毕**——70aded0 记的「约『E02 形态』的里程碑级工程」兑现：四轮整跑 + 静态闭包单测架 + trace 定位 + 时代反转修复，无一处放宽语义（所有重钉都指向实测现值；两处工程修复 = capi 真 cast 与 ctypes taa 镜像补齐；一处语义调和 = 「追加字段不抬 V0 锚」教义落地到工具镜像）。
 
+## v1.5 pose 级 Scene/Game 分离（2026-11-22，作者指令「继续推进」；E10 登记缺口的闭环，零 C ABI）
+
+**拍板**：**数据级分离（Unity 数据语义）**——Play 期间模拟写引擎新增的**运行期姿态层**，编辑 TRS 一个字节不动，Stop = 引擎清层按构造恢复（无任何宿主基线回写）；双视口仍共享模拟画面（Unity Scene/Game 同源口径）。**零 C ABI**：编辑器直调 `mr::Renderer` 内部 C++ 面（v1.3/v1.4 先例），mr.h/capi.cpp/CMakeLists 全部不动 → 30 份门禁的符号/结构体/mr.h 字节/CLI/CMake 行号针**零移动**。若外部宿主要求，M19-01 `mr_pose_*` 批的触达清单已在探查中（登记为后续方向）。
+
+**实现面**：① `src/asset/animation.{h,cpp}`：`PoseOverride`（node+TRS）+ `applyPoseOverrides`（覆盖写入 pose TRS 并就地重算 local——hasMatrix 节点的覆盖即最终词，compose 对其跳过重算）+ `evaluateScenePose`/`evaluateLayeredPose` 默认参数 `overrides = {}`（initializePose 之后、clip 层之前应用——覆盖是新基线种子，clip 在其上；M10-02 行 7 的互斥分区使二者不相交）。② `src/render/renderer.{h,cpp}`：`runtimeOverrides_` + `runtimePoseActive_`；`beginRuntimePose`（拒嵌套）/`endRuntimePose`（清层 + 置脏——**清层即还原**）/`setEntityRuntimeTransform`（in-scene + 有限性校验，upsert 语义）；三个写点收敛到单一置脏通道 `markEntityTransformsDirty()`（m7-03 的 `entityTransformsDirty_ = true;` 计数 1 针因此保持）；应用点 = `applyMixerPose` 两条 evaluate 调用 + `flushEntityTransforms` 的 evaluateScenePose——**flush 函数体零新调用**（保住 m7-03 的 flush 切片五形状：winding-seed < applyMixerPose 序、恰一次 updateShadowMatrix(、尾行 updateShadowMatrix(false); 等）；`initializeAnimation` 清层（换代死亡，同 clip 槽语义）；日志用 `Pose:` 前缀（**严禁 Knob 前缀**——m8-02 钉计数 39）。③ 编辑器：physics_bridge playStart 开层（基线记录只用于体心 delta 换算，不再回写）、playTick 写 `setEntityRuntimeTransform`、playStop 删基线回写循环改 `endRuntimePose`；main.cpp Play 联锁扩展——`structure.set_play_locked(playing)`，Play 中 add/duplicate/delete/reparent 全拒（三层报告「structure editing is locked during Play」；重父在 outliner 直连路径同闸）——Unity 允许但丢弃，我们拒绝（节点索引是体/层的寻址键），登记为偏离。
+
+**语义偏离登记**：① Play 中 Inspector 改动写入编辑层——模拟驱动节点上被覆盖显示、Stop 后重现（比 Unity 的丢弃更友好）；② Save 在 Play 中保存编辑姿态（物理不再污染 TRS，v1.3 的「Play 中 Save 捕获模拟值」缺口就此闭合）；③ Play 中结构命令拒绝（Unity 允许）。
+
+**自检读数**（v13-on-editor 树，`--frames 900 --hidden --selftest-physics`，stage 8 扩展四断言全绿）：`edited TRS baseline at (-1.900, 1.100, 3.300)` → 120 帧后 `fell=1`（y=-0.070）→ **`edited TRS held through play = 1 (runtime layer overrides=4, active=1)`**（断言①③：模拟驱动 120 tick 后编辑层逐分量等于 Play 前）→ Stop → **`edited pose restored = 1 (dy=0.00000, runtime layer active=0)`**（断言④）+ `ledger ok: 0 live`。合跑：动画夹具九阶段全绿（物理臂按 M10-02 分区优雅跳过——无动态体因「every root is clip-driven」跳过、非真失败）；默认夹具九阶段全绿（物理臂实跑，四断言同绿）。附带修复：physics_bridge 的 3 条 v1.3 遗留 C4244（float/double 字面量，jolt 配置独有编译路径）。
+
+**针位审计（本批核心纪律）**：预期零移动逐项实测——CMakeLists 不加文件/行（start 510 / fatal [370,728] 不动）、mr.h 不碰（101909 B / 符号 110 / 结构体 41 / CLI 80）、capi.cpp 不碰（applyKnob 68 / 守卫族 54/53/19/33）、renderer.cpp 的 `Knob:` 39 与 `applyPoseDerivedState(true)` 4 不动。**静态闭包单测架全量 29 门：28 OK + m10-04 class C**。发现并处置三处针形状（全部按实重钉，语义保持）：① `entityTransformsDirty_ = true;` 计数 1 → 三写点收敛为 `markEntityTransformsDirty()` 单通道（计数 1 保持，setter 体针改钉 `markEntityTransformsDirty();` in setter）；② m7-03 的 `evaluateScenePose` 一行签名针 → 新三行签名（默认参数 = 所有 1.5 前调用者零改动）；③ m7-03 的 flush 切片针全数保住。抽测 m7-03/m11-08/m12-01 三门整跑绿（`out/v15-spot-gates.txt`）。
+
+**没证明 / 限制**：双视口 Play 中仍共享模拟画面（非每视口姿态——要「Scene 视口冻结编辑姿态」需每视口姿态表 + 每视口派生状态 + 每视口 draw 载荷，登记为后续方向）；C ABI 不暴露运行期姿态层；蒙皮/morph 在覆盖节点上的行为沿用派生管线（computeSkinPalette/refreshMorphWeights 消费混合姿态）；`--selftest-play`（stage 4）Play 中物理层也开启（playStart 无条件开层）——stage 4 的既有断言不受影响。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

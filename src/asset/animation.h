@@ -65,6 +65,19 @@ struct AnimationPose
     std::vector<float> weights;
 };
 
+// Runtime pose layer (v1.5 Scene/Game split). A simulation-owned placement for
+// one node, applied as the pose's baseline seed: it replaces what
+// `SceneNode.translation/rotation/scale` would seed without the Scene node
+// table ever being written, so the editor's edited pose survives a running
+// simulation and reappears untouched when the layer clears.
+struct PoseOverride
+{
+    std::size_t node = 0;
+    glm::vec3 translation { 0.0f };
+    glm::quat rotation { 1.0f, 0.0f, 0.0f, 0.0f };
+    glm::vec3 scale { 1.0f };
+};
+
 // duration <= 0 marks a static clip; looping wraps with fmod and non-looping
 // playback clamps at the end.
 float wrapAnimationTime(float time, float duration, bool loop);
@@ -86,8 +99,15 @@ void sampleAnimationWeightsChannel(const AnimationChannel& channel, float time, 
 // A pose with no clip applied: every node at the TRS or matrix the Scene holds,
 // composed in nodeOrder. The runtime entity writes (M7-03) land here, so a scene
 // with no animation still needs the same world matrices and morph defaults the
-// clip evaluator would have produced.
-void evaluateScenePose(const Scene& scene, AnimationPose& pose);
+// clip evaluator would have produced. `overrides` (v1.5 runtime pose layer)
+// replaces the baseline TRS for their nodes before any clip layer runs — the
+// simulation's placement is the seed the clips (disjoint by the M10-02 row 7
+// partition) would overwrite on top of, and the Scene node table itself is
+// never touched.
+void evaluateScenePose(
+    const Scene& scene,
+    AnimationPose& pose,
+    const std::vector<PoseOverride>& overrides = {});
 
 void evaluateAnimationPose(
     const Scene& scene,
@@ -112,7 +132,8 @@ void evaluateLayeredPose(
     const Scene& scene,
     const AnimationLayer* layers,
     std::size_t count,
-    AnimationPose& pose);
+    AnimationPose& pose,
+    const std::vector<PoseOverride>& overrides = {});
 
 // Layered-clip support (v1.2). Applies `animation`'s channel overrides at
 // `time` onto an already-initialized pose, but only for the nodes in `nodes`

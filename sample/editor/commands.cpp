@@ -145,6 +145,11 @@ void structure_editor::snapshotSubtree(std::uint64_t root,
 
 bool structure_editor::addEmpty(std::uint64_t parent)
 {
+    if (playLocked_)
+    {
+        reportRejection("add empty: structure editing is locked during Play");
+        return false;
+    }
     if (renderer_.worldGeneration() == 0)
     {
         reportRejection("add empty: no scene loaded");
@@ -208,6 +213,11 @@ bool structure_editor::addEmpty(std::uint64_t parent)
 
 bool structure_editor::duplicate(const std::vector<std::uint64_t>& ids)
 {
+    if (playLocked_)
+    {
+        reportRejection("duplicate: structure editing is locked during Play");
+        return false;
+    }
     if (renderer_.worldGeneration() == 0)
     {
         reportRejection("duplicate: no scene loaded");
@@ -285,6 +295,11 @@ bool structure_editor::duplicate(const std::vector<std::uint64_t>& ids)
 
 bool structure_editor::remove(const std::vector<std::uint64_t>& ids)
 {
+    if (playLocked_)
+    {
+        reportRejection("delete: structure editing is locked during Play");
+        return false;
+    }
     if (renderer_.worldGeneration() == 0)
     {
         reportRejection("delete: no scene loaded");
