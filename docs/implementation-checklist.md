@@ -5340,6 +5340,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：双视口 Play 中仍共享模拟画面（非每视口姿态——要「Scene 视口冻结编辑姿态」需每视口姿态表 + 每视口派生状态 + 每视口 draw 载荷，登记为后续方向）；C ABI 不暴露运行期姿态层；蒙皮/morph 在覆盖节点上的行为沿用派生管线（computeSkinPalette/refreshMorphWeights 消费混合姿态）；`--selftest-play`（stage 4）Play 中物理层也开启（playStart 无条件开层）——stage 4 的既有断言不受影响。
 
+## 子模块更新尝试：vgui 5a7cdbc → 0c36451 被上游三层崩溃阻塞，回钉（2026-11-22，作者指令「更新子模块，继续推进」）
+
+**尝试**：vgui 上游 89 个提交（渐变控件、浅色主题、竖排文本、弹层修复、可刷洗动画预览、声明式控件、canvas grid 等）在主树**编译全绿 0 警告**（87 文件重编），但编辑器运行时在三层位置崩溃——更新后的树**不可用**，按实回钉 5a7cdbc（全部绿门禁的基线钉），上游修完再升。嵌套 ovg 无新提交（73892f7 检出比其记录钉 87f91c3 新 3 个提交的既有漂移照旧——全部绿构建都基于它）。
+
+**三层崩溃证据**（cdb 栈 + git bisect 均已做）：① **`node_graph_view::notify_change` 空 `std::function` 调用段错误**（debug 栈：`editor_shell::load_layout → apply_layout → node_graph_view::apply_state → notify_change → _Func_class::operator()`）——新版 apply_state 在无监听者时也触发回调；编辑器侧已接空操作监听防御（main.cpp，保留到未来更新）。② **`spinbox::auto_edit_width` 栈变量损坏**（debug /RTC `_RTC_StackFailure`：`property_grid::ensure_row_ui → vector_editor::build → spinbox::build → set_buttons_visible → apply_chrome → auto_edit_width`）——选中任意节点建属性行即触发，release 下静默腐坏、稍后段错误；**这是编辑器在 0c36451 上不可用的主因**。③ 新版引入 **fontconfig 初始化**（`Fontconfig error: Cannot load default config file: No such file: (null)`——vcpkg 端口要求 `FONTCONFIG_FILE` 指向 `etc/fonts/fonts.conf`，本机用环境变量可消除该报错但崩溃仍在，故 ② 与字体无关）。**bisect 未收敛**：5 个中间提交不可测（其一在此机 SDL 下 `SDL_HINT_GPU_DRIVER vulkan unsupported` 直接 init 失败、若干构建失败），候选集中在 vgui 自有渲染器的离屏/MSAA/特效管线提交族；`spinbox.cpp` 的引入嫌疑集中在 4 个提交（84c8a8f 拟物控件族最可疑）。
+
+**上游修复清单**（作者自己的 kit 仓，修完即可重升）：① `node_graph_view::notify_change` 加空回调守卫；② `spinbox::auto_edit_width` 的 /RTC 栈损坏（怀疑其测量/文本路径向本帧局部写越界）；③ fontconfig 配置缺失时的降级路径。编辑器侧保留的适配：`main.cpp` 的 node_graph 空操作监听 + `FONTCONFIG_FILE` 环境变量经验（不需要提交——旧 kit 不触发 fontconfig）。
+
+**回钉后全量复验**：三树（release/jolt/debug）0 错 0 警；CTest 6/6 ×2；九阶段合跑（jolt 树，默认夹具）全绿——**v1.5 的四断言同绿**（`edited TRS held through play = 1`、`edited pose restored = 1`）+ `ledger ok: 0 live`；静态闭包单测架 29 门 28 OK + m10-04 class C（零针移动）；.gitignore 的 `vcpkg_installed/` 去锚（OFF 树嵌套安装目录）已在作者提交 `1` 中落库。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

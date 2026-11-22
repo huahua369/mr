@@ -367,6 +367,11 @@ int main(int argc, char** argv)
         // E06：结构编辑走 structure_editor（命令栈 + 拒绝三层提示）。
         structure_editor structure(renderer, shell, editor, bridge, ui);
         bridge.set_structure_facade(&structure);
+        // vgui 0c36451（2026-11-22 子模块更新）：布局应用（apply_layout →
+        // node_graph_view::apply_state）会触发 node_graph 的 notify_change，
+        // 而编辑器不用节点图面板、从未设置它的回调——空 std::function 直接
+        // 段错误。编辑器侧接一个空操作监听，让面板保持惰性。
+        shell.node_graph().set_change_listener([] {});
         shell.commands().add("edit.add_empty", "Add Empty",
             [&structure, &editor] { structure.addEmpty(editor.selection()); });
         shell.commands().set_enabled("edit.add_empty", [&renderer] {
