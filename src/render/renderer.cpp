@@ -2298,6 +2298,10 @@ bool Renderer::initializeAnimation(std::string& error)
     // v1.2：重合并/重装载会重编号节点索引——逐实体槽按索引寻址，换代即作废
     //（宿主在装载后按新表重新绑定）。
     animationSlots_.clear();
+    // v1.5：运行期姿态层同样按索引寻址，换代即作废（装载尾从导入姿态重建，
+    // 编辑层无从谈起——编辑器在装载后自行重启 Play 才有新层）。
+    runtimeOverrides_.clear();
+    runtimePoseActive_ = false;
     resetPoseToBind();
     primitiveWindingSigns_.clear();
     windingChangeWarned_ = false;
@@ -2542,10 +2546,11 @@ void Renderer::applyMixerPose(float globalTime)
         layers.push_back(std::move(layer));
     }
     if (layers.empty()) {
-        asset::evaluateScenePose(scene_, animationPose_);
+        asset::evaluateScenePose(scene_, animationPose_, runtimeOverrides_);
         return;
     }
-    asset::evaluateLayeredPose(scene_, layers.data(), layers.size(), animationPose_);
+    asset::evaluateLayeredPose(scene_, layers.data(), layers.size(), animationPose_,
+        runtimeOverrides_);
 }
 
 void Renderer::applyAnimationTime(float time)
@@ -2723,7 +2728,7 @@ void Renderer::flushEntityTransforms()
         // the clip, and the current time is the pose the frame would have drawn.
         applyMixerPose(animationTime_);
     } else {
-        asset::evaluateScenePose(scene_, animationPose_);
+        asset::evaluateScenePose(scene_, animationPose_, runtimeOverrides_);
     }
     applyPoseDerivedState(false);
 
@@ -3273,7 +3278,83 @@ bool Renderer::setEntityTransform(std::size_t entity, const EntityTransform& tra
     // The matrix form was one way to author the same local TRS; once a host
     // writes the TRS, that is the only authority left.
     node.hasMatrix = false;
+    markEntityTransformsDirty();
+    return true;
+}
+
+void Renderer::markEntityTransformsDirty()
+{
     entityTransformsDirty_ = true;
+}
+
+bool Renderer::beginRuntimePose(std::string& error)
+{
+    if (runtimePoseActive_) {
+        error = "runtime pose layer is already active.";
+        return false;
+    }
+    runtimeOverrides_.clear();
+    runtimePoseActive_ = true;
+    logInfo("Pose: runtime layer on (edited TRS stays authoritative for the editor)");
+    return true;
+}
+
+bool Renderer::endRuntimePose()
+{
+    if (!runtimePoseActive_) {
+        return false;
+    }
+    runtimeOverrides_.clear();
+    runtimePoseActive_ = false;
+    // The edited node table never changed under the layer, so clearing it IS
+    // the restore -- one dirty flag brings the next fold back to the edited
+    // pose by construction.
+    markEntityTransformsDirty();
+    logInfo("Pose: runtime layer off (edited pose is the drawn pose again)");
+    return true;
+}
+
+bool Renderer::setEntityRuntimeTransform(std::size_t entity, const EntityTransform& transform)
+{
+    if (!runtimePoseActive_) {
+        return false;
+    }
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        return false;
+    }
+    const float rotationLengthSquared = glm::dot(transform.rotation, transform.rotation);
+    if (!std::isfinite(rotationLengthSquared) || rotationLengthSquared <= 1.0e-12f) {
+        return false;
+    }
+    if (!std::isfinite(transform.translation.x) ||
+        !std::isfinite(transform.translation.y) ||
+        !std::isfinite(transform.translation.z) ||
+        !std::isfinite(transform.scale.x) ||
+        !std::isfinite(transform.scale.y) ||
+        !std::isfinite(transform.scale.z) ||
+        !std::isfinite(transform.rotation.x) ||
+        !std::isfinite(transform.rotation.y) ||
+        !std::isfinite(transform.rotation.z) ||
+        !std::isfinite(transform.rotation.w)) {
+        return false;
+    }
+
+    for (asset::PoseOverride& override : runtimeOverrides_) {
+        if (override.node == entity) {
+            override.translation = transform.translation;
+            override.rotation = transform.rotation / std::sqrt(rotationLengthSquared);
+            override.scale = transform.scale;
+            markEntityTransformsDirty();
+            return true;
+        }
+    }
+    asset::PoseOverride record;
+    record.node = entity;
+    record.translation = transform.translation;
+    record.rotation = transform.rotation / std::sqrt(rotationLengthSquared);
+    record.scale = transform.scale;
+    runtimeOverrides_.push_back(record);
+    markEntityTransformsDirty();
     return true;
 }
 

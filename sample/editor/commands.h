@@ -41,6 +41,10 @@ public:
 	bool duplicate(const std::vector<std::uint64_t>& ids);
 	// Delete：顶层过滤后整棵墓碑；undo 按快照重建结构。
 	bool remove(const std::vector<std::uint64_t>& ids);
+	// v1.5 Play 联锁：Play 中结构命令拒绝（节点索引是物理体与运行期姿态层的
+	// 寻址键，换代会让它们悬空）。Deviation vs Unity「允许但丢弃」：直接拒绝。
+	void set_play_locked(bool locked) { playLocked_ = locked; }
+	bool play_locked() const { return playLocked_; }
 
 	// --selftest-structure：add → move → duplicate → remove → 逐步 undo 的
 	// 无头全链路；morph 夹具（--model morph_showcase.glb）下增加拒绝臂。
@@ -82,4 +86,5 @@ private:
 
 	bool selftestPending_ = false;
 	bool selftestDone_ = false;
+	bool playLocked_ = false;
 };

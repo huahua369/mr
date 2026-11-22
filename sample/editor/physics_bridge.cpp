@@ -191,8 +191,9 @@ bool physics_bridge::playStart()
     JPH::Ref<JPH::BoxShape> groundShape = new JPH::BoxShape(
         JPH::Vec3(extentX * 0.6f + 2.0f, 0.5f, extentZ * 0.6f + 2.0f));
     JPH::BodyCreationSettings groundSettings(groundShape.GetPtr(),
-        JPH::RVec3((scene.boundsMin.x + scene.boundsMax.x) * 0.5, groundY - 0.5,
-            (scene.boundsMin.z + scene.boundsMax.z) * 0.5),
+        JPH::RVec3((scene.boundsMin.x + scene.boundsMax.x) * 0.5f,
+            groundY - 0.5f,
+            (scene.boundsMin.z + scene.boundsMax.z) * 0.5f),
         JPH::Quat::sIdentity(), JPH::EMotionType::Static, kLayerStatic);
     impl.ground = bodies.CreateAndAddBody(groundSettings,
         JPH::EActivation::DontActivate);
@@ -280,6 +281,13 @@ bool physics_bridge::playStart()
     impl.ticks = 0;
     impl.updateErrors = 0;
     impl.writeRefusals = 0;
+    // v1.5：运行期姿态层接管模拟写回——编辑 TRS 从此不进 Play 的作用域。
+    std::string poseError;
+    if (!impl.renderer.beginRuntimePose(poseError))
+    {
+        mr::logWarn("physics: runtime pose layer refused: %s", poseError.c_str());
+        return false;
+    }
     mr::logInfo("physics: world built | %d dynamic body(s), ground y=%.2f",
         int(impl.bodies.size()), double(groundY));
     return !impl.bodies.empty();
@@ -295,10 +303,8 @@ void physics_bridge::playStop()
     if (!impl_)
         return;
     Impl& impl = *impl_;
+    const bool hadWorld = !impl.bodies.empty() || !impl.ground.IsInvalid();
     JPH::BodyInterface& bodies = impl.system.GetBodyInterfaceNoLock();
-    // 还原 Play 前的基线变换（Unity 语义 + 样例 restore 臂同形）。
-    for (const Impl::Body& body : impl.bodies)
-        impl.renderer.setEntityTransform(std::size_t(body.node - 1), body.baseline);
     for (const Impl::Body& body : impl.bodies)
     {
         bodies.RemoveBody(body.id);
@@ -310,10 +316,14 @@ void physics_bridge::playStop()
         bodies.DestroyBody(impl.ground);
         impl.ground = JPH::BodyID();
     }
+    // v1.5：清运行期姿态层即还原——编辑 TRS 在 Play 中从未被写过，引擎按
+    // 构造把绘制姿态带回编辑值，无需任何基线回写。
+    impl.renderer.endRuntimePose();
     if (!impl.bodies.empty())
-        impl.outliner.refreshAfterStructureChange(); // 基线还原后的行值重拉
-    mr::logInfo("physics: world torn down | ticks=%u errors=%u/%u",
-        impl.ticks, impl.updateErrors, impl.writeRefusals);
+        impl.outliner.refreshAfterStructureChange(); // 姿态回编辑值后的行值重拉
+    if (hadWorld)
+        mr::logInfo("physics: world torn down | ticks=%u errors=%u/%u",
+            impl.ticks, impl.updateErrors, impl.writeRefusals);
     impl.bodies.clear();
 #endif
 }
@@ -343,7 +353,7 @@ void physics_bridge::playTick(float fixedDt)
         const JPH::Quat rotation = bodies.GetRotation(body.id).Normalized();
         mr::EntityTransform transform = body.baseline;
         // 平移 = 基线 + 体位移（体中心与根原点的初始偏移在 delta 里抵消）；
-        // 旋转直接取体旋转；缩放保留。
+        // 旋转直接取体旋转；缩放保留。v1.5：写进运行期姿态层，编辑 TRS 不动。
         transform.translation[0] = body.baseline.translation[0]
             + float(position.GetX() - body.startPosition.GetX());
         transform.translation[1] = body.baseline.translation[1]
@@ -355,7 +365,7 @@ void physics_bridge::playTick(float fixedDt)
         transform.rotation[2] = rotation.GetZ();
         transform.rotation[3] = rotation.GetW();
         transform.hasMatrix = false;
-        if (!impl.renderer.setEntityTransform(std::size_t(body.node - 1), transform))
+        if (!impl.renderer.setEntityRuntimeTransform(std::size_t(body.node - 1), transform))
             ++impl.writeRefusals;
     }
 #else

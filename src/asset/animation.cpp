@@ -285,9 +285,38 @@ void composeWorldPose(const Scene& scene, AnimationPose& pose)
 
 }
 
-void evaluateScenePose(const Scene& scene, AnimationPose& pose)
+// Runtime pose layer (v1.5). Writes each override's TRS into the pose and
+// recomputes that node's local matrix in place. Runs after `initializePose`
+// and before any clip layer, so the simulation's placement is the baseline the
+// clips land on. A node the Scene authors as a matrix keeps that matrix unless
+// it is overridden — an override writes the local outright and
+// `composeWorldPose` leaves a hasMatrix node's local untouched, so the
+// override is the last word either way.
+void applyPoseOverrides(
+    const Scene& scene,
+    AnimationPose& pose,
+    const std::vector<PoseOverride>& overrides)
+{
+    const std::size_t nodeCount = scene.nodes.size();
+    for (const PoseOverride& override : overrides) {
+        if (override.node >= nodeCount) {
+            continue;
+        }
+        pose.translations[override.node] = override.translation;
+        pose.rotations[override.node] = override.rotation;
+        pose.scales[override.node] = override.scale;
+        pose.local[override.node] = composeTrs(
+            override.translation, override.rotation, override.scale);
+    }
+}
+
+void evaluateScenePose(
+    const Scene& scene,
+    AnimationPose& pose,
+    const std::vector<PoseOverride>& overrides)
 {
     initializePose(scene, pose);
+    applyPoseOverrides(scene, pose, overrides);
     composeWorldPose(scene, pose);
 }
 
@@ -306,9 +335,11 @@ void evaluateLayeredPose(
     const Scene& scene,
     const AnimationLayer* layers,
     std::size_t count,
-    AnimationPose& pose)
+    AnimationPose& pose,
+    const std::vector<PoseOverride>& overrides)
 {
     initializePose(scene, pose);
+    applyPoseOverrides(scene, pose, overrides);
     for (std::size_t index = 0; index < count; ++index) {
         const AnimationLayer& layer = layers[index];
         if (layer.animation == nullptr) {

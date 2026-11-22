@@ -523,6 +523,14 @@ void outliner_bridge::wire()
                 return false;
             p = std::size_t(ancestor);
         }
+        // v1.5 Play 联锁：重父换代会让物理体与运行期姿态层的节点寻址悬空。
+        if (facade_ && facade_->play_locked())
+        {
+            shell_.set_status("reparent refused: structure editing is locked during Play");
+            mr::logWarn("structure: reparent node %d refused (Play lock)",
+                int(nodeIndex));
+            return false;
+        }
         std::string error;
         if (!renderer_.reparentEntityNode(nodeIndex, newParent, error))
         {
