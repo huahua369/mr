@@ -409,6 +409,16 @@ add_subdirectory(external/vgui)
 target_compile_options(libovg PRIVATE /wd4267 /wd4838)
 target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
 
+# Temporary diagnostics (2026-11-22, MR_EDITOR_RTC_DIAG): ASAN instrumentation
+# for the vgui 0c36451 property-grid UAF hunt. Build a separate tree with
+# -DMR_EDITOR_RTC_DIAG=1 + the ASAN triplet (out/vcpkg-asan-triplet); remove
+# once the UAF is fixed and re-verified.
+if(MR_EDITOR_RTC_DIAG)
+    foreach(_asan_tgt libvgui vgui_editor_kit mr_core mr_core_dll)
+        target_compile_options(${_asan_tgt} PRIVATE /fsanitize=address)
+    endforeach()
+endif()
+
 # The CLI lives under sample/ because the host owns the window and the event
 # loop (M7-00 decision 2): this executable is an example host, not library code.
 add_executable(mr sample/app/main.cpp)
@@ -466,6 +476,10 @@ target_link_libraries(mr_editor
     vgui::editor_kit
     nlohmann_json::nlohmann_json
 )
+if(MR_EDITOR_RTC_DIAG)
+    target_compile_options(mr_editor PRIVATE /fsanitize=address)
+    target_link_options(mr_editor PRIVATE /INFERASANLIBS)
+endif()
 # The editor resolves shaders/ and assets/ next to its own exe, exactly like
 # the CLI does, so it shares the same staged runtime directory.
 add_dependencies(mr_editor mr_runtime_assets)
@@ -652,6 +666,12 @@ if(WIN32)
     VERBATIM)
 endif()
 
+if(MR_EDITOR_RTC_DIAG)
+    target_compile_options(libmr PRIVATE /fsanitize=address)
+    target_link_options(libmr PRIVATE /INFERASANLIBS)
+endif()
+
+
 # The spike host: C11, the public header and the import library are the only
 # things it can see. It still loads bytecode from its own directory by default,
 # so the shader products are copied next to it; since S4 the ABI also carries an
@@ -694,6 +714,11 @@ target_include_directories(libmr_static PUBLIC
 # mr_core is PUBLIC here, unlike the DLL above, because the host has to link
 # the very SDL that owns the handles it is about to pass in.
 target_link_libraries(libmr_static PUBLIC mr_core)
+
+if(MR_EDITOR_RTC_DIAG)
+    target_compile_options(libmr_static PRIVATE /fsanitize=address)
+endif()
+
 
 # The interop host is the proof: it creates the window and the device itself,
 # hands them over, and destroys them only after mr_destroy, so the ownership
