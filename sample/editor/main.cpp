@@ -11,6 +11,7 @@
 // Host 模式提交自己的 viewport 帧，swapchain 由 vgui 的 end_frame 独占。
 
 #include "core/log.h"
+#include "core/incident.h"
 #include "gpu/device.h"
 #include "gpu/ledger.h"
 #include "platform/window.h"
@@ -171,6 +172,11 @@ struct host_texture_binding
 
 int main(int argc, char** argv)
 {
+    // v1.5：编辑器同样接入事故处理器（CLI 自 M4-06 起就有）——段错误产出
+    // 离线可解码的模块+偏移栈。本轮子模块调试正靠它定位（vgui 0c36451 的
+    // 属性网格 UAF，见台账「子模块更新尝试」节）。
+    mr::installIncidentHandlers(argc, argv);
+
     Options options;
     if (!parseOptions(argc, argv, options))
         return (argc > 1 && std::string_view(argv[1]) == "--help") ? 0 : 1;
@@ -371,7 +377,7 @@ int main(int argc, char** argv)
         // node_graph_view::apply_state）会触发 node_graph 的 notify_change，
         // 而编辑器不用节点图面板、从未设置它的回调——空 std::function 直接
         // 段错误。编辑器侧接一个空操作监听，让面板保持惰性。
-        shell.node_graph().set_change_listener([] {});
+
         shell.commands().add("edit.add_empty", "Add Empty",
             [&structure, &editor] { structure.addEmpty(editor.selection()); });
         shell.commands().set_enabled("edit.add_empty", [&renderer] {

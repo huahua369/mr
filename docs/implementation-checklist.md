@@ -5350,6 +5350,10 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **回钉后全量复验**：三树（release/jolt/debug）0 错 0 警；CTest 6/6 ×2；九阶段合跑（jolt 树，默认夹具）全绿——**v1.5 的四断言同绿**（`edited TRS held through play = 1`、`edited pose restored = 1`）+ `ledger ok: 0 live`；静态闭包单测架 29 门 28 OK + m10-04 class C（零针移动）；.gitignore 的 `vcpkg_installed/` 去锚（OFF 树嵌套安装目录）已在作者提交 `1` 中落库。
 
+**子模块深挖补充（2026-11-22 晚，作者指令「开工修改」）**：数据断点 + 事故处理器双管齐下，**三层崩溃重新定性为一类**。① 编辑器 main.cpp 补装 `installIncidentHandlers`（CLI 自 M4-06 就有的设施，编辑器此前无声暴毙）——段错误产出模块+偏移栈的事故块；② cdb 首机会 AV 捕获完整链：`editor_context::notify_selection → inspector rebuildRows → property_grid::set_properties → prepare_desc → std::string 赋值 → _Orphan_all → std::exchange 读 [rax]`，rax=0x11（= "pbr_showcase.glb" 的 17 字节长度被当指针读）——**property_grid 的 UAF**，desc 字符串的迭代器代理在构造阶段已带垃圾；③ 「spinbox::auto_edit_width 的 /RTC 栈损坏」与「node_graph notify」两个栈均为腐坏栈上的垃圾归因（auto_edit_width 帧内无可写数组——get_style 同尺寸拷贝、helper 纯计算、vgui_style 无数组、format_number 走 to_chars——逐项排除）。④ 崩溃为**堆布局敏感的 heisenbug**：同一份源码，诊断打印/布局扰动即消失；**release 纯净树 ×4 全绿，jolt 树（主编译配置）首选中即崩**。⑤ 「kit 设备缺 storageImageRead/WriteWithoutFormat 特性」（镜像引擎 device.cpp 的 55 项数组）与「fontconfig env 探测」两个修复实验均已实施并验证非根因（特性修复消了验证错误但崩照旧；fontconfig 修复后崩照旧），已回退——实验性编辑留存于 vgui 仓的 stash。
+
+**裁定**：0c36451 的 property_grid UAF 让 **jolt 树（主编译配置）的编辑器不可用**——回钉 5a7cdbc 维持（ce2c8d7 的判断被本轮 UAF 定性证实）。上游（作者自己的 vgui 仓）修复方向已收窄：**selection 变更驱动的 property_grid 重建链里的 use-after-free**（rebuildRows/set_properties 的 desc 生命周期），cdb 全栈在手（`out/v16-cdbE.log`），修复后按台账「子模块更新尝试」节的流程重升。编辑器侧保留：installIncidentHandlers（永久设施）；vgui stash 里的实验性修复（VGUI_GPU_DEBUG env、storage-image 特性数组、fontconfig 探测）供上游修复时参考。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
