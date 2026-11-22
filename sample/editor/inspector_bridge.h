@@ -82,6 +82,11 @@ private:
 
 	void captureSnapshot();
 	void rebuildRows();
+	// v1.5（vgui 0c36451）：行重建经 set_properties 的选区通知会重入自身
+	//（网格换行 → 通知 → 本函数再进 set_properties → 网格撕裂态 UAF）——
+	// rebuildRows 只是重入闸；实际构建在 rebuildRowsInner。
+	bool rebuildInProgress_ = false;
+	void rebuildRowsInner();
 	void runSelftest();
 
 	// 多目标模式（多选时由 grid 调用；单选走每行 get/set lambda）。

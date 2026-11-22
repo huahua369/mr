@@ -770,6 +770,15 @@ void inspector_bridge::multiSet(const std::string& id, std::uint64_t target,
 
 void inspector_bridge::rebuildRows()
 {
+    if (rebuildInProgress_)
+        return; // v1.5：网格换行通知引起的重入——外层重建已覆盖同一选区
+    rebuildInProgress_ = true;
+    rebuildRowsInner();
+    rebuildInProgress_ = false;
+}
+
+void inspector_bridge::rebuildRowsInner()
+{
     property_grid& grid = shell_.properties();
     const std::uint64_t primary = context_.selection();
     const bool multi = context_.selection_count() > 1 && primary != 0;
