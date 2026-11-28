@@ -579,6 +579,7 @@ void outliner_bridge::wire()
                 float(query.height), &origin, &direction))
             return invalid_object;
         mr::RayHit hit;
+        renderer_.foldEditedPose(); // v1.6.1：拾取命中 = Scene 视口所见的编辑姿态
         if (!renderer_.queryRay(origin, direction, hit))
             return invalid_object;
         if (nodeLocked(hit.node) || !nodeEffectiveVisible(hit.node))
@@ -590,6 +591,7 @@ void outliner_bridge::wire()
         [this](const vgui_editor_kit::selection_box_query& query)
             -> std::vector<object_id>
     {
+        renderer_.foldEditedPose(); // v1.6.1：框选命中编辑姿态（Scene 视口所见）
         std::vector<object_id> out;
         // 框选只命中直接拥有图元的节点（与射线拾取同一粒度）；测试用该节点
         // 的子树包围盒投影。Marquee 矩形先规范化。
@@ -627,6 +629,7 @@ void outliner_bridge::wire()
         [this](const std::vector<object_id>& ids)
             -> std::vector<vgui_editor_kit::selection_box>
     {
+        renderer_.foldEditedPose(); // v1.6.1：高亮框 = 编辑姿态（Scene 视口所见）
         std::vector<vgui_editor_kit::selection_box> out;
         float width = 0.0f, height = 0.0f;
         shell_.viewport().get_content_rect(nullptr, nullptr, &width, &height);
@@ -656,6 +659,7 @@ void outliner_bridge::wire()
     // ---- F 取景：选中集包围盒（无选中 = 场景包围盒）---------------------
     shell_.camera().set_focus_provider([this](vgui_editor_kit::camera_focus* out)
     {
+        renderer_.foldEditedPose(); // v1.6.1：F 取景 = 编辑姿态（Scene 视口所见）
         if (!out)
             return false;
         glm::vec3 mn(1e30f), mx(-1e30f);
@@ -732,6 +736,7 @@ void outliner_bridge::tick(mr::Viewport& mainViewport, bool selftestPick)
                 &origin, &direction))
         {
             mr::RayHit hit;
+            renderer_.foldEditedPose(); // v1.6.1：自检拾取同样读编辑姿态
             if (renderer_.queryRay(origin, direction, hit))
             {
                 mr::logInfo("selftest pick: center ray -> node %d \"%s\"",

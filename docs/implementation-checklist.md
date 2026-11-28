@@ -5364,6 +5364,20 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：Play 中拾取/OBB/查询读**最后折叠姿态**（主视口折叠后 = 编辑姿态；预览折叠后 = 模拟——文档化，拾取在 Play 中已禁用）；`mr_capture` 维持模拟姿态语义（登记）；Play 中编辑解锁仍为后续方向；蒙皮/morph 在两姿态下共享 scratch（按各自视口的派生覆盖写，读取侧按最后写入——单线程渲染无竞争）。
 
+## v1.6.1 Play 中编辑解锁（2026-11-28，作者指令「继续」；v1.6 冻结 Scene 视口的直接兑现——「边看 Game 预览边改场景」）
+
+**拍板**：v1.6 的锁定理由（单一动画时钟下编辑不可见）已被每视口姿态消除——Scene 视口画的就是编辑姿态。本批**解锁 Play 中的拾取/gizmo/Inspector**：写入落编辑层（Stop 后保留），模拟经运行期层完全无视（physics playTick 只从 playStart 基线+体位差写运行期层，从不读节点表——探查实证）。**结构命令拒绝维持**（节点索引是体/层的寻址键）。**零 C ABI、零 CMake 行移动**。
+
+**实现**：① `Renderer::foldEditedPose()` 公共方法——编辑基线折叠进共享姿态表（无覆盖 + clip 冻结在开层时刻），非运行层 no-op、不置脏（折叠即目的；下一次 renderViewport 按其模式正常重折叠，`lastFoldedEditedPose_` 簿记连贯）。② applyPlayState 删两行联锁（picking/gizmo），状态行改「simulation running — Scene edits land in the edited layer」。③ outliner_bridge 五处折叠前置：点拾取 queryRay、框选、高亮、F 取景、自检拾取臂。④ gizmo_bridge 三处：tick（AABB 线框）、frameForSelection（pivot）、beginCapture（拖拽基——修复探查发现的基错位：原混用编辑 TRS 局部与模拟世界基）。⑤ 物理自检臂的 mid-Play 落体读数**不插折叠**（故意读模拟）。
+
+**断言⑧读数**：`edited-pose pick hit node 5 at y=1.800`——折叠编辑姿态后从堆叠中心列上方打射线命中堆叠第二层 body（模拟姿态下该 body 已落至 y≈0.07）——**Scene 拾取打所见编辑姿态**实证。
+
+**语义矩阵（登记）**：Play 中 Inspector/拾取/gizmo 写入 → 编辑层（Stop 后保留，Scene 视口立即可见）；Game 视口继续模拟（编辑对模拟无影响）；clip 驱动节点的 Play 中编辑只在 Inspector 行可见（Scene 视口画 clip 姿态，Stop 后回 clip 冻结口径）——文档化。E10 自检臂日志值自然变化（Play 中 pickingEnabled/gizmoVisible = 1/1，偏离 E10 冻结口径——登记）。
+
+**验证**：jolt 树 0 警构建 + `--selftest-physics` 全绿（断言⑧ + v1.5 四断言 + v1.6 双视口断言同绿）+ 九阶段合跑 exit 0 全绿（v16-final 链）+ 静态审计 28 OK（m7-03 的 `applyPoseDerivedState(false);` 计数按实重钉 1→2——v1.6.1 的第二处合法调用点）+ m10-04 class C 照旧 + m7-03 整跑抽测（flush 切片零破坏）。
+
+**没证明 / 限制**：clip 驱动节点的 Play 中编辑只在 Inspector 可见（Scene 视口画 clip 冻结姿态，Stop 后回 clip 冻结口径——文档化）；重入闸（rebuildInProgress_）丢弃重入的重建（外层重建已覆盖同一选区）；`mr_capture`/C ABI 语义不变。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
