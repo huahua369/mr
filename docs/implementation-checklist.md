@@ -5378,6 +5378,8 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：clip 驱动节点的 Play 中编辑只在 Inspector 可见（Scene 视口画 clip 冻结姿态，Stop 后回 clip 冻结口径——文档化）；重入闸（rebuildInProgress_）丢弃重入的重建（外层重建已覆盖同一选区）；`mr_capture`/C ABI 语义不变。
 
+**更正（2026-11-28 v1.6.x 收尾验证发现）**：上面「② applyPlayState 删两行联锁（picking/gizmo）」**当时并未真正落进提交**——`git log -S` 实证两行联锁自 E10 (4d8a3f3) 引入后从未在任何提交中消失，31125ec 只改了状态行文案；本节那句「E10 自检臂日志值自然变化（Play 中 pickingEnabled/gizmoVisible = 1/1）」也是**按计划书写的心证**——v1.6.1 及之前的全部合跑都挂无动画夹具（`selftest play: fixture has no animation`），play 臂每次跳过、该读数从未被真正看过。实际后果：Play 中 Inspector 编辑可用，但 Scene 视口拾取与 gizmo 仍被锁（解锁承诺只兑现一半）。补删落在 v1.6.x 收尾提交（见下节），首个动画夹具合跑（v24-combined2）才首次实证 1/1。
+
 ## v1.6.2 fontconfig 配置探针（2026-11-28，作者指令「继续」；stderr 噪声消除 + SDK 布局系统字体启用）
 
 **问题**：vcpkg 的 fontconfig 端口不烙内置配置路径——运行时若 `FONTCONFIG_FILE`/`FONTCONFIG_PATH` 都未设，首次字体枚举报 `Cannot load default config file` 并降级为无系统字体。对开发者是每次运行的 stderr 噪声；对 SDK 布局（`bin/` + `etc/fonts/`）的宿主是系统字体缺失。
@@ -5391,6 +5393,18 @@ Merge rejected: source[<i>] '<path>': <error>
 **验证**：jolt 树 0 警构建（231 步全重编过）；开发树暂置 `etc/fonts/fonts.conf`（out/ 内、gitignored）后 `--selftest-physics` 全绿且日志出现 `fontconfig config: …\bin\..\etc\fonts\fonts.conf`、`Cannot load default config file` 噪声消失；预设 `FONTCONFIG_FILE` 时探针零动作（0 行命中日志）+ `--selftest-pick` 绿；`--selftest-physics` 断言⑧照旧（`edited-pose pick hit node 5 at y=1.800`）。
 
 **没证明 / 限制**：SDK 布局下的实机验收（解包 SDK 跑编辑器确认系统字体出现）仍未做——沿用既有「手工验收」登记项；开发树无 `etc/fonts` 时 stderr 噪声仍在（预期——探针不命中就不设 env，不伪造路径）；`fonts.conf` 内容本身（字体目录指向）归 vcpkg 端口，本项目不校验。
+
+## v1.6.x 链收尾验证（2026-11-28，作者指令「继续推进」；v1.5→v1.6.2 四里程碑的里程碑收尾全量 + 一处 v1.6.1 回归补删）
+
+**九阶段合跑（首个动画夹具合跑）**：`--frames 2500` + `--model assets/models/animation_showcase.glb` 挂全十个自检旗（v24-combined2.log）——exit 0、零 FAIL/DRIFTED/FAILED、ledger 0 live。历史意义：此前全部合跑（v16-final/v23 链）挂的都是无动画夹具，timeline/play/clips 三臂每次「fixture has no animation」跳过；这次是 play 臂（与 timeline/clips）第一次被真正执行。
+
+**回归发现与补删**：合跑暴露 `selftest play: after 30 frames … pickingEnabled=0 gizmoVisible=0`——v1.6.1 台账声称的「Play 中 1/1」从未成立（心证，见上节更正）。补删 `applyPlayState` 两行联锁（`shell.picking().set_enabled(!playing)` / `shell.gizmo().set_visible(!playing)`，E10 遗产）；`setAnimationPaused` 与 `structure.set_play_locked` 保持，注释记录此事。复验：play 臂 1/1（v24-unlock.log + v24-combined2.log）、`--selftest-physics` 默认夹具全绿（断言⑧ hit y=1.800、TRS held、双视口冻结/回基线、ledger 0 live）、`--selftest-pick` 绿、jolt 树 0 警重建。foldEditedPose 的八个调用点（outliner×5 + gizmo×3）在 v1.6.1 已就位、无需改动——它们一直等在这两行联锁后面。
+
+**静态审计（62 门全扫，/tmp/static_harness.py 秒级/门）**：36 静态 OK。分类——① M7–M13 债务集除 m10-03/m10-04 全绿；② m10-03/m10-04 = 已登记的 class-C 冻结期「零产品 diff」检查（只能在当年提交通过，语义性红）；③ m15-00 + m3-09/m3-11/m4-03/m5-05/m5-06/m6-01/m6-03/m6-04 = M7 之前的时代快照针（shader 变体 55 vs 现 118、md5 快照 114 vs 现 118、manifest-mode 时代翻转——不在债务清偿范围，按快照语义保留）；④ 15 门无 python 块（bash 型构建/渲染门），静态架不可审计，以债务清偿期的整跑记录为准。
+
+**scratch 针修复（out/ 内、gitignored，产品文件零移动）**：① m10-03/m9-02 的 `block.count("\n")` 针里 `\n` 腐烂成真实换行（SyntaxError 级）——修复；② m9-02 时代普查针按实测现值重钉（符号尾部 5 → 13 名——M17/M18 的 `mr_entity_add/duplicate/remove/reparent` + 四个 clip 符号、guard unique 52 → 53、ctypes 臂 22 → 23——M16 TAA 臂；全部是登记过的合法生长，无语义弱化）——m9-02 至此离开 class-C 名单，class-C 只剩 m10-03/m10-04；③ m10-00 的 M10-00 时代普查针重钉现值（option 措辞含 M10-01 的「and step host」、`Jolt::Jolt` ×1 → ×3、jolt 行 10 → 14、manifest deps 9 → 17——与记忆针位表一致；「产品不知物理」不变量实测仍成立，step host 在 sample/ 侧）。
+
+**产品树核对**：引擎侧（src/include/shaders/CMakeLists/vcpkg.json）自 31125ec 零移动（v1.6/v1.6.1 的 renderer 改动当时已过 m7-03 整跑 + 静态审计；v1.6.2 与本轮只动 sample/editor/main.cpp + docs）。
 
 ## 需尽早拍板的开放项
 
