@@ -3341,6 +3341,20 @@ bool Renderer::endRuntimePose()
     return true;
 }
 
+// v1.6.1 Play 编辑解锁: fold the edited baseline into the shared pose table
+// (no runtime overrides, clips frozen at the layer's entry time) so the Scene
+// view's picking and gizmo read what the frozen viewport draws. No-op while
+// the layer is inactive; does NOT mark dirty -- the fold is the point, and
+// the next renderViewport re-folds per its own mode.
+void Renderer::foldEditedPose()
+{
+    if (!runtimePoseActive_)
+        return;
+    applyMixerPose(editedAnimationTime_, true);
+    applyPoseDerivedState(false);
+    lastFoldedEditedPose_ = true;
+}
+
 bool Renderer::setEntityRuntimeTransform(std::size_t entity, const EntityTransform& transform)
 {
     if (!runtimePoseActive_) {

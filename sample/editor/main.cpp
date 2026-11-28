@@ -669,10 +669,11 @@ int main(int argc, char** argv)
 
         // E10：Play 模式——Game 视口（PREVIEW 条带）+ 宿主侧固定步长 tick
         // （advanceAnimation + flushRuntimeWrites 逐 tick，即 C ABI
-        // runFixedTicks 去掉系统注册；v0 无物理）。「Scene 暂停」= 编辑交互
-        // 锁定。v1.5：pose 级拆分在**数据层**达成——模拟写运行期姿态层，
-        // 编辑 TRS 不动，Stop 按构造恢复（Unity 数据语义；双视口仍共享模拟
-        // 画面）；结构命令在 Play 中拒绝（节点索引是体/层的寻址键）。
+        // runFixedTicks 去掉系统注册；v0 无物理）。v1.5/v1.6：pose 级拆分
+        // 达成——模拟写运行期姿态层，编辑 TRS 不动，Stop 按构造恢复；双视
+        // 口按模式各画各的（Scene = 冻结编辑姿态、Game = 活模拟）。v1.6.1：
+        // 编辑交互在 Play 中解锁——拾取/gizmo/Inspector 写入落编辑层（Stop
+        // 后保留）；结构命令仍拒绝（节点索引是体/层的寻址键）。
         bool playing = false;
         float playAccumulator = 0.0f;
         constexpr float kPlayFixedDt = 1.0f / 60.0f;
@@ -694,7 +695,7 @@ int main(int argc, char** argv)
                 physics.playStop();
             applyPlayState();
             shell.set_status(playing
-                ? "play mode: editing locked (fixed-step ticks, edited pose preserved)"
+                ? "play mode: simulation running — Scene edits land in the edited layer"
                 : "play mode: stopped (edited pose restored)");
             mr::logInfo("play: %s", playing ? "started" : "stopped");
         });
@@ -950,6 +951,33 @@ int main(int argc, char** argv)
                         int(mainFrozen), int(prevMoved));
                     if (!mainFrozen || !prevMoved)
                         mr::logWarn("selftest physics: per-viewport pose assertions FAILED");
+                    // v1.6.1 断言⑧：折叠编辑姿态后，从编辑位置上方打拾取射
+                    // 线命中 body——Scene 视口的拾取打所见（编辑姿态），而非
+                    // 模拟姿态（body 已落到 y≈0.07）。
+                    renderer.foldEditedPose();
+                    {
+                        mr::NodeSnapshot snapshot;
+                        if (renderer.nodeSnapshot(std::size_t(selftestPhysicsBodyNode - 1),
+                                snapshot))
+                        {
+                            // 射线瞄准包围盒中心列（节点原点可能与几何偏移）。
+                            const glm::vec3 center(
+                                (snapshot.boundsMin.x + snapshot.boundsMax.x) * 0.5f,
+                                snapshot.boundsMax.y + 0.5f,
+                                (snapshot.boundsMin.z + snapshot.boundsMax.z) * 0.5f);
+                            glm::vec3 origin = center;
+                            glm::vec3 direction(0.0f, -1.0f, 0.0f);
+                            mr::RayHit hit;
+                            const bool hitOk = renderer.queryRay(origin, direction, hit)
+                                && hit.node >= 0;
+                            mr::logInfo("selftest physics: edited-pose pick hit node %d (want %d) at y=%.3f = %d",
+                                int(hitOk ? hit.node : -1),
+                                int(selftestPhysicsBodyNode - 1),
+                                hitOk ? double(hit.position.y) : -1.0, int(hitOk));
+                            if (!hitOk)
+                                mr::logWarn("selftest physics: edited-pose pick FAILED");
+                        }
+                    }
                     shell.run_command("play.toggle");
                     selftestPhysicsStopFrame = frame;
                     selftestPhysicsStep = 2;

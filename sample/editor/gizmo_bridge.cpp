@@ -104,6 +104,7 @@ glm::quat gizmo_bridge::linearQuat(const glm::mat4& world)
 
 gizmo_frame gizmo_bridge::frameForSelection()
 {
+    renderer_.foldEditedPose(); // v1.6.1：pivot 读编辑姿态（Scene 视口所见）
     const std::vector<std::uint64_t> ids = context_.selection_ids();
     gizmo_frame frame;
     if (ids.empty())
@@ -208,6 +209,7 @@ void gizmo_bridge::onTransform(gizmo_phase phase, const gizmo_transform& transfo
 
 void gizmo_bridge::beginCapture()
 {
+    renderer_.foldEditedPose(); // v1.6.1：拖拽基读编辑姿态（与 Scene 视口一致）
     begin_.clear();
     for (std::uint64_t id : context_.selection_ids())
     {
@@ -471,6 +473,9 @@ void gizmo_bridge::rebuildHostLines()
 
 void gizmo_bridge::tick(bool selftestPick)
 {
+    // v1.6.1：AABB 线框读编辑姿态（Scene 视口所见；Play 中模拟姿态在
+    // 预览视口，线框若读它会飘离可见物体）。
+    renderer_.foldEditedPose();
     selftestPending_ = selftestPending_ || selftestPick;
     rebuildHostLines();
 

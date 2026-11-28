@@ -493,6 +493,11 @@ public:
     bool runtimePoseActive() const { return runtimePoseActive_; }
     std::size_t runtimePoseOverrideCount() const { return runtimeOverrides_.size(); }
     bool setEntityRuntimeTransform(std::size_t entity, const EntityTransform& transform);
+    // v1.6.1 Play 编辑解锁：把编辑基线折叠进共享姿态表（无运行期覆盖、
+    // clip 冻结在开层时刻）——Scene 视口的拾取/gizmo 读「所见即所得」的
+    // 编辑姿态。非运行层时为 no-op（编辑姿态 = 现行姿态，无需折叠）。
+    // 不置脏：折叠即目的；下一次 renderViewport 按其模式正常重折叠。
+    void foldEditedPose();
     // The one pose-dirty choke point (v1.5): the edited write, the runtime
     // override write and the layer clear all end here, so the channel stays a
     // single flag consumed once by flushEntityTransforms.
