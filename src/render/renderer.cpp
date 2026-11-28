@@ -10689,14 +10689,20 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
 
     targetWidth_ = width;
     targetHeight_ = height;
-    const std::string msaaLabel = msaaEnabled()
-        ? "MSAA " + std::to_string(msaaSamples_) + "x"
-        : "MSAA off";
-    logInfo("Render targets recreated: %dx%d | %s (%zu frames in flight)",
-        width,
-        height,
-        msaaLabel.c_str(),
-        frames_.size());
+    // Opt-in evidence lines (MR_LOG_TARGETS=1): a window/dock drag recreates
+    // targets per frame and the two lines would spam the console; the resize
+    // gates (m3-08/m6-03/m11-06) count them and set the variable.
+    static const bool logTargets = SDL_getenv("MR_LOG_TARGETS") != nullptr;
+    if (logTargets) {
+        const std::string msaaLabel = msaaEnabled()
+            ? "MSAA " + std::to_string(msaaSamples_) + "x"
+            : "MSAA off";
+        logInfo("Render targets recreated: %dx%d | %s (%zu frames in flight)",
+            width,
+            height,
+            msaaLabel.c_str(),
+            frames_.size());
+    }
 
     if (msaaEnabled()) {
         const double samples = static_cast<double>(msaaSamples_);
@@ -10707,12 +10713,14 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         const double totalMiB =
             static_cast<double>(width) * static_cast<double>(height) * bytesPerPixel *
             static_cast<double>(frames_.size()) / (1024.0 * 1024.0);
-        logInfo("MSAA target memory: %.1f MiB (%dx%d, %dx, %zu frames in flight)",
-            totalMiB,
-            width,
-            height,
-            msaaSamples_,
-            frames_.size());
+        if (logTargets) {
+            logInfo("MSAA target memory: %.1f MiB (%dx%d, %dx, %zu frames in flight)",
+                totalMiB,
+                width,
+                height,
+                msaaSamples_,
+                frames_.size());
+        }
         if (totalMiB >= 1024.0 && !msaaMemoryWarningLogged_) {
             msaaMemoryWarningLogged_ = true;
             logWarn(

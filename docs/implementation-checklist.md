@@ -5406,7 +5406,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **产品树核对**：引擎侧（src/include/shaders/CMakeLists/vcpkg.json）自 31125ec 零移动（v1.6/v1.6.1 的 renderer 改动当时已过 m7-03 整跑 + 静态审计；v1.6.2 与本轮只动 sample/editor/main.cpp + docs）。
 
+## 控制台静默：resize 目标日志改 opt-in（2026-11-28，作者报告「MSAA target memory / Render targets recreated」两行在控制台一直输出）
+
+**定性**：这两行不是纯日志——它们是 m3-08/m6-03/m11-06 三个 resize 门禁的**测量仪**（数重建次数证明无逐帧抖动；m11-06 甚至钉了精确计数 4 次与源码格式串 count==1），直接删会断三门禁的证据链。刷屏成因：窗口/dock 拖拽时每帧都重建目标（尺寸每帧都变），每次重建打两行。
+
+**实现**（`src/render/renderer.cpp`，两处 `logInfo` 收进 `MR_LOG_TARGETS=1` opt-in；≥1 GiB 的 MSAA 内存警告保留——那是 latch 一次的真警告）。三个门禁脚本在各自计数运行的命令行前置 `MR_LOG_TARGETS=1`（窄注入到计数手臂，不全局 export——免得改变其他手臂的日志形状）。注释在源码里登记：门禁靠这两行数数、设该变量。
+
+**验证**：jolt 树 0 错 0 警重建；无 env 跑编辑器 120 帧两行 0 命中（控制台静默）；`MR_LOG_TARGETS=1` 跑同样帧两行照常出现（含预览视口 732x324 的重建行）；静态抽测 8 门全 OK（m7-03/m11-06/m9-02/m12-01/m11-01/m12-04/m13-02/m10-00——m11-06 的格式串与注释针完好）。
+
 ## 需尽早拍板的开放项
+
 
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
