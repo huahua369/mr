@@ -16,7 +16,9 @@
 #include "gpu/ledger.h"
 #include "platform/window.h"
 #include "render/renderer.h"
+#include "asset/animation.h"
 #include "asset/gltf_write.h"
+#include "asset/pack.h"
 
 #include "outliner_bridge.h"
 #include "inspector_bridge.h"
@@ -47,8 +49,12 @@
 
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+
+#include <nlohmann/json.hpp>
 
 namespace {
 
@@ -56,6 +62,116 @@ std::string fileNameForLog(const std::string& path)
 {
     const std::size_t slash = path.find_last_of("/\\");
     return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// M20-02：把编辑态烘成自包含 .mrpkg——scene.gltf（scene 标记条目）+
+// scene.bin + glTF 引用的每张图。条目名 = glTF 内部的相对 URI，解包即得
+// 可直接打开的目录束。烘焙在 <pkg>.bake 临时目录完成后打包删除；图像的
+// 相对 URI 可能带 ../（源资产在包外），先改写成平铺本地名 imgN.ext 再
+// 入包——包名字规则禁 '..'，改写后 glTF 与包内名字保持一致。
+bool exportPackage(const mr::asset::Scene& scene,
+    const std::string& packagePath, std::string& error, std::string& report)
+{
+    namespace fs = std::filesystem;
+    const fs::path bakeDir = fs::path(packagePath + ".bake");
+    std::error_code ec;
+    fs::remove_all(bakeDir, ec);
+    fs::create_directories(bakeDir, ec);
+    if (ec)
+    {
+        error = "create bake dir failed: " + ec.message();
+        return false;
+    }
+    const std::string gltfPath = (bakeDir / "scene.gltf").generic_string();
+    if (!mr::asset::writeGltf(scene, gltfPath, error))
+        return false;
+
+    // 解析烘焙产物，把图像相对 URI 平铺化（img0.ktx2 …），buffer 的
+    // scene.bin 本就是本地名。重写 JSON 后再入包。
+    nlohmann::json doc;
+    {
+        std::ifstream in(gltfPath, std::ios::binary);
+        try
+        {
+            in >> doc;
+        }
+        catch (const std::exception& e)
+        {
+            error = std::string("parse baked gltf failed: ") + e.what();
+            return false;
+        }
+    }
+    struct Ref
+    {
+        std::string name;
+        std::string source; // 解析回的真实文件（可能带 ../）
+        mr::asset::PackEntryType type;
+    };
+    std::vector<Ref> refs;
+    if (doc.contains("images"))
+    {
+        int index = 0;
+        for (auto& image : doc["images"])
+        {
+            if (!image.contains("uri") || image["uri"].get<std::string>().empty())
+                continue;
+            const std::string uri = image["uri"].get<std::string>();
+            const fs::path resolved = fs::weakly_canonical(
+                fs::path(bakeDir) / fs::path(uri), ec);
+            const std::size_t dot = uri.find_last_of('.');
+            const std::string ext = dot == std::string::npos
+                ? std::string() : uri.substr(dot);
+            const std::string local = "img" + std::to_string(index++) + ext;
+            image["uri"] = local;
+            refs.push_back({local, resolved.generic_string(),
+                ext == ".ktx2" ? mr::asset::PackEntryType::ktx2
+                               : mr::asset::PackEntryType::other});
+        }
+        std::ofstream out(gltfPath, std::ios::binary);
+        out << doc.dump();
+    }
+    if (doc.contains("buffers"))
+    {
+        for (const auto& buffer : doc["buffers"])
+        {
+            if (!buffer.contains("uri")
+                || buffer["uri"].get<std::string>().empty())
+                continue;
+            const std::string uri = buffer["uri"].get<std::string>();
+            refs.push_back({uri, (fs::path(bakeDir) / fs::path(uri))
+                    .generic_string(),
+                mr::asset::PackEntryType::other});
+        }
+    }
+
+    mr::asset::PackWriter writer;
+    const auto stage = [&writer](const std::string& name,
+        const std::string& path, mr::asset::PackEntryType type,
+        std::string& err) -> bool
+    {
+        std::size_t byteCount = 0;
+        void* data = SDL_LoadFile(path.c_str(), &byteCount);
+        if (!data)
+        {
+            err = "SDL_LoadFile failed for " + path + ": " + SDL_GetError();
+            return false;
+        }
+        const bool ok = writer.addEntry(name, type,
+            static_cast<const std::uint8_t*>(data), byteCount, err);
+        SDL_free(data);
+        return ok;
+    };
+    if (!stage("scene.gltf", gltfPath, mr::asset::PackEntryType::scene, error))
+        return false;
+    for (const Ref& ref : refs)
+        if (!stage(ref.name, ref.source, ref.type, error))
+            return false;
+    if (!writer.write(packagePath, error))
+        return false;
+    fs::remove_all(bakeDir, ec);
+    report = std::to_string(1 + refs.size()) + " entries, "
+        + std::to_string(fs::file_size(fs::path(packagePath), ec)) + " bytes";
+    return true;
 }
 
 struct Options
@@ -74,6 +190,7 @@ struct Options
     bool selftestClips = false;
     bool selftestPhysics = false;
     bool selftestExport = false;
+    bool selftestPack = false;
     std::string model;
     std::string assetRoot;
 };
@@ -97,6 +214,7 @@ bool parseOptions(int argc, char** argv, Options& options)
         else if (a == "--selftest-clips") options.selftestClips = true;
         else if (a == "--selftest-physics") options.selftestPhysics = true;
         else if (a == "--selftest-export") options.selftestExport = true;
+        else if (a == "--selftest-pack") options.selftestPack = true;
         else if (a == "--model") { if (i + 1 < argc) options.model = argv[++i]; else return false; }
         else if (a == "--asset-root") { if (i + 1 < argc) options.assetRoot = argv[++i]; else return false; }
         else if (a == "--help" || a == "-?")
@@ -114,6 +232,7 @@ bool parseOptions(int argc, char** argv, Options& options)
                 "  --selftest-file     run the File-menu/layout headless gate\n"
                 "  --selftest-play     run the Play-mode fixed-step headless gate\n"
                 "  --selftest-serialize run the snapshot save/reload/apply headless gate\n"
+                "  --selftest-pack     run the package bake/verify/roundtrip gate\n"
                 "  --model PATH   glTF/GLB path (default: assets/models/pbr_showcase.glb)\n"
                 "  --asset-root P asset root (default: exe directory)\n", stdout);
             return false;
@@ -670,6 +789,12 @@ int main(int argc, char** argv)
         std::string exportPathInUse;
         std::string selftestExportError;
 
+        // M20-02：stage 10 pack 臂——烘包 → 校验/解包 → 重导入比对。
+        int selftestPackStep = 0;
+        bool selftestPackDone = false;
+        std::string selftestPackError;
+        std::string selftestPackReport;
+
         // 自检串行推进：异步 world-add（asset）与 requestModelLoad（file）
         // 共用一个请求槽，「新请求替换在途请求」——并发交错会让先发的装载被
         // 顶掉。按阶段链依次跑，上一阶段完成才放行下一阶段。
@@ -700,6 +825,8 @@ int main(int argc, char** argv)
                 return !options.selftestPhysics || selftestPhysicsDone;
             case 9:
                 return !options.selftestExport || selftestExportDone;
+            case 10:
+                return !options.selftestPack || selftestPackDone;
             default:
                 return true;
             }
@@ -782,6 +909,44 @@ int main(int argc, char** argv)
         });
         shell.commands().set_shortcut("file.export_gltf",
             vgui_editor_kit::command_shortcut::parse("Ctrl+Shift+E"));
+        // M20-02：烘焙导出 .mrpkg——场景 glTF + bin + 图像依赖自包含成包。
+        shell.commands().add("file.export_package", "Export Package...",
+            [&renderer, &shell]
+        {
+            if (renderer.worldGeneration() == 0)
+            {
+                shell.set_status("export: no scene loaded");
+                return;
+            }
+            if (!vgui::file_dialog_available())
+            {
+                shell.set_status("export: native file dialog unavailable");
+                return;
+            }
+            vgui::file_dialog_options options;
+            options.title = "Export Package";
+            options.filters = {{"mr resource package", "*.mrpkg"},
+                {"All files", "*"}};
+            vgui::save_file(options,
+                [&renderer, &shell](const vgui::file_dialog_result& result)
+            {
+                if (result.cancelled())
+                    return;
+                if (result.failed() || !result.ok())
+                {
+                    shell.set_status("export failed: " + result.error);
+                    return;
+                }
+                std::string error;
+                std::string report;
+                if (exportPackage(renderer.scene(), result.path(), error,
+                        report))
+                    shell.set_status("package exported: "
+                        + fileNameForLog(result.path()) + " (" + report + ")");
+                else
+                    shell.set_status("export failed: " + error);
+            });
+        });
         shell.refresh_commands();
 
         int selftestPlayStep = 0;
@@ -824,6 +989,7 @@ int main(int argc, char** argv)
             const bool clipsStage = options.selftestClips && selftestStage == 7;
             const bool physicsStage = options.selftestPhysics && selftestStage == 8;
             const bool exportStage = options.selftestExport && selftestStage == 9;
+            const bool packStage = options.selftestPack && selftestStage == 10;
 
             // E03：换代轮询 + 轨道相机写回主视口（渲染前生效）。
             bridge.tick(*viewport, pickStage);
@@ -838,7 +1004,7 @@ int main(int argc, char** argv)
             // E08：引擎时钟推进 + playhead 镜像 + --selftest-timeline 闭环。
             // Play 模式下 delta 交 0（无操作），固定步长路径独占时钟。
             timelineBridge.tick(playing ? 0.0f : delta, timelineStage, clipsStage);
-            while (selftestStage < 9 && selftestStageDone(selftestStage))
+            while (selftestStage < 10 && selftestStageDone(selftestStage))
                 ++selftestStage;
 
             // E10：Play 模式的宿主侧固定步长 tick（max 8 步/帧，余量丢弃——
@@ -1180,6 +1346,147 @@ int main(int argc, char** argv)
                     selftestExportDone = true;
                 }
                 break;
+                }
+            }
+
+            // M20-02：--selftest-pack 的烘包/校验/解包/重导入闭环（stage 10）。
+            if (packStage && !selftestPackDone)
+            {
+                switch (selftestPackStep)
+                {
+                case 0:
+                    if (renderer.worldGeneration() == 0)
+                        break;
+                    if (!exportPackage(renderer.scene(),
+                            "mrscene-selftest.mrpkg", selftestPackError,
+                            selftestPackReport))
+                    {
+                        mr::logInfo("selftest pack: export failed: %s",
+                            selftestPackError.c_str());
+                        selftestPackDone = true;
+                        break;
+                    }
+                    mr::logInfo("selftest pack: exported mrscene-selftest.mrpkg (%s)",
+                        selftestPackReport.c_str());
+                    selftestPackStep = 1;
+                    break;
+                case 1:
+                {
+                    mr::asset::PackReader reader;
+                    if (!reader.open("mrscene-selftest.mrpkg", selftestPackError)
+                        || !mr::asset::verifyPack(reader, selftestPackError))
+                    {
+                        mr::logInfo("selftest pack: verify failed: %s",
+                            selftestPackError.c_str());
+                        selftestPackDone = true;
+                        break;
+                    }
+                    const std::filesystem::path roundtripDir =
+                        std::filesystem::path("mrscene-pack-roundtrip");
+                    std::error_code ec;
+                    std::filesystem::remove_all(roundtripDir, ec);
+                    for (std::uint32_t i = 0; i < reader.count(); ++i)
+                    {
+                        mr::asset::PackEntryDesc desc;
+                        reader.info(i, desc);
+                        std::vector<std::uint8_t> bytes;
+                        if (!reader.entryBytes(i, bytes, selftestPackError))
+                        {
+                            mr::logInfo("selftest pack: entry %s read failed: %s",
+                                desc.name.c_str(), selftestPackError.c_str());
+                            selftestPackDone = true;
+                            break;
+                        }
+                        const std::filesystem::path out =
+                            roundtripDir / std::filesystem::path(desc.name);
+                        std::filesystem::create_directories(out.parent_path(), ec);
+                        std::ofstream out_file(out, std::ios::binary);
+                        out_file.write(
+                            reinterpret_cast<const char*>(bytes.data()),
+                            static_cast<std::streamsize>(bytes.size()));
+                    }
+                    if (!selftestPackDone)
+                        selftestPackStep = 2;
+                    break;
+                }
+                case 2:
+                {
+                    mr::asset::Scene reimported;
+                    std::string loadError;
+                    if (!mr::asset::loadGltf(
+                            "mrscene-pack-roundtrip/scene.gltf", -1, reimported,
+                            loadError))
+                    {
+                        mr::logInfo("selftest pack: reimport failed: %s",
+                            loadError.c_str());
+                        selftestPackDone = true;
+                        break;
+                    }
+                    const mr::asset::Scene& source = renderer.scene();
+                    const std::size_t nodes = std::count_if(
+                        source.nodes.begin(), source.nodes.end(),
+                        [](const mr::asset::SceneNode& n) { return n.inScene; });
+                    bool countsOk = reimported.nodes.size() == nodes
+                        && reimported.animations.size() == source.animations.size();
+                    std::size_t channelsA = 0, channelsB = 0;
+                    for (const mr::asset::Animation& animation : source.animations)
+                        channelsA += animation.channels.size();
+                    for (const mr::asset::Animation& animation : reimported.animations)
+                        channelsB += animation.channels.size();
+                    countsOk = countsOk && channelsA == channelsB;
+                    // 逐通道采样比对：写回是 float32 直出、重导入后同刻采样
+                    // 应逐分量一致（1e-6 容差吸收读写路径的浮点重排）；
+                    // weights 通道只对数（采样面不同）。
+                    std::size_t sampled = 0;
+                    bool poseOk = true;
+                    for (std::size_t a = 0;
+                        a < source.animations.size()
+                        && a < reimported.animations.size(); ++a)
+                    {
+                        const mr::asset::Animation& animA = source.animations[a];
+                        const mr::asset::Animation& animB =
+                            reimported.animations[a];
+                        if (animA.channels.size() != animB.channels.size())
+                            poseOk = false;
+                        for (std::size_t c = 0;
+                            c < animA.channels.size()
+                            && c < animB.channels.size(); ++c)
+                        {
+                            const mr::asset::AnimationChannel& chA =
+                                animA.channels[c];
+                            const mr::asset::AnimationChannel& chB =
+                                animB.channels[c];
+                            if (chA.path != chB.path
+                                || chA.sampler.times.size()
+                                    != chB.sampler.times.size())
+                                poseOk = false;
+                            if (chA.path == mr::asset::AnimationPath::Weights
+                                || chA.sampler.times.empty()
+                                || chB.sampler.times.empty())
+                                continue;
+                            const glm::vec4 valueA =
+                                mr::asset::sampleAnimationChannel(chA, 0.5f);
+                            const glm::vec4 valueB =
+                                mr::asset::sampleAnimationChannel(chB, 0.5f);
+                            const float diff =
+                                std::fabs(valueA.x - valueB.x)
+                                + std::fabs(valueA.y - valueB.y)
+                                + std::fabs(valueA.z - valueB.z)
+                                + std::fabs(valueA.w - valueB.w);
+                            if (diff > 1.0e-6f)
+                                poseOk = false;
+                            ++sampled;
+                        }
+                    }
+                    mr::logInfo("selftest pack: animations %d->%d channels %d->%d sampled %d | %s",
+                        int(source.animations.size()),
+                        int(reimported.animations.size()), int(channelsA),
+                        int(channelsB), int(sampled),
+                        countsOk && poseOk ? "PACK ROUND-TRIP OK" : "MISMATCH");
+                    mr::logInfo("selftest pack: done");
+                    selftestPackDone = true;
+                    break;
+                }
                 }
             }
 
