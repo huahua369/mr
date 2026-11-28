@@ -5432,7 +5432,24 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **验证口径**：回合——编辑器导出 → `mr_pack_mount` → 渲染 capture → 与编辑器 Scene 视口同机位 capture 比对；篡改——改包内一字节 mount 拒绝并点名条目；KTX2/Draco 资产在包内照常装载；异步——`source_add` 后 `pendingLoad()` 至完成的笔数与现口径一致；零回归——现有 110 符号与全部门禁绿 + 新针登记。
 
+## M20-01 资源包格式 + pack 库 + mr_pack CLI（2026-11-28，作者指令「开工」；M20 评估稿的第一个里程碑）
+
+**格式冻结**：`.mrpkg` v1 = 64 B 头（magic `MRPKG1\0\0`、version 1、hash_algo 1=FNV-1a 64、header_size 64、flags、TOC 计数/偏移、total_size、payload_align 4096）+ 名字块（NUL 结尾 UTF-8 连续排列）+ TOC（每条目 40 B：名字偏移/长度、type 字节 0=other/1=gltf/2=ktx2/3=scene、负载偏移[4096 对齐]/长度/哈希）+ 负载区（逐条目 4096 对齐）。名字规则：1..255 B、仅 `/` 分隔（`\` 拒绝）、无前导 `/`、无 `..` 段、无空段、唯一（大小写敏感）。
+
+**库面**（`src/asset/pack.{h,cpp}`，进 `mr_core` 源清单）：`PackWriter::addEntry/write`（名字规则 + 去重在 add 时把关）、`PackReader::open/info/entryBytes/findEntry`、`packHash`（FNV-1a 64，基 0xcbf29ce484222325、素 0x100000001b3）、`validPackEntryName`、`verifyPack`。**完整性模型对评估稿的精化（登记）**：`open()` 只做结构校验（魔数/版本/越界/对齐/负载不重叠，O(TOC)），逐条目哈希在**取字节时**校验——大包挂载不强制全量读；`verifyPack`/CLI `--verify` 才全量核。v0 实现整包 slurp（SDL_LoadFile）+ 切片，流式是格式承诺非实现承诺（头注释登记）。IO 走 SDL（SDL_IOFromFile/SDL_LoadFile），零新第三方依赖。
+
+**CLI**（`tools/pack_main.cpp` → `mr_pack`，接 `mr_core`）：pack（`--out` + 可重复 `--add NAME=PATH`，类型按扩展名推断 .glb/.gltf→gltf、.ktx2→ktx2、余 other；`--scene NAME` 升格为场景标记条目——运行时将来找根文档用）、verify（打印 TOC + 全量哈希）、extract（单条目出包）。
+
+**门禁**（`out/m20-01-verify.sh`，五段全 PASS）：① 静态闭包——格式常量逐条钉在 pack.cpp/pack.h（魔数逐字节、版本/算法/头长/TOC 条长/对齐/名字上限/FNV 基与素）+ CMake 接线；② pack+verify——合成条目 + 真实模型打包，TOC 偏移全 4096 对齐、`type=3` 场景标记在、FNV 与独立 Python 计算**逐条目互证**（含已知向量 "a"→0xaf63dc4c8601ec8c）；③ 回合——extract 逐字节等于源文件；④ 篡改——翻转文件尾一字节 → verify 拒绝并点名 `models/scene.glb`；非包文件报 bad magic；⑤ 名字安全——反斜杠/`..`/绝对路径/重名/未知 `--scene` 全拒绝（绝对名臂需 `MSYS_NO_PATHCONV=1` 旁路 Git Bash 的参数路径改写——否则 `/abs=...` 到工具前已被改写成 Windows 路径、验证前提失效）。
+
+**针位清偿**：CMake +4 行（`src/asset/pack.cpp` 按字母序进 `MR_CORE_SOURCES`、`mr_pack` 目标 3 行），两处插入全在符号块锚之前——SYMBOLS 块起点 524→**528**、FATAL 对 [370, 753]→**[371, 757]**；行号针实为**五种语法形态**（`start == NNN`、`block.count("\n")+1 == NNN`、`fatal == [a, b]`、`fatal_lines == [a, b]`、`fatal[-1] == NNN`），55 处清偿扫过 57 个脚本（fixpins-m2001.py 两轮 + 精确串补一轮）。62 门静态扫 **36 OK** + 登记集不变（m10-03/m10-04 class C 冻结期 diff——它们的锚定提交里没有 M20 的 CMake 改动，语义照旧；9 个 M7 前时代快照；15 个 bash 型门禁）。
+
+**验证**：jolt/release/debug 三树 0 错 0 警（mr_core 重编 + 全宿主重链）；CTest 6/6；docs/lic 门绿（本轮无新依赖，许可普查 31/47 照旧）。
+
+**没证明 / 限制**：M20-02（动画写回 + 编辑器烘焙导出 + selftest pack 臂）与 M20-03（`mr_pack_*` C ABI 批次 + interop host 挂载臂 + SDK 重发）未动工——本里程碑的 PackReader 还没有引擎外消费者；包内 `scene` type 字节只是标记，运行时语义（根文档发现）在 M20-03 落地；哈希 FNV-1a64 是完整性级非安全级（TOC `hash_algo` 字节留升级位）。
+
 ## 需尽早拍板的开放项
+
 
 
 

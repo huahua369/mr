@@ -319,6 +319,7 @@ set(MR_CORE_SOURCES
   src/asset/loader.cpp
   src/asset/merge.cpp
   src/asset/morph.cpp
+  src/asset/pack.cpp
   src/asset/path.cpp
   src/asset/registry.cpp
   src/asset/skinning.cpp
@@ -491,6 +492,9 @@ target_link_libraries(mr_ktx2_encode PRIVATE mr_build_options KTX::ktx)
 # Offline Draco fixture encoder; the runtime only links the decoder.
 add_executable(mr_draco_encode tools/draco_encode.cpp)
 target_link_libraries(mr_draco_encode PRIVATE mr_build_options draco::draco)
+# M20-01: .mrpkg pack/verify/extract tool over src/asset/pack (mr_core).
+add_executable(mr_pack tools/pack_main.cpp)
+target_link_libraries(mr_pack PRIVATE mr_build_options mr_core)
 
 add_custom_target(mr_runtime_assets ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_directory
