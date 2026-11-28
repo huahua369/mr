@@ -5414,6 +5414,24 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **验证**：jolt 树 0 错 0 警重建；无 env 跑编辑器 120 帧两行 0 命中（控制台静默）；`MR_LOG_TARGETS=1` 跑同样帧两行照常出现（含预览视口 732x324 的重建行）；静态抽测 8 门全 OK（m7-03/m11-06/m9-02/m12-01/m11-01/m12-04/m13-02/m10-00——m11-06 的格式串与注释针完好）。
 
+## M20 资源打包与运行时挂载评估（2026-11-28，作者指令「规划一个资源打包格式、运行时 dll 或静态库有 api 访问资源和渲染控制等」；三问已拍板）
+
+**拍板记录（2026-11-28）**：① 包格式 = **单文件 `.mrpkg`**——自绘容器（魔数 + 目录表 + 对齐负载），目录束形态只作构建侧中间产物，单文件分发，零新第三方依赖；② 包内场景表示 = **烘焙 glTF**——导出时把编辑态烘成普通 glTF（v1.4 动画写回缺口作为前置补齐），**运行时不认识 `.mrscene`**（运行时装载器未选保留，宿主提出保真需求再做）；③ API 面 = **挂载 + 枚举 + 包内条目进现有异步 source 管线**，渲染控制零新增符号（现有面覆盖，见下清单）。「运行时 dll 还是静态库」不另立决定：**两态并存是既有拍板**（`mr.dll` + `libmr_static` 同源 capi），新面自动两态同批获得。
+
+**表 0 硬约束**（沿用 M7-00 教义）：① **追加不抬锚**——`mr_pack_*` 批次按 M18-01 先例追加符号，现有 110 符号 / V0 锚 / 既有 ABI 语义零回归；SYMBOLS 块、FATAL 行对、`mr.h` 字节数、ctypes 镜像、SDK 文件清单（254 → N）等针位按既定流程重钉清偿；② **边界不变**——宿主拥有窗口与事件，渲染控制走既有面；③ **最小依赖**——容器自绘、哈希用内联 FNV-1a 64（完整性非安全性；TOC 保留算法字节，未来可换 SHA-256 级但会动许可普查）；④ **异步模型不变**——包内 source 走现有单上传槽 + `pendingLoad()`，64 源上限沿用；⑤ **编号**——M19-01（`mr_pose_*` 批）已登记未动工，本系列取 **M20** 避免混线。
+
+**`.mrpkg` 格式冻结草案**：文件头 = magic `MRPKG1`(8B) + version u32 + `toc_offset` u64 + `toc_count` u32 + `hash_algo` u8 + reserved；目录表 = 每条目 { name_off u64, name_len u16, type u8（gltf/ktx2/scene/other）, offset u64, size u64, hash u64 }；负载区各条目对齐排列（压缩不在此层——资产级 KTX2/Draco 已是制品形态）。对齐粒度、名字表 UTF-8 编码、路径分隔符 `/` 规范化在 M20-01 落地时冻结为门禁常量。
+
+**新增符号草案（约 5 个，M20-03）**：`mr_pack_mount`（校验魔数/TOC/哈希后挂载，返回稳定 pack_id）、`mr_pack_unmount`、`mr_pack_count` / `mr_pack_info`（条目枚举，`MrPackInfo` V0 结构走尾字段教义 + `MR_PACK_INFO_V0_SIZE`）、`mr_pack_source_add`（包内 glTF 条目 → 现有 world source 管线，复用源上限与异步槽）。`mr_pack_read` 通用字节读**未选保留**（宿主要有音频/配置自取需求时按追加批次加）。
+
+**渲染控制现有面清单（证明零新增）**：设备与帧（`mr_begin_frame` / `mr_set_tick_params`）、视口 8 入口（M11）、overlay 画线 2 入口、参数旋钮 `MrPassToggleParams`（bloom/MSAA/TAA/AO/OIT，尾字段教义）、捕获 `mr_capture`、实体面（transform/visible/clip 4 入口）、查询 2 入口（ray/box）、世界源 4 入口（M7-06）。宿主侧「渲染控制」的完整诉求已由这 30+ 入口覆盖，本次一个渲染符号都不加。
+
+**导出管线（M20-02，编辑器侧）**：① 依赖收集——`.mrscene` 的 source 集 + 各源 glTF 内部纹理引用（`imageToken`/`sourceKey` 既有两层身份可复用）；② 烘焙——v1.4 写回升级：**补动画写回**（v1.2 mixer 的 clip → glTF 动画通道，当前 `gltf_write.cpp` 零 animation/skin 覆盖是已登记缺口），输出自包含 `scene.glb`；③ 打包——目录束 → `.mrpkg`（TOC + 对齐 + 哈希）；④ UI 与自检——File → Export Package…（导出报告：条目数/字节/根哈希），selftest 链新增 stage 10 pack 臂（导出 → 重新挂载 → 渲染 → 与 Scene 视口基线比对）。
+
+**里程碑切分**：M20-01 包格式冻结 + `src/asset/pack.{h,cpp}` 读写库 + CLI packer（`sample/tools` 形态，同 `mr_ktx2_encode`）+ 格式门禁（魔数/TOC/哈希/对齐/篡改拒绝）；M20-02 动画写回 + 编辑器烘焙导出 + selftest pack 臂；M20-03 `mr_pack_*` C ABI 批次 + interop host 挂载臂 + SDK 重发（`check_sdk.py` 254 → N 清偿）+ 全量针位清偿。手工验收登记：外部宿主拿 `.mrpkg` 起最小「玩家」示例（SDK README 附）。
+
+**验证口径**：回合——编辑器导出 → `mr_pack_mount` → 渲染 capture → 与编辑器 Scene 视口同机位 capture 比对；篡改——改包内一字节 mount 拒绝并点名条目；KTX2/Draco 资产在包内照常装载；异步——`source_add` 后 `pendingLoad()` 至完成的笔数与现口径一致；零回归——现有 110 符号与全部门禁绿 + 新针登记。
+
 ## 需尽早拍板的开放项
 
 
