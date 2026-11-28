@@ -29,9 +29,11 @@
 #include "view_math.h"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_main.h>
 
 #include <cmath>
+#include <cstring>
 
 #include <vgui/backend/vgui_multiwindow.h>
 #include <vgui/backend/vgui_sdl3.h>
@@ -170,6 +172,59 @@ struct host_texture_binding
 
 } // namespace
 
+// v1.6：视口颜色纹理 CPU 回读（interop host.c 的 saveTextureBmp 下载同形，
+// 返回 RGBA8 像素字节；宽高 = 目标创建尺寸；失败返回空）。
+std::vector<unsigned char> viewportReadback(
+    SDL_GPUDevice* device, SDL_GPUTexture* texture, std::uint32_t width,
+    std::uint32_t height)
+{
+    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 4u);
+    SDL_GPUTransferBufferCreateInfo tinfo{};
+    tinfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tinfo.size = static_cast<Uint32>(pixels.size());
+    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &tinfo);
+    if (!transfer)
+        return {};
+    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device);
+    if (!command)
+    {
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        return {};
+    }
+    if (SDL_GPUCopyPass* pass = SDL_BeginGPUCopyPass(command))
+    {
+        SDL_GPUTextureRegion source{};
+        source.texture = texture;
+        source.w = static_cast<Uint32>(width);
+        source.h = static_cast<Uint32>(height);
+        source.d = 1;
+        SDL_GPUTextureTransferInfo destination{};
+        destination.transfer_buffer = transfer;
+        destination.offset = 0;
+        destination.pixels_per_row = static_cast<Uint32>(width);
+        destination.rows_per_layer = static_cast<Uint32>(height);
+        SDL_DownloadFromGPUTexture(pass, &source, &destination);
+        SDL_EndGPUCopyPass(pass);
+    }
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (fence)
+    {
+        SDL_WaitForGPUFences(device, true, &fence, 1);
+        SDL_ReleaseGPUFence(device, fence);
+    }
+    if (void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false))
+    {
+        std::memcpy(pixels.data(), mapped, pixels.size());
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+    }
+    else
+    {
+        pixels.clear();
+    }
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return pixels;
+}
+
 int main(int argc, char** argv)
 {
     // v1.5：编辑器同样接入事故处理器（CLI 自 M4-06 起就有）——段错误产出
@@ -289,6 +344,10 @@ int main(int argc, char** argv)
         SDL_Quit();
         return 1;
     }
+
+    // v1.6 每视口姿态：主视口 = Scene 视口，Play 中渲染冻结的编辑姿态；
+    // 预览视口 = Game 视口，渲染活模拟（运行期姿态层 + 活时钟）。
+    viewport->editedPose = true;
 
     // 第二视口（shell 的 PREVIEW 面板）：不同机位，验证多视口共享一帧。
     mr::Viewport* previewViewport = renderer.createViewport(512, 288, error);
@@ -561,6 +620,9 @@ int main(int argc, char** argv)
         bool selftestPhysicsEditedValid = false;
         mr::EntityTransform selftestPhysicsEdited;
         std::uint64_t selftestPhysicsBodyNode = 0;
+        // v1.6：双视口回读基线与中间帧（冻结编辑姿态断言的对照面）。
+        std::vector<unsigned char> selftestPoseBaselineMain;
+        std::vector<unsigned char> selftestPoseBaselinePrev;
         int selftestExportStep = 0;
         bool selftestExportDone = false;
         std::string exportPathInUse;
@@ -789,6 +851,19 @@ int main(int argc, char** argv)
                         selftestPhysicsDone = true;
                         break;
                     }
+                    // v1.6：Play 前先各渲染一帧并回读双视口基线
+                    // （主 = 编辑姿态冻结基准 A；预览 = 基线模拟 P0）。
+                    renderer.renderViewport(*viewport, error);
+                    renderer.renderViewport(*previewViewport, error);
+                    renderer.waitViewport(error);
+                    selftestPoseBaselineMain = viewportReadback(
+                        device.handle(), viewport->color.get(),
+                        static_cast<Uint32>(viewport->targetWidth),
+                        static_cast<Uint32>(viewport->targetHeight));
+                    selftestPoseBaselinePrev = viewportReadback(
+                        device.handle(), previewViewport->color.get(),
+                        static_cast<Uint32>(previewViewport->targetWidth),
+                        static_cast<Uint32>(previewViewport->targetHeight));
                     shell.run_command("play.toggle");
                     selftestPhysicsStartFrame = frame;
                     {
@@ -854,6 +929,27 @@ int main(int argc, char** argv)
                         if (!held)
                             mr::logWarn("selftest physics: edited TRS DRIFTED during play — FAIL");
                     }
+                    // v1.6 断言⑤⑥：主视口（编辑姿态）逐字节冻结在基线；预览
+                    // 视口（活模拟）随落体变化。
+                    renderer.renderViewport(*viewport, error);
+                    renderer.renderViewport(*previewViewport, error);
+                    renderer.waitViewport(error);
+                    const auto midMain = viewportReadback(
+                        device.handle(), viewport->color.get(),
+                        static_cast<Uint32>(viewport->targetWidth),
+                        static_cast<Uint32>(viewport->targetHeight));
+                    const auto midPrev = viewportReadback(
+                        device.handle(), previewViewport->color.get(),
+                        static_cast<Uint32>(previewViewport->targetWidth),
+                        static_cast<Uint32>(previewViewport->targetHeight));
+                    const bool mainFrozen = midMain == selftestPoseBaselineMain
+                        && !selftestPoseBaselineMain.empty();
+                    const bool prevMoved = midPrev != selftestPoseBaselinePrev
+                        && !selftestPoseBaselinePrev.empty();
+                    mr::logInfo("selftest physics: scene viewport frozen = %d, game viewport moved = %d",
+                        int(mainFrozen), int(prevMoved));
+                    if (!mainFrozen || !prevMoved)
+                        mr::logWarn("selftest physics: per-viewport pose assertions FAILED");
                     shell.run_command("play.toggle");
                     selftestPhysicsStopFrame = frame;
                     selftestPhysicsStep = 2;
@@ -878,6 +974,20 @@ int main(int argc, char** argv)
                                 && std::fabs(restoredY - selftestPhysicsStartY) < 1.0e-4f),
                             double(restoredY - selftestPhysicsStartY),
                             int(renderer.runtimePoseActive()));
+                        // v1.6 断言⑦：Stop 后主视口像素回编辑姿态（与基线逐字节同）。
+                        renderer.renderViewport(*viewport, error);
+                        renderer.renderViewport(*previewViewport, error);
+                        renderer.waitViewport(error);
+                        const auto postMain = viewportReadback(
+                            device.handle(), viewport->color.get(),
+                            static_cast<Uint32>(viewport->targetWidth),
+                            static_cast<Uint32>(viewport->targetHeight));
+                        const bool mainRestored = postMain == selftestPoseBaselineMain
+                            && !selftestPoseBaselineMain.empty();
+                        mr::logInfo("selftest physics: scene viewport restored to baseline = %d",
+                            int(mainRestored));
+                        if (!mainRestored)
+                            mr::logWarn("selftest physics: scene viewport NOT restored — FAIL");
                         mr::logInfo("selftest physics: done");
                         selftestPhysicsDone = true;
                     }

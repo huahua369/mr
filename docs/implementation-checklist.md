@@ -5354,6 +5354,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **裁定**：0c36451 的崩溃让 **jolt 树（主编译配置）的编辑器不可用**——回钉 5a7cdbc 维持。**【2026-11-28 已解决】重升的修复方向再收窄一层（「合并到 master」尝试的实测）**——后记：作者在 vgui 仓的新提交（ce/dev 合并，pin 23362a0）修复了该 UAF，编辑器实测选区链全绿（pick 自检 + 九阶段合跑 exit 0 + 三门抽测 m7-03/m11-08/m12-01 PASS），**pin 已推进 23362a0**（提交 f8a7fcd）；编辑器侧 rebuildRows 重入闸与 installIncidentHandlers 保留为防御纵深。：编辑器侧 rebuildRows 重入闸 + pin 推进 0c36451 实测——闸挡住了本监听者的重入，死亡换位继续（选区通知链的其他监听者——新版 outliner/table 代码——在同一点无声死，exit 127、无事故块、无 terminate 钩子触发）→ **根因 = kit 选区通知链（editor_context::notify_selection 的监听者列表）里新版 outliner/table_view 的 use-after-free**，rebuildRows 的重入只是触发器之一。上游修复 = 该通知链的监听者生命周期（table_view 的 418 行改动 + S11 dock 图标提交最可疑）；修复后重升流程照旧。上游（作者自己的 vgui 仓）修复方向已收窄：**selection 变更驱动的 property_grid 重建链里的 use-after-free**（rebuildRows/set_properties 的 desc 生命周期），cdb 全栈在手（`out/v16-cdbE.log`），修复后按台账「子模块更新尝试」节的流程重升。编辑器侧保留：installIncidentHandlers（永久设施）；vgui stash 里的实验性修复（VGUI_GPU_DEBUG env、storage-image 特性数组、fontconfig 探测）供上游修复时参考。
 
+## v1.6 每视口姿态（2026-11-28，作者指令「继续推进」；v1.5 登记后续方向的落地——Play 时 Scene 视口冻结编辑姿态）
+
+**拍板**：v1.5 已把模拟写进运行期姿态层（数据层分离）；本批完成**视觉层分离**——Play 时 Scene 视口（主视口）渲染**冻结的编辑姿态**（编辑 TRS + clip 冻结在 Play 开始时刻的编辑刷洗位、无运行期覆盖），Game 视口（预览）渲染活模拟。**零 C ABI、零 CMake 行移动**（改动全在 renderer.{h,cpp} + 编辑器 main.cpp，针位零移动——静态审计 28/29 实证）。
+
+**实现（restore semantics，两份探查报告确认架构完全有利）**：`renderViewport` 每视口独立跑完整帧图（每调用重记录），restore 语义 = 每视口渲染前把**各自的姿态**求值进共享表 `animationPose_`——零新表、上传/烘焙次数不变（本就每视口一次），成本 = 每帧多一次 CPU 姿态求值 + 派生（纯矩阵数学）。① `Viewport` 结构 + `editedPose` 标记（主视口 true、预览 false）。② `beginRuntimePose` 捕获 `editedAnimationTime_` + `editedSlotTimes_`（冻结的编辑刷洗时刻，槽序对齐）。③ `applyMixerPose(globalTime, editedPose=false)`：编辑分支 = 节点表基线 + 冻结槽时/全局时刻、**无运行期覆盖**（覆盖与 clip 按 M10-02 行 7 分区不相交）；模拟分支照旧。④ `renderEditedPoseFilter_`（renderViewport 设置的成员）+ `lastFoldedEditedPose_`：**模式交替表达为脏标记**（`markEntityTransformsDirty` 单通道——m7-03 的 `entityTransformsDirty_ = true;` 计数 1 针保持）——flush 守卫恢复原样（m7-03 的 flush 切片锚 `void Renderer::flushEntityTransforms()` 一字未动）。⑤ flush 体姿态分支：编辑 → `evaluateScenePose` 无覆盖 / `applyMixerPose` 冻结时刻；模拟 → 现行。`renderFrame`/`mr_capture` 维持模拟姿态（登记）。
+
+**自检读数**（v13-on-editor 树，`--frames 900 --hidden --selftest-physics`，断言⑤⑥⑦全绿）：`selftest physics: scene viewport frozen = 1, game viewport moved = 1`（Play 120 tick 后主视口逐字节 == Play 前基线、预览视口随落体变化）+ `selftest physics: scene viewport restored to baseline = 1`（Stop 后主视口回基线逐字节同）+ v1.5 四断言同绿 + `ledger ok: 0 live`。合跑九阶段 exit 0 全绿。三树构建 0 警 + CTest 6/6 ×2 + 静态审计 28/29（m10-04 class C 照旧）+ m7-03 整跑 PASS（flush 切片针实证零破坏）。
+
+**没证明 / 限制**：Play 中拾取/OBB/查询读**最后折叠姿态**（主视口折叠后 = 编辑姿态；预览折叠后 = 模拟——文档化，拾取在 Play 中已禁用）；`mr_capture` 维持模拟姿态语义（登记）；Play 中编辑解锁仍为后续方向；蒙皮/morph 在两姿态下共享 scratch（按各自视口的派生覆盖写，读取侧按最后写入——单线程渲染无竞争）。
+
 ## 需尽早拍板的开放项
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）

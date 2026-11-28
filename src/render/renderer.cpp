@@ -2494,8 +2494,11 @@ bool Renderer::initializeAnimation(std::string& error)
     return true;
 }
 
-void Renderer::applyMixerPose(float globalTime)
+void Renderer::applyMixerPose(float globalTime, bool editedPose)
 {
+    // v1.6 editedPose: the edited baseline folds with the frozen clip times
+    // (editedSlotTimes_/editedAnimationTime_) and without the runtime
+    // overrides; the simulated pose folds exactly as before.
     // 层表：全局 clip 一层（跳过被槽子树独占的节点），逐槽一层（各自子树 +
     // 各自时钟）。无槽时与单 clip 评估逐位一致。
     std::vector<asset::AnimationLayer> layers;
@@ -2514,7 +2517,7 @@ void Renderer::applyMixerPose(float globalTime)
     if (animationIndex_ >= 0) {
         asset::AnimationLayer global;
         global.animation = &scene_.animations[static_cast<std::size_t>(animationIndex_)];
-        global.time = globalTime;
+        global.time = editedPose ? editedAnimationTime_ : globalTime;
         if (!covered.empty()) {
             std::vector<int> remaining;
             const int nodeCount = static_cast<int>(scene_.nodes.size());
@@ -2527,7 +2530,11 @@ void Renderer::applyMixerPose(float globalTime)
         }
         layers.push_back(std::move(global));
     }
+    std::size_t slotIndex = 0;
     for (const AnimationSlot& slot : animationSlots_) {
+        const float layerTime = editedPose && slotIndex < editedSlotTimes_.size()
+            ? editedSlotTimes_[slotIndex] : slot.time;
+        ++slotIndex;
         if (slot.node >= scene_.nodes.size() || !scene_.nodes[slot.node].inScene
             || slot.clip >= scene_.animations.size()) {
             continue;
@@ -2541,16 +2548,22 @@ void Renderer::applyMixerPose(float globalTime)
         }
         asset::AnimationLayer layer;
         layer.animation = &scene_.animations[slot.clip];
-        layer.time = slot.time;
+        layer.time = layerTime;
         layer.nodes = std::move(nodes);
         layers.push_back(std::move(layer));
     }
     if (layers.empty()) {
-        asset::evaluateScenePose(scene_, animationPose_, runtimeOverrides_);
+        if (editedPose)
+            asset::evaluateScenePose(scene_, animationPose_);
+        else
+            asset::evaluateScenePose(scene_, animationPose_, runtimeOverrides_);
         return;
     }
-    asset::evaluateLayeredPose(scene_, layers.data(), layers.size(), animationPose_,
-        runtimeOverrides_);
+    if (editedPose)
+        asset::evaluateLayeredPose(scene_, layers.data(), layers.size(), animationPose_);
+    else
+        asset::evaluateLayeredPose(scene_, layers.data(), layers.size(), animationPose_,
+            runtimeOverrides_);
 }
 
 void Renderer::applyAnimationTime(float time)
@@ -2699,6 +2712,7 @@ void Renderer::flushEntityTransforms()
         return;
     }
     entityTransformsDirty_ = false;
+    lastFoldedEditedPose_ = renderEditedPoseFilter_;
     if (scene_.nodes.empty()) {
         return;
     }
@@ -2726,7 +2740,12 @@ void Renderer::flushEntityTransforms()
     if (animationIndex_ >= 0 || !animationSlots_.empty()) {
         // Paused playback still evaluates: the write changes the baseline under
         // the clip, and the current time is the pose the frame would have drawn.
-        applyMixerPose(animationTime_);
+        // v1.6: the edited-pose viewport folds the frozen edited baseline
+        // (no runtime overrides) at the captured scrub time instead.
+        applyMixerPose(renderEditedPoseFilter_ ? editedAnimationTime_ : animationTime_,
+            renderEditedPoseFilter_);
+    } else if (renderEditedPoseFilter_) {
+        asset::evaluateScenePose(scene_, animationPose_);
     } else {
         asset::evaluateScenePose(scene_, animationPose_, runtimeOverrides_);
     }
@@ -3295,6 +3314,13 @@ bool Renderer::beginRuntimePose(std::string& error)
     }
     runtimeOverrides_.clear();
     runtimePoseActive_ = true;
+    // v1.6 per-viewport pose: the edited pose freezes its clip time here, so
+    // the edited-pose viewport holds the scrub position the editor had at
+    // Play start while the simulation clock keeps advancing for the rest.
+    editedAnimationTime_ = animationTime_;
+    editedSlotTimes_.clear();
+    for (const AnimationSlot& slot : animationSlots_)
+        editedSlotTimes_.push_back(slot.time);
     logInfo("Pose: runtime layer on (edited TRS stays authoritative for the editor)");
     return true;
 }
@@ -3306,6 +3332,7 @@ bool Renderer::endRuntimePose()
     }
     runtimeOverrides_.clear();
     runtimePoseActive_ = false;
+    lastFoldedEditedPose_ = false;
     // The edited node table never changed under the layer, so clearing it IS
     // the restore -- one dirty flag brings the next fold back to the edited
     // pose by construction.
@@ -11881,6 +11908,14 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
     }
 
     FrameResources& frame = frames_[0];
+    // v1.6 per-viewport pose: this viewport's editedPose flag picks the pose
+    // mode the content fold uses (the edited baseline for the editor's Scene
+    // view, the simulated pose for the Game view). A mode alternation is
+    // expressed as dirtiness through the same single channel, so the fold
+    // re-runs for the other viewport even though nothing moved.
+    if (lastFoldedEditedPose_ != viewport.editedPose)
+        markEntityTransformsDirty();
+    renderEditedPoseFilter_ = viewport.editedPose;
     renderContent(command, frame, hasView ? &view : nullptr, viewport.depth.get());
     if (config_.shadowMapDebug && shadowMap_) {
         renderShadowMapDebug(

@@ -303,6 +303,11 @@ struct Viewport
     int targetWidth = 0;
     int targetHeight = 0;
     ViewportView view;
+    // v1.6 per-viewport pose: while the runtime pose layer is active, a
+    // viewport with editedPose set renders the edited baseline (node table,
+    // clips frozen at the layer's entry time) instead of the simulated pose,
+    // so the editor's Scene view stays put while the Game view runs.
+    bool editedPose = false;
 };
 
 class Renderer
@@ -1475,7 +1480,7 @@ private:
     // v1.2: the layered-clip mixer. Builds the layer table (global clip over
     // nodes no slot owns, then one layer per slot over its own subtree) and
     // evaluates it into animationPose_; per-slot clocks advance in advanceSlots.
-    void applyMixerPose(float globalTime);
+    void applyMixerPose(float globalTime, bool editedPose = false);
     bool advanceSlots(float deltaSeconds);
     AnimationSlot* findSlot(std::size_t entity);
     bool createFullscreenPipeline(
@@ -2215,6 +2220,24 @@ private:
     // the clip slots and every other runtime write.
     std::vector<asset::PoseOverride> runtimeOverrides_;
     bool runtimePoseActive_ = false;
+    // v1.6 per-viewport pose: the clip time the edited pose freezes at,
+    // captured when the runtime pose layer opens (the editor's scrub position
+    // at Play start). The edited-pose viewport renders clips at this time
+    // while the simulation clock keeps advancing.
+    float editedAnimationTime_ = 0.0f;
+    // The per-slot times frozen alongside editedAnimationTime_ (parallel to
+    // animationSlots_; the Play interlock freezes structural edits, so the
+    // sizes stay aligned while the layer is open).
+    std::vector<float> editedSlotTimes_;
+    // Which pose mode the in-flight renderViewport folds: true = the edited
+    // baseline (node table + frozen clip times, no runtime overrides), false
+    // = the simulated pose (overrides + live clocks). Set by renderViewport
+    // from the viewport's editedPose flag; the library frame and captures
+    // never set it, so they keep the simulated pose.
+    bool renderEditedPoseFilter_ = false;
+    // The mode the last pose fold produced, so the fold re-runs when the next
+    // render wants the other mode even though nothing is dirty.
+    bool lastFoldedEditedPose_ = false;
     std::vector<AnimationSlot> animationSlots_;
     // Set by a runtime light write (M12-03 E3); consumed at most once per drawn
     // frame, and a skipped frame leaves it pending.
