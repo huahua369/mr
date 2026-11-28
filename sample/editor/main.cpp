@@ -722,9 +722,11 @@ int main(int argc, char** argv)
         constexpr int kPlayMaxStepsPerFrame = 8;
         auto applyPlayState = [&]
         {
+            // v1.6.1 补全：拾取/gizmo 在 Play 中保持可用——写入落编辑层（折叠
+            // 前置见 outliner/gizmo bridge），模拟经运行期层无视这些写入；结构
+            // 命令仍拒绝（set_play_locked）。此前的两行联锁从未真正删除——
+            // v1.6.1 的验证合跑全部用无动画夹具、play 臂跳过，读数没被看过。
             renderer.setAnimationPaused(!playing);
-            shell.picking().set_enabled(!playing);
-            shell.gizmo().set_visible(!playing);
             structure.set_play_locked(playing);
         };
         shell.commands().add("play.toggle", "Play",
