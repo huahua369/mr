@@ -5448,6 +5448,20 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：M20-02（动画写回 + 编辑器烘焙导出 + selftest pack 臂）与 M20-03（`mr_pack_*` C ABI 批次 + interop host 挂载臂 + SDK 重发）未动工——本里程碑的 PackReader 还没有引擎外消费者；包内 `scene` type 字节只是标记，运行时语义（根文档发现）在 M20-03 落地；哈希 FNV-1a64 是完整性级非安全级（TOC `hash_algo` 字节留升级位）。
 
+## M20-02 动画写回 + 编辑器烘焙导出 + selftest pack 臂（2026-11-28，作者指令「继续」；M20-01 的直接续篇）
+
+**动画写回（v1.4 缺口闭合）**：`src/asset/gltf_write.cpp` 新增 animations 块——`Animation`（channels/samplers）→ glTF `animations[]`：input accessor 走新增 `Accessors::addScalarFloat`（times SCALAR）；output 按路径分流——平移/缩放从 vec4 取 xyz 重打包为 VEC3、旋转四元数 (x,y,z,w) 直出 VEC4、morph weights 走 `scalars` SCALAR；插值 STEP/LINEAR/CUBICSPLINE 映射（CUBIC 的三元组序与 glTF 3×key 输出布局天然一致，直接倾倒）；出场景的节点（nodeMap -1）整条通道跳过，全空动画不写。头注释换新：animations 从 omissions 移入 v1 surface；**clip 绑定不烘焙**（glTF 无逐节点 play-this-clip 字段——宿主用 C ABI `mr_entity_clip_bind` 绑，登记）；mesh 级 morph targets（blend shapes）仍缺、morph 权重动画已覆盖。
+
+**编辑器烘焙导出**（`sample/editor/main.cpp` 共用入口 `exportPackage` + File 命令 `file.export_package`「Export Package...」*.mrpkg 对话框）：writeGltf 烘焙进 `<pkg>.bake` 临时目录 → 解析产物收集外部引用 → **图像相对 URI 平铺化**（`img0.png`/`img1.ktx2`…——源资产的 URI 从烘焙目录回指常带 `../`，而 M20-01 的包名字规则禁 `..`；平铺名写回 JSON 后入包，包内名字与 glTF 引用一致，**解包即得可直接打开的目录束**）→ PackWriter 三类条目（scene.gltf=type 3 场景标记、scene.bin、图像按扩展名 ktx2/other）→ 删临时目录。报告行「N entries, X bytes」。
+
+**selftest stage 10 pack 臂**（`--selftest-pack`，stage 链上限 9→10）：case 0 exportPackage → case 1 PackReader open + verifyPack 全量核 + 逐条目解包到 `mrscene-pack-roundtrip/`（条目名即相对路径）→ case 2 `loadGltf` 重导入比对——节点/动画/通道计数 + **逐通道 0.5s 采样比对**（float32 直出→重导入，1e-6 容差；weights 通道只对数）→ `PACK ROUND-TRIP OK`。help 文本补旗。
+
+**验证**：m20-02 门禁三段 PASS（`out/m20-02-verify.sh`：静态闭包 + 动画夹具 `animations 2->2 channels 8->8 sampled 8` + **外挂图夹具**——手工合成三角模型引 `outside.png`，包内 3 条目、`img0.png type=0` 在 TOC、烘焙 glTF 引用平铺名、零 `..` 残存）；**11 旗合跑**（stage 10 首次入列）exit 0 零失败串、play 臂 1/1、ledger 0 live；三树 0 警（debug 树 mr_core.lib 曾 LNK1235 损坏——删坏归档重打即愈）；CTest 6/6；62 门静态扫 36 OK + 登记集不变（零 CMake 行移动——exportPackage 在既有 editor 目标内、pack 库 M20-01 已接线）。
+
+**途中发现（登记，非本批引入）**：① 运行时纹理只吃 PNG/JPEG/KTX2——外部 bmp 会被异步装载拒（`is not a supported PNG/JPEG image`）且 sourceKey 置空、烘焙产物出现空 uri（exportPackage 对空 uri 图像防御性跳过——夹具因此改用 PNG）；② 装载器有**模型目录收容规则**（`isUnderRoot`，外部图逃出模型目录即拒——安全策略），合成夹具的图必须放模型目录内；包名规则与它的分工：装载器管「读进来的东西不许出模型目录」，包格式管「包内名字不许带 `..`」。
+
+**没证明 / 限制**：M20-03（`mr_pack_*` C ABI 批次 + interop host 挂载臂 + SDK 重发）未动工；烘焙不含 GPU 渲染比对（那是 M20-03 的 interop host 捕获臂口径）；KTX2 外挂图路径未实测（本地无 .ktx2 外挂资产——平铺逻辑与扩展名无关、逻辑同径）；clip 绑定与 mesh 级 morph targets 仍按登记缺位。
+
 ## 需尽早拍板的开放项
 
 

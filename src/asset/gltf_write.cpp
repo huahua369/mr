@@ -100,6 +100,14 @@ struct Accessors
         return static_cast<std::uint32_t>(accessors.size() - 1);
     }
 
+    std::uint32_t addScalarFloat(const float* values, std::size_t count)
+    {
+        const std::uint32_t view = buffer.addView(values, count * sizeof(float));
+        accessors.push_back(json{{"bufferView", view}, {"componentType", 5126},
+            {"count", count}, {"type", "SCALAR"}});
+        return static_cast<std::uint32_t>(accessors.size() - 1);
+    }
+
     std::uint32_t addMat4(const float* values, std::size_t count)
     {
         const std::uint32_t view = buffer.addView(values, count * 16 * sizeof(float));
@@ -587,6 +595,73 @@ bool writeGltf(const Scene& scene, const std::string& gltfPath, std::string& err
         }
     }
 
+    // ---- 动画（M20-02：v1.4 缺口补齐）------------------------------------
+    // channels 按 scene 节点序写出（nodeMap 映射，出场景的节点整条跳过）；
+    // CUBICSPLINE 的 values 已按 (in-tangent, value, out-tangent) 三元组存
+    // 放，与 glTF 输出 accessor 的 3×key 布局一致，直接倾倒。平移/缩放取
+    // vec4 的 xyz 重打包，旋转四元数按 (x,y,z,w) 直出，weights 走 scalars。
+    json animations = json::array();
+    for (const Animation& animation : scene.animations)
+    {
+        json animSamplers = json::array();
+        json animChannels = json::array();
+        for (const AnimationChannel& channel : animation.channels)
+        {
+            if (channel.node < 0
+                || std::size_t(channel.node) >= nodeMap.size()
+                || nodeMap[std::size_t(channel.node)] < 0
+                || channel.sampler.times.empty())
+                continue;
+            const AnimationSampler& sampler = channel.sampler;
+            const std::uint32_t input = accessors.addScalarFloat(
+                sampler.times.data(), sampler.times.size());
+            std::uint32_t output = 0;
+            const char* path = nullptr;
+            if (channel.path == AnimationPath::Translation
+                || channel.path == AnimationPath::Scale)
+            {
+                std::vector<float> xyz(sampler.values.size() * 3);
+                for (std::size_t k = 0; k < sampler.values.size(); ++k)
+                {
+                    xyz[k * 3] = sampler.values[k].x;
+                    xyz[k * 3 + 1] = sampler.values[k].y;
+                    xyz[k * 3 + 2] = sampler.values[k].z;
+                }
+                output = accessors.addVec(xyz.data(), sampler.values.size(), 3);
+                path = channel.path == AnimationPath::Translation
+                    ? "translation" : "scale";
+            }
+            else if (channel.path == AnimationPath::Rotation)
+            {
+                output = accessors.addVec(&sampler.values[0].x,
+                    sampler.values.size(), 4);
+                path = "rotation";
+            }
+            else
+            {
+                output = accessors.addScalarFloat(sampler.scalars.data(),
+                    sampler.scalars.size());
+                path = "weights";
+            }
+            const char* interpolation =
+                sampler.interpolation == AnimationInterpolation::Step ? "STEP"
+                : sampler.interpolation == AnimationInterpolation::CubicSpline
+                    ? "CUBICSPLINE" : "LINEAR";
+            const std::uint32_t samplerIndex =
+                static_cast<std::uint32_t>(animSamplers.size());
+            animSamplers.push_back(json{{"input", input},
+                {"interpolation", interpolation}, {"output", output}});
+            animChannels.push_back(json{
+                {"sampler", samplerIndex},
+                {"target", json{{"node",
+                    nodeMap[std::size_t(channel.node)]}, {"path", path}}}});
+        }
+        if (animChannels.empty())
+            continue;
+        animations.push_back(json{{"channels", std::move(animChannels)},
+            {"name", animation.name}, {"samplers", std::move(animSamplers)}});
+    }
+
     // ---- 组装 ------------------------------------------------------------
     json doc;
     doc["asset"] = json{{"version", "2.0"},
@@ -618,6 +693,8 @@ bool writeGltf(const Scene& scene, const std::string& gltfPath, std::string& err
         doc["samplers"] = std::move(samplers);
     if (!textures.empty())
         doc["textures"] = std::move(textures);
+    if (!animations.empty())
+        doc["animations"] = std::move(animations);
     if (!lightsJson.empty())
     {
         json punctual{{"lights", std::move(lightsJson)}};

@@ -8,11 +8,15 @@
 // (all factor groups, alpha mode, double-sided, unlit/ior/specular/clearcoat/
 // sheen/anisotropy/iridescence/transmission/volume/dispersion/
 // emissive_strength extensions, the 22 texture slots via image URIs from
-// ImageData::sourceKey), samplers, KHR_lights_punctual, skins (joints + IBM).
+// ImageData::sourceKey), samplers, KHR_lights_punctual, skins (joints + IBM),
+// animations (M20-02: translation/rotation/scale/weights channels over
+// STEP/LINEAR/CUBICSPLINE samplers — the v1.4 gap closed; clip *bindings*
+// stay a runtime concept, glTF has no per-node play-this-clip field).
 //
-// v1 omissions (registered in the checklist): animations, morph targets, LOD
-// chains, GLB-embedded images (no PNG encoder in the asset layer), texCoord
-// slots > 0 (already dropped by the importer), cameras, extras.
+// v1 omissions (registered in the checklist): mesh-level morph targets
+// (blend shapes; morph weight *animation* IS written via weights channels),
+// LOD chains, GLB-embedded images (no PNG encoder in the asset layer),
+// texCoord slots > 0 (already dropped by the importer), cameras, extras.
 
 #pragma once
 
