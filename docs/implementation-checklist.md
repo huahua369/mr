@@ -5378,7 +5378,22 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **没证明 / 限制**：clip 驱动节点的 Play 中编辑只在 Inspector 可见（Scene 视口画 clip 冻结姿态，Stop 后回 clip 冻结口径——文档化）；重入闸（rebuildInProgress_）丢弃重入的重建（外层重建已覆盖同一选区）；`mr_capture`/C ABI 语义不变。
 
+## v1.6.2 fontconfig 配置探针（2026-11-28，作者指令「继续」；stderr 噪声消除 + SDK 布局系统字体启用）
+
+**问题**：vcpkg 的 fontconfig 端口不烙内置配置路径——运行时若 `FONTCONFIG_FILE`/`FONTCONFIG_PATH` 都未设，首次字体枚举报 `Cannot load default config file` 并降级为无系统字体。对开发者是每次运行的 stderr 噪声；对 SDK 布局（`bin/` + `etc/fonts/`）的宿主是系统字体缺失。
+
+**实现**（全在 `sample/editor/main.cpp`，零 C ABI、零 CMake 行移动）：main 体最前（SDL_Init 之前、字体枚举之前）探测 exe 相对路径——`GetModuleFileNameA` 取 exe 目录 → 依次试 `../etc/fonts/fonts.conf`、`etc/fonts/fonts.conf`（`GetFileAttributesA` 存在性检查）→ 命中则 `_putenv_s("FONTCONFIG_FILE", …)` 并 `logInfo` 打印命中路径。**env 已设时不覆盖**（宿主自管字体配置）。windows.h 收进 main 体局部（`WIN32_LEAN_AND_MEAN` + `NOMINMAX`，防宏泄漏进 kit 头）。
+
+**顺手修的三处**：① `find_last_of("\/")` 潜在逻辑缺陷——源码里 `"\/"` 就是 `"/"`，Windows 反斜杠路径永远找不到（改为 `"/\\"`，与文件既有惯用法一致）；② 路径字面量单反斜杠的非法转义（`"..\etc\fonts\fonts.conf"` 的 `\e`/`\f`——C4129 且字符串值实际是坏的，改 `\\`）；③ `std::getenv` 的 C4996（改 `SDL_getenv`）+ 断言⑧块 `snapshot` 遮蔽声明的 C4456（改名 `editedSnap`）。至 jolt 树 0 错 0 警。
+
+**环境事件（登记）**：VS 自动更新删掉了构建树缓存指向的 MSVC 14.51.36231 工具集（现存 14.29/14.44/14.52），jolt 树再配置失败——编译器/链接器/lib 四项缓存条目全部切到 14.52.37025；裸 shell 链接报 LNK1104（缺 `LIB`），按 m10-03 OFF bat 的既有做法过 vcvars64 环境。14x ABI 兼容，增量目标混合两代编译安全。
+
+**验证**：jolt 树 0 警构建（231 步全重编过）；开发树暂置 `etc/fonts/fonts.conf`（out/ 内、gitignored）后 `--selftest-physics` 全绿且日志出现 `fontconfig config: …\bin\..\etc\fonts\fonts.conf`、`Cannot load default config file` 噪声消失；预设 `FONTCONFIG_FILE` 时探针零动作（0 行命中日志）+ `--selftest-pick` 绿；`--selftest-physics` 断言⑧照旧（`edited-pose pick hit node 5 at y=1.800`）。
+
+**没证明 / 限制**：SDK 布局下的实机验收（解包 SDK 跑编辑器确认系统字体出现）仍未做——沿用既有「手工验收」登记项；开发树无 `etc/fonts` 时 stderr 噪声仍在（预期——探针不命中就不设 env，不伪造路径）；`fonts.conf` 内容本身（字体目录指向）归 vcpkg 端口，本项目不校验。
+
 ## 需尽早拍板的开放项
+
 
 1. 参考硬件与性能预算（决定 M3 验收数值）。（已决：M2-10 冻结 i7-9750H / 23.9 GiB / GTX 1650 4 GiB / 驱动 32.0.16.2101；1080p 默认 4× 的 benchmark 场景 GPU 提交跨度中位数预算 ≤4.0 ms，实测 0.45 ms。4K 与 8× 只作探索，不纳入默认门禁）
 2. M2 是否同时做 Windows Vulkan 验证，还是集中 D3D12 到 M4。

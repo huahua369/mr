@@ -225,12 +225,54 @@ std::vector<unsigned char> viewportReadback(
     return pixels;
 }
 
+// v1.6.2：fontconfig 探针需要 windows API（GetModuleFileNameA 等）。放在
+// 全部头之后以避免宏泄漏进 kit 头；NOMINMAX 防 min/max 污染 main 体。
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 int main(int argc, char** argv)
 {
     // v1.5：编辑器同样接入事故处理器（CLI 自 M4-06 起就有）——段错误产出
     // 离线可解码的模块+偏移栈。本轮子模块调试正靠它定位（vgui 0c36451 的
     // 属性网格 UAF，见台账「子模块更新尝试」节）。
     mr::installIncidentHandlers(argc, argv);
+
+    // v1.6.2：fontconfig 在首次字体枚举时需要一个配置文件；vcpkg 端口不烙
+    // 内置路径，缺失时报 "Cannot load default config file: (null)" 并降级为
+    // 无系统字体。按 SDK 布局探测 exe 相对路径（bin/../etc/fonts）并导出
+    // FONTCONFIG_FILE——宿主自己管理字体配置时（env 已设）不覆盖。
+    {
+        char exePath[1024];
+        const DWORD len = GetModuleFileNameA(nullptr, exePath,
+            static_cast<DWORD>(sizeof(exePath)));
+        if (len > 0 && len < sizeof(exePath)
+            && !SDL_getenv("FONTCONFIG_FILE")
+            && !SDL_getenv("FONTCONFIG_PATH"))
+        {
+            std::string exeDir(exePath, len);
+            const std::size_t slash = exeDir.find_last_of("/\\");
+            if (slash != std::string::npos)
+            {
+                const std::string prefix = exeDir.substr(0, slash);
+                for (const char* candidate : { "..\\etc\\fonts\\fonts.conf",
+                                               "etc\\fonts\\fonts.conf" })
+                {
+                    const std::string full = prefix + "\\" + candidate;
+                    if (GetFileAttributesA(full.c_str()) != INVALID_FILE_ATTRIBUTES)
+                    {
+                        _putenv_s("FONTCONFIG_FILE", full.c_str());
+                        mr::logInfo("fontconfig config: %s", full.c_str());
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     Options options;
     if (!parseOptions(argc, argv, options))
@@ -956,15 +998,15 @@ int main(int argc, char** argv)
                     // 模拟姿态（body 已落到 y≈0.07）。
                     renderer.foldEditedPose();
                     {
-                        mr::NodeSnapshot snapshot;
+                        mr::NodeSnapshot editedSnap;
                         if (renderer.nodeSnapshot(std::size_t(selftestPhysicsBodyNode - 1),
-                                snapshot))
+                                editedSnap))
                         {
                             // 射线瞄准包围盒中心列（节点原点可能与几何偏移）。
                             const glm::vec3 center(
-                                (snapshot.boundsMin.x + snapshot.boundsMax.x) * 0.5f,
-                                snapshot.boundsMax.y + 0.5f,
-                                (snapshot.boundsMin.z + snapshot.boundsMax.z) * 0.5f);
+                                (editedSnap.boundsMin.x + editedSnap.boundsMax.x) * 0.5f,
+                                editedSnap.boundsMax.y + 0.5f,
+                                (editedSnap.boundsMin.z + editedSnap.boundsMax.z) * 0.5f);
                             glm::vec3 origin = center;
                             glm::vec3 direction(0.0f, -1.0f, 0.0f);
                             mr::RayHit hit;
