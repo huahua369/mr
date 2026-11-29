@@ -50,7 +50,7 @@ README.md                  本文件
 
 动态库和静态库使用同一组接口。宿主先用 `MrDesc.model_path` 装载启动场景并调用 `mr_begin_frame`，直到 `mr_is_scene_ready` 为真。之后：
 
-1. `mr_pack_mount` 校验包的头和目录，返回本会话的包 ID，不改动当前世界。
+1. `mr_pack_mount` 校验包头、目录区间和 UTF-8 条目名，返回本会话的包 ID，不改动当前世界。负载哈希仍在首次加入场景时校验。
 2. 用 `mr_pack_entry_count` 和 `mr_pack_entry_info` 枚举条目。用 `MR_PACK_ENTRY_INFO_INIT` 初始化输出结构；编辑器导出的根场景标为 `type == 3`，把该条目的 `name` 传给 `mr_pack_source_add`。
 3. `mr_pack_source_add` 首次调用会在调用线程校验所有负载并解包，然后把场景加入现有异步装载队列。包内条目选用自身 glTF 的默认场景（未声明则用场景 0），不继承 `MrDesc.scene_index`；世界里的其他源保留各自的选择。继续推进帧，直到 `mr_is_pending_load` 为零，再用 `mr_world_source_info` 确认返回的源 ID 已安装。等待结束本身不表示成功；如果替换或失败后旧世界仍可绘制，`mr_load_failed` 会保持为零。
 4. `mr_pack_unmount` 立即使包 ID 失效，但不会移除已加入的场景。用 `mr_world_load_remove` 移除该源；临时文件保留到 `mr_destroy`，以便后续世界合并还能读取它们。

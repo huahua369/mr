@@ -12,10 +12,11 @@
 //   names   the entry names, UTF-8, NUL-terminated, concatenated
 //   TOC     40 B per entry: name offset (absolute) and length (no NUL),
 //                  type byte, entry offset (absolute, aligned), size, hash
-//   payload each entry starts at a 4096-aligned offset
+//   payload each entry starts at a 4096-aligned offset at or after the TOC end
 //
 // Names: 1..255 bytes, '/' separators only ('\' rejected), no leading '/',
-// no '..' segment, no empty segment, unique (case-sensitive).
+// no '..' segment, no empty segment, unique (case-sensitive). The referenced
+// NUL-terminated names fill the name block; their order may differ from the TOC.
 //
 // Integrity model: open() validates structure (magic, version, bounds,
 // alignment, payload non-overlap); an entry's hash is verified when its bytes
@@ -70,8 +71,8 @@ private:
 
 class PackReader {
 public:
-    // Loads the whole file and validates header + TOC structure. The held
-    // buffer backs entryBytes(), so a PackReader is not copyable-cheap.
+    // Loads the file and validates all metadata before replacing the current
+    // package. The held buffer backs entryBytes(), so copying is expensive.
     bool open(const std::string& path, std::string& error);
     std::uint32_t count() const
     {

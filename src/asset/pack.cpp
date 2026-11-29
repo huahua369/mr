@@ -60,10 +60,25 @@ std::uint64_t getU64(const std::uint8_t* src)
     return value;
 }
 
-bool rangeOk(const std::vector<std::uint8_t>& file, std::uint64_t offset,
-    std::uint64_t size)
+bool rangeOk(std::uint64_t limit, std::uint64_t offset, std::uint64_t size)
 {
-    return offset <= file.size() && size <= file.size() - offset;
+    return offset <= limit && size <= limit - offset;
+}
+
+bool validUtf8(std::string_view text)
+{
+    const char* cursor = text.data();
+    for (std::size_t remaining = text.size(); remaining != 0;) {
+        const auto before = remaining;
+        const auto codepoint = SDL_StepUTF8(&cursor, &remaining);
+        // SDL 3.4.14 can decode values above the Unicode ceiling. A decode
+        // error takes one byte, unlike the actual three-byte encoding of U+FFFD.
+        if (codepoint == 0 || codepoint > 0x10ffff ||
+            (codepoint == SDL_INVALID_UNICODE_CODEPOINT && before - remaining == 1)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -86,7 +101,15 @@ bool validPackEntryName(const std::string& name, std::string& error)
         return false;
     }
     if (name.size() > kMaxNameLen) {
-        error = "entry name exceeds 255 bytes: " + name;
+        error = "entry name exceeds 255 bytes";
+        return false;
+    }
+    if (name.find('\0') != std::string::npos) {
+        error = "entry name contains a NUL byte";
+        return false;
+    }
+    if (!validUtf8(name)) {
+        error = "entry name is not valid UTF-8";
         return false;
     }
     if (name.find('\\') != std::string::npos) {
@@ -95,10 +118,6 @@ bool validPackEntryName(const std::string& name, std::string& error)
     }
     if (name.front() == '/') {
         error = "entry name is absolute: " + name;
-        return false;
-    }
-    if (name.find('\0') != std::string::npos) {
-        error = "entry name contains a NUL byte";
         return false;
     }
     std::size_t start = 0;
@@ -136,7 +155,9 @@ bool PackWriter::addEntry(const std::string& name, PackEntryType type,
     Staged& staged = staged_.emplace_back();
     staged.name = name;
     staged.type = type;
-    staged.bytes.assign(data, data + size);
+    if (size != 0) {
+        staged.bytes.assign(data, data + size);
+    }
     return true;
 }
 
@@ -197,8 +218,10 @@ bool PackWriter::write(const std::string& path, std::string& error)
         putU64(slot + 32,
             packHash(entry.bytes.data(), entry.bytes.size()));
 
-        std::memcpy(file.data() + layouts[i].offset, entry.bytes.data(),
-            entry.bytes.size());
+        if (!entry.bytes.empty()) {
+            std::memcpy(file.data() + layouts[i].offset, entry.bytes.data(),
+                entry.bytes.size());
+        }
         nameCursor += entry.name.size() + 1;
     }
 
@@ -231,57 +254,58 @@ bool PackReader::open(const std::string& path, std::string& error)
         return false;
     }
     const auto* bytes = static_cast<const std::uint8_t*>(data.get());
-    file_.assign(bytes, bytes + byteCount);
+    std::vector<std::uint8_t> file(bytes, bytes + byteCount);
     data.reset();
-    entries_.clear();
 
-    if (file_.size() < kHeaderSize) {
+    if (file.size() < kHeaderSize) {
         error = path + ": shorter than the 64-byte header";
         return false;
     }
-    if (std::memcmp(file_.data(), kMagic, sizeof(kMagic)) != 0) {
+    if (std::memcmp(file.data(), kMagic, sizeof(kMagic)) != 0) {
         error = path + ": not an mr package (bad magic)";
         return false;
     }
-    if (getU32(file_.data() + 0x08) != kVersion) {
+    if (getU32(file.data() + 0x08) != kVersion) {
         error = path + ": unsupported package version";
         return false;
     }
-    if (file_[0x0C] != kHashAlgoFnv1a64) {
+    if (file[0x0C] != kHashAlgoFnv1a64) {
         error = path + ": unsupported hash algorithm";
         return false;
     }
-    if (getU16(file_.data() + 0x0E) != kHeaderSize) {
+    if (getU16(file.data() + 0x0E) != kHeaderSize) {
         error = path + ": unsupported header size";
         return false;
     }
-    const std::uint32_t tocCount = getU32(file_.data() + 0x14);
-    const std::uint64_t tocOffset = getU64(file_.data() + 0x18);
-    const std::uint64_t totalSize = getU64(file_.data() + 0x20);
-    const std::uint32_t payloadAlign = getU32(file_.data() + 0x28);
-    if (totalSize != file_.size()) {
+    const std::uint32_t tocCount = getU32(file.data() + 0x14);
+    const std::uint64_t tocOffset = getU64(file.data() + 0x18);
+    const std::uint64_t totalSize = getU64(file.data() + 0x20);
+    const std::uint32_t payloadAlign = getU32(file.data() + 0x28);
+    if (totalSize != file.size()) {
         error = path + ": header total size " +
             std::to_string(totalSize) + " != file size " +
-            std::to_string(file_.size());
+            std::to_string(file.size());
         return false;
     }
     if (payloadAlign != kPayloadAlign) {
         error = path + ": unsupported payload alignment";
         return false;
     }
-    if (!rangeOk(file_, tocOffset,
-            static_cast<std::uint64_t>(tocCount) * kTocEntrySize)) {
+    const auto tocSize = static_cast<std::uint64_t>(tocCount) * kTocEntrySize;
+    if (tocOffset < kHeaderSize || !rangeOk(file.size(), tocOffset, tocSize)) {
         error = path + ": TOC out of bounds";
         return false;
     }
+    const auto tocEnd = tocOffset + tocSize;
 
-    entries_.resize(tocCount);
+    std::vector<PackEntryDesc> entries(tocCount);
     std::unordered_set<std::string_view> names;
+    std::uint64_t nameBytes = 0;
     std::uint64_t previousEnd = 0;
     for (std::uint32_t i = 0; i < tocCount; ++i) {
         const std::uint8_t* slot =
-            file_.data() + tocOffset + static_cast<std::size_t>(i) * kTocEntrySize;
-        PackEntryDesc& entry = entries_[i];
+            file.data() + tocOffset + static_cast<std::size_t>(i) * kTocEntrySize;
+        PackEntryDesc& entry = entries[i];
         const std::uint64_t nameOffset = getU64(slot + 0);
         const std::uint16_t nameLen = getU16(slot + 8);
         const std::uint8_t typeByte = slot[10];
@@ -296,19 +320,24 @@ bool PackReader::open(const std::string& path, std::string& error)
         }
         entry.type = static_cast<PackEntryType>(typeByte);
 
-        if (nameLen == 0 || nameLen > kMaxNameLen ||
-            !rangeOk(file_, nameOffset, nameLen + 1)) {
+        const std::size_t nameSpan = static_cast<std::size_t>(nameLen) + 1;
+        if (nameLen == 0 || nameLen > kMaxNameLen || nameOffset < kHeaderSize ||
+            !rangeOk(tocOffset, nameOffset, nameSpan)) {
             error = path + ": entry " + std::to_string(i) +
                 " name out of bounds";
             return false;
         }
-        entry.name.assign(reinterpret_cast<const char*>(
-            file_.data() + nameOffset), nameLen);
-        if (file_[static_cast<std::size_t>(nameOffset) + nameLen] != 0) {
+        if (nameOffset != kHeaderSize && file[nameOffset - 1] != 0) {
+            error = path + ": entry " + std::to_string(i) +
+                " name does not start at a name boundary";
+            return false;
+        }
+        if (file[nameOffset + nameLen] != 0) {
             error = path + ": entry " + std::to_string(i) +
                 " name is not NUL-terminated";
             return false;
         }
+        entry.name.assign(reinterpret_cast<const char*>(file.data() + nameOffset), nameLen);
         std::string nameError;
         if (!validPackEntryName(entry.name, nameError)) {
             error = path + ": entry " + std::to_string(i) + ": " + nameError;
@@ -318,13 +347,20 @@ bool PackReader::open(const std::string& path, std::string& error)
             error = path + ": duplicate entry name: " + entry.name;
             return false;
         }
+        // Boundaries and the absence of interior NULs make distinct names
+        // disjoint. Their total length must account for the whole name block.
+        nameBytes += nameSpan;
 
         if (entry.offset % kPayloadAlign != 0) {
             error = path + ": entry " + entry.name +
                 " payload is not aligned";
             return false;
         }
-        if (!rangeOk(file_, entry.offset, entry.size)) {
+        if (entry.offset < tocEnd) {
+            error = path + ": entry " + entry.name + " payload overlaps package metadata";
+            return false;
+        }
+        if (!rangeOk(file.size(), entry.offset, entry.size)) {
             error = path + ": entry " + entry.name + " out of bounds";
             return false;
         }
@@ -335,6 +371,12 @@ bool PackReader::open(const std::string& path, std::string& error)
         }
         previousEnd = entry.offset + entry.size;
     }
+    if (nameBytes != tocOffset - kHeaderSize) {
+        error = path + ": name block contains unreferenced bytes";
+        return false;
+    }
+    file_.swap(file);
+    entries_.swap(entries);
     return true;
 }
 

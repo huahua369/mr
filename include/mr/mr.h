@@ -2161,7 +2161,7 @@ extern "C"
     { (uint32_t)sizeof(MrPackEntryInfo), 0, 0, 0, "" }
 
     /* Mounts a .mrpkg package (M20-03). The file is validated structurally
-     * (magic, version, TOC bounds, payload alignment, name rules) and kept
+     * (magic, version, metadata ranges, payload alignment, UTF-8 names) and kept
      * for the session; the stable id lands in out_pack_id immediately.
      * Refused with MR_ERR_INVALID_ARGUMENT for a null/empty path or null
      * out_pack_id. Mounting does not touch the world. */

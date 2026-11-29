@@ -923,3 +923,7 @@ endif()
 add_executable(mr_pack_failure_tests tests/test_pack_failures.cpp)
 target_link_libraries(mr_pack_failure_tests PRIVATE libmr_static)
 add_test(NAME mr_pack_failures COMMAND mr_pack_failure_tests)
+
+add_executable(mr_pack_format_tests tests/test_pack.cpp)
+target_link_libraries(mr_pack_format_tests PRIVATE mr_core)
+add_test(NAME mr_pack_format COMMAND mr_pack_format_tests)
