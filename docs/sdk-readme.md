@@ -5,7 +5,7 @@
 ## 目录
 
 ```text
-bin/mr.dll                 C ABI 动态库（静态 CRT，102 个导出，动态导入 SDL3）
+bin/mr.dll                 C ABI 动态库（静态 CRT，115 个导出，动态导入 SDL3）
 bin/SDL3.dll               动态形态共享的 SDL3 运行时
 lib/mr.lib                 MSVC 导入库（动态形态，链接 mr.dll）
 lib/SDL3.lib               MSVC 导入库（动态形态，链接 SDL3.dll）
@@ -21,16 +21,16 @@ include/mr/mr.h            唯一的主公开头，纯 C11、纯 ASCII、零 SDL
 include/mr/mr_interop.h    SDL 句柄交接头（两种形态都可用）
 include/mr/mr_version.h    配置期生成的版本与 ABI 宏
 include/SDL3/              静态形态所需的 SDL3 头（75 份）
-api-manifest.txt           102 个导出名的冻结清单
+api-manifest.txt           115 个导出名的冻结清单
 shaders/                   114 份着色器产物（57 DXIL + 57 SPIR-V）
-LICENSES/                  30 份逐字许可文本
+LICENSES/                  47 份逐字许可文本
 third-party-licenses.md    第三方许可与声明
 README.md                  本文件
 ```
 
 ## 动态形态
 
-1. 把 `include/mr` 加进 include 路径，链接 `lib/mr.lib`。
+1. 把 `include/` 加进 include 路径（使用 `#include <mr/mr.h>`），链接 `lib/mr.lib`。
 2. 运行期把 `bin/mr.dll` 与 `bin/SDL3.dll` 放在宿主可加载的位置（同目录或 PATH）；两者必须成对出现，`mr.dll` 按名字加载 `SDL3.dll`。
 3. 着色器默认从**宿主可执行文件目录下的 `shaders/`** 读取；不方便拷贝时用 `MrDesc.shader_dir` 指向本包的 `shaders/`。FFI 宿主必须显式给这一项。
 4. 资产路径由宿主决定：`MrDesc.asset_root` 或 `MrDesc.model_path`。

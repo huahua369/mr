@@ -48,13 +48,13 @@ mr-0.1.0-windows-x64/
 
 第二件制品，与上面的运行包分开：运行包仍是 M4-04 冻结的 134 文件、零导出 C 符号；SDK 给嵌入 C 接口的宿主使用，含动态与静态两种形态。
 
-下表是 **M20-03 早期本地候选制品**的历史核对数据，不是发布记录。该包不含后续异步装载修复；其余发布阻塞关闭后才能重建，不应分发当前候选包。
+下表记录 **M20-03 Windows x64 本地候选包**，基于 `b9455df` 的 Release 构建，随包 README 与公开头注释另有校正。候选包包含异步装载修复、逐源 `scene_index` 和 v1 校验；尚未发布，不应分发。
 
 | 项 | 值 |
 | --- | --- |
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
-| 字节 | `47,649,875` |
-| sha256 | `e2345ce69e422ef3eb1bf4d5f30a83ee3859d40cb7454eaa4a3c2a5a587bfcb1` |
+| 字节 | `47,812,692` |
+| sha256 | `60df9cbe43efed3849e3eb18176be0a4c580a72247ac470963f299934300cc68` |
 | 文件 | `254`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 114 着色器 + 47 许可 + 1 声明 + 1 README） |
 | 着色器 | `114` = `57` `.dxil` + `57` `.spv` |
 | 导出 | `115` |
@@ -84,7 +84,7 @@ mr-0.1.0-windows-x64-sdk/
 
 M20-03 在现有 ABI 0 追加五个 `mr_pack_*` 符号；动态与静态形态均可把 `.mrpkg` 的 glTF 条目加入当前世界，入口和限制见 [SDK 使用说明](sdk-readme.md#加载编辑器导出的-mrpkg)。
 
-包由 `bash out/m15-00-package-sdk.sh` 从同一棵 Release 构建经 `cmake --install --component sdk` 白名单落盘（我们的 8 个静态库、`bin/SDL3.dll` 与 `lib/SDL3.lib` 由 CMake 安装，其余第三方静态库与 SDL3 头由 `out/m15-01-stage-static.py` 从 `mr_interop_host` 的真实链接行取），再用 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同。运行包的安装脚本只取 `Unspecified` 组件，所以 SDK 的安装规则不会让 134 文件那份长大。
+候选包沿用 `out/m15-00-package-sdk.sh` 的流程：`cmake --install --component sdk` 按白名单落盘，其中包括 `mr_static.lib`、`mr_core.lib`、`bin/SDL3.dll` 和 `lib/SDL3.lib`；`out/m15-01-stage-static.py` 从 `mr_interop_host` 的链接配置补入六个第三方静态库和 SDL3 头，再由 `out/m4-04-zip.py` 压缩。从同一 Release 构建分别安装、组装和压缩两次，所得 ZIP 逐字节相同。运行包只取 `Unspecified` 组件，原有 134 文件的冻结包不变。
 
 **两种形态的句柄交接**：动态形态的 `mr.dll` 导入 `SDL3.dll`（M15-02），宿主链接包内同一个 `lib/SDL3.lib` 后，自己创建的 `SDL_Window*` / `SDL_GPUDevice*` 与库调用的是同一份 SDL 运行时，`MrDesc.interop` 因此可用；静态形态仍把库与静态 SDL 链进宿主镜像，同样只有一份 SDL。两种形态都要求宿主与库面对同一个 SDL 版本，不允许各自链接一份。着色器默认从宿主可执行文件目录的 `shaders/` 读取，否则要显式给 `MrDesc.shader_dir`；本包不含样例资产与 `mr.exe`。`bin/SDL3.dll` 由 vcpkg 的 `x64-windows` 三元构建，目标机需要常规 VC++ 运行库。
 
