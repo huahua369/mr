@@ -1088,8 +1088,8 @@ static int runMultiViewportArm(
  * compares the captures by bytes). */
 static int waitPackSourceEdit(MrRenderer* renderer, uint32_t expectedSources)
 {
-    /* pending_load describes the upload slot, not an import still queued on
-     * the worker. The committed source table is the completion signal. */
+    /* Waiting for pending_load to clear cannot distinguish success from
+     * failure. Use the committed source count here. */
     for (int frame = 0; frame < 600; ++frame) {
         uint32_t sources = 0;
         uint32_t failed = 0;
@@ -1103,6 +1103,15 @@ static int waitPackSourceEdit(MrRenderer* renderer, uint32_t expectedSources)
         SDL_Delay(1);
     }
     return 0;
+}
+
+/* Keep the actual C result and its diagnostic on the same line as the API
+ * that returned it. A library log alone cannot prove the refusal stage. */
+static void reportPackFailure(const char* entry, MrResult result)
+{
+    char text[1024] = "";
+    (void)mr_get_last_error(text, (uint32_t)sizeof(text));
+    printf("mr_interop_host: pack: %s failed (result=%d): %s\n", entry, (int)result, text);
 }
 
 static int runPackArm(MrDesc* desc, const char* capture, const char* packPath,
@@ -1149,8 +1158,9 @@ static int runPackArm(MrDesc* desc, const char* capture, const char* packPath,
         uint32_t packId = 0;
         uint32_t entryCount = 0;
         MrPackEntryInfo sceneEntry = MR_PACK_ENTRY_INFO_INIT;
-        if (mr_pack_mount(renderer, packPath, &packId) != MR_OK) {
-            report("pack: mr_pack_mount failed");
+        MrResult result = mr_pack_mount(renderer, packPath, &packId);
+        if (result != MR_OK) {
+            reportPackFailure("mr_pack_mount", result);
             goto done;
         }
         printf("mr_interop_host: pack: mounted id %u\n", (unsigned)packId);
@@ -1189,9 +1199,9 @@ static int runPackArm(MrDesc* desc, const char* capture, const char* packPath,
                 goto done;
             }
         }
-        if (mr_pack_source_add(renderer, packId, sceneEntry.name, &sourceId)
-            != MR_OK) {
-            report("pack: mr_pack_source_add failed");
+        result = mr_pack_source_add(renderer, packId, sceneEntry.name, &sourceId);
+        if (result != MR_OK) {
+            reportPackFailure("mr_pack_source_add", result);
             goto done;
         }
         if (mr_pack_unmount(renderer, packId) != MR_OK ||

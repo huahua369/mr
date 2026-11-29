@@ -5514,6 +5514,14 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **实测与审查**：新增无 GPU 的 `mr_pack_format`。旧 `163d262` 的静态库在首轮门禁有 32 项失败；旧 DLL 误收名字指向头部和 UTF-8 编码越过 U+10FFFF 的夹具。新 DLL 均在挂载时报 `MR_ERR_INVALID_ARGUMENT`，输出 ID、已提交世界和临时目录不变；可逐字节枚举含 U+FFFD、U+10FFFF 的名字，损坏负载仍可挂载但在 `source_add` 报哈希不匹配。独立审查补了两种重名位置、合法 U+FFFD 后继续校验、255/256 字节边界和零长写入往返；写入空负载不传空指针给 `memcpy`（[WG14 N1570，2011-04-12，§7.24.1](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)）。最终 Windows x64 Release、CTest 8/8、包运行门禁及 115/115/115 导出核对通过；此前保留的编辑器导出、Draco、KTX2、外部 PNG/BIN 四个合法包用新打包器执行 `--verify`，负载哈希核对均通过。解析器改动后另跑过 D3D12/Vulkan 的 `scene_index`、D3D12 异步门禁和 Vulkan 持续分配失败；SDK 未重发。
 
+### M20-03 宿主拒绝阶段与 BMP 尺寸门禁（2026-11-29）
+
+拒绝夹具必须以退出码 1 结束，无截图和解包残留，GPU 账本为 0 live。宿主在 API 返回后立即记录入口、实际 `MrResult` 与诊断；门禁校验同一行，并按实际路径剥除挂载诊断前缀，避免路径中的文字冒充拒绝理由。重名、名字指向包头、非法 UTF-8 必须由 `mr_pack_mount` 拒绝，且不能有挂载成功记录；负载哈希错误、Windows 保留名必须在挂载成功后由 `mr_pack_source_add` 拒绝。五例均要求 `MR_ERR_INVALID_ARGUMENT`（1）。原有 V0 短结构、越界查询和卸载后 ID 失效守卫保留。
+
+对包源与直接加载的两张 BMP 分别核对 **640×360**、BMP/DIB 头、像素区范围，再比较全文件字节。范围检查是截图门禁，不是通用 BMP 解码器；参考 [Microsoft BITMAPFILEHEADER](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapfileheader)、[BITMAPINFOHEADER](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader)及 [SDL 3.4.14（2026-08-03）写入源码](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/video/SDL_bmp.c)。审查指出路径可能污染诊断、32 位 `BI_BITFIELDS` 缺掩码可能误收，两项均已修并用反例验证。
+
+Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` 的独立动态宿主均在 D3D12 跑过完整门禁，CTest 8/8。反测：实机强制两路都输出相同的 320×180 BMP，旧脚本仍通过，新脚本在比字节前判错；旧宿主仅打印错误文本也不再满足门禁。探针另拒绝错误入口、错误返回码、路径冒充理由、挂载顺序错误、缺掩码及短像素区。未改库实现、ABI 或包格式；未重建或发布 SDK。
+
 ## 需尽早拍板的开放项
 
 
