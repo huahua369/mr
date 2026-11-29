@@ -5504,6 +5504,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **验证与审查**：`tools/check_pack_scene_index.py` 在 `76c2f5d` 的 DLL 上实测包源排队成功但随后报 `Scene index 1 does not exist`，世代未递增。修复后 Windows x64 Release 的 D3D12、Vulkan 均通过，包括混合场景的待提交移除被越界整载替换且失败后保留各源，以及卸载后的冷加、冷移除。两后端 GPU 账本均为 0 live。独立审查要求的等长重复项键、混合世界替换失败已入测试；worker 单测还验证重复路径可以同时传不同索引。CTest 7/7、既有包运行与异步门禁、ctypes `world-sources`、Vulkan 持续分配失败回归及 115/115/115 导出核对均通过。未改 v1 元数据验证，未重发 SDK。
 
+### M20-03 v1 元数据区间与 UTF-8（2026-11-29）
+
+**契约**：不改 `.mrpkg` v1 字节布局，继续读取合规包，不再接受旧实现误放行的越区或非 UTF-8 包。先用减法验证 TOC 完整落在文件内且不侵入头部；再对每个名字验证其完整跨度（含终止 NUL）落入 `[64, tocOffset)`，通过后才访问前驱和结尾。若两个不同起点的名字相交，后一个名字的前驱会落入前一个名字的非 NUL 内容内；同起点则是重名，也必须拒绝。通过这两项检查后再累加跨度，总长等于块长度即证明无空洞，不要求名字物理顺序与 TOC 相同。所有负载必须起于 TOC 尾或之后，仍按 4096 对齐、按序不重叠。保留空包、零长负载、对齐间隙和延迟哈希；不加保留字节规则。验证失败不替换 `PackReader` 已发布的内容。
+
+**依据与取舍**：区间源自已冻结的 M20-01 格式和现行写入器，不从 OS 文件名规则反推包格式。读写共用名字校验，按 [RFC 3629 §4（2003-11）](https://www.rfc-editor.org/rfc/rfc3629#section-4) 与 [Unicode 17.0.0 表 3-7（2025-09）](https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/) 接受严格 UTF-8，不做修复、归一化或大小写折叠。复用 [SDL 3.4.14（2026-08-03）的有界解码](https://wiki.libsdl.org/SDL3/SDL_StepUTF8)：出错只前进一字节，与确实编码成三字节的 U+FFFD 区分；[该版源码](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/stdlib/SDL_string.c) 未拒绝过大的四字节解码值，因此显式再查 U+10FFFF，不替换解码器、不新增依赖。这次不改 Windows 打包器的窄 `argv` 编码；Unicode 往返通过显式 UTF-8 字节验证库层，不据此承诺 CLI 可在任意代码页输入 Unicode。
+
+**验收**：在旧读写器上复现越区元数据和非法 UTF-8 被接受。新门禁覆盖名字跨头／TOC／负载边界、内部别名、未引用字节、对齐却侵入元数据的负载；接受 TOC 尾相等边界、重排名字引用和连续零长负载。非法 UTF-8 拒绝，含 U+FFFD、U+10FFFF 的合法名字逐字节往返。一次后段解析失败不能覆盖旧包的条目与内容；负载篡改仍在取字节而不是打开时拒绝。用 DLL 核对挂载阶段及输出不变，并通过 Windows Release 既有回归与 ABI 核对。本阶段不改 BMP 或其余 SDK 发布门禁。
+
+**实测与审查**：新增无 GPU 的 `mr_pack_format`。旧 `163d262` 的静态库在首轮门禁有 32 项失败；旧 DLL 误收名字指向头部和 UTF-8 编码越过 U+10FFFF 的夹具。新 DLL 均在挂载时报 `MR_ERR_INVALID_ARGUMENT`，输出 ID、已提交世界和临时目录不变；可逐字节枚举含 U+FFFD、U+10FFFF 的名字，损坏负载仍可挂载但在 `source_add` 报哈希不匹配。独立审查补了两种重名位置、合法 U+FFFD 后继续校验、255/256 字节边界和零长写入往返；写入空负载不传空指针给 `memcpy`（[WG14 N1570，2011-04-12，§7.24.1](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)）。最终 Windows x64 Release、CTest 8/8、包运行门禁及 115/115/115 导出核对通过；此前保留的编辑器导出、Draco、KTX2、外部 PNG/BIN 四个合法包用新打包器执行 `--verify`，负载哈希核对均通过。解析器改动后另跑过 D3D12/Vulkan 的 `scene_index`、D3D12 异步门禁和 Vulkan 持续分配失败；SDK 未重发。
+
 ## 需尽早拍板的开放项
 
 
