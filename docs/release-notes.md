@@ -48,20 +48,22 @@ mr-0.1.0-windows-x64/
 
 第二件制品，与上面的运行包分开：运行包仍是 M4-04 冻结的 134 文件、零导出 C 符号；SDK 给嵌入 C 接口的宿主使用，含动态与静态两种形态。
 
+下表是 **M20-03 早期本地候选制品**的历史核对数据，不是发布记录。该包不含后续异步装载修复；其余发布阻塞关闭后才能重建，不应分发当前候选包。
+
 | 项 | 值 |
 | --- | --- |
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
-| 字节 | `47,019,376` |
-| sha256 | `84b03ff2c85f605df32481d4cb3d20b8a2190cd4a2de0d7e9ef74cb5415e89c0` |
+| 字节 | `47,649,875` |
+| sha256 | `e2345ce69e422ef3eb1bf4d5f30a83ee3859d40cb7454eaa4a3c2a5a587bfcb1` |
 | 文件 | `254`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 114 着色器 + 47 许可 + 1 声明 + 1 README） |
 | 着色器 | `114` = `57` `.dxil` + `57` `.spv` |
-| 导出 | `110` |
+| 导出 | `115` |
 
 包内布局（解压后顶层目录即 `mr-0.1.0-windows-x64-sdk/`）：
 
 ```text
 mr-0.1.0-windows-x64-sdk/
-  bin/mr.dll                 C ABI 动态库，静态 CRT，110 个导出，动态导入 SDL3
+  bin/mr.dll                 C ABI 动态库，静态 CRT，115 个导出，动态导入 SDL3
   bin/SDL3.dll               动态形态共享的 SDL3 运行时
   lib/mr.lib                 MSVC 导入库（动态形态，链接 mr.dll）
   lib/SDL3.lib               MSVC 导入库（动态形态，链接 SDL3.dll）
@@ -73,12 +75,14 @@ mr-0.1.0-windows-x64-sdk/
   include/mr/mr_interop.h    SDL 句柄交接头（两种形态都可用）
   include/mr/mr_version.h    配置期生成的版本与 ABI 宏
   include/SDL3/              静态形态所需的 SDL3 头（75 份）
-  api-manifest.txt           110 个导出名的冻结清单
+  api-manifest.txt           115 个导出名的清单（保留既有 110 项）
   shaders/                   114 份着色器产物（57 DXIL + 57 SPIR-V）
   LICENSES/                  47 份逐字许可文本
   third-party-licenses.md    第三方许可与声明
   README.md                  SDK 使用说明与限制
 ```
+
+M20-03 在现有 ABI 0 追加五个 `mr_pack_*` 符号；动态与静态形态均可把 `.mrpkg` 的 glTF 条目加入当前世界，入口和限制见 [SDK 使用说明](sdk-readme.md#加载编辑器导出的-mrpkg)。
 
 包由 `bash out/m15-00-package-sdk.sh` 从同一棵 Release 构建经 `cmake --install --component sdk` 白名单落盘（我们的 8 个静态库、`bin/SDL3.dll` 与 `lib/SDL3.lib` 由 CMake 安装，其余第三方静态库与 SDL3 头由 `out/m15-01-stage-static.py` 从 `mr_interop_host` 的真实链接行取），再用 `out/m4-04-zip.py` 压出；同一构建两次打包逐字节相同。运行包的安装脚本只取 `Unspecified` 组件，所以 SDK 的安装规则不会让 134 文件那份长大。
 

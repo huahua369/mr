@@ -181,11 +181,12 @@ private:
         std::size_t bytes = 0;
     };
 
-    void releaseViews(const std::vector<ViewRef>& views, std::vector<std::string>& freed);
+    using ViewTable = std::unordered_map<std::string, ViewRecord>;
+    ViewTable::node_type releaseViewRecord(const std::string& token);
 
     Options options_;
     std::vector<Entry> entries_;
-    std::unordered_map<std::string, ViewRecord> views_;
+    ViewTable views_;
     std::size_t metadataBytes_ = 0;
     std::size_t geometryBytes_ = 0;
     std::size_t viewBytesTotal_ = 0;

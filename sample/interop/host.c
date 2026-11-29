@@ -24,7 +24,7 @@
 #define INTEROP_USAGE \
     "usage: mr_interop_host --window | --device | --refuse | --span\n" \
     "                     --events | --viewport | --lines\n" \
-    "                     --multi | --editor\n" \
+    "                     --multi | --editor | --pack PATH | --add-source PATH\n" \
     "                     [--model PATH] [--frames N] [--capture PATH]\n" \
     "                     [--driver NAME] [--shader-dir PATH]\n"
 
@@ -1081,6 +1081,165 @@ static int runMultiViewportArm(
     return failures;
 }
 
+/* M20-03: the package arm. Two injection modes over one body so a byte
+ * comparison stays meaningful: --pack mounts a package and feeds its scene
+ * entry through mr_pack_source_add, --add-source feeds the same content
+ * through the plain mr_world_load_add path (the gate pairs the two runs and
+ * compares the captures by bytes). */
+static int waitPackSourceEdit(MrRenderer* renderer, uint32_t expectedSources)
+{
+    /* pending_load describes the upload slot, not an import still queued on
+     * the worker. The committed source table is the completion signal. */
+    for (int frame = 0; frame < 600; ++frame) {
+        uint32_t sources = 0;
+        uint32_t failed = 0;
+        if (mr_world_source_count(renderer, &sources) != MR_OK ||
+            mr_load_failed(renderer, &failed) != MR_OK || failed)
+            return 0;
+        if (sources == expectedSources)
+            return 1;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK)
+            return 0;
+        SDL_Delay(1);
+    }
+    return 0;
+}
+
+static int runPackArm(MrDesc* desc, const char* capture, const char* packPath,
+    const char* addSourcePath)
+{
+    MrRenderer* renderer = mr_create(desc);
+    int failed = 1;
+    int frame = 0;
+    int ready = 0;
+    uint32_t originalSources = 0;
+    uint32_t sourceId = 0;
+    MrWorldSourceInfo source = MR_WORLD_SOURCE_INFO_INIT;
+
+    if (!renderer) {
+        report("pack: mr_create failed");
+        return 1;
+    }
+    for (frame = 0; frame < 600 && !ready; ++frame) {
+        uint32_t isReady = 0;
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("pack: mr_begin_frame failed while waiting for the scene");
+            goto done;
+        }
+        if (mr_is_scene_ready(renderer, &isReady) == MR_OK && isReady) {
+            ready = 1;
+        }
+    }
+    if (!ready || mr_world_source_count(renderer, &originalSources) != MR_OK) {
+        report("pack: the bootstrap scene never became ready");
+        goto done;
+    }
+    if (mr_notify_resize(renderer, 640u, 360u) != MR_OK) {
+        report("pack: mr_notify_resize failed");
+        goto done;
+    }
+    for (frame = 0; frame < 3; ++frame) {
+        if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
+            report("pack: mr_begin_frame failed after the resize");
+            goto done;
+        }
+    }
+
+    if (packPath) {
+        uint32_t packId = 0;
+        uint32_t entryCount = 0;
+        MrPackEntryInfo sceneEntry = MR_PACK_ENTRY_INFO_INIT;
+        if (mr_pack_mount(renderer, packPath, &packId) != MR_OK) {
+            report("pack: mr_pack_mount failed");
+            goto done;
+        }
+        printf("mr_interop_host: pack: mounted id %u\n", (unsigned)packId);
+        if (mr_pack_entry_count(renderer, packId, &entryCount) != MR_OK) {
+            report("pack: mr_pack_entry_count failed");
+            goto done;
+        }
+        for (uint32_t i = 0; i < entryCount; ++i) {
+            MrPackEntryInfo info = MR_PACK_ENTRY_INFO_INIT;
+            if (mr_pack_entry_info(renderer, packId, i, &info) != MR_OK) {
+                report("pack: mr_pack_entry_info failed");
+                goto done;
+            }
+            printf("mr_interop_host: pack: entry[%u] %s type=%u size=%llu\n",
+                (unsigned)i, info.name, (unsigned)info.type,
+                (unsigned long long)info.size_bytes);
+            if (info.type == 3u) {
+                if (sceneEntry.name[0]) {
+                    report("pack: more than one entry is marked as the scene");
+                    goto done;
+                }
+                sceneEntry = info;
+            }
+        }
+        if (!sceneEntry.name[0]) {
+            report("pack: no entry is marked as the scene");
+            goto done;
+        }
+        {
+            MrPackEntryInfo shortInfo = MR_PACK_ENTRY_INFO_INIT;
+            MrPackEntryInfo pastEnd = MR_PACK_ENTRY_INFO_INIT;
+            shortInfo.size = MR_PACK_ENTRY_INFO_V0_SIZE - 1u;
+            if (mr_pack_entry_info(renderer, packId, 0, &shortInfo) != MR_ERR_INVALID_ARGUMENT ||
+                mr_pack_entry_info(renderer, packId, entryCount, &pastEnd) != MR_ERR_INVALID_ARGUMENT) {
+                report("pack: invalid entry query was accepted");
+                goto done;
+            }
+        }
+        if (mr_pack_source_add(renderer, packId, sceneEntry.name, &sourceId)
+            != MR_OK) {
+            report("pack: mr_pack_source_add failed");
+            goto done;
+        }
+        if (mr_pack_unmount(renderer, packId) != MR_OK ||
+            mr_pack_entry_count(renderer, packId, &entryCount) != MR_ERR_INVALID_ARGUMENT) {
+            report("pack: unmount did not invalidate the pack id");
+            goto done;
+        }
+    } else {
+        if (mr_world_load_add(renderer, addSourcePath, &sourceId) != MR_OK) {
+            report("pack: mr_world_load_add failed");
+            goto done;
+        }
+    }
+
+    if (!waitPackSourceEdit(renderer, originalSources + 1u) ||
+        mr_world_source_info(renderer, sourceId, &source) != MR_OK ||
+        source.node_count == 0) {
+        report("pack: queued scene did not install");
+        goto done;
+    }
+    printf("mr_interop_host: pack: source %u installed (%u nodes)\n",
+        (unsigned)sourceId, (unsigned)source.node_count);
+    /* Capture at an explicit animation time rather than at a frame number
+     * dependent on how quickly the worker imported and uploaded the scene. */
+    {
+        MrPlaybackParams playback = MR_PLAYBACK_PARAMS_INIT;
+        playback.paused = 1u;
+        if (mr_set_playback_params(renderer, &playback) != MR_OK) {
+            report("pack: mr_set_playback_params failed");
+            goto done;
+        }
+    }
+    if (mr_capture(renderer, capture) != MR_OK) {
+        report("pack: mr_capture failed");
+        goto done;
+    }
+    printf("mr_interop_host: pack: captured %s\n", capture);
+    if (mr_world_load_remove(renderer, sourceId) != MR_OK ||
+        !waitPackSourceEdit(renderer, originalSources)) {
+        report("pack: installed source could not be removed");
+        goto done;
+    }
+    failed = 0;
+done:
+    mr_destroy(renderer);
+    return failed;
+}
+
 /* The editor arm (M11-07 batch E7): one source, one scene, and E1-E6 in front
  * of the host together -- two viewports, introspection, a material factor write
  * and its restore, a retained-geometry ray and box query, and a host line list.
@@ -1988,6 +2147,8 @@ int main(int argc, char** argv)
     SDL_GPUDevice* device = NULL;
     MrRenderer* renderer = NULL;
     const char* driver = "direct3d12";
+    const char* packPath = NULL;
+    const char* addSourcePath = NULL;
     const char* capture = NULL;
     int arm = 0;
     int frames = 120;
@@ -2016,6 +2177,14 @@ int main(int argc, char** argv)
             arm = 8;
         } else if (strcmp(argument, "--editor") == 0) {
             arm = 9;
+        } else if (strcmp(argument, "--pack") == 0 && value) {
+            packPath = value;
+            arm = 10;
+            ++index;
+        } else if (strcmp(argument, "--add-source") == 0 && value) {
+            addSourcePath = value;
+            arm = 10;
+            ++index;
         } else if (strcmp(argument, "--model") == 0 && value) {
             desc.model_path = value;
             ++index;
@@ -2306,6 +2475,61 @@ int main(int argc, char** argv)
         SDL_DestroyWindow(window);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         printf("mr_interop_host: editor: %s\n", failures == 0 ? "PASS" : "FAIL");
+        return failures == 0 ? 0 : 1;
+    }
+
+    if (arm == 10) {
+        /* The package arm (M20-03). Exactly one of --pack / --add-source:
+         * the gate pairs a --pack run against an --add-source run over the
+         * same content and compares the captures by bytes, which is the
+         * whole of 「包内条目与解包目录装载等价」 judged by pixels rather
+         * than by exit codes. */
+        const int injections = (packPath ? 1 : 0) + (addSourcePath ? 1 : 0);
+        if (injections != 1) {
+            fputs("mr_interop_host: exactly one of --pack / --add-source "
+                "is required\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        if (!capture) {
+            fputs("mr_interop_host: --pack needs --capture PATH\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        if (!desc.model_path) {
+            fputs("mr_interop_host: --pack needs --model PATH (the "
+                "bootstrap world the source merges onto)\n", stderr);
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return 2;
+        }
+        window = SDL_CreateWindow(
+            "mr_interop_host | packages",
+            1280,
+            720,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+        if (!window) {
+            printf("mr_interop_host: SDL_CreateWindow failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        {
+            char reason[256];
+            reason[0] = '\0';
+            device = createHostDevice(driver, reason, sizeof(reason));
+            if (!device) {
+                printf("mr_interop_host: the host device the header promises failed: %s\n",
+                    reason);
+                SDL_DestroyWindow(window);
+                return 1;
+            }
+        }
+        interop.sdl_window = window;
+        interop.sdl_gpu_device = device;
+        desc.interop = &interop;
+        failures = runPackArm(&desc, capture, packPath, addSourcePath);
+        SDL_DestroyGPUDevice(device);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        printf("mr_interop_host: pack: %s\n", failures == 0 ? "PASS" : "FAIL");
         return failures == 0 ? 0 : 1;
     }
 

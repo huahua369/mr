@@ -635,7 +635,12 @@ set(MR_CAPI_SYMBOLS
   mr_entity_clip_info
   mr_entity_clip_bind
   mr_entity_clip_set_playback
-  mr_entity_clip_unbind)
+  mr_entity_clip_unbind
+  mr_pack_mount
+  mr_pack_unmount
+  mr_pack_entry_count
+  mr_pack_entry_info
+  mr_pack_source_add)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

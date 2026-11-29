@@ -10,7 +10,7 @@ check_docs' M4-04 FROZEN table.
 Checks:
   * exact file set / counts (254 = 1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib +
     8 static archives + 3 headers + 75 SDL3 headers + 1 manifest + 114 shaders
-    + 30 licenses + 1 declaration + 1 README), no extras;
+    + 47 licenses + 1 declaration + 1 README), no extras;
   * headers and README byte-equal to the tree; version header says ABI 0 / 0.1.0;
   * api-manifest.txt equals MR_CAPI_SYMBOLS in CMakeLists.txt;
   * the DLL exports the manifest names and imports exactly one SDL module,

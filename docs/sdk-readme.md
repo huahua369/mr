@@ -46,6 +46,17 @@ README.md                  本文件
 
 静态形态的示例是仓库里的 `sample/interop/host.c`；SDK 门禁会用本包的头与静态库原样编译并运行它。
 
+## 加载编辑器导出的 `.mrpkg`
+
+动态库和静态库使用同一组接口。宿主先用 `MrDesc.model_path` 装载启动场景并调用 `mr_begin_frame`，直到 `mr_is_scene_ready` 为真。之后：
+
+1. `mr_pack_mount` 校验包的头和目录，返回本会话的包 ID，不改动当前世界。
+2. 用 `mr_pack_entry_count` 和 `mr_pack_entry_info` 枚举条目。用 `MR_PACK_ENTRY_INFO_INIT` 初始化输出结构；编辑器导出的根场景标为 `type == 3`，把该条目的 `name` 传给 `mr_pack_source_add`。
+3. `mr_pack_source_add` 首次调用会在调用线程校验所有负载并解包，然后把场景加入现有异步装载队列。继续推进帧，直到 `mr_is_pending_load` 为零，再用 `mr_world_source_info` 确认返回的源 ID 已安装。等待结束本身不表示成功；如果替换或失败后旧世界仍可绘制，`mr_load_failed` 会保持为零。
+4. `mr_pack_unmount` 立即使包 ID 失效，但不会移除已加入的场景。用 `mr_world_load_remove` 移除该源；临时文件保留到 `mr_destroy`，以便后续世界合并还能读取它们。
+
+包不是可直接传给 `MrDesc.model_path` 的模型，也不提供通用条目字节读取。FNV-1a 用于发现内容损坏，不验证发布者身份。`sample/interop/host.c --pack PATH --model BOOTSTRAP --capture PATH` 是可编译的完整宿主示例。
+
 ## 版本与许可
 
 `MR_ABI_VERSION` 为 0，语义是只加函数、只加结构体尾部字段；`api-manifest.txt` 是导出面的冻结记录。`LICENSES/` 与 `third-party-licenses.md` 是本包所用第三方组件的逐字许可与声明。

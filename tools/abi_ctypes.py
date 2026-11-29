@@ -982,6 +982,21 @@ _PLAIN_FUNCTIONS = {
                                                       ctypes.c_uint32,
                                                       ctypes.c_void_p]),
     "mr_entity_clip_unbind": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    # M20-03: the .mrpkg package face. mount/unmount/entry_count/entry_info
+    # never touch the world; source_add feeds the regular merge pipeline and
+    # carries the same UNAVAILABLE guards as mr_world_load_add.
+    "mr_pack_mount": (ctypes.c_uint32, [ctypes.c_void_p,
+                                        ctypes.c_char_p,
+                                        ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_pack_unmount": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_pack_entry_count": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_pack_entry_info": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                             ctypes.c_uint32,
+                                             ctypes.c_void_p]),
+    "mr_pack_source_add": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                             ctypes.c_char_p,
+                                             ctypes.POINTER(ctypes.c_uint32)]),
     # M11-01 E1: the editor-backend face. The three descriptor entries take a
     # struct pointer, the two getters report one, and the opaque viewport handle
     # crosses as void* exactly like MrRenderer does.

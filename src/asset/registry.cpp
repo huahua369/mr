@@ -195,11 +195,25 @@ AssetRegistry::Entry* AssetRegistry::insert(
     entry.geometryBytes = geometryBytes;
     entry.views = std::move(views);
     entry.lastUsed = frame;
+    // The caller may still be preparing a scene. Do not leave references or
+    // accounting behind if allocating its registry entry fails.
+    entries_.reserve(entries_.size() + 1u);
+    const std::size_t sharedViews = stats_.sharedViews;
+    std::size_t retained = 0;
+    try {
+        for (; retained < entry.views.size(); ++retained) {
+            const ViewRef& view = entry.views[retained];
+            retainView(view.token, view.bytes);
+        }
+    } catch (...) {
+        while (retained != 0) {
+            releaseView(entry.views[--retained].token);
+        }
+        stats_.sharedViews = sharedViews;
+        throw;
+    }
     geometryBytes_ += entry.geometryBytes;
     metadataBytes_ += entry.metadata.bytes;
-    for (const ViewRef& view : entry.views) {
-        retainView(view.token, view.bytes);
-    }
     ++stats_.insertions;
 
     entries_.push_back(std::move(entry));
@@ -220,21 +234,18 @@ void AssetRegistry::setPinned(const AssetKey& key, bool pinned)
     }
 }
 
-void AssetRegistry::releaseViews(
-    const std::vector<ViewRef>& views,
-    std::vector<std::string>& freed)
-{
-    for (const ViewRef& view : views) {
-        if (releaseView(view.token)) {
-            freed.push_back(view.token);
-        }
-    }
-}
-
 AssetRegistry::Eviction AssetRegistry::evict(const AssetKey& displayed)
 {
     Eviction result;
     const std::size_t capacity = std::max<std::size_t>(options_.capacity, 1u);
+    if (entries_.size() <= capacity &&
+        geometryBytes_ + viewBytesTotal_ <= options_.gpuBudgetBytes) {
+        return result;
+    }
+    // The renderer needs the entire eviction result to drop its GPU entries.
+    // Allocate the result before touching either the entry or view indexes.
+    result.dropped.reserve(entries_.size());
+    result.viewsFreed.reserve(views_.size());
 
     while (true) {
         const bool overCapacity = entries_.size() > capacity;
@@ -263,7 +274,12 @@ AssetRegistry::Eviction AssetRegistry::evict(const AssetKey& displayed)
         entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victim));
         geometryBytes_ -= dropped.geometryBytes;
         metadataBytes_ -= dropped.metadata.bytes;
-        releaseViews(dropped.views, result.viewsFreed);
+        for (const ViewRef& view : dropped.views) {
+            auto freed = releaseViewRecord(view.token);
+            if (freed) {
+                result.viewsFreed.push_back(std::move(freed.key()));
+            }
+        }
         ++stats_.evictions;
         result.dropped.push_back(std::move(dropped));
     }
@@ -285,16 +301,20 @@ bool AssetRegistry::retainView(const std::string& token, std::size_t bytes)
 
 bool AssetRegistry::releaseView(const std::string& token)
 {
+    return !releaseViewRecord(token).empty();
+}
+
+AssetRegistry::ViewTable::node_type AssetRegistry::releaseViewRecord(const std::string& token)
+{
     const auto found = views_.find(token);
     if (found == views_.end()) {
-        return false;
+        return {};
     }
     if (--found->second.refs > 0u) {
-        return false;
+        return {};
     }
     viewBytesTotal_ -= found->second.bytes;
-    views_.erase(found);
-    return true;
+    return views_.extract(found);
 }
 
 std::uint32_t AssetRegistry::viewRefs(const std::string& token) const

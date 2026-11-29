@@ -2,6 +2,7 @@
 
 #include "asset/gltf.h"
 #include "asset/loader.h"
+#include "asset/pack.h"
 #include "asset/registry.h"
 #include "gpu/device.h"
 #include "gpu/pipeline_cache.h"
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -414,13 +416,8 @@ public:
     // whole-list merge. A source id is stable for the session and never reused;
     // a single-source load keeps id 0 and leaves Scene::sources empty.
     bool asyncLoadEnabled() const { return config_.asyncLoad; }
-    // True while any load request is still on its way, including one just queued
-    // by a world edit. pendingLoad() only sees the upload slot, which is created
-    // on the next pump, so the add/remove window gate needs this wider test.
-    bool worldRequestPending() const
-    {
-        return pendingWorldEdit_ || !requestKeys_.empty() || pendingHit_.valid();
-    }
+    // The same transaction blocks source edits from queueing through install.
+    bool worldRequestPending() const { return pendingLoad(); }
     std::size_t worldSourceCount() const { return worldSources_.size(); }
     bool worldSourceInfo(
         std::uint32_t id,
@@ -428,13 +425,30 @@ public:
         std::uint32_t& nodeCount) const;
     bool addWorldSource(const std::string& path, std::uint32_t& outId);
     bool removeWorldSource(std::uint32_t id);
+    // M20-03: mounted .mrpkg packages. mountPack validates the file
+    // structurally and keeps its reader in memory; packSourceAdd extracts the
+    // whole entry set into a per-mount directory under the OS temp and
+    // appends the entry's path as a regular world source (same id space as
+    // addWorldSource, so mr_world_source_info / mr_world_load_remove apply).
+    // A source can outlive its mount. Extracted directories belong to the
+    // renderer and are removed only after the loader stops at shutdown.
+    bool mountPack(const std::string& path, std::uint32_t& outId,
+        std::string& error);
+    bool unmountPack(std::uint32_t id, std::string& error);
+    bool packEntryCount(std::uint32_t id, std::uint32_t& outCount,
+        std::string& error) const;
+    bool packEntryInfo(std::uint32_t id, std::uint32_t index,
+        std::string& outName, std::uint32_t& outType, std::uint64_t& outSize,
+        std::uint64_t& outHash, std::string& error) const;
+    bool packSourceAdd(std::uint32_t id, const std::string& entryName,
+        std::uint32_t& outSourceId, std::string& error);
     // False until the first scene has been adopted; frames before that render
     // the sky only.
     bool sceneReady() const { return sceneReady_; }
     // True while a decode, a chunked upload or a queued registry hit is still
     // on its way to the display. `--capture-at` waits for this to clear so a
     // scripted capture never shows the scene the swap is replacing.
-    bool pendingLoad() const { return pending_ != nullptr || pendingHit_.valid(); }
+    bool pendingLoad() const { return loadRequest_.has_value(); }
     // True when a load or a swap left the renderer with nothing drawable,
     // which the application still treats as fatal.
     bool loadFailed() const { return loadFailed_; }
@@ -890,6 +904,10 @@ private:
         double drainMs = 0.0;
         double waitMs = 0.0;
         double retireMs = 0.0;
+        double derivedMs = 0.0;
+        double deviceMs = 0.0;
+        double prepareMs = 0.0;
+        double finishMs = 0.0;
         double decodeMs = 0.0;
         std::size_t jobs = 0;
         std::size_t deviceBytes = 0;
@@ -900,6 +918,7 @@ private:
         std::size_t mipStagedBytes = 0;
         std::size_t mipGeneratedBytes = 0;
         std::size_t mipJobs = 0;
+        std::size_t releasedBytes = 0;
         bool hit = false;
     };
 
@@ -1162,18 +1181,8 @@ private:
 
     static constexpr std::size_t kFramesInFlight = 2;
 
-    struct FrameResources
+    struct SceneStreams
     {
-        // hdrColor is the 1x resolve target sampled by tonemap; msaaColor only
-        // exists while MSAA is on. depth follows the same rule.
-        gpu::Texture hdrColor;
-        // The resolved HDR colour as it stood before the transmission pass,
-        // which is what a transmissive surface refracts. Allocated only while
-        // the transmission channel is on.
-        gpu::Texture sceneColorCopy;
-        gpu::Texture msaaColor;
-        gpu::Texture depth;
-        gpu::Fence fence;
         // One instance buffer per slot so a slot is only rewritten after its
         // own fence passed, which is what makes the per-frame repack safe with
         // two frames in flight.
@@ -1196,6 +1205,19 @@ private:
         // two-box frozen frustum.
         gpu::Buffer debugOverlayBuffer;
         gpu::TransferBuffer debugOverlayTransfer;
+    };
+
+    struct FrameResources : SceneStreams
+    {
+        // hdrColor is the 1x resolve target sampled by tonemap; msaaColor only
+        // exists while MSAA is on. depth follows the same rule.
+        gpu::Texture hdrColor;
+        // The resolved HDR colour as it stood before the transmission pass,
+        // which is what a transmissive surface refracts.
+        gpu::Texture sceneColorCopy;
+        gpu::Texture msaaColor;
+        gpu::Texture depth;
+        gpu::Fence fence;
         // Host line list (M11-05 E5). One slot per frame because two frames are
         // in flight, and the generation the slot carries is what tells a draw
         // whether it already holds the current copy. Sized on demand and grown
@@ -1350,11 +1372,11 @@ private:
         bool gbufferValid,
         std::string& error);
     bool createSkyPipeline(std::string& error);
+    gpu::Texture createSkyCubeTexture(std::string& error);
     bool createSkyCubeResources(std::string& error);
     bool generateSkyCube(std::string& error);
     // Refilters the sky cubemap and the IBL when a swapped-in scene names a
     // different key light than the one they were built from.
-    bool refreshEnvironment(std::string& error);
     // The two tier-B-2 requests that no per-frame gate can serve (M8-00 batch E3):
     // a shadow map whose live size differs from the request is rebuilt, and IBL
     // resources are rebuilt when the request they were built for has changed. The
@@ -1419,6 +1441,7 @@ private:
     void releaseSpriteInstanceBuffers();
 
     bool createShadowResources(std::string& error);
+    bool createIblTextures(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
     bool createOitPlaceholders(std::string& error);
@@ -1572,24 +1595,20 @@ private:
         std::uint32_t id = 0;
         std::string path;
     };
-    // The shared body of every load request. `resetSources` is true for a full
-    // load (mr_load_model / the initial queue), which rebuilds the source table
-    // with ids 0..N-1; runtime add/remove pass false and supply their own table.
-    bool requestModelLoadInternal(
-        const std::vector<std::string>& paths,
-        int sceneIndex,
-        bool resetSources);
+    struct LoadRequest
+    {
+        std::vector<WorldSource> sources;
+        asset::AssetKey key;
+        std::uint64_t workerId = 0;
+        bool cached = false;
+        bool resetSourceIds = false;
+        std::chrono::steady_clock::time_point queuedAt;
+    };
+    static std::vector<WorldSource> initialWorldSources(const std::vector<std::string>& paths);
+    bool requestModelLoadInternal(std::vector<WorldSource> sources, int sceneIndex, bool resetSourceIds);
     void resetWorldSources(const std::vector<std::string>& paths);
-    // Publishes the pending table after a successful install and stamps the
-    // merged node ranges with their stable ids. Runs inside the load tail, the
-    // only point where the new scene is known to be drawable.
     void commitWorldSources();
-    // A failed or cancelled world edit leaves the committed table untouched.
-    void discardPendingWorldSources();
-    // One identity per loader request, kept until the result that reports the id
-    // is polled. Every request produces exactly one result, so nothing piles up.
-    void trackRequest(std::uint64_t id, asset::AssetKey key);
-    asset::AssetKey untrackRequest(std::uint64_t id);
+    void failLoad();
     // Shared-view key of one image channel: the identity of the bytes plus
     // everything that can change what a sampler reads out of them. With the
     // registry off a serial takes the place of the source key, so no two views
@@ -1635,7 +1654,11 @@ private:
     // the handles that are already installed, then the swap's log lines. Shared
     // by both swap paths because a hit must reproduce the miss path's logs and
     // its pixel state exactly.
-    bool installSceneTail(const SwapReport& report, std::string& error);
+    bool prepareSceneInstall(asset::Scene&& scene, const std::string& entryId,
+        SwapReport& report, std::string& error);
+    void finishSceneInstall(SwapReport& report);
+    void logSceneInstall(const SwapReport& report);
+    void retireCommittedScene(const std::string& id);
     void logRegistrySwap(const asset::AssetKey& key, bool hit, double metadataCopyMs);
     void logRegistryStats();
     std::size_t releaseSceneCpuCopies();
@@ -1884,25 +1907,21 @@ private:
     // the bypass path a fresh serial per swap so the entry it replaces is a
     // different key and its views can be retired by name.
     std::string displayedId_;
-    // A hit queued by requestModelLoad() and installed by the next pump.
-    asset::AssetKey pendingHit_;
-    // Wall clock of the request whose swap has not reported yet, cleared by that
-    // swap. A miss measures the decode plus every amortized upload frame it waits
-    // through -- what a viewer actually perceives -- so it is not the sum of the
-    // split above, which only covers the install itself.
-    std::optional<std::chrono::steady_clock::time_point> loadRequestAt_;
-    // Identity of each loader request, consumed by the result that reports it.
-    std::unordered_map<std::uint64_t, asset::AssetKey> requestKeys_;
-    // M7-06: the committed source table of the current scene, the pending copy
-    // an add/remove request is merging, and the session-monotonic id counter.
+    // Only the latest request owns a source table, cache key and upload slot.
+    // Its identity is independent of whether the registry is enabled.
+    std::optional<LoadRequest> loadRequest_;
     std::vector<WorldSource> worldSources_;
-    std::vector<WorldSource> pendingWorldSources_;
-    bool pendingWorldEdit_ = false;
     std::uint32_t nextWorldSourceId_ = 0;
-    // The loader request a world edit is waiting on, so a failure can tell its
-    // own result from a newer load's. Zero for a registry hit.
-    std::uint64_t worldEditRequestId_ = 0;
-    std::uint64_t lastLoadRequestId_ = 0;
+    // M20-03: mounted .mrpkg packages (session-monotonic ids, 0 = invalid).
+    struct MountedPack
+    {
+        std::uint32_t id = 0;
+        asset::PackReader reader;
+        std::string extractDir; // populated by the first packSourceAdd
+    };
+    std::vector<MountedPack> packs_;
+    std::vector<std::filesystem::path> packDirectories_;
+    std::uint32_t nextPackId_ = 1;
     // LRU clock: one tick per swap, which is the only moment usage changes.
     std::uint64_t registryClock_ = 0;
     // Suffix that makes every bypass view token unique while the registry is off.
