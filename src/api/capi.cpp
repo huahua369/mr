@@ -3976,4 +3976,141 @@ MR_API MrResult mr_entity_clip_unbind(
     return MR_OK;
 }
 
+// ---- M20-03: .mrpkg resource packages -------------------------------------
+
+MR_API MrResult mr_pack_mount(
+    MrRenderer* renderer,
+    const char* path,
+    uint32_t* out_pack_id)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_pack_mount", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_pack_id) {
+        remember(std::string("mr_pack_mount: out_pack_id is null."));
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!path || path[0] == '\0') {
+        remember(std::string("mr_pack_mount: path is null or empty."));
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.mountPack(path, *out_pack_id, error)) {
+        remember("mr_pack_mount: " + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_pack_unmount(
+    MrRenderer* renderer,
+    uint32_t pack_id)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_pack_unmount", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.unmountPack(pack_id, error)) {
+        remember("mr_pack_unmount: " + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_pack_entry_count(
+    MrRenderer* renderer,
+    uint32_t pack_id,
+    uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_pack_entry_count", renderer, out_count, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.packEntryCount(pack_id, *out_count, error)) {
+        remember("mr_pack_entry_count: " + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_pack_entry_info(
+    MrRenderer* renderer,
+    uint32_t pack_id,
+    uint32_t index,
+    MrPackEntryInfo* out_info)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_pack_entry_info",
+            renderer,
+            out_info,
+            MR_PACK_ENTRY_INFO_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string name;
+    std::string error;
+    uint64_t sizeBytes = 0;
+    uint64_t hash = 0;
+    if (!session->renderer.packEntryInfo(
+            pack_id, index, name, out_info->type, sizeBytes, hash, error)) {
+        remember("mr_pack_entry_info: " + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    out_info->size_bytes = sizeBytes;
+    out_info->hash = hash;
+    std::memset(out_info->name, 0, sizeof(out_info->name));
+    std::memcpy(out_info->name, name.c_str(), name.size() + 1);
+    return MR_OK;
+}
+
+MR_API MrResult mr_pack_source_add(
+    MrRenderer* renderer,
+    uint32_t pack_id,
+    const char* entry_name,
+    uint32_t* out_source_id)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_pack_source_add", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_source_id) {
+        remember(std::string("mr_pack_source_add: out_source_id is null."));
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!entry_name || entry_name[0] == '\0') {
+        remember(std::string("mr_pack_source_add: entry_name is null or empty."));
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady() || session->renderer.worldRequestPending()) {
+        remember("mr_pack_source_add: the scene is not ready or a load is pending.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    if (!session->renderer.asyncLoadEnabled()) {
+        remember("mr_pack_source_add: the synchronous load path has no merge worker.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    std::string error;
+    if (!session->renderer.packSourceAdd(
+            pack_id, entry_name, *out_source_id, error)) {
+        remember("mr_pack_source_add: " + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
 }

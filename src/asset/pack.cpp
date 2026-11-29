@@ -3,7 +3,8 @@
 #include <SDL3/SDL.h>
 
 #include <cstring>
-#include <set>
+#include <string_view>
+#include <unordered_set>
 
 namespace mr::asset {
 
@@ -273,6 +274,7 @@ bool PackReader::open(const std::string& path, std::string& error)
     }
 
     entries_.resize(tocCount);
+    std::unordered_set<std::string_view> names;
     std::uint64_t previousEnd = 0;
     for (std::uint32_t i = 0; i < tocCount; ++i) {
         const std::uint8_t* slot =
@@ -308,6 +310,10 @@ bool PackReader::open(const std::string& path, std::string& error)
         std::string nameError;
         if (!validPackEntryName(entry.name, nameError)) {
             error = path + ": entry " + std::to_string(i) + ": " + nameError;
+            return false;
+        }
+        if (!names.insert(entry.name).second) {
+            error = path + ": duplicate entry name: " + entry.name;
             return false;
         }
 
@@ -375,14 +381,7 @@ bool PackReader::findEntry(const std::string& name, std::uint32_t& outIndex,
 
 bool verifyPack(PackReader& pack, std::string& error)
 {
-    std::set<std::string> seen;
     for (std::uint32_t i = 0; i < pack.count(); ++i) {
-        PackEntryDesc desc;
-        pack.info(i, desc);
-        if (!seen.insert(desc.name).second) {
-            error = "duplicate entry name: " + desc.name;
-            return false;
-        }
         std::vector<std::uint8_t> bytes;
         if (!pack.entryBytes(i, bytes, error))
             return false;

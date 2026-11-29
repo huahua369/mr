@@ -12,6 +12,7 @@
 #include "render/shader_types.h"
 
 #include <SDL3/SDL_error.h>
+#include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_surface.h>
 
@@ -25,14 +26,195 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <limits>
+#include <random>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace mr {
 namespace {
+
+namespace fs = std::filesystem;
+
+// Hold the displayed scene's mutable state until the candidate has finished
+// allocating. Moving the state back needs no GPU allocation or replay of edits.
+template<class... Fields>
+class SceneCheckpoint {
+public:
+    explicit SceneCheckpoint(Fields&... fields)
+        : live_(fields...), saved_(std::move(fields)...)
+    {
+    }
+    SceneCheckpoint(const SceneCheckpoint&) = delete;
+    SceneCheckpoint& operator=(const SceneCheckpoint&) = delete;
+    ~SceneCheckpoint()
+    {
+        if (!committed_) {
+            live_ = std::move(saved_);
+        }
+    }
+    void commit() { committed_ = true; }
+
+private:
+    std::tuple<Fields&...> live_;
+    std::tuple<Fields...> saved_;
+    bool committed_ = false;
+};
+
+template<class... Fields>
+auto checkpointIf(bool condition, Fields&... fields)
+{
+    using Checkpoint = std::optional<SceneCheckpoint<Fields...>>;
+    return condition ? Checkpoint(std::in_place, fields...) : Checkpoint{};
+}
+
+// A valid TOC name is not necessarily a safe host file name. Apply these
+// rules at materialization, without changing the v1 container format.
+bool packDiskName(std::string_view name)
+{
+    for (char ch : name) {
+        if (static_cast<unsigned char>(ch) < 32 ||
+            std::string_view{"<>:\"\\|?*"}.find(ch) != name.npos) {
+            return false;
+        }
+    }
+    while (!name.empty()) {
+        const auto slash = name.find('/');
+        const auto part = name.substr(0, slash);
+        if (part.empty() || part.front() == ' ' || part.back() == ' ' ||
+            part.back() == '.') {
+            return false;
+        }
+        auto stem = part.substr(0, part.find('.'));
+        while (!stem.empty() && stem.back() == ' ') {
+            stem.remove_suffix(1);
+        }
+        std::string upper(stem);
+        for (char& ch : upper) {
+            if (ch >= 'a' && ch <= 'z') {
+                ch = static_cast<char>(ch - ('a' - 'A'));
+            }
+        }
+        if (upper == "CON" || upper == "PRN" || upper == "AUX" ||
+            upper == "NUL" || upper == "CONIN$" || upper == "CONOUT$") {
+            return false;
+        }
+        if (upper.starts_with("COM") || upper.starts_with("LPT")) {
+            const auto digit = std::string_view(upper).substr(3);
+            if ((digit.size() == 1 && digit[0] >= '0' && digit[0] <= '9') ||
+                digit == "\xc2\xb9" || digit == "\xc2\xb2" || digit == "\xc2\xb3") {
+                return false;
+            }
+        }
+        if (slash == name.npos) {
+            return true;
+        }
+        name.remove_prefix(slash + 1);
+    }
+    return false;
+}
+
+std::string packPathUtf8(const fs::path& path)
+{
+    const auto utf8 = path.generic_u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
+void removePackDirectory(const fs::path& path)
+{
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    if (ec) {
+        logWarn("pack: could not clean up temporary directory: %s", ec.message().c_str());
+    }
+}
+
+struct PackExtraction {
+    fs::path directory;
+    ~PackExtraction()
+    {
+        if (!directory.empty()) {
+            removePackDirectory(directory);
+        }
+    }
+};
+
+bool createPackDirectory(PackExtraction& extraction, std::string& error)
+{
+    std::error_code ec;
+    const auto temp = fs::temp_directory_path(ec);
+    if (ec) {
+        error = "could not locate the temporary directory: " + ec.message();
+        return false;
+    }
+    std::random_device random;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto directory = temp / ("mr-pack-" + std::to_string(random())
+            + "-" + std::to_string(random()));
+        if (fs::create_directory(directory, ec)) {
+            extraction.directory = std::move(directory);
+#if !defined(_WIN32)
+            fs::permissions(extraction.directory, fs::perms::owner_all, ec);
+            if (ec) {
+                error = "could not restrict the package directory: " + ec.message();
+                return false;
+            }
+#endif
+            return true;
+        }
+        if (ec && ec != std::errc::file_exists) {
+            error = "could not create a temporary package directory: " + ec.message();
+            return false;
+        }
+    }
+    error = "could not allocate a unique temporary package directory";
+    return false;
+}
+
+bool extractPack(asset::PackReader& reader, const fs::path& directory,
+    std::string& error)
+{
+    for (std::uint32_t i = 0; i < reader.count(); ++i) {
+        asset::PackEntryDesc desc;
+        reader.info(i, desc);
+        if (!packDiskName(desc.name)) {
+            error = "entry cannot be materialized as a file: " + desc.name;
+            return false;
+        }
+        const auto target = directory /
+            fs::path(std::u8string(desc.name.begin(), desc.name.end()));
+        std::vector<std::uint8_t> bytes;
+        if (!reader.entryBytes(i, bytes, error)) {
+            return false;
+        }
+        std::error_code ec;
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) {
+            error = "could not create the parent directory for " + desc.name
+                + ": " + ec.message();
+            return false;
+        }
+        // Exclusive creation also catches aliases on case-insensitive disks.
+        SDL_IOStream* file = SDL_IOFromFile(packPathUtf8(target).c_str(), "wbx");
+        if (!file) {
+            error = "could not create package entry " + desc.name + ": " + SDL_GetError();
+            return false;
+        }
+        const auto written = bytes.empty() ? 0u : SDL_WriteIO(file, bytes.data(), bytes.size());
+        const bool closed = SDL_CloseIO(file);
+        if (written != bytes.size() || !closed) {
+            error = "could not write package entry " + desc.name;
+            return false;
+        }
+    }
+    return true;
+}
 
 double elapsedMilliseconds(std::chrono::steady_clock::time_point start)
 {
@@ -815,20 +997,12 @@ bool Renderer::initialize(
                     asset::LoadOptions{ ktx2, draco, variant });
             });
         const std::vector<std::string> paths = requestedPaths();
-        resetWorldSources(paths);
         const std::string requestLabel = asset::joinSourcePaths(paths);
-        const std::uint64_t requestId =
-            loader_->request(paths, config_.sceneIndex);
-        if (requestId == 0) {
+        if (!requestModelLoad(paths, config_.sceneIndex)) {
             error = "Could not queue '" + requestLabel + "' for background loading.";
             shutdown();
             return false;
         }
-        trackRequest(requestId, makeSceneKey(paths, config_.sceneIndex));
-        // The first scene is queued here rather than through requestModelLoad(),
-        // so its clock starts on the same line -- the first swap then reports the
-        // request-to-ready latency of the initial model like any later one.
-        loadRequestAt_ = std::chrono::steady_clock::now();
         logInfo("Async load queued: %s | budget %u MiB per frame",
             requestLabel.c_str(),
             static_cast<Uint32>(loadBudgetBytes() / (1024u * 1024u)));
@@ -1308,6 +1482,14 @@ void Renderer::shutdown()
     // running decode cannot be interrupted, so this waits out at most one
     // import instead of leaving a thread that can still call the importer.
     loader_.reset();
+    // An unmounted package may still back a queued or committed world source.
+    // No importer can access the extracted files after the worker has joined.
+    for (const auto& directory : packDirectories_) {
+        removePackDirectory(directory);
+    }
+    packDirectories_.clear();
+    packs_.clear();
+    nextPackId_ = 1;
 
     if (device_) {
         std::string ignored;
@@ -1524,11 +1706,8 @@ void Renderer::shutdown()
     pickGeometryBytes_ = 0;
     worldGeneration_ = 0;
     worldSources_.clear();
-    pendingWorldSources_.clear();
-    pendingWorldEdit_ = false;
+    loadRequest_.reset();
     nextWorldSourceId_ = 0;
-    worldEditRequestId_ = 0;
-    lastLoadRequestId_ = 0;
     modelName_.clear();
     config_ = {};
     exposure_ = 1.0f;
@@ -1540,8 +1719,6 @@ void Renderer::shutdown()
     residentIndexCount_ = 0;
     displayedKey_ = asset::AssetKey{};
     displayedId_.clear();
-    pendingHit_ = asset::AssetKey{};
-    requestKeys_.clear();
     registryClock_ = 0;
     bypassViewSerial_ = 0;
     bypassEntrySerial_ = 0;
@@ -6661,25 +6838,6 @@ asset::AssetKey Renderer::makeSceneKey(const std::string& path, int sceneIndex) 
         path, sceneIndex, asset::LoadOptions{ config_.ktx2, config_.draco, config_.variant });
 }
 
-void Renderer::trackRequest(std::uint64_t id, asset::AssetKey key)
-{
-    if (id == 0 || !key.valid()) {
-        return;
-    }
-    requestKeys_.insert_or_assign(id, std::move(key));
-}
-
-asset::AssetKey Renderer::untrackRequest(std::uint64_t id)
-{
-    const auto found = requestKeys_.find(id);
-    if (found == requestKeys_.end()) {
-        return asset::AssetKey{};
-    }
-    asset::AssetKey key = std::move(found->second);
-    requestKeys_.erase(found);
-    return key;
-}
-
 std::string Renderer::imageToken(
     const asset::Scene& scene,
     std::size_t image,
@@ -6815,14 +6973,15 @@ void Renderer::retainEntry(
     if (!registryEnabled_ || !key.valid()) {
         return;
     }
-    ++registryClock_;
+    const std::uint64_t installClock = registryClock_ + 1;
     [[maybe_unused]] asset::AssetRegistry::Entry* inserted = registry_.insert(
         key,
         std::move(metadata),
         entry.geometryTotal(),
         std::move(views),
-        registryClock_);
+        installClock);
     MR_ASSERT_MSG(inserted != nullptr, "a registry entry was inserted twice");
+    registryClock_ = installClock;
     registry_.use(key, registryClock_);
 }
 
@@ -6846,21 +7005,22 @@ void Renderer::dropView(const std::string& token, std::vector<gpu::Texture>& tex
 
 void Renderer::retireAfterSwap(const std::string& displayed)
 {
-    // Eviction belongs at the swap point and nowhere else: it is the only moment
-    // the incoming scene has taken over every binding, so what it does not name
-    // can go to the deferred queue without waiting on a fence.
+    // Both swap paths have drained the frame fences. Once the registry reports
+    // a victim, remove its GPU entry and last views without allocating.
     MR_ASSERT(!pending_ || pending_->phase == PendingScene::Phase::Done);
-
-    std::vector<gpu::Texture> textures;
-    std::vector<gpu::Buffer> buffers;
-    auto dropEntry = [this, &textures, &buffers](RetainedScene& entry) {
-        for (const RetainedScene::Views& views : entry.images) {
-            dropView(views.srgb, textures);
-            dropView(views.linear, textures);
+    MR_ASSERT(!hostFence_);
+    MR_ASSERT(std::none_of(frames_.begin(), frames_.end(),
+        [](const FrameResources& frame) { return bool(frame.fence); }));
+    const auto releaseView = [this](const std::string& token) {
+        if (!token.empty() && (!registryEnabled_ || registry_.viewRefs(token) == 0)) {
+            viewCache_.erase(token);
         }
-        buffers.push_back(std::move(entry.vertexBuffer));
-        buffers.push_back(std::move(entry.indexBuffer));
-        buffers.push_back(std::move(entry.morphDeltasBuffer));
+    };
+    const auto releaseEntryViews = [&releaseView](const RetainedScene& entry) {
+        for (const RetainedScene::Views& views : entry.images) {
+            releaseView(views.srgb);
+            releaseView(views.linear);
+        }
     };
 
     if (!registryEnabled_ || !displayedKey_.valid()) {
@@ -6869,10 +7029,9 @@ void Renderer::retireAfterSwap(const std::string& displayed)
                 ++it;
                 continue;
             }
-            dropEntry(it->second);
+            releaseEntryViews(it->second);
             it = retained_.erase(it);
         }
-        retireTargets(std::move(textures), std::move(buffers));
         return;
     }
 
@@ -6886,10 +7045,9 @@ void Renderer::retireAfterSwap(const std::string& displayed)
         }
         // The registry already released this entry's refs, so a view that no
         // other holder names is freed here and a shared one stays.
-        dropEntry(found->second);
+        releaseEntryViews(found->second);
         retained_.erase(found);
     }
-    retireTargets(std::move(textures), std::move(buffers));
 }
 
 void Renderer::logRegistrySwap(const asset::AssetKey& key, bool hit, double metadataCopyMs)
@@ -6969,84 +7127,90 @@ bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
 
 bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int sceneIndex)
 {
-    return requestModelLoadInternal(paths, sceneIndex, true);
+    return requestModelLoadInternal(initialWorldSources(paths), sceneIndex, true);
 }
 
 bool Renderer::requestModelLoadInternal(
-    const std::vector<std::string>& paths,
+    std::vector<WorldSource> sources,
     int sceneIndex,
-    bool resetSources)
+    bool resetSourceIds)
 {
-    if (!loader_ || paths.empty()) {
+    if (!loader_ || sources.empty()) {
         return false;
     }
-    for (const std::string& path : paths) {
-        if (path.empty()) {
+    std::vector<std::string> paths;
+    paths.reserve(sources.size());
+    for (const WorldSource& source : sources) {
+        if (source.path.empty()) {
             return false;
         }
+        paths.push_back(source.path);
     }
-    if (resetSources) {
-        resetWorldSources(paths);
-    }
-    const asset::AssetKey key = makeSceneKey(paths, sceneIndex);
+    LoadRequest request;
+    request.sources = std::move(sources);
+    request.resetSourceIds = resetSourceIds;
+    request.key = makeSceneKey(paths, sceneIndex);
     // Retained picking needs the CPU copies, which a snapshot does not keep, so a
     // resident entry is not usable here and the decode is asked for again. Only
     // the opt-in path changes; the default still takes hits.
-    if (key.valid() && !config_.retainGeometry && registry_.find(key)) {
-        // The entry is already resident, so the worker is never asked to decode it
-        // again. The install itself waits for the frame path, because that is the
-        // only moment an eviction may happen, and anything still in flight belongs
-        // to an older request: latest wins, so it is cancelled here.
-        for (const auto& request : requestKeys_) {
-            loader_->cancel(request.first);
+    request.cached = request.key.valid() && !config_.retainGeometry && registry_.find(request.key);
+    if (!request.cached) {
+        request.workerId = loader_->request(paths, sceneIndex);
+        if (request.workerId == 0) {
+            return false;
         }
-        pendingHit_ = key;
-        lastLoadRequestId_ = 0;
-        loadRequestAt_ = std::chrono::steady_clock::now();
-        return true;
     }
-
-    const std::uint64_t id = loader_->request(paths, sceneIndex);
-    if (id == 0) {
-        return false;
+    request.queuedAt = std::chrono::steady_clock::now();
+    const std::uint64_t oldId = loadRequest_ ? loadRequest_->workerId : 0;
+    loadRequest_ = std::move(request);
+    if (oldId != 0) {
+        // Cancellation saves work; identity checks on the frame path are what
+        // prevent a result that already arrived from ever installing.
+        try {
+            loader_->cancel(oldId);
+        } catch (const std::bad_alloc&) {
+            logWarn("Could not cancel the superseded decode; its result will be dropped.");
+        }
     }
-    lastLoadRequestId_ = id;
-    trackRequest(id, std::move(key));
-    loadRequestAt_ = std::chrono::steady_clock::now();
     return true;
+}
+
+std::vector<Renderer::WorldSource> Renderer::initialWorldSources(const std::vector<std::string>& paths)
+{
+    std::vector<WorldSource> sources;
+    sources.reserve(paths.size());
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        sources.push_back(WorldSource{
+            static_cast<std::uint32_t>(index), paths[index] });
+    }
+    return sources;
 }
 
 void Renderer::resetWorldSources(const std::vector<std::string>& paths)
 {
-    worldSources_.clear();
-    worldSources_.reserve(paths.size());
-    for (std::size_t index = 0; index < paths.size(); ++index) {
-        worldSources_.push_back(WorldSource{
-            static_cast<std::uint32_t>(index), paths[index] });
-    }
+    worldSources_ = initialWorldSources(paths);
     nextWorldSourceId_ = static_cast<std::uint32_t>(worldSources_.size());
-    pendingWorldSources_ = worldSources_;
-    pendingWorldEdit_ = false;
-    worldEditRequestId_ = 0;
 }
 
 void Renderer::commitWorldSources()
 {
+    MR_ASSERT(loadRequest_);
     const std::size_t count =
-        std::min(scene_.sources.size(), pendingWorldSources_.size());
+        std::min(scene_.sources.size(), loadRequest_->sources.size());
     for (std::size_t index = 0; index < count; ++index) {
-        scene_.sources[index].id = pendingWorldSources_[index].id;
+        scene_.sources[index].id = loadRequest_->sources[index].id;
     }
-    worldSources_ = pendingWorldSources_;
-    pendingWorldEdit_ = false;
-    worldEditRequestId_ = 0;
+    worldSources_ = std::move(loadRequest_->sources);
+    if (loadRequest_->resetSourceIds) {
+        nextWorldSourceId_ = static_cast<std::uint32_t>(worldSources_.size());
+    }
 }
 
-void Renderer::discardPendingWorldSources()
+void Renderer::failLoad()
 {
-    pendingWorldEdit_ = false;
-    pendingWorldSources_ = worldSources_;
-    worldEditRequestId_ = 0;
+    loadRequest_.reset();
+    loadFailed_ = !sceneReady_;
+    discardPendingSlot();
 }
 
 bool Renderer::worldSourceInfo(
@@ -7086,32 +7250,24 @@ bool Renderer::worldSourceInfo(
 
 bool Renderer::addWorldSource(const std::string& path, std::uint32_t& outId)
 {
-    if (!config_.asyncLoad || path.empty() ||
+    if (!config_.asyncLoad || loadRequest_ || path.empty() ||
         worldSources_.size() >= asset::kMaxMergedSources) {
         return false;
     }
     std::vector<WorldSource> next = worldSources_;
-    const std::uint32_t id = nextWorldSourceId_++;
+    const std::uint32_t id = nextWorldSourceId_;
     next.push_back(WorldSource{ id, path });
-    std::vector<std::string> paths;
-    paths.reserve(next.size());
-    for (const WorldSource& source : next) {
-        paths.push_back(source.path);
-    }
-    pendingWorldSources_ = std::move(next);
-    pendingWorldEdit_ = true;
-    if (!requestModelLoadInternal(paths, config_.sceneIndex, false)) {
-        discardPendingWorldSources();
+    if (!requestModelLoadInternal(std::move(next), config_.sceneIndex, false)) {
         return false;
     }
-    worldEditRequestId_ = lastLoadRequestId_;
+    ++nextWorldSourceId_;
     outId = id;
     return true;
 }
 
 bool Renderer::removeWorldSource(std::uint32_t id)
 {
-    if (!config_.asyncLoad || worldSources_.size() <= 1) {
+    if (!config_.asyncLoad || loadRequest_ || worldSources_.size() <= 1) {
         return false;
     }
     std::vector<WorldSource> next;
@@ -7127,42 +7283,138 @@ bool Renderer::removeWorldSource(std::uint32_t id)
     if (!found) {
         return false;
     }
-    std::vector<std::string> paths;
-    paths.reserve(next.size());
-    for (const WorldSource& source : next) {
-        paths.push_back(source.path);
-    }
-    pendingWorldSources_ = std::move(next);
-    pendingWorldEdit_ = true;
-    if (!requestModelLoadInternal(paths, config_.sceneIndex, false)) {
-        discardPendingWorldSources();
+    return requestModelLoadInternal(std::move(next), config_.sceneIndex, false);
+}
+
+// ---- M20-03: mounted .mrpkg packages --------------------------------------
+
+bool Renderer::mountPack(const std::string& path, std::uint32_t& outId,
+    std::string& error)
+{
+    if (nextPackId_ == 0) {
+        error = "package id space exhausted";
         return false;
     }
-    worldEditRequestId_ = lastLoadRequestId_;
+    MountedPack pack;
+    if (!pack.reader.open(path, error))
+        return false;
+    pack.id = nextPackId_;
+    packs_.push_back(std::move(pack));
+    outId = nextPackId_++;
+    logInfo("pack mounted: %s (%u entries, id %u)", path.c_str(),
+        unsigned(packs_.back().reader.count()), unsigned(outId));
     return true;
 }
 
-void Renderer::pumpAsyncLoad()
+bool Renderer::unmountPack(std::uint32_t id, std::string& error)
 {
-    // A queued hit is the newest request, so it installs before anything else and
-    // the slot its decode left behind is dropped with it.
-    if (pendingHit_.valid()) {
-        const asset::AssetKey key = pendingHit_;
-        pendingHit_ = asset::AssetKey{};
-        discardPendingSlot();
-        std::string hitError;
-        if (!activateRegistryHit(key, hitError)) {
-            logError("Registry swap failed: %s | %s",
-                key.label().c_str(),
-                hitError.c_str());
-            if (pendingWorldEdit_) {
-                discardPendingWorldSources();
-            }
-            if (!sceneReady_) {
-                loadFailed_ = true;
-            }
+    for (auto it = packs_.begin(); it != packs_.end(); ++it) {
+        if (it->id == id) {
+            packs_.erase(it);
+            return true;
         }
-        return;
+    }
+    error = "no mounted pack with id " + std::to_string(id);
+    return false;
+}
+
+bool Renderer::packEntryCount(std::uint32_t id, std::uint32_t& outCount,
+    std::string& error) const
+{
+    for (const MountedPack& pack : packs_) {
+        if (pack.id == id) {
+            outCount = pack.reader.count();
+            return true;
+        }
+    }
+    error = "no mounted pack with id " + std::to_string(id);
+    return false;
+}
+
+bool Renderer::packEntryInfo(std::uint32_t id, std::uint32_t index,
+    std::string& outName, std::uint32_t& outType, std::uint64_t& outSize,
+    std::uint64_t& outHash, std::string& error) const
+{
+    const MountedPack* found = nullptr;
+    for (const MountedPack& pack : packs_) {
+        if (pack.id == id)
+            found = &pack;
+    }
+    if (!found) {
+        error = "no mounted pack with id " + std::to_string(id);
+        return false;
+    }
+    asset::PackEntryDesc desc;
+    if (!found->reader.info(index, desc)) {
+        error = "entry index out of range: " + std::to_string(index);
+        return false;
+    }
+    outName = desc.name;
+    outType = static_cast<std::uint32_t>(desc.type);
+    outSize = desc.size;
+    outHash = desc.hash;
+    return true;
+}
+
+bool Renderer::packSourceAdd(std::uint32_t id, const std::string& entryName,
+    std::uint32_t& outSourceId, std::string& error)
+{
+    MountedPack* found = nullptr;
+    for (MountedPack& pack : packs_) {
+        if (pack.id == id)
+            found = &pack;
+    }
+    if (!found) {
+        error = "no mounted pack with id " + std::to_string(id);
+        return false;
+    }
+    std::uint32_t entryIndex = 0;
+    if (!found->reader.findEntry(entryName, entryIndex, error))
+        return false;
+    asset::PackEntryDesc entry;
+    found->reader.info(entryIndex, entry);
+    if (entry.type != asset::PackEntryType::gltf &&
+        entry.type != asset::PackEntryType::scene) {
+        error = "entry is not a glTF scene: " + entryName;
+        return false;
+    }
+    if (worldSources_.size() >= asset::kMaxMergedSources) {
+        error = "world source limit reached";
+        return false;
+    }
+
+    // Keep glTF's relative URIs and reuse the existing file-based importer.
+    if (found->extractDir.empty()) {
+        PackExtraction extraction;
+        try {
+            if (!createPackDirectory(extraction, error) ||
+                !extractPack(found->reader, extraction.directory, error)) {
+                return false;
+            }
+            auto directory = packPathUtf8(extraction.directory);
+            packDirectories_.push_back(std::move(extraction.directory));
+            extraction.directory.clear();
+            found->extractDir = std::move(directory);
+        } catch (const std::exception& ex) {
+            error = std::string("package extraction failed: ") + ex.what();
+            return false;
+        }
+        logInfo("pack %u extracted to %s", unsigned(id),
+            found->extractDir.c_str());
+    }
+    if (!addWorldSource(found->extractDir + "/" + entryName, outSourceId)) {
+        error = "could not queue package scene " + entryName;
+        return false;
+    }
+    return true;
+}
+
+void Renderer::pumpAsyncLoad() try
+{
+    // A replacement owns the frame boundary immediately, not only after its
+    // decode finishes. Never advance the displaced request's upload slot.
+    if (pending_ && (!loadRequest_ || pending_->id != loadRequest_->workerId)) {
+        discardPendingSlot();
     }
 
     // Reap finished copies first: the staging buffers of a slot must not pile
@@ -7187,9 +7439,9 @@ void Renderer::pumpAsyncLoad()
 
     asset::LoadResult result;
     while (loader_ && loader_->poll(result)) {
-        // Every request reports exactly one result, cancelled or not, so its
-        // identity leaves the table here.
-        const asset::AssetKey key = untrackRequest(result.id);
+        if (!loadRequest_ || result.id != loadRequest_->workerId) {
+            continue;
+        }
         if (result.state == asset::LoadState::Failed) {
             // A merge rejection already carries the frozen
             // "Merge rejected: source[i] '<path>': <error>" shape, so it is
@@ -7202,41 +7454,17 @@ void Renderer::pumpAsyncLoad()
                     result.path.c_str(),
                     result.error.c_str());
             }
-            if (!sceneReady_) {
-                loadFailed_ = true;
-            }
-            if (pendingWorldEdit_ &&
-                (worldEditRequestId_ == 0 || result.id == worldEditRequestId_)) {
-                discardPendingWorldSources();
-            }
+            failLoad();
             continue;
         }
-        // Cancelled and Discarded records are already nobody's business. A
-        // cancelled world edit is the one exception: its pending table must not
-        // outlive the request, because a newer full load has already replaced it.
         if (result.state != asset::LoadState::Ready) {
-            if (pendingWorldEdit_ && result.id == worldEditRequestId_) {
-                discardPendingWorldSources();
-            }
-            continue;
-        }
-        // Latest wins: a result that arrived after an earlier one was still
-        // being uploaded replaces it, because the newer request is what the
-        // caller asked for last.
-        discardPendingSlot();
-        if (key.valid() && !config_.retainGeometry && registry_.find(key)) {
-            // The same file was requested twice and the first answer is already
-            // retained; this decode is the redundant one, so it is dropped and the
-            // resident entry installs instead.
-            pendingHit_ = key;
+            failLoad();
             continue;
         }
         std::string error;
-        if (!adoptLoadResult(result, key, error)) {
+        if (!adoptLoadResult(result, loadRequest_->key, error)) {
             logError("Async load rejected: %s", error.c_str());
-            if (!sceneReady_) {
-                loadFailed_ = true;
-            }
+            failLoad();
             continue;
         }
         logInfo(
@@ -7246,6 +7474,17 @@ void Renderer::pumpAsyncLoad()
             loadBudgetBytes() / 1024u);
     }
 
+    if (loadRequest_ && loadRequest_->cached) {
+        const asset::AssetKey& key = loadRequest_->key;
+        std::string error;
+        if (!activateRegistryHit(key, error)) {
+            logError("Registry swap failed: %s | %s", key.label().c_str(), error.c_str());
+            failLoad();
+        } else {
+            loadRequest_.reset();
+        }
+        return;
+    }
     if (!pending_) {
         return;
     }
@@ -7257,8 +7496,7 @@ void Renderer::pumpAsyncLoad()
     pending_->cpuDeadlineNs = frameUploadStart + loadTimeSliceNs();
     if (!advancePendingUpload(loadBudgetBytes(), error)) {
         logError("Chunked upload aborted: %s", error.c_str());
-        discardPendingSlot();
-        loadFailed_ = true;
+        failLoad();
         return;
     }
     const std::size_t frameBytes = pending_->uploadedBytes - uploadedBefore;
@@ -7285,9 +7523,15 @@ void Renderer::pumpAsyncLoad()
     }
     if (!activatePending(error)) {
         logError("Scene swap failed: %s", error.c_str());
-        discardPendingSlot();
-        loadFailed_ = true;
+        failLoad();
+    } else {
+        loadRequest_.reset();
     }
+}
+catch (...)
+{
+    failLoad();
+    throw;
 }
 
 bool Renderer::adoptLoadResult(
@@ -7967,9 +8211,6 @@ bool Renderer::activatePending(std::string& error)
     const asset::AssetKey key = slot.key;
     const std::string entryId = slot.entryId;
     const double metadataCopyMs = slot.metadataCopyMs;
-    const std::size_t uploadedBytes = slot.uploadedBytes;
-    asset::SceneMetadata metadata = std::move(slot.metadata);
-
     // The slot's GPU half becomes the entry that owns it from here on and the
     // display members borrow from that entry, which is what lets the next request
     // for the same key install without putting a byte on the bus.
@@ -7977,51 +8218,80 @@ bool Renderer::activatePending(std::string& error)
         retained_.find(entryId) == retained_.end(),
         "a retained entry was adopted twice");
     retained_[entryId] = std::move(slot.retained);
-    RetainedScene& entry = retained_[entryId];
-    std::vector<asset::AssetRegistry::ViewRef> views = collectViews(entry);
-
-    // The scene moves in first: `installDisplay` sizes the per-image view table
-    // from `scene_.images`, so borrowing the handles before that would bind an
-    // empty table and leave every material on the default white texture.
-    scene_ = std::move(slot.scene);
-    syncPrimitiveMaterialBaseline();
-    installDisplay(entryId);
-    displayedKey_ = key;
-    uploadedBytes_ += uploadedBytes;
+    try {
+        if (!prepareSceneInstall(std::move(slot.scene), entryId, report, error)) {
+            retained_.erase(entryId);
+            return false;
+        }
+    } catch (...) {
+        retained_.erase(entryId);
+        throw;
+    }
+    uploadedBytes_ += slot.uploadedBytes;
     // Released before the retirement pass, which asserts that no slot is still
     // mid-upload when an entry goes away.
     pending_.reset();
 
-    // Insert first: a view shared with an older entry needs both holders recorded
-    // before the eviction pass releases references, or the entry that just
-    // borrowed the view could be reported as its last holder.
-    retainEntry(key, std::move(metadata), entry, std::move(views));
-    retireAfterSwap(entryId);
-    report.retireMs = elapsedMilliseconds(swapStart) - drainMs - waitMs;
-
-    if (!installSceneTail(report, error)) {
-        return false;
-    }
+    finishSceneInstall(report);
+    const auto retireStart = std::chrono::steady_clock::now();
+    retireCommittedScene(entryId);
+    report.retireMs = elapsedMilliseconds(retireStart);
+    logSceneInstall(report);
     logRegistrySwap(key, false, metadataCopyMs);
     return true;
 }
 
-// Derived state, per-frame buffers, pipelines and bindings for a scene whose
-// geometry and image views are already installed, then the swap's log lines. Both
-// swap paths end here, because a hit has to reproduce the miss path's logs and its
-// pixel state exactly.
-bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
+// The cache entries and the displayed scene are not retired until the new
+// scene is drawable. On failure move the live state back without reallocating
+// its GPU streams or replaying its edits.
+bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entryId,
+    SwapReport& report, std::string& error)
 {
     const auto tailStart = std::chrono::steady_clock::now();
+    SceneCheckpoint display(scene_, displayedId_, displayedKey_, modelName_, primitiveLoadMaterial_,
+        pickGeometry_, pickGeometryBytes_, vertexBuffer_, indexBuffer_, morphDeltasBuffer_,
+        imageTextures_, materialBindings_, samplerRemap_, defaultSamplerIndex_,
+        residentVertexCount_, residentIndexCount_, residentGeometryBytes_, residentIndexBytes_,
+        residentImageBytes_, camera_, uploadedBytes_);
+    SceneCheckpoint pose(animationIndex_, animationName_, animationTime_, animationDuration_,
+        animationSpeed_, animationPaused_, animationLoop_, animationPose_, animationSlots_,
+        runtimeOverrides_, runtimePoseActive_, primitiveWindingSigns_, skinningEnabled_,
+        primitivePaletteOffsets_, skinPaletteRanges_, skinPaletteScratch_, skinPaletteMatrixCount_,
+        morphEnabled_, morphBlockRanges_, morphDeltaScratch_, morphStateScratch_, morphDeltaBases_,
+        morphDeltaFloat4Count_, morphStateFloat4Count_, morphDrawCount_, morphTargetTotal_,
+        windingChangeWarned_, singularNormalWarned_, collapsedLightWarned_, nonFiniteBoundsWarned_);
+    SceneCheckpoint lights(keyLightDirection_, keyLightColor_, keyLightIntensity_, lightsPS_,
+        importedLightCount_, selectedLightCount_, droppedLightsByRange_, droppedLightsByLimit_,
+        keyLightSourceIndex_, selectedLightIndices_, lightScale_, clusterLightSourceIndices_,
+        nonKeyCandidateCount_, clusterableCandidateCount_, clusteredLightCount_, clusterDroppedByRange_,
+        clusterDroppedByLimit_, forwardPlusActive_, forwardPlusReason_, forwardPlusPending_,
+        forwardPlusPendingActive_, forwardPlusPendingReason_, shadowsEnabled_,
+        shadowViewProjection_, shadowWorldTexelSize_, lightsDirty_);
+    SceneCheckpoint draws(entityTransformsDirty_, visibilityStamp_, visibilityCache_,
+        lodEnabled_, lodMaxLevel_, lodChoice_, lodChainLevel0_, lodSpheres_, lodLevelTotal_,
+        lodOverlayScratch_, lodOverlayBoxes_, lodOverlayVertexCount_, lodChoiceLevels_,
+        lastLodCulledPrimitives_, lastTrianglesDrawn_, lastTrianglesAtLod0_,
+        debugOverlayBytes_, debugOverlayBuildLogged_, debugOverlayTruncationLogged_,
+        debugFrustumValid_, debugFrustumCorners_, debugFrustumBoundsMin_, debugFrustumBoundsMax_,
+        neededVariants_, transmissionNeeded_, instanceCapacity_, overlayLineBuffer_,
+        overlayLineVertexCount_);
+    auto streams = [this]<std::size_t... Index>(std::index_sequence<Index...>) {
+        return SceneCheckpoint(static_cast<SceneStreams&>(frames_[Index])...);
+    }(std::make_index_sequence<kFramesInFlight>{});
 
+    std::vector<asset::AssetRegistry::ViewRef> views;
+    RetainedScene& entry = retainedFor(entryId);
+    if (pending_) {
+        views = collectViews(entry);
+    }
+    scene_ = std::move(scene);
+    syncPrimitiveMaterialBaseline();
+    installDisplay(entryId);
+    displayedKey_ = loadRequest_->key;
     const std::size_t separator = scene_.path.find_last_of("/\\");
     modelName_ = separator == std::string::npos
         ? scene_.path
         : scene_.path.substr(separator + 1);
-
-    // The new scene is drawable from here on: publish the source table the
-    // request was merging and stamp each range with its stable id (M7-06).
-    commitWorldSources();
 
     // A write aimed at the scene being replaced dies with it; a pending flush
     // must not land on the incoming pose.
@@ -8034,23 +8304,6 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     // exactly like the entity writes above.
     lightsDirty_ = false;
 
-    materialBindings_.clear();
-    // The scratch streams are sized from the derived counts of the incoming scene,
-    // so they are rebuilt here. Dropping these handles in place is safe because
-    // every frame fence has just passed: the miss path waits inside
-    // activatePending() and the hit path inside activateRegistryHit().
-    for (FrameResources& frame : frames_) {
-        frame.instanceBuffer.reset();
-        frame.instanceTransfer.reset();
-        frame.skinPaletteBuffer.reset();
-        frame.skinPaletteTransfer.reset();
-        frame.morphStateBuffer.reset();
-        frame.morphStateTransfer.reset();
-        frame.lodOverlayBuffer.reset();
-        frame.lodOverlayTransfer.reset();
-        frame.debugOverlayBuffer.reset();
-        frame.debugOverlayTransfer.reset();
-    }
     debugOverlayBytes_ = 0;
     debugOverlayBuildLogged_ = false;
     debugOverlayTruncationLogged_ = false;
@@ -8067,17 +8320,6 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     initializeLod();
     refreshMorphWeights();
     prepareLights();
-    if (!refreshEnvironment(error)) {
-        return false;
-    }
-    // The two tier-B-2 requests are served here because the tail is the only
-    // entry point that runs after every frame fence has passed. An unchanged
-    // request makes this a pair of comparisons and nothing else, so the historical
-    // arms that reload the same model see the same device objects as before.
-    if (!rebuildStaleResources(error)) {
-        return false;
-    }
-
     int width = 0;
     int height = 0;
     windowPixelSize(width, height);
@@ -8091,7 +8333,7 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
         camera_.frame(scene_.boundsMin, scene_.boundsMax, config_.cameraMode, aspect);
     }
     captureDebugFrustum();
-    const double derivedMs = elapsedMilliseconds(tailStart);
+    report.derivedMs = elapsedMilliseconds(tailStart);
 
     selectVertexVariants();
     selectTransmissionNeed();
@@ -8106,8 +8348,13 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
         !createMaterialBindings(error)) {
         return false;
     }
-    const double deviceMs = elapsedMilliseconds(tailStart) - derivedMs;
-    updateShadowMatrix(true);
+    // The matrix and its debug lines can be prepared for the requested size
+    // without replacing the frame's live shadow map.
+    {
+        SceneCheckpoint size(shadowMapSize_);
+        shadowMapSize_ = std::clamp(config_.shadowMapSize, 256, 4096);
+        updateShadowMatrix(true);
+    }
     if (!uploadShadowDebugLines(error)) {
         return false;
     }
@@ -8117,7 +8364,59 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
     transmissionDraws_.reserve(scene_.primitives.size());
     shadowDraws_.reserve(scene_.primitives.size());
     instanceScratch_.reserve(instanceCapacity_);
+    buildPickGeometry();
 
+    const bool newSky = skyCubeEnabled_ && (keyLightDirection_ != environmentLightDirection_ ||
+        keyLightColor_ != environmentLightColor_ || keyLightIntensity_ != environmentLightIntensity_);
+    const bool rebuildIbl = config_.ibl != iblResourcesRequested_;
+    const bool refilterIbl = newSky && iblEnabled_ && !rebuildIbl;
+    const bool rebuildShadow = std::clamp(config_.shadowMapSize, 256, 4096) != shadowMapSize_;
+    // Never refilter the old sky in place while the candidate can still fail.
+    // Allocate replacements only for resources this swap actually changes.
+    auto sky = checkpointIf(newSky, skyCube_, environmentLightDirection_,
+        environmentLightColor_, environmentLightIntensity_);
+    auto ibl = checkpointIf(rebuildIbl || refilterIbl, irradianceCube_, prefilteredCube_, brdfLut_);
+    auto iblState = checkpointIf(rebuildIbl, iblFilterPipeline_, brdfLutPipeline_,
+        iblEnabled_, iblResourcesRequested_, iblPrefilterMaxMip_);
+    auto shadow = checkpointIf(rebuildShadow, shadowMap_, shadowSampler_, shadowMapSize_);
+    if (newSky) {
+        skyCube_ = createSkyCubeTexture(error);
+        if (!skyCube_ || !generateSkyCube(error)) {
+            error = "Sky refilter: " + error;
+            return false;
+        }
+    }
+    if (refilterIbl && (!createIblTextures(error) || !precomputeIbl(error))) {
+        error = "IBL refilter: " + error;
+        return false;
+    }
+    if (!rebuildStaleResources(error)) {
+        return false;
+    }
+
+    // Register a miss before committing any display checkpoints or retiring
+    // old holders of its shared texture views. A hit already has both.
+    if (pending_) {
+        retainEntry(pending_->key, std::move(pending_->metadata), entry, std::move(views));
+    }
+    report.prepareMs = elapsedMilliseconds(tailStart);
+    report.deviceMs = report.prepareMs - report.derivedMs;
+    if (sky) sky->commit();
+    if (ibl) ibl->commit();
+    if (iblState) iblState->commit();
+    if (shadow) shadow->commit();
+    display.commit();
+    pose.commit();
+    lights.commit();
+    draws.commit();
+    streams.commit();
+    return true;
+}
+
+void Renderer::finishSceneInstall(SwapReport& report)
+{
+    const auto tailStart = std::chrono::steady_clock::now();
+    commitWorldSources();
     sceneReady_ = true;
     loadFailed_ = false;
     // A different scene has no relationship to the retained history.
@@ -8127,14 +8426,28 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
 
     // Retention is opt-in, so the byte-identical default path still gives the
     // copies back here and queryRay has nothing to read.
-    const std::size_t releasedBytes = config_.retainGeometry ? 0u : releaseSceneCpuCopies();
-    buildPickGeometry();
-    const double tailMs = elapsedMilliseconds(tailStart);
+    report.releasedBytes = config_.retainGeometry ? 0u : releaseSceneCpuCopies();
+    report.finishMs = elapsedMilliseconds(tailStart);
+}
+
+void Renderer::retireCommittedScene(const std::string& id)
+{
+    try {
+        retireAfterSwap(id);
+    } catch (const std::bad_alloc&) {
+        // The displayed scene has already committed and has valid references.
+        // Cache trimming is maintenance, not a reason to abort its request.
+        logWarn("The new scene is ready, but the old cache could not be trimmed.");
+    }
+}
+
+void Renderer::logSceneInstall(const SwapReport& report)
+{
+    const double tailMs = report.prepareMs + report.finishMs;
     const double swapMs = report.drainMs + report.waitMs + report.retireMs + tailMs;
     // Measured from the request, so a miss carries its decode and every frame its
     // upload was amortized across while a hit carries only the install above.
-    const double requestMs = loadRequestAt_ ? elapsedMilliseconds(*loadRequestAt_) : 0.0;
-    loadRequestAt_.reset();
+    const double requestMs = elapsedMilliseconds(loadRequest_->queuedAt);
     logInfo("Scene swap: %.2f ms | %zu upload job(s), %.2f MiB on the device | %zu retired group(s) waiting",
         swapMs,
         report.jobs,
@@ -8162,12 +8475,11 @@ bool Renderer::installSceneTail(const SwapReport& report, std::string& error)
         report.drainMs,
         report.waitMs,
         report.retireMs,
-        derivedMs,
-        deviceMs,
-        tailMs - derivedMs - deviceMs,
+        report.derivedMs,
+        report.deviceMs,
+        tailMs - report.derivedMs - report.deviceMs,
         requestMs);
-    logInfo("CPU copies released: %.2f MiB", mibOf(releasedBytes));
-    return true;
+    logInfo("CPU copies released: %.2f MiB", mibOf(report.releasedBytes));
 }
 
 bool Renderer::activateRegistryHit(const asset::AssetKey& key, std::string& error)
@@ -8197,23 +8509,10 @@ bool Renderer::activateRegistryHit(const asset::AssetKey& key, std::string& erro
     // The working copy is a fresh deep copy of the snapshot, which is what keeps
     // the per-frame writes to node transforms, bounds and morph weights from
     // reaching the entry a future hit will install.
-    scene_ = record->metadata.scene;
-    syncPrimitiveMaterialBaseline();
+    asset::Scene scene = record->metadata.scene;
     const double metadataCopyMs = elapsedMilliseconds(copyStart);
 
     RetainedScene& entry = retained->second;
-    installDisplay(key.id);
-    displayedKey_ = key;
-    ++registryClock_;
-    registry_.use(key, registryClock_);
-    // "decoded skipped" is the whole CPU payload the worker would have produced,
-    // not just what the entry keeps: the snapshot dropped the bulk arrays, so a hit
-    // never materializes them either.
-    registry_.countHit(
-        record->metadata.bytes + record->metadata.releasedBytes,
-        entry.geometryTotal() + entry.viewBytes,
-        record->metadata.decodeMs);
-
     SwapReport report;
     report.waitMs = elapsedMilliseconds(swapStart);
     report.decodeMs = record->metadata.decodeMs;
@@ -8223,12 +8522,18 @@ bool Renderer::activateRegistryHit(const asset::AssetKey& key, std::string& erro
     report.deviceBytes = entry.geometryTotal() + entry.viewBytes;
     report.hit = true;
 
-    retireAfterSwap(key.id);
-    report.retireMs = elapsedMilliseconds(swapStart) - report.waitMs;
-
-    if (!installSceneTail(report, error)) {
+    if (!prepareSceneInstall(std::move(scene), key.id, report, error)) {
         return false;
     }
+    finishSceneInstall(report);
+    ++registryClock_;
+    registry_.use(key, registryClock_);
+    registry_.countHit(record->metadata.bytes + record->metadata.releasedBytes,
+        report.deviceBytes, record->metadata.decodeMs);
+    const auto retireStart = std::chrono::steady_clock::now();
+    retireCommittedScene(key.id);
+    report.retireMs = elapsedMilliseconds(retireStart);
+    logSceneInstall(report);
     logRegistrySwap(key, true, metadataCopyMs);
     return true;
 }
@@ -8518,11 +8823,9 @@ bool Renderer::submitAndAwait(SDL_GPUCommandBuffer* command, std::string& error)
     return true;
 }
 
-bool Renderer::createSkyCubeResources(std::string& error)
+gpu::Texture Renderer::createSkyCubeTexture(std::string& error)
 {
-    skyCubeEnabled_ = false;
-
-    skyCube_ = createTexture(
+    return createTexture(
         *device_,
         SDL_GPU_TEXTURETYPE_CUBE,
         kHdrFormat,
@@ -8534,6 +8837,12 @@ bool Renderer::createSkyCubeResources(std::string& error)
         SDL_GPU_SAMPLECOUNT_1,
         "sky-cube",
         error);
+}
+
+bool Renderer::createSkyCubeResources(std::string& error)
+{
+    skyCubeEnabled_ = false;
+    skyCube_ = createSkyCubeTexture(error);
 
     if (skyCube_) {
         error.clear();
@@ -8639,29 +8948,6 @@ bool Renderer::generateSkyCube(std::string& error)
     return true;
 }
 
-// The sky and the filtered IBL are both built from the key light, which a scene
-// only names once it lands, so a swap that changes it refilters them in place.
-bool Renderer::refreshEnvironment(std::string& error)
-{
-    if (!skyCubeEnabled_ && !iblEnabled_) {
-        return true;
-    }
-    if (keyLightDirection_ == environmentLightDirection_ &&
-        keyLightColor_ == environmentLightColor_ &&
-        keyLightIntensity_ == environmentLightIntensity_) {
-        return true;
-    }
-    if (skyCubeEnabled_ && !generateSkyCube(error)) {
-        error = "Sky refilter: " + error;
-        return false;
-    }
-    if (iblEnabled_ && !precomputeIbl(error)) {
-        error = "IBL refilter: " + error;
-        return false;
-    }
-    return true;
-}
-
 void Renderer::releaseSkyCube()
 {
     skyCubePipeline_.reset();
@@ -8670,29 +8956,11 @@ void Renderer::releaseSkyCube()
     skyCubeEnabled_ = false;
 }
 
-bool Renderer::createIblResources(std::string& error)
+bool Renderer::createIblTextures(std::string& error)
 {
-    iblEnabled_ = false;
-    iblPrefilterMaxMip_ = 0.0f;
-    // Whatever this call ends up building -- real filtered maps or the
-    // placeholders the fallbacks hand back -- it was built for this request, so
-    // the rebuild entry can compare against it instead of retrying every swap.
-    iblResourcesRequested_ = config_.ibl;
-
-    if (!config_.ibl) {
-        logInfo("Image-based lighting: disabled, ambient uses the hemispheric approximation");
-        return createIblPlaceholders(error);
-    }
-
-    if (!skyCubeEnabled_) {
-        logWarn("Image-based lighting unavailable (no sky cubemap); ambient falls back to the hemispheric approximation");
-        return createIblPlaceholders(error);
-    }
-
     constexpr SDL_GPUTextureUsageFlags kTargetAndSample =
         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
 
-    std::string reason;
     bool created = true;
 
     irradianceCube_ = createTexture(
@@ -8736,6 +9004,25 @@ bool Renderer::createIblResources(std::string& error)
         "ibl-brdf-lut",
         error);
     created = created && static_cast<bool>(brdfLut_);
+    return created;
+}
+
+bool Renderer::createIblResources(std::string& error)
+{
+    iblEnabled_ = false;
+    iblPrefilterMaxMip_ = 0.0f;
+    // A request is satisfied by either its filtered maps or its fallbacks.
+    iblResourcesRequested_ = config_.ibl;
+    if (!config_.ibl) {
+        logInfo("Image-based lighting: disabled, ambient uses the hemispheric approximation");
+        return createIblPlaceholders(error);
+    }
+    if (!skyCubeEnabled_) {
+        logWarn("Image-based lighting unavailable (no sky cubemap); ambient falls back to the hemispheric approximation");
+        return createIblPlaceholders(error);
+    }
+
+    bool created = createIblTextures(error);
 
     if (created && !cubeSampler_) {
         error.clear();
@@ -8766,7 +9053,7 @@ bool Renderer::createIblResources(std::string& error)
     }
 
     if (!created) {
-        reason = error.empty() ? "unknown GPU failure" : error;
+        const std::string reason = error.empty() ? "unknown GPU failure" : error;
         error.clear();
         logWarn("Image-based lighting unavailable (%s); ambient falls back to the hemispheric approximation",
             reason.c_str());

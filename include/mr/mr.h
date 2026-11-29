@@ -2132,6 +2132,79 @@ extern "C"
         MrRenderer* renderer,
         uint32_t entity);
 
+    /* ---- M20-03: .mrpkg resource packages ---------------------------- */
+
+    /* One entry of a mounted package (M20-03). name is NUL-terminated UTF-8
+     * with '/' separators; type follows the package format's byte (0 = other,
+     * 1 = glTF, 2 = KTX2, 3 = the scene marker). size_bytes and hash are the
+     * entry's payload length and its FNV-1a 64 integrity hash as stored in
+     * the package TOC. V0 ends at name; later batches may append fields after
+     * it without moving this span. */
+    typedef struct MrPackEntryInfo
+    {
+        uint32_t size;
+        uint32_t type;
+        uint64_t size_bytes;
+        uint64_t hash;
+        char name[256];
+    } MrPackEntryInfo;
+
+#define MR_PACK_ENTRY_INFO_V0_SIZE \
+    MR_FIELD_SPAN(MrPackEntryInfo, name)
+
+#define MR_PACK_ENTRY_INFO_INIT \
+    { (uint32_t)sizeof(MrPackEntryInfo), 0, 0, 0, "" }
+
+    /* Mounts a .mrpkg package (M20-03). The file is validated structurally
+     * (magic, version, TOC bounds, payload alignment, name rules) and kept
+     * for the session; the stable id lands in out_pack_id immediately.
+     * Refused with MR_ERR_INVALID_ARGUMENT for a null/empty path or null
+     * out_pack_id. Mounting does not touch the world. */
+    MR_API MrResult mr_pack_mount(
+        MrRenderer* renderer,
+        const char* path,
+        uint32_t* out_pack_id);
+
+    /* Drops one mounted package (M20-03). The pack id goes stale immediately.
+     * Queued and installed sources keep their extracted files until renderer
+     * destruction. Refused with MR_ERR_INVALID_ARGUMENT for an unknown id. */
+    MR_API MrResult mr_pack_unmount(
+        MrRenderer* renderer,
+        uint32_t pack_id);
+
+    /* Writes the number of entries in one mounted package (M20-03).
+     * Refused with MR_ERR_INVALID_ARGUMENT for an unknown id or null
+     * out_count. */
+    MR_API MrResult mr_pack_entry_count(
+        MrRenderer* renderer,
+        uint32_t pack_id,
+        uint32_t* out_count);
+
+    /* Fills one entry record of a mounted package (M20-03). size must be at
+     * least MR_PACK_ENTRY_INFO_V0_SIZE. Refused with MR_ERR_INVALID_ARGUMENT
+     * for an unknown pack id, an out-of-range index or a null/undersized
+     * out_info. */
+    MR_API MrResult mr_pack_entry_info(
+        MrRenderer* renderer,
+        uint32_t pack_id,
+        uint32_t index,
+        MrPackEntryInfo* out_info);
+
+    /* Appends a glTF or scene-marked package entry as a world source (M20-03).
+     * On first use, synchronously verifies and extracts all entries into an
+     * isolated temporary directory; then queues the same asynchronous merge as
+     * mr_world_load_add. The returned id belongs to that source id space,
+     * writes do not survive the install and entity ids must be re-read.
+     * Refused with MR_ERR_UNAVAILABLE while the scene is not ready, a load is
+     * pending or the session runs the synchronous load path. Unknown ids/names,
+     * other entry types, corrupt payloads, names that cannot be extracted
+     * safely, and the 64-source cap are refused with MR_ERR_INVALID_ARGUMENT. */
+    MR_API MrResult mr_pack_source_add(
+        MrRenderer* renderer,
+        uint32_t pack_id,
+        const char* entry_name,
+        uint32_t* out_source_id);
+
 #if defined(__cplusplus)
 }
 #endif
