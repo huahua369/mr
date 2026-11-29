@@ -32,7 +32,9 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -126,7 +128,7 @@ std::string packPathUtf8(const fs::path& path)
     return {utf8.begin(), utf8.end()};
 }
 
-void removePackDirectory(const fs::path& path)
+void removePackDirectory(const fs::path& path) noexcept try
 {
     std::error_code ec;
     fs::remove_all(path, ec);
@@ -134,14 +136,51 @@ void removePackDirectory(const fs::path& path)
         logWarn("pack: could not clean up temporary directory: %s", ec.message().c_str());
     }
 }
+catch (...) {
+    // remove_all(error_code) can still allocate. Cleanup is best effort and
+    // must not terminate while a failed add is already unwinding.
+}
 
 struct PackExtraction {
-    fs::path directory;
-    ~PackExtraction()
+    explicit PackExtraction(std::vector<fs::path>& directories)
+        : sessionDirectories(directories)
     {
-        if (!directory.empty()) {
-            removePackDirectory(directory);
+        sessionDirectories.emplace_back();
+    }
+    PackExtraction(const PackExtraction&) = delete;
+    PackExtraction& operator=(const PackExtraction&) = delete;
+
+    std::vector<fs::path>& sessionDirectories;
+    fs::path directory;
+    std::vector<fs::path> createdPaths;
+    bool committed = false;
+
+    void retain() noexcept
+    {
+        sessionDirectories.back().swap(directory);
+        committed = true;
+    }
+
+    ~PackExtraction() noexcept
+    {
+        if (committed) {
+            return;
         }
+        if (!directory.empty()) {
+            // Use the already constructed native paths: recursive remove_all
+            // may allocate and fail again while handling an allocation error.
+            std::error_code ec;
+            for (auto it = createdPaths.rbegin(); it != createdPaths.rend(); ++it) {
+                fs::remove(*it, ec);
+            }
+            fs::remove(directory, ec);
+            if (ec) {
+                // The OS refused removal; let shutdown retry the whole tree.
+                sessionDirectories.back().swap(directory);
+                return;
+            }
+        }
+        sessionDirectories.pop_back();
     }
 };
 
@@ -177,7 +216,7 @@ bool createPackDirectory(PackExtraction& extraction, std::string& error)
     return false;
 }
 
-bool extractPack(asset::PackReader& reader, const fs::path& directory,
+bool extractPack(asset::PackReader& reader, PackExtraction& extraction,
     std::string& error)
 {
     for (std::uint32_t i = 0; i < reader.count(); ++i) {
@@ -187,21 +226,42 @@ bool extractPack(asset::PackReader& reader, const fs::path& directory,
             error = "entry cannot be materialized as a file: " + desc.name;
             return false;
         }
-        const auto target = directory /
-            fs::path(std::u8string(desc.name.begin(), desc.name.end()));
+        fs::path relative;
+        try {
+            relative = fs::path(std::u8string(desc.name.begin(), desc.name.end()));
+        } catch (const std::system_error& ex) {
+            // A name the host path encoding cannot represent is an input
+            // refusal, not an internal failure. Let allocation failures escape.
+            error = "entry cannot be materialized as a file: " + desc.name + ": " + ex.what();
+            return false;
+        }
         std::vector<std::uint8_t> bytes;
         if (!reader.entryBytes(i, bytes, error)) {
             return false;
         }
-        std::error_code ec;
-        fs::create_directories(target.parent_path(), ec);
-        if (ec) {
-            error = "could not create the parent directory for " + desc.name
-                + ": " + ec.message();
-            return false;
+        fs::path target = extraction.directory;
+        for (auto component = relative.begin(); component != relative.end();) {
+            target /= *component;
+            if (++component == relative.end()) {
+                break;
+            }
+            extraction.createdPaths.push_back(target);
+            std::error_code ec;
+            if (!fs::create_directory(target, ec)) {
+                extraction.createdPaths.pop_back();
+            }
+            if (ec) {
+                error = "could not create the parent directory for " + desc.name
+                    + ": " + ec.message();
+                return false;
+            }
         }
         // Exclusive creation also catches aliases on case-insensitive disks.
-        SDL_IOStream* file = SDL_IOFromFile(packPathUtf8(target).c_str(), "wbx");
+        // Track even if opening fails: SDL may have created the file before
+        // failing to wrap its native handle in a stream.
+        const auto filename = packPathUtf8(target);
+        extraction.createdPaths.push_back(std::move(target));
+        SDL_IOStream* file = SDL_IOFromFile(filename.c_str(), "wbx");
         if (!file) {
             error = "could not create package entry " + desc.name + ": " + SDL_GetError();
             return false;
@@ -7162,6 +7222,7 @@ bool Renderer::requestModelLoadInternal(
     }
     request.queuedAt = std::chrono::steady_clock::now();
     const std::uint64_t oldId = loadRequest_ ? loadRequest_->workerId : 0;
+    static_assert(std::is_nothrow_assignable_v<decltype(loadRequest_)&, LoadRequest&&>);
     loadRequest_ = std::move(request);
     if (oldId != 0) {
         // Cancellation saves work; identity checks on the frame path are what
@@ -7301,8 +7362,12 @@ bool Renderer::mountPack(const std::string& path, std::uint32_t& outId,
     pack.id = nextPackId_;
     packs_.push_back(std::move(pack));
     outId = nextPackId_++;
-    logInfo("pack mounted: %s (%u entries, id %u)", path.c_str(),
-        unsigned(packs_.back().reader.count()), unsigned(outId));
+    try {
+        logInfo("pack mounted: %s (%u entries, id %u)", path.c_str(),
+            unsigned(packs_.back().reader.count()), unsigned(outId));
+    } catch (...) {
+        // Logging cannot turn a committed mount into a failed one.
+    }
     return true;
 }
 
@@ -7383,28 +7448,34 @@ bool Renderer::packSourceAdd(std::uint32_t id, const std::string& entryName,
         return false;
     }
 
-    // Keep glTF's relative URIs and reuse the existing file-based importer.
-    if (found->extractDir.empty()) {
-        PackExtraction extraction;
-        try {
-            if (!createPackDirectory(extraction, error) ||
-                !extractPack(found->reader, extraction.directory, error)) {
-                return false;
-            }
-            auto directory = packPathUtf8(extraction.directory);
-            packDirectories_.push_back(std::move(extraction.directory));
-            extraction.directory.clear();
-            found->extractDir = std::move(directory);
-        } catch (const std::exception& ex) {
-            error = std::string("package extraction failed: ") + ex.what();
-            return false;
+    const auto queue = [&](const std::string& directory) {
+        if (addWorldSource(directory + "/" + entryName, outSourceId)) {
+            return true;
         }
-        logInfo("pack %u extracted to %s", unsigned(id),
-            found->extractDir.c_str());
-    }
-    if (!addWorldSource(found->extractDir + "/" + entryName, outSourceId)) {
         error = "could not queue package scene " + entryName;
         return false;
+    };
+    if (!found->extractDir.empty()) {
+        return queue(found->extractDir);
+    }
+
+    // Reuse the file importer, but keep the new directory under rollback
+    // until the world request is accepted. Allocate its tracking slot first.
+    PackExtraction extraction(packDirectories_);
+    if (!createPackDirectory(extraction, error) ||
+        !extractPack(found->reader, extraction, error)) {
+        return false;
+    }
+    auto directory = packPathUtf8(extraction.directory);
+    if (!queue(directory)) {
+        return false;
+    }
+    extraction.retain();
+    found->extractDir.swap(directory);
+    try {
+        logInfo("pack %u extracted to %s", unsigned(id), found->extractDir.c_str());
+    } catch (...) {
+        // The worker already owns this path; logging is only diagnostic.
     }
     return true;
 }

@@ -917,3 +917,9 @@ set_target_properties(mr_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(NOT WIN32)
   target_link_libraries(mr_api_host PRIVATE m)
 endif()
+
+# Static link so this test can inject C++ allocation failures without hooks
+# in the shipping library. The default arm does not create a GPU device.
+add_executable(mr_pack_failure_tests tests/test_pack_failures.cpp)
+target_link_libraries(mr_pack_failure_tests PRIVATE libmr_static)
+add_test(NAME mr_pack_failures COMMAND mr_pack_failure_tests)

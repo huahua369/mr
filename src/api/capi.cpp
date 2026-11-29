@@ -14,10 +14,12 @@
 #include <cstddef>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -25,10 +27,39 @@ namespace {
 // The boundary is single-threaded, so one slot holds the last failure. The text
 // stays inside the library and only ever crosses as a copy into host storage.
 std::string g_lastError;
+char g_packExceptionError[512]{};
+
+void clearLastError() noexcept
+{
+    g_lastError.clear();
+    g_packExceptionError[0] = '\0';
+}
 
 void remember(const std::string& message)
 {
     g_lastError = message;
+    g_packExceptionError[0] = '\0';
+}
+
+// Called only from a package entry's catch handler. Do not allocate or log:
+// allocating the diagnostic may be why the entry threw in the first place.
+MrResult packException(const char* entry) noexcept
+{
+    const auto describe = [entry](const char* message) {
+        (void)std::snprintf(g_packExceptionError, sizeof(g_packExceptionError),
+            "%s: %s", entry, message);
+    };
+    try {
+        throw;
+    } catch (const std::bad_alloc&) {
+        describe("out of memory.");
+        return MR_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& exception) {
+        describe(exception.what());
+    } catch (...) {
+        describe("unknown exception at the ABI boundary.");
+    }
+    return MR_ERR_INTERNAL;
 }
 
 // The same verdict line the CLI writes: a gate must not need a second pattern
@@ -163,7 +194,7 @@ MrRenderer* failCreate(
 // needle for a refused span is one pattern for the whole ABI.
 bool beginHandle(const char* entry, MrRenderer* handle, Session*& session)
 {
-    g_lastError.clear();
+    clearLastError();
     if (!handle) {
         remember(std::string(entry) + ": renderer is null.");
         mr::logError("%s", g_lastError.c_str());
@@ -505,7 +536,7 @@ extern "C" {
 
 MR_API MrRenderer* mr_create(const MrDesc* desc)
 {
-    g_lastError.clear();
+    clearLastError();
     if (!desc) {
         return failCreate(nullptr, "mr_create: desc is null.");
     }
@@ -645,7 +676,7 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
 
 MR_API MrResult mr_begin_frame(MrRenderer* handle, float dt_seconds)
 {
-    g_lastError.clear();
+    clearLastError();
     if (!handle) {
         remember("mr_begin_frame: renderer is null.");
         mr::logError("%s", g_lastError.c_str());
@@ -729,20 +760,23 @@ MR_API MrResult mr_get_last_error(char* out, uint32_t capacity)
     if (!out || capacity == 0) {
         return MR_ERR_INVALID_ARGUMENT;
     }
-    const std::size_t messageBytes = g_lastError.size();
+    const std::string_view message = g_packExceptionError[0]
+        ? std::string_view(g_packExceptionError) : std::string_view(g_lastError);
+    const std::size_t messageBytes = message.size();
     if (messageBytes + 1 > static_cast<std::size_t>(capacity)) {
         const std::size_t copyBytes = capacity - 1;
-        std::memcpy(out, g_lastError.data(), copyBytes);
+        std::memcpy(out, message.data(), copyBytes);
         out[copyBytes] = '\0';
         return MR_ERR_OUT_OF_MEMORY;
     }
-    std::memcpy(out, g_lastError.c_str(), messageBytes + 1);
+    std::memcpy(out, message.data(), messageBytes);
+    out[messageBytes] = '\0';
     return MR_OK;
 }
 
 MR_API MrResult mr_capture(MrRenderer* handle, const char* path)
 {
-    g_lastError.clear();
+    clearLastError();
     if (!handle) {
         remember("mr_capture: renderer is null.");
         mr::logError("%s", g_lastError.c_str());
@@ -3981,7 +4015,7 @@ MR_API MrResult mr_entity_clip_unbind(
 MR_API MrResult mr_pack_mount(
     MrRenderer* renderer,
     const char* path,
-    uint32_t* out_pack_id)
+    uint32_t* out_pack_id) try
 {
     Session* session = nullptr;
     if (!beginHandle("mr_pack_mount", renderer, session)) {
@@ -4005,10 +4039,13 @@ MR_API MrResult mr_pack_mount(
     }
     return MR_OK;
 }
+catch (...) {
+    return packException("mr_pack_mount");
+}
 
 MR_API MrResult mr_pack_unmount(
     MrRenderer* renderer,
-    uint32_t pack_id)
+    uint32_t pack_id) try
 {
     Session* session = nullptr;
     if (!beginHandle("mr_pack_unmount", renderer, session)) {
@@ -4022,11 +4059,14 @@ MR_API MrResult mr_pack_unmount(
     }
     return MR_OK;
 }
+catch (...) {
+    return packException("mr_pack_unmount");
+}
 
 MR_API MrResult mr_pack_entry_count(
     MrRenderer* renderer,
     uint32_t pack_id,
-    uint32_t* out_count)
+    uint32_t* out_count) try
 {
     Session* session = nullptr;
     if (!beginQuery("mr_pack_entry_count", renderer, out_count, session)) {
@@ -4040,12 +4080,15 @@ MR_API MrResult mr_pack_entry_count(
     }
     return MR_OK;
 }
+catch (...) {
+    return packException("mr_pack_entry_count");
+}
 
 MR_API MrResult mr_pack_entry_info(
     MrRenderer* renderer,
     uint32_t pack_id,
     uint32_t index,
-    MrPackEntryInfo* out_info)
+    MrPackEntryInfo* out_info) try
 {
     Session* session = nullptr;
     if (!beginGroup(
@@ -4058,26 +4101,31 @@ MR_API MrResult mr_pack_entry_info(
     }
     std::string name;
     std::string error;
+    uint32_t type = 0;
     uint64_t sizeBytes = 0;
     uint64_t hash = 0;
     if (!session->renderer.packEntryInfo(
-            pack_id, index, name, out_info->type, sizeBytes, hash, error)) {
+            pack_id, index, name, type, sizeBytes, hash, error)) {
         remember("mr_pack_entry_info: " + error);
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INVALID_ARGUMENT;
     }
+    out_info->type = type;
     out_info->size_bytes = sizeBytes;
     out_info->hash = hash;
     std::memset(out_info->name, 0, sizeof(out_info->name));
     std::memcpy(out_info->name, name.c_str(), name.size() + 1);
     return MR_OK;
 }
+catch (...) {
+    return packException("mr_pack_entry_info");
+}
 
 MR_API MrResult mr_pack_source_add(
     MrRenderer* renderer,
     uint32_t pack_id,
     const char* entry_name,
-    uint32_t* out_source_id)
+    uint32_t* out_source_id) try
 {
     Session* session = nullptr;
     if (!beginHandle("mr_pack_source_add", renderer, session)) {
@@ -4111,6 +4159,9 @@ MR_API MrResult mr_pack_source_add(
         return MR_ERR_INVALID_ARGUMENT;
     }
     return MR_OK;
+}
+catch (...) {
+    return packException("mr_pack_source_add");
 }
 
 }

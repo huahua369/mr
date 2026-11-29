@@ -2134,6 +2134,10 @@ extern "C"
 
     /* ---- M20-03: .mrpkg resource packages ---------------------------- */
 
+    /* The package calls leave output arguments unchanged on failure. A C++
+     * allocation exception returns MR_ERR_OUT_OF_MEMORY; any other C++
+     * exception returns MR_ERR_INTERNAL. Use mr_get_last_error for details. */
+
     /* One entry of a mounted package (M20-03). name is NUL-terminated UTF-8
      * with '/' separators; type follows the package format's byte (0 = other,
      * 1 = glTF, 2 = KTX2, 3 = the scene marker). size_bytes and hash are the

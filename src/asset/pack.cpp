@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstring>
+#include <memory>
 #include <string_view>
 #include <unordered_set>
 
@@ -222,15 +223,16 @@ bool PackWriter::write(const std::string& path, std::string& error)
 bool PackReader::open(const std::string& path, std::string& error)
 {
     std::size_t byteCount = 0;
-    void* data = SDL_LoadFile(path.c_str(), &byteCount);
+    std::unique_ptr<void, decltype(&SDL_free)> data(
+        SDL_LoadFile(path.c_str(), &byteCount), SDL_free);
     if (!data) {
         error = std::string("SDL_LoadFile failed for ") + path + ": " +
             SDL_GetError();
         return false;
     }
-    file_.assign(static_cast<std::uint8_t*>(data),
-        static_cast<std::uint8_t*>(data) + byteCount);
-    SDL_free(data);
+    const auto* bytes = static_cast<const std::uint8_t*>(data.get());
+    file_.assign(bytes, bytes + byteCount);
+    data.reset();
     entries_.clear();
 
     if (file_.size() < kHeaderSize) {
