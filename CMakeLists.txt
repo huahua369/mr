@@ -813,8 +813,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md" DESTINA
 # ---------------------------------------------------------------------------
 # C ABI SDK layout (M15-00)
 # ---------------------------------------------------------------------------
-# The run package above stays frozen at 134 files and remains the only
-# executable deliverable. The SDK is a second artifact for hosts that embed the
+# The run package above stays frozen at 134 files.
+# The SDK is a separate artifact for hosts that embed the
 # C surface: the shared module, its import library, the two public headers plus
 # the generated version header, the frozen symbol manifest, the shader products
 # the module loads at runtime, and the same license texts. COMPONENT sdk keeps
@@ -853,6 +853,80 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md"
   DESTINATION . COMPONENT sdk)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/sdk-readme.md"
   DESTINATION . RENAME README.md COMPONENT sdk)
+
+# Standalone Windows editor candidate. Keep its payload and extra license
+# notices out of both the legacy runtime and SDK installation components.
+set(editor_triplet "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+set(editor_payload "")
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8
+    AND NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE STREQUAL "Release"
+    AND NOT MR_EDITOR_RTC_DIAG AND MR_PHYSICS_JOLT
+    AND VCPKG_MANIFEST_MODE AND VCPKG_MANIFEST_INSTALL
+    AND VCPKG_TARGET_TRIPLET STREQUAL "x64-windows-static"
+    AND "jolt" IN_LIST VCPKG_MANIFEST_FEATURES)
+  # The pinned vcpkg wrapper uses this cache entry as the Release library.
+  file(REAL_PATH "${Fontconfig_LIBRARY_RELEASE}" editor_fontconfig_lib)
+  file(REAL_PATH "${editor_triplet}/lib/fontconfig.lib" editor_triplet_fontconfig_lib)
+  get_target_property(editor_sdl_type SDL3::SDL3 TYPE)
+  get_target_property(editor_sdl_location SDL3::SDL3 IMPORTED_LOCATION_RELEASE)
+  file(REAL_PATH "${editor_sdl_location}" editor_sdl_lib)
+  file(REAL_PATH "${editor_triplet}/lib/SDL3-static.lib" editor_triplet_sdl_lib)
+  if(NOT editor_sdl_type STREQUAL "STATIC_LIBRARY" OR NOT editor_sdl_lib STREQUAL editor_triplet_sdl_lib)
+    message(STATUS "Editor packaging disabled: SDL3 is not static from the editor triplet")
+  elseif(NOT editor_fontconfig_lib STREQUAL editor_triplet_fontconfig_lib)
+    message(STATUS "Editor packaging disabled: Fontconfig is not from the editor triplet")
+  else()
+    # One registration per file drives both CMake staging and exact ZIP validation.
+    function(mr_install_editor_file source name)
+      get_filename_component(dir "${name}" DIRECTORY)
+      get_filename_component(base "${name}" NAME)
+      if(NOT dir)
+        set(dir .)
+      endif()
+      install(FILES "${source}" DESTINATION "${dir}" RENAME "${base}"
+        COMPONENT editor EXCLUDE_FROM_ALL)
+      string(APPEND editor_payload "${name}\t${source}\n")
+      set(editor_payload "${editor_payload}" PARENT_SCOPE)
+    endfunction()
+
+    install(TARGETS mr_editor RUNTIME DESTINATION bin COMPONENT editor EXCLUDE_FROM_ALL)
+    set(editor_payload "bin/mr_editor.exe\t$<TARGET_FILE:mr_editor>\n")
+    foreach(shader IN LISTS MR_SHADER_OUTPUTS)
+      if(shader MATCHES "\\.spv$")
+        get_filename_component(name "${shader}" NAME)
+        mr_install_editor_file("${shader}" "bin/shaders/${name}")
+      endif()
+    endforeach()
+
+    set(editor_src "${CMAKE_CURRENT_SOURCE_DIR}")
+    foreach(model IN ITEMS pbr_showcase.glb animation_showcase.glb minimal_cube.glb)
+      mr_install_editor_file("${editor_src}/assets/models/${model}" "bin/assets/models/${model}")
+    endforeach()
+
+    include("${editor_src}/tools/editor-package-inputs.cmake")
+    mr_install_editor_file("${editor_triplet}/etc/fonts/fonts.conf" "etc/fonts/fonts.conf")
+    foreach(rule IN LISTS editor_font_rules)
+      mr_install_editor_file("${editor_triplet}/${rule}" "${rule}")
+    endforeach()
+
+    foreach(notice IN LISTS editor_notices)
+      mr_install_editor_file("${editor_src}/${notice}" "${notice}")
+    endforeach()
+    mr_install_editor_file("${editor_src}/docs/editor-package-readme.md" "README.md")
+    mr_install_editor_file("${editor_src}/docs/third-party-licenses.md" "third-party-licenses.md")
+    mr_install_editor_file("${editor_src}/external/vgui/LICENSE.txt" "LICENSES/vgui.txt")
+    set(editor_ovg "${editor_src}/external/vgui/third_party/ovg")
+    mr_install_editor_file("${editor_ovg}/LICENSE.txt" "LICENSES/ovg.txt")
+    # The vendored tessellator has its notice in its source, not a separate file.
+    mr_install_editor_file("${editor_ovg}/ovg/tess2/include/tesselator.h" "LICENSES/ovg-tess2-notice.txt")
+    mr_install_editor_file("${editor_triplet}/share/joltphysics/copyright" "LICENSES/joltphysics.txt")
+  endif()
+endif()
+if(editor_payload)
+  file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/editor-payload.txt" CONTENT "${editor_payload}")
+else()
+  file(REMOVE "${CMAKE_BINARY_DIR}/editor-payload.txt")
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests

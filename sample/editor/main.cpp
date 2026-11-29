@@ -363,8 +363,8 @@ int main(int argc, char** argv)
 
     // v1.6.2：fontconfig 在首次字体枚举时需要一个配置文件；vcpkg 端口不烙
     // 内置路径，缺失时报 "Cannot load default config file: (null)" 并降级为
-    // 无系统字体。按 SDK 布局探测 exe 相对路径（bin/../etc/fonts）并导出
-    // FONTCONFIG_FILE——宿主自己管理字体配置时（env 已设）不覆盖。
+    // 无系统字体。按 exe 相对路径探测；指定 FONTCONFIG_PATH 让 fonts.conf
+    // 中的相对 include（conf.d）也在同一目录解析。保留宿主的环境配置。
     {
         char exePath[1024];
         const DWORD len = GetModuleFileNameA(nullptr, exePath,
@@ -378,12 +378,13 @@ int main(int argc, char** argv)
             if (slash != std::string::npos)
             {
                 const std::string prefix = exeDir.substr(0, slash);
-                for (const char* candidate : { "..\\etc\\fonts\\fonts.conf",
-                                               "etc\\fonts\\fonts.conf" })
+                for (const char* candidate : { "..\\etc\\fonts", "etc\\fonts" })
                 {
-                    const std::string full = prefix + "\\" + candidate;
+                    const std::string dir = prefix + "\\" + candidate;
+                    const std::string full = dir + "\\fonts.conf";
                     if (GetFileAttributesA(full.c_str()) != INVALID_FILE_ATTRIBUTES)
                     {
+                        _putenv_s("FONTCONFIG_PATH", dir.c_str());
                         _putenv_s("FONTCONFIG_FILE", full.c_str());
                         mr::logInfo("fontconfig config: %s", full.c_str());
                         break;

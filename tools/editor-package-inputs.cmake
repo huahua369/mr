@@ -1,0 +1,75 @@
+# Approved shared notices and Fontconfig rules for the standalone candidate.
+# Review this list alongside dependency/version or notice changes.
+set(editor_notices
+  LICENSES/brotli.txt
+  LICENSES/bzip2.txt
+  LICENSES/clipper2.txt
+  LICENSES/directx-dxc.txt
+  LICENSES/dirent.txt
+  LICENSES/draco.txt
+  LICENSES/egl-registry.txt
+  LICENSES/expat.txt
+  LICENSES/fontconfig.txt
+  LICENSES/freetype.txt
+  LICENSES/glm.txt
+  LICENSES/gperf.txt
+  LICENSES/harfbuzz.txt
+  LICENSES/icu.txt
+  LICENSES/ktx.txt
+  LICENSES/ktx/Apache-2.0.txt
+  LICENSES/ktx/BSD-1-Clause.txt
+  LICENSES/ktx/BSD-2-Clause.txt
+  LICENSES/ktx/BSD-3-Clause.txt
+  LICENSES/ktx/BSL-1.0.txt
+  LICENSES/ktx/CC-BY-3.0.txt
+  LICENSES/ktx/CC-BY-4.0.txt
+  LICENSES/ktx/CC0-1.0.txt
+  LICENSES/ktx/LicenseRef-Cesium-Trademark-Terms.txt
+  LICENSES/ktx/LicenseRef-ETCSLA.txt
+  LICENSES/ktx/LicenseRef-HI-Trademark.txt
+  LICENSES/ktx/LicenseRef-Kodak.txt
+  LICENSES/ktx/LicenseRef-PNGSuite.txt
+  LICENSES/ktx/LicenseRef-fmt.txt
+  LICENSES/ktx/MIT.txt
+  LICENSES/ktx/Zlib.txt
+  LICENSES/libpng.txt
+  LICENSES/nlohmann-json.txt
+  LICENSES/opengl-registry.txt
+  LICENSES/pkgconf.txt
+  LICENSES/sdl3.txt
+  LICENSES/shader-slang.txt
+  LICENSES/stb.txt
+  LICENSES/tinygltf.txt
+  LICENSES/vcpkg-cmake-config.txt
+  LICENSES/vcpkg-cmake-get-vars.txt
+  LICENSES/vcpkg-cmake.txt
+  LICENSES/vcpkg-make.txt
+  LICENSES/vcpkg-tool-meson.txt
+  LICENSES/vulkan-headers.txt
+  LICENSES/zlib.txt
+  LICENSES/zstd.txt
+)
+set(editor_font_rules
+  etc/fonts/conf.d/10-hinting-slight.conf
+  etc/fonts/conf.d/10-scale-bitmap-fonts.conf
+  etc/fonts/conf.d/10-sub-pixel-none.conf
+  etc/fonts/conf.d/10-yes-antialias.conf
+  etc/fonts/conf.d/11-lcdfilter-default.conf
+  etc/fonts/conf.d/20-unhint-small-vera.conf
+  etc/fonts/conf.d/30-metric-aliases.conf
+  etc/fonts/conf.d/40-nonlatin.conf
+  etc/fonts/conf.d/45-generic.conf
+  etc/fonts/conf.d/45-latin.conf
+  etc/fonts/conf.d/48-spacing.conf
+  etc/fonts/conf.d/49-sansserif.conf
+  etc/fonts/conf.d/50-user.conf
+  etc/fonts/conf.d/51-local.conf
+  etc/fonts/conf.d/60-generic.conf
+  etc/fonts/conf.d/60-latin.conf
+  etc/fonts/conf.d/65-fonts-persian.conf
+  etc/fonts/conf.d/65-nonlatin.conf
+  etc/fonts/conf.d/69-unifont.conf
+  etc/fonts/conf.d/70-no-bitmaps-except-emoji.conf
+  etc/fonts/conf.d/80-delicious.conf
+  etc/fonts/conf.d/90-synthetic.conf
+)

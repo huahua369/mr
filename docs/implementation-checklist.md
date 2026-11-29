@@ -5552,6 +5552,18 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **独立审查**：核对菜单事件与旧命令兼容、回调解绑、两份像素的来源、渲染时序和偏移反例，没有验收阻断。分配耗尽时的 vgui 注册回滚及已有回读助手的底层失败收束不在本次范围；不据此承诺错误注入下的行为。可视输出与独立结果一致，未见下载失败；不重封 `r2`，不推送或发布。
 
+### M20 Windows x64 编辑器独立本地候选（2026-11-29）
+
+**构建**：从 `8509b0023438e07966a6ea91e7b238be70661db6` 和固定子模块 vgui `23362a0` / OVG `73892f7` 的独立源码导出开始，仅叠加本轮组包规则与固定输入清单、随包 README、编辑器字体路径修补，未复用旧对象或回读插桩。vcpkg `45f9f39362a4c52e2b1fbe57b7e649db7f3d96d4`（目标 `x64-windows-static`、宿主 `x64-windows`、独立 manifest 安装），`MR_PHYSICS_JOLT=ON` + `VCPKG_MANIFEST_FEATURES=jolt`（Jolt 5.6.0#1），SDL 3.4.14、Fontconfig 2.17.1#2、Slang 2026.7.1#1、DXC 2026-05-27、MSVC 19.52.37029、CMake 4.3.1-msvc1、Ninja 1.13.2。Ninja 依赖确认编辑器 `main`/`scene_document` 对象跟踪 `renderer.h`。从同源码生成缺失的测试夹具后 CTest **8/8**；原始 `build/shaders/` 普查 **57 DXIL + 57 SPIR-V**、验证戳新鲜。
+
+**制品**：`out/dist/m20-editor-candidate-8509b00/mr-0.1.0-windows-x64-editor-candidate.zip`，**19,061,848 B**，SHA-256 `074bd58f3fdd10dafe23f0fcd4e377b42091cf9e39eef7d128ca8bd52b0021ef`。从同一构建分别安装并组包两次（Python 3.10.12 / zlib 1.2.3），ZIP 逐字节相同；不代表跨构建可复现。CRC、路径及源文件字节共 137 项精确核对：一个 x64 EXE、57 个 SPIR-V、3 个无外部 URI 的 GLB、23 个 Fontconfig 配置、51 个许可文本和 2 份文档。其中编辑器新增许可仅 `editor` 组件使用；`sdk`、`Unspecified` 和默认安装不混入该组件，等输入的既有路径及内容不变。原运行包、历史 SDK 与 r2 三个 ZIP 散列复核不变。Debug、异源 Fontconfig、缺许可/字体规则、额外文件、改动源字节及错误 PE 被组包门禁拒绝；拒绝已存在的输出。
+
+**解包复验**：Windows 11 Insider 26320 / i7-9750H / GTX 1650 621.40，从含空格的解包目录、独立工作目录和仅系统 `PATH` 启动；未设置字体配置指路变量。Fontconfig 实际加载包内入口及 22 条规则并读取 Windows 系统字体缓存；`dumpbin` 检查 11 个直接系统 DLL、无延迟导入。运行快照中 Vulkan loader、显卡驱动来自系统，另见本机已注册的 OBS 隐式层（非程序导入、未入包）；不视为干净环境。默认场景正常载入，Jolt 可见 1280×720 自检中刚体下落、Scene 编辑姿态冻结、Game 更新、Stop 还原，退出 GPU 账本归零。小尺寸隐藏试跑未满足物理自检的两条断言，保留原日志；该自检以帧计数等待，不能代替目标机可见 Play/Stop。外部 PNG/BIN 夹具自检产出 `PACK ROUND-TRIP OK`，独立 `mr_pack --verify` 核对 `scene.gltf`、`img0.png`、`scene.bin` 共 12,372 B（`bf27605048fad7c69af0a83e6a6085ebc2b2e1632cd08fc071746802ecae3b88`）；与此前真实菜单产包字节相同。配对 SDK r2 动静态宿主用 Vulkan 加载此包、GPU 账本归零、捕获字节一致；既有 D3D12 拒绝/捕获门禁也用独立验收附件复验。这次未用最终候选重做真实菜单操作或编辑器视口回读。
+
+**独立审查**：两轮复审后，组包前必须成功构建 `mr_editor`，从固定字体规则和共享许可清单注册安装输入，并核对实际 SDL3 静态目标和 Fontconfig 来源。实际错配动态 SDL3、异根 Fontconfig、Debug 均不能组包；在候选隔离树移走必需许可或字体规则，组件安装负责拒绝，额外源许可不进包；模拟已有 EXE 时构建失败也不封包。既有 `assets/` 安装规则照常递归，复验时比对并排除 CTest 生成、字节已登记的 11 个新增测试资产；其余路径和字节均不变。最终补强后的入口重组两次，均与上述已做本机解包试验的 ZIP 字节相同。
+
+**交接**：构建命令、包白名单与限界见 `docs/editor-candidate-build.md`；制品同级保留 `payload.sha256`、`archive.sha256`、构建/普查/解包日志和不随产品分发的 `acceptance/` 夹具、外部宿主、探针与散列。未验证干净目标机、跨代码页路径、非 AVX2 CPU 和签名/SmartScreen；mr 自有代码及资产的正式分发条款待确认。未提交组包改动，未重封其他制品、推送或发布。
+
 ## 需尽早拍板的开放项
 
 
