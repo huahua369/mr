@@ -8,17 +8,31 @@
 #include <utility>
 
 namespace mr::asset {
+namespace {
 
-std::string joinSourcePaths(const std::vector<std::string>& paths)
+template<class Inputs, class PathOf>
+std::string joinPaths(const Inputs& inputs, PathOf pathOf)
 {
     std::string joined;
-    for (const std::string& path : paths) {
+    for (const auto& input : inputs) {
         if (!joined.empty()) {
             joined += " + ";
         }
-        joined += path;
+        joined += pathOf(input);
     }
     return joined;
+}
+
+}
+
+std::string joinSourcePaths(const std::vector<std::string>& paths)
+{
+    return joinPaths(paths, [](const std::string& path) -> const std::string& { return path; });
+}
+
+std::string joinSourcePaths(const std::vector<SceneInput>& inputs)
+{
+    return joinPaths(inputs, [](const SceneInput& input) -> const std::string& { return input.path; });
 }
 
 namespace {

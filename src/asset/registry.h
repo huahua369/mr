@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gltf.h"
+#include "merge.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +39,10 @@ AssetKey makeAssetKey(
     std::string_view path,
     int sceneIndex,
     const LoadOptions& options);
+
+// One input uses exactly its historical single-source key. Merges encode
+// every input in order with an unambiguous length prefix.
+AssetKey makeSceneRequestKey(const std::vector<SceneInput>& inputs, const LoadOptions& options);
 
 // The part of a decoded scene the registry may keep: everything the frame path
 // reads, with the bulk arrays that only the upload consumes emptied.

@@ -78,6 +78,24 @@ AssetKey makeAssetKey(std::string_view path, int sceneIndex, const LoadOptions& 
     return key;
 }
 
+AssetKey makeSceneRequestKey(const std::vector<SceneInput>& inputs, const LoadOptions& options)
+{
+    if (inputs.empty()) {
+        return {};
+    }
+    if (inputs.size() == 1) {
+        return makeAssetKey(inputs.front().path, inputs.front().sceneIndex, options);
+    }
+    AssetKey key;
+    key.id = "merge|" + std::to_string(inputs.size());
+    for (const SceneInput& input : inputs) {
+        const AssetKey source = makeAssetKey(input.path, input.sceneIndex, options);
+        key.id += '|' + std::to_string(source.id.size()) + ':' + source.id;
+    }
+    key.displayPath = joinSourcePaths(inputs);
+    return key;
+}
+
 std::size_t estimateMetadataBytes(const Scene& scene)
 {
     std::size_t bytes = vectorBytes(scene.primitives) +

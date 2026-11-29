@@ -5494,6 +5494,16 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **验证与审查**：本地阶段检查点 `40f70fa` 上实测 ABI 异常逃逸和 SDL 缓冲未释放。第一轮审查另复现持续 OOM 留下解包文件；增强后的同一门禁在修复前第 14 个分配点报磁盘残留。最终 Windows x64 Release 建置、CTest 7/7（新增无 GPU 的 `mr_pack_failures`）；Vulkan 实机臂在私有临时根下依次对 100 个调用线程分配点注入持续失败，检查错误仍可完整或截断复制、输出与世界不变、无解包残留；解除注入后同一挂载可装载，卸载后仍安装队列里的源，销毁时目录为空、GPU 账本 0 live。复审关闭上述高项及诊断和测试隔离两项。D3D12 包运行与共享异步门禁、115/115/115 ABI 导出核对通过；旧、新 DLL 均在解包阶段用 `MR_ERR_INVALID_ARGUMENT` 拒绝 Windows 不能表示的条目名，未写输出或遗留目录。未注入 worker 或真实系统内存耗尽，未模拟系统拒绝删除，也未重发 SDK。
 
+### M20-03 包内及逐源场景选择（2026-11-29）
+
+**契约**：`mr_pack_source_add` 复用异步合并，但从继承 `MrDesc.scene_index` 改为选择条目自身 glTF/GLB 的默认场景；未声明默认时按 MR 现行导入器回退场景 0，无场景的资产仍拒绝。启动和整载仍采用调用方选择，普通 `mr_world_load_add` 对新源保留既有启动描述符选择。缓存键和 worker 使用同一份有序 `(path, requestedSceneIndex)` 序列：合并键保留长度前缀、顺序和重复项，稳定源 ID 不入键，单源沿用原 key。冷加载和缓存命中都只在成功安装时提交逐源选择，后续编辑从已提交的源表复制。未选强制场景 0、在包 TOC 中存索引或追加 override API：前者会忽略作者声明的默认场景，后两者超出冻结格式和五入口范围。
+
+**依据**：[Khronos glTF 2.0.1（2021-10-11）§3.5](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#scenes)及其 [Multiple Scenes 标准样例](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/MultipleScenes)；[tinygltf 3.0.0（2026-03-23）](https://github.com/syoyo/tinygltf/releases/tag/v3.0.0) vcpkg 端口 1 的已安装头从顶层 `scene` 读 `defaultScene`，缺省为 -1。MR 使用既有 `loadGltf` 的回退，不改解析器、不升级依赖。
+
+**验收**：非默认启动 + 单场景包在旧库报索引越界、新库世代递增且源 ID 可查；多场景样例按各源节点的 `in_scene` 断言选中场景；整载切换选择后，相同路径组合不误中旧缓存，真正同组合可命中，键单测覆盖仅改变第二源索引。卸载包后用未驻留组合强制冷合并及后续移除，确认仍在世界里的包源和普通源选择未变。Windows Release 构建、既有门禁与 115 个 ABI 导出不回归；其余包装校验不在本阶段。
+
+**验证与审查**：`tools/check_pack_scene_index.py` 在 `76c2f5d` 的 DLL 上实测包源排队成功但随后报 `Scene index 1 does not exist`，世代未递增。修复后 Windows x64 Release 的 D3D12、Vulkan 均通过，包括混合场景的待提交移除被越界整载替换且失败后保留各源，以及卸载后的冷加、冷移除。两后端 GPU 账本均为 0 live。独立审查要求的等长重复项键、混合世界替换失败已入测试；worker 单测还验证重复路径可以同时传不同索引。CTest 7/7、既有包运行与异步门禁、ctypes `world-sources`、Vulkan 持续分配失败回归及 115/115/115 导出核对均通过。未改 v1 元数据验证，未重发 SDK。
+
 ## 需尽早拍板的开放项
 
 

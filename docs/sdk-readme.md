@@ -52,7 +52,7 @@ README.md                  本文件
 
 1. `mr_pack_mount` 校验包的头和目录，返回本会话的包 ID，不改动当前世界。
 2. 用 `mr_pack_entry_count` 和 `mr_pack_entry_info` 枚举条目。用 `MR_PACK_ENTRY_INFO_INIT` 初始化输出结构；编辑器导出的根场景标为 `type == 3`，把该条目的 `name` 传给 `mr_pack_source_add`。
-3. `mr_pack_source_add` 首次调用会在调用线程校验所有负载并解包，然后把场景加入现有异步装载队列。继续推进帧，直到 `mr_is_pending_load` 为零，再用 `mr_world_source_info` 确认返回的源 ID 已安装。等待结束本身不表示成功；如果替换或失败后旧世界仍可绘制，`mr_load_failed` 会保持为零。
+3. `mr_pack_source_add` 首次调用会在调用线程校验所有负载并解包，然后把场景加入现有异步装载队列。包内条目选用自身 glTF 的默认场景（未声明则用场景 0），不继承 `MrDesc.scene_index`；世界里的其他源保留各自的选择。继续推进帧，直到 `mr_is_pending_load` 为零，再用 `mr_world_source_info` 确认返回的源 ID 已安装。等待结束本身不表示成功；如果替换或失败后旧世界仍可绘制，`mr_load_failed` 会保持为零。
 4. `mr_pack_unmount` 立即使包 ID 失效，但不会移除已加入的场景。用 `mr_world_load_remove` 移除该源；临时文件保留到 `mr_destroy`，以便后续世界合并还能读取它们。
 
 包接口失败时不改写输出参数；C++ 分配异常返回 `MR_ERR_OUT_OF_MEMORY`，其他 C++ 异常返回 `MR_ERR_INTERNAL`，可用 `mr_get_last_error` 读取原因。首次解包如果未能排队，不会发布源 ID 或把目录交给挂载，会逐项清理已写文件；系统拒绝删除时留到销毁再试。

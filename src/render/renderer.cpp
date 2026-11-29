@@ -6864,31 +6864,6 @@ std::vector<std::string> Renderer::requestedPaths() const
     return { config_.modelPath };
 }
 
-asset::AssetKey Renderer::makeSceneKey(const std::vector<std::string>& paths, int sceneIndex) const
-{
-    // One source keeps the exact pre-merge identity: the importer and registry
-    // must not be able to tell a one-element request from the old single path.
-    if (paths.size() <= 1) {
-        return makeSceneKey(paths.empty() ? std::string() : paths.front(), sceneIndex);
-    }
-    if (!registryEnabled_) {
-        return asset::AssetKey{};
-    }
-    const asset::LoadOptions options{ config_.ktx2, config_.draco, config_.variant };
-    asset::AssetKey key;
-    key.id = "merge|" + std::to_string(paths.size());
-    for (const std::string& path : paths) {
-        // The source key already folds in the normalized path, scene index,
-        // decode options, size and mtime, so an edited source invalidates the
-        // whole merged entry. The length prefix keeps the concatenation
-        // unambiguous, and order and duplicates stay significant.
-        const asset::AssetKey source = asset::makeAssetKey(path, sceneIndex, options);
-        key.id += '|' + std::to_string(source.id.size()) + ':' + source.id;
-    }
-    key.displayPath = asset::joinSourcePaths(paths);
-    return key;
-}
-
 asset::AssetKey Renderer::makeSceneKey(const std::string& path, int sceneIndex) const
 {
     if (!registryEnabled_) {
@@ -7187,35 +7162,37 @@ bool Renderer::requestModelLoad(const std::string& path, int sceneIndex)
 
 bool Renderer::requestModelLoad(const std::vector<std::string>& paths, int sceneIndex)
 {
-    return requestModelLoadInternal(initialWorldSources(paths), sceneIndex, true);
+    return requestModelLoadInternal(initialWorldSources(paths, sceneIndex), true);
 }
 
 bool Renderer::requestModelLoadInternal(
     std::vector<WorldSource> sources,
-    int sceneIndex,
     bool resetSourceIds)
 {
     if (!loader_ || sources.empty()) {
         return false;
     }
-    std::vector<std::string> paths;
-    paths.reserve(sources.size());
+    std::vector<asset::SceneInput> inputs;
+    inputs.reserve(sources.size());
     for (const WorldSource& source : sources) {
-        if (source.path.empty()) {
+        if (source.input.path.empty()) {
             return false;
         }
-        paths.push_back(source.path);
+        inputs.push_back(source.input);
     }
     LoadRequest request;
     request.sources = std::move(sources);
     request.resetSourceIds = resetSourceIds;
-    request.key = makeSceneKey(paths, sceneIndex);
+    if (registryEnabled_) {
+        request.key = asset::makeSceneRequestKey(inputs,
+            asset::LoadOptions{ config_.ktx2, config_.draco, config_.variant });
+    }
     // Retained picking needs the CPU copies, which a snapshot does not keep, so a
     // resident entry is not usable here and the decode is asked for again. Only
     // the opt-in path changes; the default still takes hits.
     request.cached = request.key.valid() && !config_.retainGeometry && registry_.find(request.key);
     if (!request.cached) {
-        request.workerId = loader_->request(paths, sceneIndex);
+        request.workerId = loader_->request(std::move(inputs));
         if (request.workerId == 0) {
             return false;
         }
@@ -7236,20 +7213,21 @@ bool Renderer::requestModelLoadInternal(
     return true;
 }
 
-std::vector<Renderer::WorldSource> Renderer::initialWorldSources(const std::vector<std::string>& paths)
+std::vector<Renderer::WorldSource> Renderer::initialWorldSources(
+    const std::vector<std::string>& paths, int sceneIndex)
 {
     std::vector<WorldSource> sources;
     sources.reserve(paths.size());
     for (std::size_t index = 0; index < paths.size(); ++index) {
         sources.push_back(WorldSource{
-            static_cast<std::uint32_t>(index), paths[index] });
+            static_cast<std::uint32_t>(index), { paths[index], sceneIndex } });
     }
     return sources;
 }
 
 void Renderer::resetWorldSources(const std::vector<std::string>& paths)
 {
-    worldSources_ = initialWorldSources(paths);
+    worldSources_ = initialWorldSources(paths, config_.sceneIndex);
     nextWorldSourceId_ = static_cast<std::uint32_t>(worldSources_.size());
 }
 
@@ -7311,14 +7289,19 @@ bool Renderer::worldSourceInfo(
 
 bool Renderer::addWorldSource(const std::string& path, std::uint32_t& outId)
 {
+    return addWorldSource(path, config_.sceneIndex, outId);
+}
+
+bool Renderer::addWorldSource(const std::string& path, int sceneIndex, std::uint32_t& outId)
+{
     if (!config_.asyncLoad || loadRequest_ || path.empty() ||
         worldSources_.size() >= asset::kMaxMergedSources) {
         return false;
     }
     std::vector<WorldSource> next = worldSources_;
     const std::uint32_t id = nextWorldSourceId_;
-    next.push_back(WorldSource{ id, path });
-    if (!requestModelLoadInternal(std::move(next), config_.sceneIndex, false)) {
+    next.push_back(WorldSource{ id, { path, sceneIndex } });
+    if (!requestModelLoadInternal(std::move(next), false)) {
         return false;
     }
     ++nextWorldSourceId_;
@@ -7344,7 +7327,7 @@ bool Renderer::removeWorldSource(std::uint32_t id)
     if (!found) {
         return false;
     }
-    return requestModelLoadInternal(std::move(next), config_.sceneIndex, false);
+    return requestModelLoadInternal(std::move(next), false);
 }
 
 // ---- M20-03: mounted .mrpkg packages --------------------------------------
@@ -7449,7 +7432,8 @@ bool Renderer::packSourceAdd(std::uint32_t id, const std::string& entryName,
     }
 
     const auto queue = [&](const std::string& directory) {
-        if (addWorldSource(directory + "/" + entryName, outSourceId)) {
+        // A package entry is authored independently of the bootstrap model.
+        if (addWorldSource(directory + "/" + entryName, -1, outSourceId)) {
             return true;
         }
         error = "could not queue package scene " + entryName;

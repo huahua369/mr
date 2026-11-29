@@ -12,6 +12,13 @@ namespace mr::asset {
 // composite registry key and the per-source logs finite.
 inline constexpr std::size_t kMaxMergedSources = 64;
 
+// Importer inputs travel together through the queue and the registry key.
+struct SceneInput
+{
+    std::string path;
+    int sceneIndex = -1;
+};
+
 // Counts a merge cannot derive from the merged scene alone.
 struct MergeStats
 {
@@ -26,6 +33,7 @@ struct MergeStats
 // the registry display path and LoadResult.path stay byte-identical for one
 // source and read as one label for several.
 std::string joinSourcePaths(const std::vector<std::string>& paths);
+std::string joinSourcePaths(const std::vector<SceneInput>& inputs);
 
 // Appends `sources` into `merged` in order. Geometry is never deduplicated;
 // images are merged by ImageData::sourceKey, samplers by value and materials by
