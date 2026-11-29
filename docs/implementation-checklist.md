@@ -5534,6 +5534,24 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **独立审查**：公开头原先误将 `mr_is_pending_load` 归零写成装载成功；按失败后原世界不变的实测修正注释，提示无其他世界变更时用 `mr_world_generation` 确认整载成功。重封的 r2 与首包逐项比对，只有 `mr.h` 中的注释更新，其他 253 项字节相同；补充的场景选择、异步、历史包与故障注入证据来自这组相同库和着色器。审查也确认实测 BMP 的颜色掩码与图像长度正常；门禁检查 BMP 尺寸、部分头字段与按行推导的像素跨度，不保证完整 DIB 合法性，本轮不扩成通用解码验证。
 
+### M20 完整编辑器补验：历史异常对照与打包自检（2026-11-29）
+
+**对照条件**：`ca6c1b2`，vgui `23362a0` / ovg `73892f7`，Windows x64 Release + Jolt、SDL 3.4.14、Vulkan（GTX 1650 / 621.40）。复用 M20-02 的外部 PNG/BIN 夹具，逐文件确认字节相同；每次独立工作目录和临时根，均从同一路径读取原布局，单次运行期间禁止写入并核对前后字节不变，不比较不同启动间的布局字节。历史 Jolt 增量树在首场景和 Inspector 初始化后触发 `0xC0000005`，普通运行及 `--selftest-pack` 两臂同栈同退出码 `0xC0000409`，未产包。
+
+**构建证据**：原普通 Release 增量树另有更早的 Host 视口初始化失败：旧 `main.cpp.obj` 就地写 `Renderer` 偏移 8688，新 `createViewport` 读 8680，且旧对象的 Ninja 头依赖为 0。这证实普通树混用了不一致的对象。Jolt 增量树也有编辑器对象缺失头依赖，但不把历史 Jolt 异常单独归因到某个函数。用上述三份提交的源码和相同已安装依赖另建 Jolt Release，令 MSVC `VSLANG=1033` 与生成的 Ninja 英文 `/showIncludes` 前缀一致；从新树核对 main、Inspector、Outliner 都登记了 `renderer.h`。
+
+**实测范围**：新树对同夹具、同一布局路径的普通运行 200 帧与 `--selftest-pack` 800 帧均退出 0，销毁后 `ledger ok: 0 live`。自检实际产出 `scene.gltf` / `img0.png` / `scene.bin` 三项、12,372 B，打印 `PACK ROUND-TRIP OK`，额外用 `mr_pack --verify` 全量复核；SHA-256 `bf27605048fad7c69af0a83e6a6085ebc2b2e1632cd08fc071746802ecae3b88`，与前轮提取导出函数产包逐字节相同。运行日志和包在 `out/dist/m20-editor-ca6c1b2/`。这是**完整编辑器进程的命令行自检**，没有触发 File 菜单或比较 Scene 视口像素；后续从这份可运行构建补验。不改产品代码、不重封 SDK、不发布。
+
+### M20 完整编辑器补验：真实菜单导出与同机位像素（2026-11-29）
+
+**修正与来源**：`ca6c1b2` 的编辑器已注册 `file.export_package`，但未将它接到 File 菜单，旧二进制实点菜单不见该项。按已钉 vgui `23362a0`（2026-11-23）的 `include/vgui/vgui.h`、`gui/vgui.cpp` 与 `gui/editor/editor_shell.cpp`：菜单专用激活回调之后另发带条目 ID 的 `VGUI_EVENT_CLICK`。编辑器只监听这一个新增条目并转给原命令，不替换 shell 原回调，退出前解绑。未改导出逻辑或 vgui 子模块，也未增加 SDK API。
+
+**真实菜单**：干净 Jolt Release 的未插桩版通过 Win32 前台输入点 `File → Export Package...`，先取消并确认无包，另一次经同进程原生保存对话框写入独立目录；原 `File → Exit` 正常退出且资源账本归零。最终包经 `mr_pack --verify` 验证 `scene.gltf`、`img0.png` 和 `scene.bin` 三项，共 12,372 B，SHA-256 `bf27605048fad7c69af0a83e6a6085ebc2b2e1632cd08fc071746802ecae3b88`。证据在 `out/dist/m20-editor-ui-ca6c1b2/menu-final-retest/`。
+
+**同机位对照**：隔离源码镜像只在真实菜单成功保存后、正常主 Scene 视口提交和等待完成后读取马上要绑定给面板的颜色纹理，同时记录实际目标尺寸与机位浮点参数。该次产包与未插桩版逐字节相同。SDK `r2` 动态探针只使用解包 DLL、头、库和着色器；两边 57 份 SPIR-V 逐字节相同。探针挂载并枚举该包，确认新增源安装，卸载包 ID，再移除不同的启动立方体源并确认只剩包源，最后用同一机位对 SDK HOST 视口独立回读。Windows x64 / Vulkan（GTX 1650，621.40）/ MSAA 4，静态夹具、无编辑选区线：**572×284 RGBA8 的 162,448 个像素全同**，两份原始数据 SHA-256 都为 `9b476006cb77cc9fa0b03549b56451e511b27759eb7bad9c7e64080ef2f5e7b1`。仅将 SDK 机位 X 平移 +0.35，差异变为 86,296 个像素，最大通道差 177。两路 SDK GPU 账本归零，解包临时根为空。相机、原始像素和结果在 `out/dist/m20-editor-ui-ca6c1b2/viewport-ui/`；未比较 UI 合成截图，未验证其他 GPU 或后端的逐像素一致性。
+
+**独立审查**：核对菜单事件与旧命令兼容、回调解绑、两份像素的来源、渲染时序和偏移反例，没有验收阻断。分配耗尽时的 vgui 注册回滚及已有回读助手的底层失败收束不在本次范围；不据此承诺错误注入下的行为。可视输出与独立结果一致，未见下载失败；不重封 `r2`，不推送或发布。
+
 ## 需尽早拍板的开放项
 
 

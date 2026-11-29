@@ -910,8 +910,8 @@ int main(int argc, char** argv)
         shell.commands().set_shortcut("file.export_gltf",
             vgui_editor_kit::command_shortcut::parse("Ctrl+Shift+E"));
         // M20-02：烘焙导出 .mrpkg——场景 glTF + bin + 图像依赖自包含成包。
-        shell.commands().add("file.export_package", "Export Package...",
-            [&renderer, &shell]
+        const auto& packageCommand = shell.commands().add(
+            "file.export_package", "Export Package...", [&renderer, &shell]
         {
             if (renderer.worldGeneration() == 0)
             {
@@ -947,6 +947,45 @@ int main(int argc, char** argv)
                     shell.set_status("export failed: " + error);
             });
         });
+        // The shell binds only its built-in File commands. Listen for the
+        // package item's click without replacing the shell's activation handler.
+        struct PackageMenuAction
+        {
+            vgui_editor_kit::editor_shell& shell;
+            vgui_widget* menu = nullptr;
+            vgui_item_id item = 0;
+
+            ~PackageMenuAction()
+            {
+                if (menu)
+                    vgui_widget_on_event(menu, nullptr, nullptr);
+            }
+        } packageMenuAction{shell};
+        vgui_widget* bar = shell.menubar();
+        for (int i = 0; bar && i < vgui_menubar_get_count(bar); ++i)
+        {
+            const auto heading = vgui_menubar_get_item_at(bar, i);
+            const char* text = vgui_menubar_get_item_text(bar, heading);
+            if (!text || std::strcmp(text, "File") != 0)
+                continue;
+            vgui_widget* menu = vgui_menubar_get_menu(bar, heading);
+            packageMenuAction.item = vgui_menu_add_item(menu, packageCommand.title.c_str());
+            if (packageMenuAction.item)
+            {
+                packageMenuAction.menu = menu;
+                vgui_widget_on_event(menu, [](vgui_widget*, const vgui_event* event, void* user)
+                {
+                    if (event->type != VGUI_EVENT_CLICK)
+                        return;
+                    const auto& action = *static_cast<PackageMenuAction*>(user);
+                    if (event->item == action.item)
+                        action.shell.run_command("file.export_package");
+                }, &packageMenuAction);
+            }
+            break;
+        }
+        if (!packageMenuAction.item)
+            mr::logWarn("File menu: could not attach Export Package");
         shell.refresh_commands();
 
         int selftestPlayStep = 0;
