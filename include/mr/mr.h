@@ -730,13 +730,13 @@ extern "C"
      * bool, because that is the width every other flag in this ABI has.
      * ------------------------------------------------------------------- */
 
-    /* Queues a background decode of another model, which a later mr_begin_frame
-     * adopts whole; mr_is_pending_load says when that has happened. The path is
-     * copied during the call, and a negative scene_index picks the default
-     * scene, the way MrDesc's does. A second call replaces a load still in
-     * progress rather than failing, and a path already resident is adopted
-     * without a new decode. NULL and an empty path are refused instead of being
-     * read as "keep the current model": this entry point loads a model. */
+    /* Queues a background decode of another model for a later mr_begin_frame
+     * to adopt. The path is copied during this call; a negative scene_index
+     * uses the model's default scene. Another call replaces an in-flight load;
+     * a resident model needs no new decode. NULL and empty paths are refused.
+     * mr_is_pending_load reports whether work remains, not whether it succeeded.
+     * With no other world changes, compare mr_world_generation before and
+     * after the request to confirm that the new model was installed. */
     MR_API MrResult mr_load_model(MrRenderer* renderer, const char* path, int32_t scene_index);
 
     /* Non-zero once the first scene has been adopted. Frames before that draw
@@ -745,7 +745,7 @@ extern "C"
     MR_API MrResult mr_is_scene_ready(MrRenderer* renderer, uint32_t* out);
 
     /* Non-zero while a decode, a chunked upload or a queued resident hit is
-     * still on its way to the display. */
+     * pending. Zero does not distinguish successful installation from failure. */
     MR_API MrResult mr_is_pending_load(MrRenderer* renderer, uint32_t* out);
 
     /* Non-zero when a load or a swap left the renderer with nothing drawable.
