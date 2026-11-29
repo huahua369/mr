@@ -159,6 +159,27 @@ void testAssetKey()
         "an embedded view label keeps its index");
 }
 
+void testSceneRequestKey()
+{
+    const auto root = std::string(MR_FIXTURE_DIR);
+    const std::string a = root + "/minimal_cube.glb";
+    const std::string b = root + "/morph_sampling.glb";
+    const LoadOptions options{};
+    using mr::asset::makeSceneRequestKey;
+    check(makeSceneRequestKey({{a, 1}}, options) == mr::asset::makeAssetKey(a, 1, options),
+        "a one-source request keeps its original key");
+    const auto mixed = makeSceneRequestKey({{a, 1}, {b, -1}}, options);
+    check(mixed == makeSceneRequestKey({{a, 1}, {b, -1}}, options),
+        "unchanged selections can use the same merged entry");
+    check(mixed != makeSceneRequestKey({{a, 1}, {b, 0}}, options),
+        "changing only the second source index changes the merged key");
+    check(mixed != makeSceneRequestKey({{b, -1}, {a, 1}}, options),
+        "source order is significant");
+    check(makeSceneRequestKey({{a, 1}, {b, -1}, {b, -1}}, options) !=
+        makeSceneRequestKey({{a, 1}, {b, -1}, {a, 1}}, options),
+        "equal-length requests with different duplicate inputs stay distinct");
+}
+
 Scene makeSampleScene()
 {
     Scene scene;
@@ -535,6 +556,7 @@ int main()
     testNormalizePath();
     testUnderRoot();
     testAssetKey();
+    testSceneRequestKey();
     testSceneMetadata();
     testRegistryLru();
     testRegistryBudget();

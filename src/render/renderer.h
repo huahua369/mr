@@ -1582,10 +1582,7 @@ private:
     // so a multi-source initialization cannot load only the first source.
     std::vector<std::string> requestedPaths() const;
     // The registry identity of one load request; invalid when the registry is
-    // off, which is what makes every bypass step key off `valid()`. Several
-    // paths compose their sources' keys into one entry, so a merge is never
-    // partially reusable.
-    asset::AssetKey makeSceneKey(const std::vector<std::string>& paths, int sceneIndex) const;
+    // off, which is what makes every bypass step key off `valid()`.
     asset::AssetKey makeSceneKey(const std::string& path, int sceneIndex) const;
 
     // M7-06. One entry of the session's source table. The path is the request
@@ -1593,7 +1590,7 @@ private:
     struct WorldSource
     {
         std::uint32_t id = 0;
-        std::string path;
+        asset::SceneInput input;
     };
     struct LoadRequest
     {
@@ -1604,8 +1601,10 @@ private:
         bool resetSourceIds = false;
         std::chrono::steady_clock::time_point queuedAt;
     };
-    static std::vector<WorldSource> initialWorldSources(const std::vector<std::string>& paths);
-    bool requestModelLoadInternal(std::vector<WorldSource> sources, int sceneIndex, bool resetSourceIds);
+    static std::vector<WorldSource> initialWorldSources(
+        const std::vector<std::string>& paths, int sceneIndex);
+    bool requestModelLoadInternal(std::vector<WorldSource> sources, bool resetSourceIds);
+    bool addWorldSource(const std::string& path, int sceneIndex, std::uint32_t& outId);
     void resetWorldSources(const std::vector<std::string>& paths);
     void commitWorldSources();
     void failLoad();

@@ -292,6 +292,28 @@ void testThrownErrorBecomesFailure()
     check(next.state == mr::asset::LoadState::Ready, "later loads still succeed");
 }
 
+void testMixedSceneInputs()
+{
+    FakeImport import;
+    std::vector<int> indices;
+    mr::asset::AssetLoader loader([&](const std::string& path, int sceneIndex,
+        mr::asset::Scene& scene, std::string& error) {
+        indices.push_back(sceneIndex);
+        return import(path, sceneIndex, scene, error);
+    });
+    loader.request({{"a.glb", 2}, {"b.glb", -1}, {"a.glb", 0}});
+    mr::asset::LoadResult result;
+    if (!collect(loader, result)) {
+        check(false, "the mixed source request collects");
+        return;
+    }
+    check(result.state == mr::asset::LoadState::Ready, "a mixed source request is merged");
+    check(result.path == "a.glb + b.glb + a.glb", "the label preserves input order and duplicates");
+    check(import.decoded() == std::vector<std::string>{"a.glb", "b.glb", "a.glb"} &&
+        indices == std::vector<int>{2, -1, 0},
+        "the worker imports each path with its own scene index");
+}
+
 std::uint64_t checksum(const mr::asset::Scene& scene)
 {
     std::uint64_t hash = 1469598103934665603ull;
@@ -447,6 +469,7 @@ int main()
     testCancelUnknownAndCollectedIds();
     testFailurePropagation();
     testThrownErrorBecomesFailure();
+    testMixedSceneInputs();
     testRealAssetMatchesSynchronousLoad();
     testConcurrentRequests();
     testStopWaitsForRunningDecodeThenRefuses();

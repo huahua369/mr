@@ -1892,9 +1892,10 @@ extern "C"
     /* Appends one source to the current world (M7-06). The request merges the
      * whole source list and installs like a load: writes do not survive it,
      * mr_world_generation increments, and entity ids must be re-read. The
-     * stable id is written to out_source_id immediately. Refused with
-     * MR_ERR_UNAVAILABLE while the scene is not ready, a load is pending, or
-     * the session runs the synchronous load path; refused with
+     * new source uses MrDesc.scene_index; existing sources keep their own
+     * selections. The stable id is written to out_source_id immediately.
+     * Refused with MR_ERR_UNAVAILABLE while the scene is not ready, a load is
+     * pending, or the session runs the synchronous load path; refused with
      * MR_ERR_INVALID_ARGUMENT for an empty path or when the world already
      * holds the 64-source cap. */
     MR_API MrResult mr_world_load_add(
@@ -2197,7 +2198,9 @@ extern "C"
     /* Appends a glTF or scene-marked package entry as a world source (M20-03).
      * On first use, synchronously verifies and extracts all entries into an
      * isolated temporary directory; then queues the same asynchronous merge as
-     * mr_world_load_add. The returned id belongs to that source id space,
+     * mr_world_load_add. The entry uses its own glTF default scene (or scene 0
+     * if no default is declared), not MrDesc.scene_index. Other sources keep
+     * their selections. The returned id belongs to that source id space,
      * writes do not survive the install and entity ids must be re-read.
      * Refused with MR_ERR_UNAVAILABLE while the scene is not ready, a load is
      * pending or the session runs the synchronous load path. Unknown ids/names,
