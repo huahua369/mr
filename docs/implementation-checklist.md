@@ -5486,6 +5486,14 @@ Merge rejected: source[<i>] '<path>': <error>
 
 **范围**：这次只修共享异步装载，不关闭 M20-03 其余审查项，不替换或发布上一轮候选 SDK。
 
+### M20-03 资源包 C ABI 异常边界（2026-11-29）
+
+**行为与理由**：五个 `mr_pack_*` 从参数检查开始收束 C++ 异常；`std::bad_alloc` 映射到现有 `MR_ERR_OUT_OF_MEMORY`，其他异常映射到 `MR_ERR_INTERNAL`。保留原有参数、包内容和忙状态的拒绝语义；平台不能表示的条目名仍按输入无效拒绝，不把路径转换失败当内部故障。异常诊断采用固定容量缓冲并走既有 `mr_get_last_error`，不采用需再次分配的普通诊断路径。`PackReader` 用 `SDL_free` 的 RAII 所有权覆盖包字节拷贝；首次解包在排队成功前由本地守卫负责清理：创建前登记各级目录和文件的原生路径，失败时用不抛异常的单项 `remove(path, error_code)` 逆序清理，不走仍可能分配的 `remove_all`。排队成功才将路径交给挂载；卸载仍不影响已排队的源。如果系统拒绝移除根目录，保留会话追踪项供销毁时重试。不改包格式、ABI 版本或导出符号。
+
+**依据**：[SDL 3.4.14（2026-08-03）文件加载源码](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/io/SDL_iostream.c)与[官方文件缓冲释放约定](https://wiki.libsdl.org/SDL3/SDL_LoadFile)，[C++23 N4950（2023-05-10）](https://open-std.org/JTC1/SC22/WG21/docs/papers/2023/n4950.pdf)的 `[fs.err.report]` / `[fs.op.remove]`，及本机 MSVC 14.52.37025 的 `filesystem`：带 `error_code` 的 `remove_all` 仍可能分配，单项 `remove` 不需构造新路径。故障注入只在静态测试进程替换分配器，不给 DLL、静态库或 SDK 增加测试入口。
+
+**验证与审查**：本地阶段检查点 `40f70fa` 上实测 ABI 异常逃逸和 SDL 缓冲未释放。第一轮审查另复现持续 OOM 留下解包文件；增强后的同一门禁在修复前第 14 个分配点报磁盘残留。最终 Windows x64 Release 建置、CTest 7/7（新增无 GPU 的 `mr_pack_failures`）；Vulkan 实机臂在私有临时根下依次对 100 个调用线程分配点注入持续失败，检查错误仍可完整或截断复制、输出与世界不变、无解包残留；解除注入后同一挂载可装载，卸载后仍安装队列里的源，销毁时目录为空、GPU 账本 0 live。复审关闭上述高项及诊断和测试隔离两项。D3D12 包运行与共享异步门禁、115/115/115 ABI 导出核对通过；旧、新 DLL 均在解包阶段用 `MR_ERR_INVALID_ARGUMENT` 拒绝 Windows 不能表示的条目名，未写输出或遗留目录。未注入 worker 或真实系统内存耗尽，未模拟系统拒绝删除，也未重发 SDK。
+
 ## 需尽早拍板的开放项
 
 

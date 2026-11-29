@@ -55,6 +55,8 @@ README.md                  本文件
 3. `mr_pack_source_add` 首次调用会在调用线程校验所有负载并解包，然后把场景加入现有异步装载队列。继续推进帧，直到 `mr_is_pending_load` 为零，再用 `mr_world_source_info` 确认返回的源 ID 已安装。等待结束本身不表示成功；如果替换或失败后旧世界仍可绘制，`mr_load_failed` 会保持为零。
 4. `mr_pack_unmount` 立即使包 ID 失效，但不会移除已加入的场景。用 `mr_world_load_remove` 移除该源；临时文件保留到 `mr_destroy`，以便后续世界合并还能读取它们。
 
+包接口失败时不改写输出参数；C++ 分配异常返回 `MR_ERR_OUT_OF_MEMORY`，其他 C++ 异常返回 `MR_ERR_INTERNAL`，可用 `mr_get_last_error` 读取原因。首次解包如果未能排队，不会发布源 ID 或把目录交给挂载，会逐项清理已写文件；系统拒绝删除时留到销毁再试。
+
 包不是可直接传给 `MrDesc.model_path` 的模型，也不提供通用条目字节读取。FNV-1a 用于发现内容损坏，不验证发布者身份。`sample/interop/host.c --pack PATH --model BOOTSTRAP --capture PATH` 是可编译的完整宿主示例。
 
 ## 版本与许可
