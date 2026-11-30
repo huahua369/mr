@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
+option(MR_EDITOR_RELEASE_ONLY "Configure only the standalone Windows editor release" OFF)
+if(MR_EDITOR_RELEASE_ONLY)
+  # A failed reconfigure must not leave the previous editor install manifest usable.
+  file(REMOVE "${CMAKE_BINARY_DIR}/editor-payload.txt")
+endif()
+
 if(POLICY CMP0141)
   cmake_policy(SET CMP0141 NEW)
 endif()
@@ -12,6 +18,11 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(mr VERSION 0.1.0 LANGUAGES C CXX)
+
+if(MR_EDITOR_RELEASE_ONLY AND
+    (NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"))
+  message(FATAL_ERROR "MR_EDITOR_RELEASE_ONLY requires a Windows x64 compiler target.")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -357,7 +368,7 @@ target_link_libraries(mr_core PUBLIC mr_build_options SDL3::SDL3 PRIVATE glm::gl
 # instead: the module and the host both call into the one SDL3.dll this build
 # ships. mr_core itself does not move -- mr.exe, the tests and the static SDK
 # keep the zero-DLL static form, so the frozen run package cannot change here.
-if(WIN32)
+if(WIN32 AND NOT MR_EDITOR_RELEASE_ONLY)
   set(MR_SDL3_DYNAMIC_ROOT "")
   foreach(candidate
       "${VCPKG_INSTALLED_DIR}/x64-windows"
@@ -402,7 +413,17 @@ set(VGUI_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
 set(VGUI_INSTALL OFF CACHE BOOL "" FORCE)
 # editor kit is ON by default; chart is optional, keep ON for now (harfbuzz
 # already pulled in).
+if(MR_EDITOR_RELEASE_ONLY)
+  set(VGUI_BUILD_CHART OFF)
+  set(VGUI_BUILD_UI_DESIGN OFF)
+  set(OVG_ENABLE_SAMPLE OFF)
+endif()
 add_subdirectory(external/vgui)
+if(MR_EDITOR_RELEASE_ONLY)
+  # The pinned OVG submodule otherwise writes its archive into its source tree.
+  set_target_properties(libovg PROPERTIES
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/external/vgui/third_party/ovg")
+endif()
 # The vendored ovg SDL3 renderer (third_party/ovg, compiled into both libovg
 # and libvgui) emits two narrowing-warning families (C4267/C4838) under the
 # SDL3 backend; the submodule ships as-is, so quiet those two IDs on its two
@@ -414,7 +435,7 @@ target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
 # for the vgui 0c36451 property-grid UAF hunt. Build a separate tree with
 # -DMR_EDITOR_RTC_DIAG=1 + the ASAN triplet (out/vcpkg-asan-triplet); remove
 # once the UAF is fixed and re-verified.
-if(MR_EDITOR_RTC_DIAG)
+if(MR_EDITOR_RTC_DIAG AND NOT MR_EDITOR_RELEASE_ONLY)
     foreach(_asan_tgt libvgui vgui_editor_kit mr_core mr_core_dll)
         target_compile_options(${_asan_tgt} PRIVATE /fsanitize=address)
     endforeach()
@@ -422,6 +443,7 @@ endif()
 
 # The CLI lives under sample/ because the host owns the window and the event
 # loop (M7-00 decision 2): this executable is an example host, not library code.
+if(NOT MR_EDITOR_RELEASE_ONLY)
 add_executable(mr sample/app/main.cpp)
 target_link_libraries(mr PRIVATE mr_core)
 # PROJECT_VERSION is the only hand-written version number in the tree; the log
@@ -446,6 +468,7 @@ endif()
 # library to the link line, which is what the license census reads.
 if(MSVC)
   target_link_options(mr PRIVATE $<$<CONFIG:Release>:/MAP>)
+endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -486,6 +509,7 @@ endif()
 add_dependencies(mr_editor mr_runtime_assets)
 
 # Offline KTX2 fixture encoder; not linked into the runtime.
+if(NOT MR_EDITOR_RELEASE_ONLY)
 add_executable(mr_ktx2_encode tools/ktx2_encode.cpp)
 target_link_libraries(mr_ktx2_encode PRIVATE mr_build_options KTX::ktx)
 
@@ -495,6 +519,7 @@ target_link_libraries(mr_draco_encode PRIVATE mr_build_options draco::draco)
 # M20-01: .mrpkg pack/verify/extract tool over src/asset/pack (mr_core).
 add_executable(mr_pack tools/pack_main.cpp)
 target_link_libraries(mr_pack PRIVATE mr_build_options mr_core)
+endif()
 
 add_custom_target(mr_runtime_assets ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_directory
@@ -505,11 +530,14 @@ add_custom_target(mr_runtime_assets ALL
   VERBATIM
 )
 add_dependencies(mr_runtime_assets mr_shaders)
-add_dependencies(mr mr_runtime_assets)
+if(NOT MR_EDITOR_RELEASE_ONLY)
+  add_dependencies(mr mr_runtime_assets)
+endif()
 
 # ---------------------------------------------------------------------------
 # Public C ABI (M7-00 spike)
 # ---------------------------------------------------------------------------
+if(NOT MR_EDITOR_RELEASE_ONLY)
 # The ABI number the public header publishes is derived here, never written by
 # hand: 0.x only ever adds functions and trailing struct fields, so the number
 # stays 0 until 1.0 freezes it.
@@ -746,6 +774,7 @@ add_custom_command(TARGET mr_interop_host POST_BUILD
     "${MR_SHADER_OUTPUT_DIR}" "${CMAKE_BINARY_DIR}/abi/shaders"
   COMMENT "Copying shader products next to mr_interop_host"
   VERBATIM)
+endif()
 
 # ---------------------------------------------------------------------------
 # Optional physics backend (M10-00)
@@ -763,15 +792,38 @@ if(MR_PHYSICS_JOLT)
       "MR_PHYSICS_JOLT is ON but package Jolt was not found. Enable the vcpkg feature on the same "
       "configure command: -DVCPKG_MANIFEST_FEATURES=jolt (vcpkg.json declares joltphysics there).")
   endif()
+  if(MR_EDITOR_RELEASE_ONLY)
+    # The Release location checks must match the binaries CMake actually links.
+    foreach(editor_import IN ITEMS Jolt::Jolt SDL3::SDL3)
+      get_property(editor_map_set TARGET ${editor_import} PROPERTY MAP_IMPORTED_CONFIG_RELEASE SET)
+      if(editor_map_set)
+        get_property(editor_release_map TARGET ${editor_import} PROPERTY MAP_IMPORTED_CONFIG_RELEASE)
+        string(TOUPPER "${editor_release_map}" editor_release_map)
+        if(NOT editor_release_map STREQUAL "RELEASE")
+          message(FATAL_ERROR "MR_EDITOR_RELEASE_ONLY requires the Release configuration of ${editor_import}.")
+        endif()
+      endif()
+    endforeach()
+    get_target_property(editor_jolt_type Jolt::Jolt TYPE)
+    get_target_property(editor_jolt_location Jolt::Jolt IMPORTED_LOCATION_RELEASE)
+    file(REAL_PATH "${editor_jolt_location}" editor_jolt_lib)
+    file(REAL_PATH "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib/Jolt.lib" editor_triplet_jolt_lib)
+    if(NOT editor_jolt_type STREQUAL "STATIC_LIBRARY" OR
+        NOT editor_jolt_lib STREQUAL editor_triplet_jolt_lib)
+      message(FATAL_ERROR "MR_EDITOR_RELEASE_ONLY requires static Jolt from the editor triplet.")
+    endif()
+  endif()
   message(STATUS "mr: Jolt config = ${Jolt_CONFIG}")
-  add_executable(mr_jolt_probe sample/physics/probe.cpp)
-  target_link_libraries(mr_jolt_probe PRIVATE Jolt::Jolt mr_build_options)
+  if(NOT MR_EDITOR_RELEASE_ONLY)
+    add_executable(mr_jolt_probe sample/physics/probe.cpp)
+    target_link_libraries(mr_jolt_probe PRIVATE Jolt::Jolt mr_build_options)
 
-  # M10-03: the step host is the first consumer that links the product facade and
-  # Jolt in one process. It is a host-side MrSystem, not a renderer entry.
-  add_executable(mr_physics_step sample/physics/step_host.cpp)
-  target_link_libraries(mr_physics_step PRIVATE libmr_static Jolt::Jolt mr_build_options)
-  add_dependencies(mr_physics_step mr_shaders mr_runtime_assets)
+    # M10-03: the step host is the first consumer that links the product facade and
+    # Jolt in one process. It is a host-side MrSystem, not a renderer entry.
+    add_executable(mr_physics_step sample/physics/step_host.cpp)
+    target_link_libraries(mr_physics_step PRIVATE libmr_static Jolt::Jolt mr_build_options)
+    add_dependencies(mr_physics_step mr_shaders mr_runtime_assets)
+  endif()
 
   # v1.3: the editor's Play mode runs the same host-side Jolt world (a
   # physics_bridge pimpl; the default OFF tree keeps the license census still).
@@ -789,7 +841,7 @@ endif()
 # this one on does not satisfy the other, and both stay off by default so the
 # census, the package whitelist and CTest keep reading the default tree.
 option(MR_PHYSICS_NARROW "Build the self-authored minimal narrow-phase probe (no third-party dependency)" OFF)
-if(MR_PHYSICS_NARROW)
+if(MR_PHYSICS_NARROW AND NOT MR_EDITOR_RELEASE_ONLY)
   message(STATUS "mr: minimal narrow phase = AABB/sphere/capsule, capsule axis pinned to world Y")
   add_executable(mr_narrow_probe sample/physics/narrow_probe.cpp)
   target_link_libraries(mr_narrow_probe PRIVATE mr_build_options)
@@ -802,6 +854,7 @@ endif()
 # also holds four retired ibl_env.* products with no .slang source; packaging
 # MR_SHADER_OUTPUTS ships only the registered products (Windows 106 = 53 variants
 # x 2 formats, Apple 53 metallib) and leaves the orphans where they are.
+if(NOT MR_EDITOR_RELEASE_ONLY)
 install(TARGETS mr RUNTIME DESTINATION .)
 install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mr.map" DESTINATION . OPTIONAL)
 install(FILES ${MR_SHADER_OUTPUTS} DESTINATION shaders)
@@ -853,6 +906,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-licenses.md"
   DESTINATION . COMPONENT sdk)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/sdk-readme.md"
   DESTINATION . RENAME README.md COMPONENT sdk)
+endif()
 
 # Standalone Windows editor candidate. Keep its payload and extra license
 # notices out of both the legacy runtime and SDK installation components.
@@ -926,12 +980,18 @@ if(editor_payload)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/editor-payload.txt" CONTENT "${editor_payload}")
 else()
   file(REMOVE "${CMAKE_BINARY_DIR}/editor-payload.txt")
+  if(MR_EDITOR_RELEASE_ONLY)
+    message(FATAL_ERROR
+      "MR_EDITOR_RELEASE_ONLY requires the standalone Windows x64 Jolt Release editor component. "
+      "See docs/editor-candidate-build.md for the required static vcpkg configuration.")
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
+if(NOT MR_EDITOR_RELEASE_ONLY)
 enable_testing()
 
 add_executable(mr_tests tests/test_math.cpp)
@@ -978,14 +1038,6 @@ set_target_properties(mr_capi_tests PROPERTIES
 target_link_libraries(mr_capi_tests PRIVATE libmr)
 add_test(NAME mr_capi COMMAND mr_capi_tests)
 
-# libmr.so links this archive on Linux; its objects must be position independent
-# or the shared link dies on the first thread-local reference:
-# `relocation R_X86_64_TPOFF32 against stbi__g_failure_reason ... recompile with
-# -fPIC`. MSVC has no such switch, so the Windows artifacts are unchanged. The
-# property is set at the end of the file on purpose: the historical gates pin
-# CMakeLists.txt line numbers, and no earlier line may move.
-set_target_properties(mr_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
 # The C spike host calls sqrtf/fabsf itself; glibc keeps libm out of the default
 # link, so Linux has to name it. Windows has no separate math library.
 if(NOT WIN32)
@@ -1001,3 +1053,8 @@ add_test(NAME mr_pack_failures COMMAND mr_pack_failure_tests)
 add_executable(mr_pack_format_tests tests/test_pack.cpp)
 target_link_libraries(mr_pack_format_tests PRIVATE mr_core)
 add_test(NAME mr_pack_format COMMAND mr_pack_format_tests)
+endif()
+
+# libmr.so links this archive on Linux; its objects must be position independent
+# or the shared link fails on thread-local references. MSVC ignores this property.
+set_target_properties(mr_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
