@@ -722,12 +722,10 @@ set_target_properties(mr_api_host PROPERTIES
 target_link_libraries(mr_api_host PRIVATE libmr)
 target_compile_definitions(mr_api_host PRIVATE
   "MR_HOST_ASSET_ROOT=\"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}\"")
-add_dependencies(mr_api_host mr_shaders mr_runtime_assets)
-add_custom_command(TARGET mr_api_host POST_BUILD
-  COMMAND "${CMAKE_COMMAND}" -E copy_directory
-    "${MR_SHADER_OUTPUT_DIR}" "${CMAKE_BINARY_DIR}/abi/shaders"
-  COMMENT "Copying shader products next to mr_api_host"
-  VERBATIM)
+# abi/shaders is filled once, by mr_interop_host's POST_BUILD below: two
+# POST_BUILD copies into one directory race in a clean parallel build
+# (copy_directory: Permission denied), so this host only orders after it.
+add_dependencies(mr_api_host mr_shaders mr_runtime_assets mr_interop_host)
 
 # ---------------------------------------------------------------------------
 # The static form of the same facade, and the host that adopts SDL handles
