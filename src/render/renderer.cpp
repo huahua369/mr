@@ -3581,14 +3581,27 @@ bool Renderer::endRuntimePose()
 // v1.6.1 Play 编辑解锁: fold the edited baseline into the shared pose table
 // (no runtime overrides, clips frozen at the layer's entry time) so the Scene
 // view's picking and gizmo read what the frozen viewport draws. No-op while
-// the layer is inactive; does NOT mark dirty -- the fold is the point, and
-// the next renderViewport re-folds per its own mode.
+// the layer is inactive; does NOT mark dirty -- the fold is the point.
+// The fold carries the same tail as flushEntityTransforms() (scene bounds,
+// then the shadow fit that reads them): lastFoldedEditedPose_ then claims
+// the full edited-mode draw state truthfully, so a Scene viewport that renders
+// next on a frame without a fixed-step tick skips the dirty fold and still
+// draws the edited pose under its own shadow fit instead of the live pose's.
 void Renderer::foldEditedPose()
 {
     if (!runtimePoseActive_)
         return;
     applyMixerPose(editedAnimationTime_, true);
     applyPoseDerivedState(false);
+    if (animationIndex_ >= 0) {
+        for (const asset::Primitive& primitive : scene_.primitives) {
+            scene_.boundsMin = glm::min(scene_.boundsMin, primitive.boundsMin);
+            scene_.boundsMax = glm::max(scene_.boundsMax, primitive.boundsMax);
+        }
+    } else {
+        recomputeSceneBounds();
+    }
+    updateShadowMatrix(false);
     lastFoldedEditedPose_ = true;
 }
 
