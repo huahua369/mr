@@ -5592,6 +5592,8 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **交接**：新暂存目录 `out/dist/m20-preview-v0.1.0-preview.1-2ce5652/staging/`（编辑器包如上，SDK ZIP 逐字节复用 r2，`tools/check_sdk.py` 通过），11-30 的旧暂存目录原样保留、已被取代。发布稿 `docs/releases/v0.1.0-preview.1.md` 的编辑器散列、验证范围与源码对应关系已改。未打标、未推送、未发布，三步均等作者逐项确认；真实菜单导出、新 vgui 界面的人工过目、编辑器同机位视口回读、干净目标机、跨代码页路径与非 AVX2 CPU 仍未做。
 
+**发布**（同日）：作者回复「继续」后，带说明的标签 `v0.1.0-preview.1` 打在 `45c5390`；master（`3701455..45c5390`，6 个提交，含作者此前未推送的 `f99915d`、`a582382`）与标签经本机代理推送，远端核实与本地一致；vgui `aa4ddbc` 与 OVG `1cd5ba1` 均在各自上游的 master 上。本机没有 `gh`，也没有为工具配置的令牌，Release 由作者在网页上创建：`https://github.com/huahua369/mr/releases/tag/v0.1.0-preview.1`，Pre-release，2026-12-12 发布。发布后经公开 API 核对：三个附件状态均为已上传，编辑器 ZIP 19,121,783 B、SDK ZIP 47,812,692 B、`SHA256SUMS` 203 B，GitHub 计算的 SHA-256 与本地暂存文件逐一相同；正文与发布稿一致（去掉首行标题）。上一段里「未打标、未推送、未发布」到此作废，其后列出的未做项不变。
+
 ## 需尽早拍板的开放项
 
 
