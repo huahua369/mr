@@ -5582,6 +5582,16 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **未做**：历史门禁没有整份重跑（含 M7-03 / M11-08 / M12-01 的抽跑），bash 段的新钉只按工具实测输出核对；`m15-00` 要求的 manifest OFF 树没有恢复；主编译树的 Jolt 取自隔离根 `out/vcpkg_installed_jolt`，那里的 `Jolt.lib` 仍是 VS 更新时被卸掉的 MSVC 14.51 编的（同属 14.x 工具集、由较新的工具集链接是受支持的组合，物理自检已覆盖），没有按当前编译器重建；`out/*-verify.sh` 与本轮的重钉备份都不入库，只在本机。干净目标机、跨代码页路径与非 AVX2 CPU 的验收仍未做。预览版 `v0.1.0-preview.1` 没有打标、推送或发布，并且不宜按现有暂存稿发：暂存的编辑器 ZIP（`dbd35ac6…`）出自 `8509b00`，包内 `mr_editor.exe`（SHA-256 `2e810ae2…`）与上面对照用的旧二进制逐字节相同，带同一条阴影拟合缺陷——M20-03 候选复验记下的「小尺寸隐藏试跑未满足物理自检的两条断言」就是它；它也不含本轮的 vgui 更新与两处构建／渲染修复。发布前应先从含修复的提交重建编辑器候选并重做解包复验（步骤见 `docs/editor-candidate-build.md`），再更新发布稿 `docs/releases/v0.1.0-preview.1.md` 里的编辑器散列；SDK r2 不受影响。
 
+## M20 编辑器候选重建：预览版编辑器换用含修复的源码（2026-12-12，作者选定「重建候选后再发」）
+
+**构建**：从 `2ce5652` 及其钉住的 vgui `aa4ddbc` / OVG `1cd5ba1` 用 `git archive` 导出到独立源码目录（862 个文件，抽查与工作区逐字一致），不带工作区文件，也不复用任何旧对象。配置与 11-29 的候选相同：Ninja Release、钉定的 vcpkg 工具链、目标 `x64-windows-static`、宿主 `x64-windows`、`VCPKG_MANIFEST_FEATURES=jolt`、构建目录内独立的 manifest 安装、显式指定的 `pkgconf.exe`；带 `VSLANG=1033`，烘焙的是英文依赖前缀。与 11-29 的差别只有三处：编译器是 VS 更新后的 `19.52.37032`（当时 `19.52.37029`），vcpkg 包随它重建（32 个包取自二进制缓存，Jolt 5.6.0 经本机代理取源码后现编，manifest 安装共 1.3 分钟），vgui／OVG 在新针上。全量构建 306 步 `0 error / 0 warning`，`Note: including file:` 0 行，`ninja -t deps` 391 个对象依赖全部登记；着色器普查 114 个产物 = 57 DXIL + 57 SPIR-V，验证戳新鲜；组包规则自 11-30 起已在树内，这次没有叠加补丁。
+
+**制品**：通用候选包 `out/dist/m20-editor-candidate-2ce5652/package-a/mr-0.1.0-windows-x64-editor-candidate.zip`，**19,120,660 B**，SHA-256 `7cd38b19b87c596522db79a5d587eeaed8bf76caf05e5fd4a03083990de8b931`；预览包另组两次（`package-preview-a`、`package-preview-b`），**19,121,783 B**，SHA-256 `4f6df179865231259b9507f27dc0e3b32255925636f58c3ea2d16270c11e0f03`，两次逐字节相同。预览包与 11-30 的暂存稿同为 137 项，136 项逐字节相同（57 个 SPIR-V、3 个 GLB、23 个 Fontconfig 文件、51 份许可文本、第三方声明与随包说明），唯一变化的是 `bin/mr_editor.exe`（45,916,672 B，SHA-256 `24eff5969db0ea1669121719822a0e60e9502280b5ed92fe18ba1be5ae96dd46`）。随包说明沿用 11-30 暂存的做法：预览包里放的是预览版编辑器说明 `docs/releases/v0.1.0-preview.1-editor-readme.md`（取 `2ce5652` 提交里的原始字节），不是通用候选说明；这是导出目录里唯一一处覆盖。
+
+**解包复验**：把预览包解到含空格的目录，从独立工作目录、仅系统 `PATH` 启动。`dumpbin` 列出与 11-29 相同的 11 个直接系统 DLL、无延迟导入；Fontconfig 实际加载包内 `etc/fonts/fonts.conf`，着色器取自包内 `bin/shaders`，默认场景载入。物理自检隐藏跑 10 次全过（`scene viewport frozen = 1`、`game viewport moved = 1`、还原到基线，各次 GPU 账本 0 存活）——旧暂存二进制在同一自检下两次未过；可见窗口再跑 1 次同样通过。十一标志合跑 2500 帧退出码 0、GPU 账本 0 存活：包内只带 3 个模型，而 asset 段要挂载开发用的生成夹具 `morph_showcase.glb`，所以这一跑以 `--asset-root` 指向开发树；在裸解包目录里直接跑时该段报 `mount did not land`，其余各段照常走完，这是自检夹具与发行包内容的不匹配，不是产品缺陷。外部夹具 `--selftest-pack` 产出 `PACK ROUND-TRIP OK`，包为 `scene.gltf`、`img0.png`、`scene.bin` 共 12,372 B，SHA-256 `bf27605048fad7c69af0a83e6a6085ebc2b2e1632cd08fc071746802ecae3b88`，与 11-29 记录的真实菜单产包逐字节相同；候选树自建的 `mr_pack --verify` 通过；SDK r2 的动态、静态宿主经 Vulkan 加载该包均 `pack: PASS`、GPU 账本 0 存活，两张 1280×720 回读与 11-29 的基准逐字节相同。候选树补入 70 个生成夹具（与 11-29 同名文件散列一致，已跟踪文件未覆盖）后 CTest **8/8**。
+
+**交接**：新暂存目录 `out/dist/m20-preview-v0.1.0-preview.1-2ce5652/staging/`（编辑器包如上，SDK ZIP 逐字节复用 r2，`tools/check_sdk.py` 通过），11-30 的旧暂存目录原样保留、已被取代。发布稿 `docs/releases/v0.1.0-preview.1.md` 的编辑器散列、验证范围与源码对应关系已改。未打标、未推送、未发布，三步均等作者逐项确认；真实菜单导出、新 vgui 界面的人工过目、编辑器同机位视口回读、干净目标机、跨代码页路径与非 AVX2 CPU 仍未做。
+
 ## 需尽早拍板的开放项
 
 
