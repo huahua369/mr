@@ -30,6 +30,13 @@ struct SceneFramePS
     float4 iblParams;               // x: enabled, y: prefiltered cubemap max mip
     float4 oitParams;               // x: weight depth range in world units
     float4 debugParams;             // x: 0 off, 1 world normals, 2 base color
+    // M21-01/02 cascaded directional shadows. Old fields above keep their
+    // frozen offsets; the cascade block is only read while cascadeParams.x > 1.
+    float4x4 cascadeLightViewProjection[4];
+    float4x4 cascadeCameraView;
+    float4 cascadeShadowParams[4];  // x bias, y normal offset world, z PCF radius, w valid
+    float4 cascadeTexel[4];         // x 1/map size, y world/texel, z split far, w split near
+    float4 cascadeParams;           // x count, y blend, z camera near, w camera far
 };
 
 // Keep in sync with mr::shader::kMaterialTextureSlots. Slots follow the

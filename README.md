@@ -302,6 +302,10 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--shadow-bias V` | 深度 bias，0–0.1，默认 0.0015 |
 | `--shadow-normal-offset V` | normal offset，单位 shadow texel，0–16，默认 2.0 |
 | `--shadow-pcf-radius V` | PCF 半径，单位 texel，0–3，默认 1.0 |
+| `--shadow-cascades N` | 方向光阴影级联数 1–4，默认 1（单张 shadow map，与旧基线逐字节一致）；>1 走 `D32_FLOAT` 纹理数组逐级录制、逐级视锥剔除与片元按视深选级 |
+| `--cascade-lambda V` | 级联分割混合系数 0–1，0 = 均匀切分、1 = 对数切分，默认 0.5；仅级联数 > 1 生效 |
+| `--cascade-distance V` | 最远级联终点，世界单位 ≥ 0，默认 0 = 相机远平面 |
+| `--cascade-blend V` | 相邻级联过渡带宽，0–0.5（占该级距比例），默认 0 |
 | `--no-ibl` | 关闭图像化环境光，回退到半球环境光近似 |
 | `--no-instancing` | 关闭实例化合批，逐 primitive 发一次 draw（用于对比与回归） |
 | `--no-oit` | 关闭逐像素半透明合成，退回 M1 的物体级远到近排序（用于对比与回归） |
@@ -719,7 +723,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 
 ## 已知限制
 
-- 阴影为单张关键方向光 shadow map（默认内置太阳，导入 directional 时由第一个接管），无级联/CSM；PCF 固定 3×3 采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
+- 阴影为关键方向光阴影（默认内置太阳，导入 directional 时由第一个接管）：默认单张 shadow map，`--shadow-cascades 2–4`（或 `MrSceneResourceParams.shadow_cascades`）切到 1–4 级 CSM（`D32_FLOAT` 纹理数组，每级同为 `shadow_map_size`，4 级 2048² 占 64.00 MiB 记入常驻账本；逐级视锥剔除、空级跳过、`cascade_lambda` / `cascade_max_distance` 控制分割、`cascade_blend` 为级间过渡带双采样）；`shadow_cascades == 1` 仍走原单图路径且像素逐字节不变（见 `docs/m21-m27-freeze.md`）。点光/聚光仍不投影；只在透视相机下级联生效（正交/离屏视图回落单图）；PCF 固定 3×3 逐级采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
 - 阴影调试视图只覆盖当前关键光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
 - 天空为启动时生成的程序化立方图（512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产，也不支持运行期改变光照。
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
@@ -732,7 +736,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - KTX2/BasisU（M3-06）：只接受 2D、单层、非立方图、非数组的 KTX2；BasisU 统一转 BC7，不按 GPU 选 BC1/BC3/BC5/ASTC/ETC2；原生 RGBA8 只取 level 0、原生 BC7 直接使用，其它原生格式报出格式名并回退核心图片（不隐式降级）。原生 BC7 无法在 `--no-ktx2` 下转成 RGBA8，缺级原生 BC7 也无法重过滤，二者在没有核心回退图时会使场景加载失败。BasisU 缺级时退回 RGBA8 level 0 + 生成链。同一 KTX2 同时被 sRGB 与线性槽引用时两份视图各存一份 BC7 块（SDL 3.4.14 无 texture view API），但仍只有 RGBA8 单份的一半；不支持 KTX2 立方图/纹理数组/mip 流式/运行时编码，压缩纹理不参与 GPU mip 生成；首次 libktx/BasisU 转码有一次性初始化延迟（Release 25–37 ms、Debug 107–131 ms），同进程后续约 1–3 ms。
 - Draco（M3-07）：只支持三角形网格、必须带 indices、不得带 morph targets，扩展映射中的属性不得 sparse；point cloud/线框/条带、`KHR_mesh_quantization` 量化 accessor 组合（M5-05 显式报错）、meshopt 与运行期编码均未实现。解码在 worker 内一次完成、不可中断，复杂资产的解码延迟与内存峰值仍是已知成本（300 万点级生产资产未压测）。Draco 会重排点/面顺序并旋转角点，本项目只承诺「属性值逐位 + 三角形集合」等价，不承诺索引流逐元素相同；有损量化的误差由资产方导出时决定，渲染器不补偿。`--no-draco` 不是回退路径，压缩位流绝不会被当作几何读取。
 - 多级 LOD 与剔除（M3-09）：选级无时间迟滞，跨越阈值时可见 popping——有状态方案会让单帧截图与长运行分叉，破坏逐字节判定纪律，因此刻意不做。每链只有一个包围球且由**级别 0** 的世界 AABB 求并，细长或各级差异大的链被高估到精的一级；远处轮廓阴影随级别变粗，整链被丢时不再投射阴影。视锥测试仍逐 primitive，不按链合并。`--lod-max-level` 越界（如 9）是报错退出而非钳制；LOD 开关在启动时固定，运行期热切换与逐链 UI 不在本项。`--lod-debug` 超过 512 框静默截断、不 warning。GPU 剔除只作为离线探针存在（`--cull-probe` 逐位姿复核判定），不驱动绘制、运行期每帧不跑，绘制列表仍由 CPU 决定。材质级 `MSFT_lod`、LOD × 蒙皮/变形、按级别驻留的 LOD 流式注册表（M1-08 的按路径键控注册表只做整场景复用，不含逐级淘汰与流式上传）、GPU 驱动渲染（indirect）、每帧剔除与遮挡查询、meshlet/dither、`EXT_meshopt_compression` 未实现。
-- 大场景基准与长稳（M3-10）：`scale_block` 是自产的 60 m 街区块，单张方向光 shadow map（无 CSM）的质量结论只在该尺寸成立；默认自动取景会把整块纳入视野，帧位姿 `culled 0`，剔除判据只能靠 `--benchmark-poses` 的街面近景位姿落实。`--benchmark-poses` 的位姿序列是编译期纯函数、不可配置；13 臂开关矩阵是单样本（只做时间中位比较），±10 % 门禁也只承诺同机、同驱动、同二进制、同会话。常驻账本只汇总 GPU 常驻（几何/索引/图片 mip/实例/调色板/morph/叠加/shadow map/天空/IBL/后处理/目标×2），不含交换链、staging 与驱动内部开销。第三方规模场景不随仓发布，只用 `assets/models/external/` + `MODEL=`/`POSES=`/`SIZE=` 的环境变量协议接入，预算表需按同硬件重新标定。`--heartbeat` 统计所有呈现帧（含加载期 sky-only），与只数就绪帧的 `--frames` 口径不同。长稳臂覆盖稳态与三次运行期换入；Alt-Tab 焦点切换与重复退出重开不在 `scale_block` 上重复，改由 `out/m0-27-window.ps1` 在默认 `pbr_showcase` 上覆盖。
+- 大场景基准与长稳（M3-10）：`scale_block` 是自产的 60 m 街区块，历史质量基线在默认单张方向光 shadow map（`shadow_cascades == 1`，M21 级联为 opt-in）下测得，该结论只在该尺寸与默认路径成立；默认自动取景会把整块纳入视野，帧位姿 `culled 0`，剔除判据只能靠 `--benchmark-poses` 的街面近景位姿落实。`--benchmark-poses` 的位姿序列是编译期纯函数、不可配置；13 臂开关矩阵是单样本（只做时间中位比较），±10 % 门禁也只承诺同机、同驱动、同二进制、同会话。常驻账本只汇总 GPU 常驻（几何/索引/图片 mip/实例/调色板/morph/叠加/shadow map/天空/IBL/后处理/目标×2），不含交换链、staging 与驱动内部开销。第三方规模场景不随仓发布，只用 `assets/models/external/` + `MODEL=`/`POSES=`/`SIZE=` 的环境变量协议接入，预算表需按同硬件重新标定。`--heartbeat` 统计所有呈现帧（含加载期 sky-only），与只数就绪帧的 `--frames` 口径不同。长稳臂覆盖稳态与三次运行期换入；Alt-Tab 焦点切换与重复退出重开不在 `scale_block` 上重复，改由 `out/m0-27-window.ps1` 在默认 `pbr_showcase` 上覆盖。
 - 调试可视化（M3-11）：四个视图只在启动时选择、运行期不能切换，非法值直接退出；`frustum` 画的是首次就绪/换入时冻结的自动取景视锥，此后 orbit/fly/resize 都不会更新，只能从外部观察；`aabb` 与既有线框一样**不做深度测试**（可透过几何看到），上限 4,096 框、超过则 warning 并截断（现测最大 3,119 框未触发），AABB 来自剔除用的保守 bounds 因此可能比网格略大；每帧重写最多约 75k 顶点（~2.4 MB）且只在开启时发生；`normals`/`material` 完全绕过 OIT/Bloom/FXAA 与曝光/ACES，只保留 MSAA 覆盖，不能与普通画面做同观感比较；不替代 `--shadow-map-debug`/`--shadow-frustum-debug`/`--lod-debug`，也没有对象拾取/高亮/文字 HUD/第二视口。
 - 后处理（M3-08）：Bloom 无 firefly clamp（13-tap 已足够，极亮源靠强度校准）、无时间抖动/lens dirt/跨帧累积，升采样原地写回上一级使金字塔不能复用为其他中间纹理；可调的只有阈值与强度两个启动旋钮，knee 系数、级数与采样模式是编译期常量。FXAA 只有一档，无子像素混合与质量预设，对 MASK `discard` 轮廓与 1× 下的透明边缘改善有限，边缘质量主力仍是 4× MSAA。无自动曝光/直方图/眼适应，也没有色差/暗角/景深/运动模糊；开关启动时固定，运行期只有曝光可调（`[`/`]`）；`--shadow-map-debug` 绕过整条后处理。常驻显存为每帧槽 720p 5.87 MiB、1080p 13.18 MiB（金字塔 + LDR 目标，两帧在飞翻倍）。
 - 蒙皮：仅线性混合蒙皮（LBS），不做对偶四元数；每顶点最多 4 个影响，`JOINTS_1..n` 被忽略；法线/切线用混合矩阵线性部分变换而非逐关节逆转置，强非均匀关节缩放下有偏差；蒙皮行列式符号变化不自动翻转烘焙绕序；无 CPU 蒙皮回退、调色板压缩或蒙皮实例合批优化，调色板静止时仍每帧上传；单 skin 1024 关节、全局 65536 矩阵上限，超限回退绑定姿态；蒙皮网格节点自身 TRS 按 glTF 规范忽略；`--shadow-frustum-debug` 线框不随蒙皮姿态更新。

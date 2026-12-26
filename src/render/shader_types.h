@@ -68,7 +68,31 @@ struct SceneFramePS
     // x: 0 off, 1 normals, 2 material, 3 screen-space ao. Line debug views leave
     // it zero so the scene shader takes the untouched lighting path.
     glm::vec4 debugParams;
+    // M21-01/02 cascaded directional shadows. Everything above keeps its frozen
+    // offset; the cascade block is appended and is only read while
+    // cascadeParams.x > 1, so the single-map path stays byte-identical.
+    glm::mat4 cascadeLightViewProjection[4];
+    glm::mat4 cascadeCameraView;
+    // Per cascade: x depth bias (NDC z), y normal offset (world), z PCF radius
+    // (texels), w 1 when the layer has casters this frame, 0 for an empty layer.
+    glm::vec4 cascadeShadowParams[4];
+    // Per cascade: x 1 / shadow map size, y world units per texel, z split far
+    // (view-space depth), w split near.
+    glm::vec4 cascadeTexel[4];
+    // x active cascade count, y blend band ratio, z camera near, w camera far.
+    glm::vec4 cascadeParams;
 };
+static_assert(sizeof(SceneFramePS) == 688, "SceneFramePS drifted from 688 B");
+static_assert(offsetof(SceneFramePS, cascadeLightViewProjection) == 224,
+    "SceneFramePS.cascadeLightViewProjection drifted from offset 224");
+static_assert(offsetof(SceneFramePS, cascadeCameraView) == 480,
+    "SceneFramePS.cascadeCameraView drifted from offset 480");
+static_assert(offsetof(SceneFramePS, cascadeShadowParams) == 544,
+    "SceneFramePS.cascadeShadowParams drifted from offset 544");
+static_assert(offsetof(SceneFramePS, cascadeTexel) == 608,
+    "SceneFramePS.cascadeTexel drifted from offset 608");
+static_assert(offsetof(SceneFramePS, cascadeParams) == 672,
+    "SceneFramePS.cascadeParams drifted from offset 672");
 
 // Texture slots follow the bind order in scene_shade.slang: baseColor,
 // metallicRoughness, normal, occlusion, emissive, specular, specularColor,
@@ -350,7 +374,7 @@ static_assert(offsetof(SceneDrawVS, model) == 0);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
 static_assert(offsetof(SceneDrawVS, skinOffset) == 128);
 static_assert(offsetof(SceneDrawVS, morphOffset) == 132);
-static_assert(sizeof(SceneFramePS) == 224);
+static_assert(sizeof(SceneFramePS) == 688);
 static_assert(offsetof(SceneFramePS, lightViewProjection) == 80);
 static_assert(offsetof(SceneFramePS, shadowParams) == 144);
 static_assert(offsetof(SceneFramePS, shadowTexel) == 160);

@@ -246,6 +246,11 @@ _GROUPS = [
             ("bias", ctypes.c_float),
             ("normal_offset_texels", ctypes.c_float),
             ("pcf_radius", ctypes.c_float),
+            # M21-00 appended the cascade tail beyond the V0 span; the mirror
+            # carries all 40 bytes so the round trip exercises the tail too.
+            ("cascade_lambda", ctypes.c_float),
+            ("cascade_max_distance", ctypes.c_float),
+            ("cascade_blend", ctypes.c_float),
         ],
         {
             "shadows": 0,
@@ -254,6 +259,9 @@ _GROUPS = [
             "bias": 0.002,
             "normal_offset_texels": 3.0,
             "pcf_radius": 2.0,
+            "cascade_lambda": 0.75,
+            "cascade_max_distance": 60.0,
+            "cascade_blend": 0.2,
         },
         "shadow",
         (),
@@ -371,8 +379,10 @@ _GROUPS_TIER_B = [
             ("morph", ctypes.c_uint32),
             ("ibl", ctypes.c_uint32),
             ("shadow_map_size", ctypes.c_int32),
+            # M21-00 appended the cascade count beyond the V0 span.
+            ("shadow_cascades", ctypes.c_uint32),
         ],
-        {"skinning": 0, "morph": 0, "ibl": 0, "shadow_map_size": 1024},
+        {"skinning": 0, "morph": 0, "ibl": 0, "shadow_map_size": 1024, "shadow_cascades": 3},
         "scene_resource",
         (),
     ),

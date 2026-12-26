@@ -859,6 +859,13 @@ MR_API MrResult mr_set_shadow_params(MrRenderer* renderer, const MrShadowParams*
         session->renderer.setShadowBias(params->bias);
         session->renderer.setShadowNormalOffsetTexels(params->normal_offset_texels);
         session->renderer.setShadowPcfRadius(params->pcf_radius);
+        // The M21-00 tail applies only when the caller's span reaches it; a v0
+        // host leaves the three cascade tunables at whatever they already are.
+        if (params->size >= MR_SHADOW_PARAMS_CASCADE_SIZE) {
+            session->renderer.setShadowCascadeLambda(params->cascade_lambda);
+            session->renderer.setShadowCascadeMaxDistance(params->cascade_max_distance);
+            session->renderer.setShadowCascadeBlend(params->cascade_blend);
+        }
     });
 }
 
@@ -876,6 +883,11 @@ MR_API MrResult mr_get_shadow_params(MrRenderer* renderer, MrShadowParams* param
         params->bias = value.shadowBias();
         params->normal_offset_texels = value.shadowNormalOffsetTexels();
         params->pcf_radius = value.shadowPcfRadius();
+        if (params->size >= MR_SHADOW_PARAMS_CASCADE_SIZE) {
+            params->cascade_lambda = value.shadowCascadeLambda();
+            params->cascade_max_distance = value.shadowCascadeMaxDistance();
+            params->cascade_blend = value.shadowCascadeBlend();
+        }
     });
 }
 
@@ -1296,6 +1308,9 @@ MR_API MrResult mr_set_scene_resource_params(
         session->renderer.setMorphEnabled(params->morph != 0u);
         session->renderer.setIblEnabled(params->ibl != 0u);
         session->renderer.setShadowMapSize(params->shadow_map_size);
+        if (params->size >= MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE) {
+            session->renderer.setShadowCascades(params->shadow_cascades);
+        }
     });
 }
 
@@ -1321,6 +1336,9 @@ MR_API MrResult mr_get_scene_resource_params(
         // texture is created, so a host that asked for 128 reads 128 back and sees
         // a 256 map on the device.
         params->shadow_map_size = value.shadowMapSizeRequested();
+        if (params->size >= MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE) {
+            params->shadow_cascades = value.shadowCascadesRequested();
+        }
     });
 }
 

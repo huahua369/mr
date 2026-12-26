@@ -257,7 +257,12 @@ extern "C"
 
     /* The shadow pass and its filter. shadow_map_debug also forces the shadow
      * pass on, and, exactly as the startup path does, takes screen-space
-     * transmission out of the frame while it is on. */
+     * transmission out of the frame while it is on.
+     *
+     * M21-00 appended the three cascade tunables after the V0 span. lambda and
+     * blend are fractions, max_distance is world units; a host that declares
+     * only MR_SHADOW_PARAMS_V0_SIZE leaves them untouched, and a host that
+     * declares MR_SHADOW_PARAMS_CASCADE_SIZE applies the trio as one group. */
     typedef struct MrShadowParams
     {
         uint32_t size;
@@ -267,13 +272,23 @@ extern "C"
         float bias;
         float normal_offset_texels;
         float pcf_radius;
+        float cascade_lambda;
+        float cascade_max_distance;
+        float cascade_blend;
     } MrShadowParams;
 
 /* Span of the layout first published: every field through pcf_radius. */
 #define MR_SHADOW_PARAMS_V0_SIZE MR_FIELD_SPAN(MrShadowParams, pcf_radius)
 
+/* Span of the M21-00 tail: the three cascade tunables through cascade_blend. */
+#define MR_SHADOW_PARAMS_CASCADE_SIZE \
+    MR_FIELD_SPAN(MrShadowParams, cascade_blend)
+
+/* Highest cascade count the renderer accepts; 1 keeps the single shadow map. */
+#define MR_SHADOW_MAX_CASCADES 4u
+
 #define MR_SHADOW_PARAMS_INIT \
-    { (uint32_t)sizeof(MrShadowParams), 0, 0, 0, 0.0f, 0.0f, 0.0f }
+    { (uint32_t)sizeof(MrShadowParams), 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }
 
     /* Screen-space ambient occlusion strength and reach. Both are inert unless
      * the scene was created with AO on, because that switch decides which
@@ -509,14 +524,22 @@ extern "C"
         uint32_t morph;
         uint32_t ibl;
         int32_t shadow_map_size;
+        /* Shadow cascade count requested for the next scene load (M21-00):
+         * stored as written, clamped to 1..4 when the shadow resources are
+         * sized, and 1 keeps the single-map path. */
+        uint32_t shadow_cascades;
     } MrSceneResourceParams;
 
 /* Span of the layout first published: every field through shadow_map_size. */
 #define MR_SCENE_RESOURCE_PARAMS_V0_SIZE \
     MR_FIELD_SPAN(MrSceneResourceParams, shadow_map_size)
 
+/* Span of the M21-00 tail: the cascade count through shadow_cascades. */
+#define MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE \
+    MR_FIELD_SPAN(MrSceneResourceParams, shadow_cascades)
+
 #define MR_SCENE_RESOURCE_PARAMS_INIT \
-    { (uint32_t)sizeof(MrSceneResourceParams), 0, 0, 0, 0 }
+    { (uint32_t)sizeof(MrSceneResourceParams), 0, 0, 0, 0, 0 }
 
     /* Group 12, struct half: whether the scene's clips advance at all. The clip
      * a load picks is the other half of the group, and it is a string, which no

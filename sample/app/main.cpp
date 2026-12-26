@@ -46,6 +46,10 @@ struct Options
     float shadowBias = 0.0015f;
     float shadowNormalOffset = 2.0f;
     float shadowPcfRadius = 1.0f;
+    int shadowCascades = 1;
+    float cascadeLambda = 0.5f;
+    float cascadeDistance = 0.0f;
+    float cascadeBlend = 0.0f;
     bool ibl = true;
     bool instancing = true;
     bool oit = true;
@@ -150,6 +154,10 @@ void printUsage()
         "  --shadow-bias V      shadow depth bias 0..0.1 (default 0.0015)\n"
         "  --shadow-normal-offset V  normal offset in shadow texels (default 2.0)\n"
         "  --shadow-pcf-radius V     PCF radius in shadow texels (default 1.0)\n"
+        "  --shadow-cascades N  directional shadow cascades, 1-4 (default 1 = single map)\n"
+        "  --cascade-lambda V   cascade split mix, 0 = uniform, 1 = logarithmic (default 0.5)\n"
+        "  --cascade-distance V farthest cascade endpoint in world units, 0 = camera far (default 0)\n"
+        "  --cascade-blend V    transition band between cascades, 0-0.5 of the slice span (default 0)\n"
         "  --no-ibl             use the hemispheric ambient approximation instead of IBL\n"
         "  --no-instancing      issue one draw per primitive instead of batching instances\n"
         "  --no-oit             blend transparent draws by object order instead of per fragment\n"
@@ -335,6 +343,44 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
             if (!parseFloat(argv[++index], options.shadowPcfRadius, 0.0f, 3.0f)) {
                 mr::logError("Shadow PCF radius must be between 0 and 3 texels.");
+                return false;
+            }
+        } else if (argument == "--shadow-cascades") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --shadow-cascades");
+                return false;
+            }
+            int value = 0;
+            if (!parseInteger(argv[++index], value, 1, 4)) {
+                mr::logError("Shadow cascade count must be between 1 and 4.");
+                return false;
+            }
+            options.shadowCascades = value;
+        } else if (argument == "--cascade-lambda") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --cascade-lambda");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.cascadeLambda, 0.0f, 1.0f)) {
+                mr::logError("Cascade lambda must be between 0 and 1.");
+                return false;
+            }
+        } else if (argument == "--cascade-distance") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --cascade-distance");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.cascadeDistance, 0.0f, 100000.0f)) {
+                mr::logError("Cascade max distance must be between 0 and 100000.");
+                return false;
+            }
+        } else if (argument == "--cascade-blend") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for --cascade-blend");
+                return false;
+            }
+            if (!parseFloat(argv[++index], options.cascadeBlend, 0.0f, 0.5f)) {
+                mr::logError("Cascade blend must be between 0 and 0.5.");
                 return false;
             }
         } else if (argument == "--no-ibl") {
@@ -1078,6 +1124,10 @@ int main(int argc, char** argv)
         rendererConfig.shadowBias = options.shadowBias;
         rendererConfig.shadowNormalOffsetTexels = options.shadowNormalOffset;
         rendererConfig.shadowPcfRadius = options.shadowPcfRadius;
+        rendererConfig.shadowCascadeLambda = options.cascadeLambda;
+        rendererConfig.shadowCascadeMaxDistance = options.cascadeDistance;
+        rendererConfig.shadowCascadeBlend = options.cascadeBlend;
+        rendererConfig.shadowCascades = static_cast<std::uint32_t>(options.shadowCascades);
         rendererConfig.ibl = options.ibl;
         rendererConfig.instancing = options.instancing;
         rendererConfig.oit = options.oit;

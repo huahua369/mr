@@ -17,6 +17,7 @@
 #include "render/picking.h"
 #include "render/post.h"
 #include "render/shader_types.h"
+#include "render/shadow.h"
 
 #include <SDL3/SDL_gpu.h>
 
@@ -124,6 +125,12 @@ struct RendererConfig
     float shadowBias = 0.0015f;
     float shadowNormalOffsetTexels = 2.0f;
     float shadowPcfRadius = 1.0f;
+    // M21-00 cascade tunables; the tier B request is consumed at the load tail
+    // that sizes the shadow resources with the count clamped to 1..4.
+    float shadowCascadeLambda = 0.5f;
+    float shadowCascadeMaxDistance = 0.0f;
+    float shadowCascadeBlend = 0.0f;
+    std::uint32_t shadowCascades = 1;
     bool animation = true;
     std::string animationSelection;
     float animationTime = 0.0f;
@@ -607,6 +614,9 @@ public:
     void setShadowBias(float bias);
     void setShadowNormalOffsetTexels(float texels);
     void setShadowPcfRadius(float radius);
+    void setShadowCascadeLambda(float lambda);
+    void setShadowCascadeMaxDistance(float distance);
+    void setShadowCascadeBlend(float blend);
     void setAoIntensity(float intensity);
     void setAoRadius(float radius);
     void setInstancingEnabled(bool enabled);
@@ -633,6 +643,9 @@ public:
     float shadowBias() const { return shadowBias_; }
     float shadowNormalOffsetTexels() const { return shadowNormalOffsetTexels_; }
     float shadowPcfRadius() const { return shadowPcfRadius_; }
+    float shadowCascadeLambda() const { return shadowCascadeLambda_; }
+    float shadowCascadeMaxDistance() const { return shadowCascadeMaxDistance_; }
+    float shadowCascadeBlend() const { return shadowCascadeBlend_; }
     float aoIntensity() const { return config_.aoIntensity; }
     float aoRadius() const { return config_.aoRadius; }
     bool instancingEnabled() const { return instancingEnabled_; }
@@ -657,6 +670,7 @@ public:
     void setMorphEnabled(bool enabled);
     void setIblEnabled(bool enabled);
     void setShadowMapSize(int size);
+    void setShadowCascades(std::uint32_t cascades);
     void setAnimationEnabled(bool enabled);
     void setAnimationSelection(const std::string& selection);
     void setLodDebug(bool enabled);
@@ -678,6 +692,7 @@ public:
     bool morphRequested() const { return config_.morph; }
     bool iblRequested() const { return config_.ibl; }
     int shadowMapSizeRequested() const { return config_.shadowMapSize; }
+    std::uint32_t shadowCascadesRequested() const { return config_.shadowCascades; }
     bool animationRequested() const { return config_.animation; }
     const std::string& animationSelectionRequested() const { return config_.animationSelection; }
     bool lodDebugRequested() const { return config_.lodDebug; }
@@ -1286,6 +1301,9 @@ private:
         glm::mat4 projection{1.0f};
         glm::vec3 position{0.0f};
         float radius = 1.0f;
+        float nearZ = 0.05f;
+        float farZ = 1000.0f;
+        bool perspective = true;
     };
 
     // One retirement group is everything a swap gave up: the textures and the
@@ -1441,6 +1459,14 @@ private:
     void releaseSpriteInstanceBuffers();
 
     bool createShadowResources(std::string& error);
+    // M21-01: per-frame cascade matrices from the active camera. `perspective`
+    // is false for an orthographic viewport, which stays on the legacy single map.
+    void updateShadowCascadeData(
+        const glm::mat4& view,
+        const glm::mat4& projection,
+        float nearZ,
+        float farZ,
+        bool perspective);
     bool createIblTextures(std::string& error);
     bool createIblResources(std::string& error);
     bool createIblPlaceholders(std::string& error);
@@ -2041,6 +2067,15 @@ private:
     float shadowBias_ = 0.0015f;
     float shadowNormalOffsetTexels_ = 2.0f;
     float shadowPcfRadius_ = 1.0f;
+    float shadowCascadeLambda_ = 0.5f;
+    float shadowCascadeMaxDistance_ = 0.0f;
+    float shadowCascadeBlend_ = 0.0f;
+    // M21-01 live cascade count (texture-array layers) and per-frame cascade fit.
+    // The mode flag is false for the legacy single map and orthographic views.
+    std::uint32_t shadowCascadeCount_ = 1;
+    bool shadowCascadeMode_ = false;
+    std::array<shadow::Cascade, shadow::kMaxCascades> shadowCascades_{};
+    std::array<bool, shadow::kMaxCascades> shadowCascadeEmpty_{};
 
     // The key directional starts as the built-in sun and may be replaced by the
     // first imported directional. Point/spot entries live in lightsPS_ and do
@@ -2134,6 +2169,10 @@ private:
     std::vector<InstanceBatch> transparentBatches_;
     std::vector<InstanceBatch> transmissionBatches_;
     std::vector<InstanceBatch> shadowBatches_;
+    // M21-01 cascade culling results: one list per cascade layer, empty in the
+    // legacy single-map path.
+    std::array<std::vector<DrawItem>, shadow::kMaxCascades> shadowCascadeDraws_;
+    std::array<std::vector<InstanceBatch>, shadow::kMaxCascades> shadowCascadeBatches_;
     // Packed per frame as [opaque instances | transparent | transmission |
     // shadow casters]; every batch range above indexes into it.
     std::vector<shader::SceneDrawVS> instanceScratch_;

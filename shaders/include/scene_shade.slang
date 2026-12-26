@@ -104,7 +104,7 @@ ConstantBuffer<SceneLightsPS> lightsPS : register(b2, space3);
 #if defined(MR_VULKAN)
 #if MR_MAT_SLOTS == 0
 [[vk::binding(0, 2)]]
-Sampler2D<float> shadowMap;
+Sampler2DArray<float> shadowMap;
 [[vk::binding(1, 2)]]
 SamplerCube<float4> irradianceCube;
 [[vk::binding(2, 2)]]
@@ -115,7 +115,7 @@ Sampler2D<float4> brdfLut;
 [[vk::binding(0, 2)]]
 Sampler2D<float4> baseColorTexture;
 [[vk::binding(1, 2)]]
-Sampler2D<float> shadowMap;
+Sampler2DArray<float> shadowMap;
 [[vk::binding(2, 2)]]
 SamplerCube<float4> irradianceCube;
 [[vk::binding(3, 2)]]
@@ -148,7 +148,7 @@ Sampler2D<float4> anisotropyTexture;
 [[vk::binding(11, 2)]]
 Sampler2D<float4> iridescenceThicknessTexture;
 [[vk::binding(12, 2)]]
-Sampler2D<float> shadowMap;
+Sampler2DArray<float> shadowMap;
 [[vk::binding(13, 2)]]
 SamplerCube<float4> irradianceCube;
 [[vk::binding(14, 2)]]
@@ -161,7 +161,7 @@ Sampler2D<float4> brdfLut;
 #else
 #if MR_MAT_SLOTS == 0
 [[vk::binding(0, 2)]]
-Texture2D<float> shadowMap : register(t0, space2);
+Texture2DArray<float> shadowMap : register(t0, space2);
 [[vk::binding(1, 2)]]
 SamplerState shadowSampler : register(s0, space2);
 
@@ -186,7 +186,7 @@ Texture2D<float4> baseColorTexture : register(t0, space2);
 SamplerState baseColorSampler : register(s0, space2);
 
 [[vk::binding(2, 2)]]
-Texture2D<float> shadowMap : register(t1, space2);
+Texture2DArray<float> shadowMap : register(t1, space2);
 [[vk::binding(3, 2)]]
 SamplerState shadowSampler : register(s1, space2);
 
@@ -266,7 +266,7 @@ Texture2D<float4> iridescenceThicknessTexture : register(t11, space2);
 SamplerState iridescenceThicknessSampler : register(s11, space2);
 
 [[vk::binding(24, 2)]]
-Texture2D<float> shadowMap : register(t12, space2);
+Texture2DArray<float> shadowMap : register(t12, space2);
 [[vk::binding(25, 2)]]
 SamplerState shadowSampler : register(s12, space2);
 
@@ -715,11 +715,86 @@ float3 shadeDirectLightLayered(
     return (diffuseWeight * baseColor / PI + specular) * radiance * nDotL * shadow;
 }
 
+// M21 per-cascade lookup: the depth array holds one layer per cascade; each
+// layer carries its own matrix, bias, normal offset, PCF radius and texel size.
+float sampleCascadeShadow(float3 worldPosition, float3 geometricNormal, uint cascade)
+{
+    float4 params = framePS.cascadeShadowParams[cascade];
+    if (params.w < 0.5)
+    {
+        return 1.0;
+    }
+
+    float3 toLight = -framePS.lightDirectionIntensity.xyz;
+    float3 offsetDirection = dot(geometricNormal, toLight) < 0.0
+        ? -geometricNormal
+        : geometricNormal;
+    float3 offsetPosition = worldPosition + offsetDirection * params.y;
+    float4 shadowClip = mul(framePS.cascadeLightViewProjection[cascade], float4(offsetPosition, 1.0));
+    float3 shadowNdc = shadowClip.xyz / shadowClip.w;
+    if (shadowNdc.x < -1.0 || shadowNdc.x > 1.0 ||
+        shadowNdc.y < -1.0 || shadowNdc.y > 1.0 ||
+        shadowNdc.z < 0.0 || shadowNdc.z > 1.0)
+    {
+        return 1.0;
+    }
+
+    float2 shadowUv = float2(shadowNdc.x * 0.5 + 0.5, 0.5 - shadowNdc.y * 0.5);
+    float receiverDepth = shadowNdc.z - params.x;
+    float radius = params.z;
+    float2 texel = framePS.cascadeTexel[cascade].xx;
+    float layer = float(cascade);
+
+    float visibility = 0.0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+    {
+        [unroll] for (int x = -1; x <= 1; ++x)
+        {
+            float2 uv = saturate(shadowUv + float2(x, y) * texel * radius);
+            float storedDepth = MR_SAMPLE_LEVEL(shadowMap, shadowSampler, float3(uv, layer), 0.0);
+            visibility += receiverDepth <= storedDepth ? 1.0 : 0.0;
+        }
+    }
+    return visibility * (1.0 / 9.0);
+}
+
 float sampleDirectionalShadow(float3 worldPosition, float3 geometricNormal)
 {
     if (framePS.shadowParams.w < 0.5)
     {
         return 1.0;
+    }
+    if (framePS.cascadeParams.x > 1.5)
+    {
+        const uint count = uint(framePS.cascadeParams.x);
+        const float viewDepth = -(mul(framePS.cascadeCameraView,
+            float4(worldPosition, 1.0)).z);
+        uint cascade = 0u;
+        [unroll] for (uint index = 0u; index < 4u; ++index)
+        {
+            if (index < count && viewDepth > framePS.cascadeTexel[index].z)
+            {
+                cascade = index + 1u;
+            }
+        }
+        cascade = min(cascade, count - 1u);
+        float shadow = sampleCascadeShadow(worldPosition, geometricNormal, cascade);
+        const float blend = framePS.cascadeParams.y;
+        if (blend > 0.0 && cascade + 1u < count)
+        {
+            const float splitNear = cascade == 0u
+                ? framePS.cascadeParams.z
+                : framePS.cascadeTexel[cascade - 1u].z;
+            const float splitFar = framePS.cascadeTexel[cascade].z;
+            const float band = blend * max(splitFar - splitNear, 0.0);
+            if (band > 1.0e-5 && viewDepth > splitFar - band)
+            {
+                const float t = saturate((viewDepth - (splitFar - band)) / band);
+                shadow = lerp(shadow,
+                    sampleCascadeShadow(worldPosition, geometricNormal, cascade + 1u), t);
+            }
+        }
+        return shadow;
     }
 
     // Offset toward the light so back faces of double-sided geometry do not
@@ -750,7 +825,7 @@ float sampleDirectionalShadow(float3 worldPosition, float3 geometricNormal)
         [unroll] for (int x = -1; x <= 1; ++x)
         {
             float2 uv = saturate(shadowUv + float2(x, y) * texel * radius);
-            float storedDepth = MR_SAMPLE_LEVEL(shadowMap, shadowSampler, uv, 0.0);
+            float storedDepth = MR_SAMPLE_LEVEL(shadowMap, shadowSampler, float3(uv, 0.0), 0.0);
             visibility += receiverDepth <= storedDepth ? 1.0 : 0.0;
         }
     }

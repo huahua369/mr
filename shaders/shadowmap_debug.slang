@@ -7,10 +7,10 @@ ConstantBuffer<ShadowDebugPSUniforms> uniforms : register(b0, space3);
 
 #if defined(MR_VULKAN)
 [[vk::binding(0, 2)]]
-Sampler2D<float> shadowDepth;
+Sampler2DArray<float> shadowDepth;
 #else
 [[vk::binding(0, 2)]]
-Texture2D<float> shadowDepth : register(t0, space2);
+Texture2DArray<float> shadowDepth : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState shadowDepthSampler : register(s0, space2);
@@ -62,7 +62,24 @@ float4 PSMain(VSOutput input) : SV_Target
         return float4(bars, 1.0);
     }
 
-    const float depth = MR_SAMPLE_LEVEL(shadowDepth, shadowDepthSampler, mapUv, 0.0);
+    const uint cascadeCount = uint(uniforms.params.z + 0.5);
+    float2 mapUvLayer = mapUv;
+    uint layer = 0u;
+    bool tileValid = true;
+    if (cascadeCount > 1u)
+    {
+        // 2x2 tiles: top-left = cascade 0, top-right = 1, bottom-left = 2,
+        // bottom-right = 3; slots beyond the live count stay background.
+        const float2 tile = min(floor(mapUv * 2.0), 1.0);
+        layer = uint(tile.x) + uint(tile.y) * 2u;
+        mapUvLayer = frac(mapUv * 2.0);
+        tileValid = layer < cascadeCount;
+    }
+
+    const float depth = tileValid
+        ? MR_SAMPLE_LEVEL(shadowDepth, shadowDepthSampler,
+            float3(mapUvLayer, float(layer)), 0.0)
+        : 1.0;
     float3 color;
     if (depth >= 0.99999)
     {
@@ -76,8 +93,10 @@ float4 PSMain(VSOutput input) : SV_Target
     }
 
     // Outline the square map so empty texels are distinguishable from the bars.
-    const float2 edgeDistance = min(mapUv, 1.0 - mapUv);
-    const float borderWidth = 2.0 * max(fwidth(mapUv.x), fwidth(mapUv.y));
+    const float2 edgeDistance = cascadeCount > 1u
+        ? min(mapUvLayer, 1.0 - mapUvLayer)
+        : min(mapUv, 1.0 - mapUv);
+    const float borderWidth = 2.0 * max(fwidth(mapUvLayer.x), fwidth(mapUvLayer.y));
     if (min(edgeDistance.x, edgeDistance.y) <= borderWidth)
     {
         color = float3(0.5, 0.55, 0.62);

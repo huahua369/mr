@@ -9,7 +9,9 @@
 #include "render/frustum.h"
 #include "render/mip.h"
 #include "render/oit.h"
+#include "render/pass_common.h"
 #include "render/shader_types.h"
+#include "render/shadow.h"
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_iostream.h>
@@ -295,26 +297,11 @@ constexpr SDL_GPUTextureFormat kOitWeightsFormat = SDL_GPU_TEXTUREFORMAT_R16G16_
 // about 1.6 ms of box filtering on the reference machine.
 constexpr std::uint32_t kFilterBandRows = 32u;
 
-// The background and the IBL sources are generated on the GPU from the same
-// analytic sky, so no HDR asset is required and reflections cannot disagree
-// with what is drawn behind the scene.
-constexpr std::uint32_t kCubeFaceCount = 6;
-constexpr std::uint32_t kSkyCubeSize = 512;
-constexpr std::uint32_t kSkyCubeMipLevels = 8;
-constexpr std::uint32_t kIrradianceCubeSize = 32;
-constexpr std::uint32_t kIrradianceSourceMip = 2;
-constexpr std::uint32_t kPrefilterSize = 128;
-constexpr std::uint32_t kPrefilterMipLevels = 8;
-constexpr std::uint32_t kBrdfLutSize = 256;
-
 const glm::vec3 kLightDirection = glm::normalize(glm::vec3(-0.5f, -0.85f, 0.35f));
 constexpr float kLightIntensity = 4.4f;
 const glm::vec3 kLightColor(1.0f, 0.94f, 0.85f);
 const glm::vec3 kSkyAmbient(0.22f, 0.28f, 0.38f);
 const glm::vec3 kGroundAmbient(0.060f, 0.065f, 0.075f);
-const glm::vec3 kSkyZenith(0.055f, 0.11f, 0.22f);
-const glm::vec3 kSkyHorizon(0.44f, 0.53f, 0.66f);
-const glm::vec3 kGroundColor(0.055f, 0.062f, 0.075f);
 
 static_assert(sizeof(asset::Vertex) == 96);
 
@@ -393,6 +380,8 @@ bool supportsMsaaSampleCount(gpu::Device& device, int samples, bool oit)
     }
     return !oit || SDL_GPUTextureSupportsSampleCount(device.handle(), kOitWeightsFormat, count);
 }
+
+} // namespace
 
 shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
 {
@@ -488,6 +477,8 @@ shader::SceneMaterialPS makeMaterialUniform(const asset::Material& material)
     }
     return uniforms;
 }
+
+namespace {
 
 // The M6-04 ladder only has stages for a material whose bound maps are a prefix
 // of the bind order: the narrow entries name baseColor and nothing else, so a
@@ -975,6 +966,12 @@ bool Renderer::initialize(
     shadowsEnabled_ = config.shadows || config.shadowDebug ||
         config.shadowMapDebug || config.shadowFrustumDebug;
     shadowMapSize_ = std::clamp(config.shadowMapSize, 256, 4096);
+    shadowCascadeCount_ = shadow::sanitizeCascadeCount(config.shadowCascades);
+    shadowCascadeLambda_ = shadow::sanitizeLambda(config.shadowCascadeLambda);
+    shadowCascadeMaxDistance_ = std::isfinite(config.shadowCascadeMaxDistance)
+        ? std::max(config.shadowCascadeMaxDistance, 0.0f)
+        : 0.0f;
+    shadowCascadeBlend_ = shadow::sanitizeBlend(config.shadowCascadeBlend);
     shadowBias_ = std::max(config.shadowBias, 0.0f);
     shadowNormalOffsetTexels_ = std::max(config.shadowNormalOffsetTexels, 0.0f);
     shadowPcfRadius_ = std::max(config.shadowPcfRadius, 0.0f);
@@ -1277,10 +1274,14 @@ void Renderer::logSceneSummary(double importMs)
         static_cast<unsigned long long>(totalLod0Triangles),
         scene_.lodChains.size(),
         totalLodLevels);
-    logInfo("Directional shadows: %s | %dx%d D32 | bias %.5f | normal offset %.1f texels (%.4f world) | PCF %.1f texels | %zu casters",
+    logInfo("Directional shadows: %s | %dx%d D32 x %u cascade(s) | lambda %.2f | max distance %.0f | blend %.2f | bias %.5f | normal offset %.1f texels (%.4f world) | PCF %.1f texels | %zu casters",
         shadowsEnabled_ ? "on" : "off",
         shadowMapSize_,
         shadowMapSize_,
+        shadowCascadeCount_,
+        shadowCascadeLambda_,
+        shadowCascadeMaxDistance_,
+        shadowCascadeBlend_,
         shadowBias_,
         shadowNormalOffsetTexels_,
         shadowNormalOffsetTexels_ * shadowWorldTexelSize_,
@@ -1431,7 +1432,8 @@ void Renderer::logResidentMemory() const
         overlays += spriteTextureBytes_;
     }
     const std::size_t shadowMap = shadowMap_
-        ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ * kDepthBytes
+        ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ *
+            shadowCascadeCount_ * kDepthBytes
         : 0;
     const std::size_t sky = skyCubeEnabled_
         ? mipChainTexels(kSkyCubeSize, kSkyCubeSize, kSkyCubeMipLevels) *
@@ -1736,10 +1738,22 @@ void Renderer::shutdown()
     transparentDraws_.clear();
     transmissionDraws_.clear();
     shadowDraws_.clear();
+    for (std::vector<DrawItem>& draws : shadowCascadeDraws_) {
+        draws.clear();
+    }
+    for (std::vector<InstanceBatch>& batches : shadowCascadeBatches_) {
+        batches.clear();
+    }
     opaqueBatches_.clear();
     transparentBatches_.clear();
     transmissionBatches_.clear();
     shadowBatches_.clear();
+    for (std::vector<DrawItem>& draws : shadowCascadeDraws_) {
+        draws.clear();
+    }
+    for (std::vector<InstanceBatch>& batches : shadowCascadeBatches_) {
+        batches.clear();
+    }
     instanceScratch_.clear();
     instanceCapacity_ = 0;
     lodOverlayScratch_.clear();
@@ -1800,6 +1814,10 @@ void Renderer::shutdown()
     shadowViewProjection_ = glm::mat4(1.0f);
     shadowWorldTexelSize_ = 1.0f;
     shadowMapSize_ = 2048;
+    shadowCascadeCount_ = 1;
+    shadowCascadeMode_ = false;
+    shadowCascades_.fill(shadow::Cascade{});
+    shadowCascadeEmpty_.fill(true);
     shadowsEnabled_ = true;
     shadowBias_ = 0.0015f;
     shadowNormalOffsetTexels_ = 2.0f;
@@ -4088,6 +4106,39 @@ void Renderer::setShadowPcfRadius(float radius)
     logInfo("Knob: shadow PCF radius %.3f texels", shadowPcfRadius_);
 }
 
+void Renderer::setShadowCascadeLambda(float lambda)
+{
+    const float stored = shadow::sanitizeLambda(lambda);
+    if (config_.shadowCascadeLambda == lambda && shadowCascadeLambda_ == stored) {
+        return;
+    }
+    config_.shadowCascadeLambda = lambda;
+    shadowCascadeLambda_ = stored;
+    logInfo("Knob: shadow cascade lambda %.3f", shadowCascadeLambda_);
+}
+
+void Renderer::setShadowCascadeMaxDistance(float distance)
+{
+    const float stored = std::isfinite(distance) ? std::max(distance, 0.0f) : 0.0f;
+    if (config_.shadowCascadeMaxDistance == distance && shadowCascadeMaxDistance_ == stored) {
+        return;
+    }
+    config_.shadowCascadeMaxDistance = distance;
+    shadowCascadeMaxDistance_ = stored;
+    logInfo("Knob: shadow cascade max distance %.3f world units", shadowCascadeMaxDistance_);
+}
+
+void Renderer::setShadowCascadeBlend(float blend)
+{
+    const float stored = shadow::sanitizeBlend(blend);
+    if (config_.shadowCascadeBlend == blend && shadowCascadeBlend_ == stored) {
+        return;
+    }
+    config_.shadowCascadeBlend = blend;
+    shadowCascadeBlend_ = stored;
+    logInfo("Knob: shadow cascade blend %.3f", shadowCascadeBlend_);
+}
+
 void Renderer::setAoIntensity(float intensity)
 {
     if (config_.aoIntensity == intensity) {
@@ -4311,6 +4362,16 @@ void Renderer::setShadowMapSize(int size)
         size);
 }
 
+void Renderer::setShadowCascades(std::uint32_t cascades)
+{
+    if (config_.shadowCascades == cascades) {
+        return;
+    }
+    config_.shadowCascades = cascades;
+    logInfo("Knob: shadow cascade count request %u (clamped 1-4 and rebuilt on the next scene load)",
+        static_cast<unsigned>(cascades));
+}
+
 void Renderer::setAnimationEnabled(bool enabled)
 {
     if (config_.animation == enabled) {
@@ -4477,17 +4538,20 @@ void Renderer::setGltfLightsEnabled(bool enabled)
 bool Renderer::rebuildStaleResources(std::string& error)
 {
     const int requestedShadowMapSize = std::clamp(config_.shadowMapSize, 256, 4096);
-    if (requestedShadowMapSize != shadowMapSize_) {
+    const std::uint32_t requestedCascades = shadow::sanitizeCascadeCount(config_.shadowCascades);
+    if (requestedShadowMapSize != shadowMapSize_ || requestedCascades != shadowCascadeCount_) {
         // The tail's caller has waited every frame fence, which is what makes
         // dropping the live map here as safe as the scratch streams above it.
         shadowMapSize_ = requestedShadowMapSize;
+        shadowCascadeCount_ = requestedCascades;
         shadowMap_.reset();
         shadowSampler_.reset();
         if (!createShadowResources(error)) {
             error = "Shadow map rebuild: " + error;
             return false;
         }
-        logInfo("Knob: shadow map rebuilt at %dx%d", shadowMapSize_, shadowMapSize_);
+        logInfo("Knob: shadow map rebuilt at %dx%d x %u cascade(s)",
+            shadowMapSize_, shadowMapSize_, shadowCascadeCount_);
     }
 
     if (config_.ibl != iblResourcesRequested_) {
@@ -6101,8 +6165,10 @@ bool Renderer::createInstanceBuffers(std::string& error)
 
 bool Renderer::createInstanceBuffers(std::size_t primitiveCount, std::string& error)
 {
-    // Worst case: every primitive is both camera-visible and a shadow caster.
-    instanceCapacity_ = static_cast<std::uint32_t>(primitiveCount) * 2u;
+    // Worst case: every primitive is camera-visible and a caster in every
+    // cascade layer. The default single cascade keeps the historical 2x.
+    const std::uint32_t cascadeLayers = shadow::sanitizeCascadeCount(config_.shadowCascades);
+    instanceCapacity_ = static_cast<std::uint32_t>(primitiveCount) * (1u + cascadeLayers);
     const Uint32 byteSize =
         instanceCapacity_ * static_cast<Uint32>(sizeof(shader::SceneDrawVS));
 
@@ -8438,7 +8504,8 @@ bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entr
         keyLightColor_ != environmentLightColor_ || keyLightIntensity_ != environmentLightIntensity_);
     const bool rebuildIbl = config_.ibl != iblResourcesRequested_;
     const bool refilterIbl = newSky && iblEnabled_ && !rebuildIbl;
-    const bool rebuildShadow = std::clamp(config_.shadowMapSize, 256, 4096) != shadowMapSize_;
+    const bool rebuildShadow = std::clamp(config_.shadowMapSize, 256, 4096) != shadowMapSize_ ||
+        shadow::sanitizeCascadeCount(config_.shadowCascades) != shadowCascadeCount_;
     // Never refilter the old sky in place while the candidate can still fail.
     // Allocate replacements only for resources this swap actually changes.
     auto sky = checkpointIf(newSky, skyCube_, environmentLightDirection_,
@@ -8446,7 +8513,8 @@ bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entr
     auto ibl = checkpointIf(rebuildIbl || refilterIbl, irradianceCube_, prefilteredCube_, brdfLut_);
     auto iblState = checkpointIf(rebuildIbl, iblFilterPipeline_, brdfLutPipeline_,
         iblEnabled_, iblResourcesRequested_, iblPrefilterMaxMip_);
-    auto shadow = checkpointIf(rebuildShadow, shadowMap_, shadowSampler_, shadowMapSize_);
+    auto shadow = checkpointIf(
+        rebuildShadow, shadowMap_, shadowSampler_, shadowMapSize_, shadowCascadeCount_);
     if (newSky) {
         skyCube_ = createSkyCubeTexture(error);
         if (!skyCube_ || !generateSkyCube(error)) {
@@ -8831,10 +8899,12 @@ bool Renderer::createShadowResources(std::string& error)
 {
     shadowMap_ = createTexture(
         *device_,
+        SDL_GPU_TEXTURETYPE_2D_ARRAY,
         kDepthFormat,
         SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
         static_cast<Uint32>(shadowMapSize_),
         static_cast<Uint32>(shadowMapSize_),
+        static_cast<Uint32>(shadowCascadeCount_),
         1,
         SDL_GPU_SAMPLECOUNT_1,
         "directional-shadow-map",
@@ -8940,79 +9010,6 @@ bool Renderer::createSkyCubeResources(std::string& error)
     }
 
     skyCubeEnabled_ = true;
-    return true;
-}
-
-bool Renderer::generateSkyCube(std::string& error)
-{
-    const auto start = std::chrono::steady_clock::now();
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
-    if (!command) {
-        error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
-        return false;
-    }
-
-    shader::SkyCubePSUniforms uniforms{};
-    uniforms.lightDirectionIntensity = glm::vec4(keyLightDirection_, keyLightIntensity_);
-    uniforms.lightColor = glm::vec4(keyLightColor_, 0.0f);
-    uniforms.skyZenith = glm::vec4(kSkyZenith, 0.0f);
-    uniforms.skyHorizon = glm::vec4(kSkyHorizon, 0.0f);
-    uniforms.groundColor = glm::vec4(kGroundColor, 0.0f);
-    environmentLightDirection_ = keyLightDirection_;
-    environmentLightColor_ = keyLightColor_;
-    environmentLightIntensity_ = keyLightIntensity_;
-
-    std::uint32_t passCount = 0;
-    bool failed = false;
-
-    for (Uint32 level = 0; level < kSkyCubeMipLevels && !failed; ++level) {
-        const Uint32 levelSize = kSkyCubeSize >> level;
-        for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
-            uniforms.face = glm::vec4(static_cast<float>(face), 0.0f, 0.0f, 0.0f);
-            failed = !runCubeFacePass(
-                command,
-                skyCube_.get(),
-                face,
-                level,
-                levelSize,
-                skyCubePipeline_.get(),
-                &uniforms,
-                sizeof(uniforms),
-                nullptr,
-                0,
-                error);
-            if (failed) {
-                break;
-            }
-            ++passCount;
-        }
-    }
-
-    if (failed) {
-        SDL_CancelGPUCommandBuffer(command);
-        return false;
-    }
-
-    if (!submitAndAwait(command, error)) {
-        return false;
-    }
-
-    const double elapsedMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-
-    std::size_t texels = 0;
-    for (Uint32 level = 0; level < kSkyCubeMipLevels; ++level) {
-        const std::size_t levelSize = kSkyCubeSize >> level;
-        texels += levelSize * levelSize;
-    }
-
-    logInfo("Sky cubemap: %u per face (%u mips), %u passes | %.1f ms | %.2f MiB resident",
-        kSkyCubeSize,
-        kSkyCubeMipLevels,
-        passCount,
-        elapsedMs,
-        static_cast<double>(texels * kCubeFaceCount * 8) / (1024.0 * 1024.0));
     return true;
 }
 
@@ -9404,202 +9401,6 @@ void Renderer::releaseIblResources()
     iblPrefilterMaxMip_ = 0.0f;
 }
 
-bool Renderer::runCubeFacePass(
-    SDL_GPUCommandBuffer* command,
-    SDL_GPUTexture* target,
-    Uint32 face,
-    Uint32 level,
-    Uint32 levelSize,
-    SDL_GPUGraphicsPipeline* pipeline,
-    const void* uniforms,
-    std::size_t uniformSize,
-    const SDL_GPUTextureSamplerBinding* samplerBindings,
-    Uint32 samplerBindingCount,
-    std::string& error)
-{
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = target;
-    colorTarget.mip_level = level;
-    colorTarget.layer_or_depth_plane = face;
-    // The fullscreen triangle covers every texel of this mip, so the previous
-    // content is never read; DONT_CARE also keeps D3D12 on its fast clear path.
-    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        error = std::string("SDL_BeginGPURenderPass failed for a cubemap face: ") + SDL_GetError();
-        return false;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-    if (samplerBindingCount > 0) {
-        SDL_BindGPUFragmentSamplers(renderPass, 0, samplerBindings, samplerBindingCount);
-    }
-    SDL_PushGPUFragmentUniformData(
-        command,
-        0,
-        uniforms,
-        static_cast<Uint32>(uniformSize));
-
-    const SDL_GPUViewport viewport{ 0.0f, 0.0f, static_cast<float>(levelSize), static_cast<float>(levelSize), 0.0f, 1.0f };
-    const SDL_Rect scissor{ 0, 0, static_cast<int>(levelSize), static_cast<int>(levelSize) };
-    SDL_SetGPUViewport(renderPass, &viewport);
-    SDL_SetGPUScissor(renderPass, &scissor);
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
-    return true;
-}
-
-bool Renderer::runBrdfLutPass(SDL_GPUCommandBuffer* command, Uint32 size, std::string& error)
-{
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = brdfLut_.get();
-    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass = SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        error = std::string("SDL_BeginGPURenderPass failed for the BRDF LUT: ") + SDL_GetError();
-        return false;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, brdfLutPipeline_.get());
-
-    const SDL_GPUViewport viewport{ 0.0f, 0.0f, static_cast<float>(size), static_cast<float>(size), 0.0f, 1.0f };
-    const SDL_Rect scissor{ 0, 0, static_cast<int>(size), static_cast<int>(size) };
-    SDL_SetGPUViewport(renderPass, &viewport);
-    SDL_SetGPUScissor(renderPass, &scissor);
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
-    return true;
-}
-
-bool Renderer::precomputeIbl(std::string& error)
-{
-    const auto start = std::chrono::steady_clock::now();
-
-    SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_->handle());
-    if (!command) {
-        error = std::string("SDL_AcquireGPUCommandBuffer failed: ") + SDL_GetError();
-        return false;
-    }
-
-    std::uint32_t passCount = 0;
-    bool failed = false;
-
-    // The filter reads the same cubemap that is drawn as the background.
-    SDL_GPUTextureSamplerBinding skyBinding{};
-    skyBinding.texture = skyCube_.get();
-    skyBinding.sampler = cubeSampler_.get();
-
-    shader::IblFilterPSUniforms filterUniforms{};
-    if (!failed) {
-        filterUniforms.sourceParams = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
-            filterUniforms.faceParams = glm::vec4(
-                static_cast<float>(face),
-                0.0f,
-                static_cast<float>(kIrradianceSourceMip),
-                0.0f);
-            failed = !runCubeFacePass(
-                command,
-                irradianceCube_.get(),
-                face,
-                0,
-                kIrradianceCubeSize,
-                iblFilterPipeline_.get(),
-                &filterUniforms,
-                sizeof(filterUniforms),
-                &skyBinding,
-                1,
-                error);
-            if (failed) {
-                break;
-            }
-            ++passCount;
-        }
-    }
-
-    if (!failed) {
-        filterUniforms.sourceParams = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
-        for (Uint32 level = 0; level < kPrefilterMipLevels; ++level) {
-            const Uint32 levelSize = kPrefilterSize >> level;
-            const float roughness = static_cast<float>(level) / static_cast<float>(kPrefilterMipLevels - 1);
-            const float sourceMip =
-                roughness * static_cast<float>(kSkyCubeMipLevels - 1);
-
-            filterUniforms.faceParams = glm::vec4(
-                0.0f,
-                roughness,
-                sourceMip,
-                0.0f);
-
-            for (Uint32 face = 0; face < kCubeFaceCount; ++face) {
-                filterUniforms.faceParams.x = static_cast<float>(face);
-                failed = !runCubeFacePass(
-                    command,
-                    prefilteredCube_.get(),
-                    face,
-                    level,
-                    levelSize,
-                    iblFilterPipeline_.get(),
-                    &filterUniforms,
-                    sizeof(filterUniforms),
-                    &skyBinding,
-                    1,
-                    error);
-                if (failed) {
-                    break;
-                }
-                ++passCount;
-            }
-
-            if (failed) {
-                break;
-            }
-        }
-    }
-
-    if (!failed) {
-        failed = !runBrdfLutPass(command, kBrdfLutSize, error);
-        ++passCount;
-    }
-
-    if (failed) {
-        SDL_CancelGPUCommandBuffer(command);
-        return false;
-    }
-
-    if (!submitAndAwait(command, error)) {
-        return false;
-    }
-
-    const double elapsedMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-
-    std::size_t prefilterTexels = 0;
-    for (Uint32 level = 0; level < kPrefilterMipLevels; ++level) {
-        const std::size_t levelSize = kPrefilterSize >> level;
-        prefilterTexels += levelSize * levelSize;
-    }
-
-    const std::size_t residentBytes =
-        static_cast<std::size_t>(kIrradianceCubeSize) * kIrradianceCubeSize * kCubeFaceCount * 8
-        + prefilterTexels * kCubeFaceCount * 8
-        + static_cast<std::size_t>(kBrdfLutSize) * kBrdfLutSize * 4;
-    logInfo("Image-based lighting: irradiance %u, prefilter %u (%u mips) from sky mip chain %u, BRDF LUT %u | %u passes | %.1f ms | %.2f MiB resident",
-        kIrradianceCubeSize,
-        kPrefilterSize,
-        kPrefilterMipLevels,
-        kSkyCubeMipLevels,
-        kBrdfLutSize,
-        passCount,
-        elapsedMs,
-        static_cast<double>(residentBytes) / (1024.0 * 1024.0));
-    return true;
-}
-
 // Rebuilds the key uniforms and both pools from scene_.lights. The load calls
 // this with updateActivation=true, which is where the Forward+ decision, the
 // shadow switch and the zero-intensity warning live; a runtime write calls it
@@ -9941,6 +9742,30 @@ void Renderer::updateShadowMatrix(bool logDetails)
             texelSize);
     }
 }
+void Renderer::updateShadowCascadeData(
+    const glm::mat4& view,
+    const glm::mat4& projection,
+    float nearZ,
+    float farZ,
+    bool perspective)
+{
+    shadowCascadeEmpty_.fill(true);
+    shadowCascadeMode_ = shadowsEnabled_ && shadowCascadeCount_ > 1u && perspective;
+    if (!shadowCascadeMode_) {
+        return;
+    }
+
+    shadow::CameraFrustum camera =
+        shadow::makeCameraFrustum(view, projection, nearZ, farZ);
+    shadow::CascadeConfig config{};
+    config.count = shadowCascadeCount_;
+    config.lambda = shadowCascadeLambda_;
+    config.maxDistance = shadowCascadeMaxDistance_;
+    config.blend = shadowCascadeBlend_;
+    config.mapSize = static_cast<std::uint32_t>(shadowMapSize_);
+    shadowCascades_ = shadow::buildCascades(camera, keyLightDirection_, config);
+}
+
 bool Renderer::uploadShadowDebugLines(std::string& error)
 {
     overlayLineBuffer_.reset();
@@ -12274,6 +12099,9 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
         }
         view.position = viewport.view.position;
         view.radius = glm::length(viewport.view.target - viewport.view.position);
+        view.nearZ = viewport.view.nearPlane;
+        view.farZ = viewport.view.farPlane;
+        view.perspective = viewport.view.projection == 0;
     }
 
     applyPendingForwardPlusSwitch();
@@ -12419,6 +12247,13 @@ void Renderer::buildDrawList(
     transparentDraws_.clear();
     transmissionDraws_.clear();
     shadowDraws_.clear();
+    for (std::vector<DrawItem>& draws : shadowCascadeDraws_) {
+        draws.clear();
+    }
+    for (std::vector<InstanceBatch>& batches : shadowCascadeBatches_) {
+        batches.clear();
+    }
+    shadowCascadeEmpty_.fill(true);
     lastCulledPrimitives_ = 0;
     lastLodCulledPrimitives_ = 0;
     lastTrianglesDrawn_ = 0;
@@ -12428,7 +12263,15 @@ void Renderer::buildDrawList(
     Frustum frustum;
     frustum.fromViewProjection(viewProjection);
     Frustum lightFrustum;
-    lightFrustum.fromViewProjection(shadowViewProjection_);
+    if (!shadowCascadeMode_) {
+        lightFrustum.fromViewProjection(shadowViewProjection_);
+    }
+    std::array<Frustum, shadow::kMaxCascades> cascadeFrusta{};
+    if (shadowCascadeMode_) {
+        for (std::uint32_t index = 0; index < shadowCascadeCount_; ++index) {
+            cascadeFrusta[index].fromViewProjection(shadowCascades_[index].fit.viewProjection);
+        }
+    }
     const glm::vec3 cameraPosition =
         cameraPositionOverride ? *cameraPositionOverride : camera_.position();
     updateLodChoices(cameraPosition);
@@ -12471,9 +12314,17 @@ void Renderer::buildDrawList(
 
         if (shadowsEnabled_ &&
             primitive.alphaMode != asset::AlphaMode::Blend &&
-            !lodSkipped &&
-            lightFrustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
-            shadowDraws_.push_back(item);
+            !lodSkipped) {
+            if (shadowCascadeMode_) {
+                for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+                    if (cascadeFrusta[cascade].intersects(
+                            primitive.boundsMin, primitive.boundsMax)) {
+                        shadowCascadeDraws_[cascade].push_back(item);
+                    }
+                }
+            } else if (lightFrustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
+                shadowDraws_.push_back(item);
+            }
         }
 
         if (!frustum.intersects(primitive.boundsMin, primitive.boundsMax)) {
@@ -12546,24 +12397,48 @@ void Renderer::buildDrawList(
             return left.depthSquared < right.depthSquared;
         });
 
-    std::sort(
-        shadowDraws_.begin(),
-        shadowDraws_.end(),
-        [this](const DrawItem& left, const DrawItem& right) {
-            const asset::Primitive& leftPrimitive =
-                scene_.primitives[left.primitive];
-            const asset::Primitive& rightPrimitive =
-                scene_.primitives[right.primitive];
-            if (leftPrimitive.material != rightPrimitive.material) {
-                return leftPrimitive.material < rightPrimitive.material;
+    const auto shadowOrder = [this](const DrawItem& left, const DrawItem& right) {
+        const asset::Primitive& leftPrimitive =
+            scene_.primitives[left.primitive];
+        const asset::Primitive& rightPrimitive =
+            scene_.primitives[right.primitive];
+        if (leftPrimitive.material != rightPrimitive.material) {
+            return leftPrimitive.material < rightPrimitive.material;
+        }
+        return left.primitive < right.primitive;
+    };
+    std::sort(shadowDraws_.begin(), shadowDraws_.end(), shadowOrder);
+    std::uint32_t shadowCasters = static_cast<std::uint32_t>(shadowDraws_.size());
+    if (shadowCascadeMode_) {
+        shadowCasters = 0;
+        for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+            std::vector<DrawItem>& draws = shadowCascadeDraws_[cascade];
+            std::sort(draws.begin(), draws.end(), shadowOrder);
+            if (!draws.empty()) {
+                ++shadowCasters;
             }
-            return left.primitive < right.primitive;
-        });
+        }
+        // Report distinct primitives reachable by any layer rather than layer
+        // duplicates. The lists are sorted by primitive within material, so a
+        // small dedup over the four lists is enough for the counter.
+        std::vector<std::uint32_t> seen;
+        seen.reserve(
+            shadowCascadeDraws_[0].size() + shadowCascadeDraws_[1].size() +
+            shadowCascadeDraws_[2].size() + shadowCascadeDraws_[3].size());
+        for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+            for (const DrawItem& item : shadowCascadeDraws_[cascade]) {
+                seen.push_back(item.primitive);
+            }
+        }
+        std::sort(seen.begin(), seen.end());
+        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+        shadowCasters = static_cast<std::uint32_t>(seen.size());
+    }
 
     lastVisiblePrimitives_ =
         static_cast<std::uint32_t>(opaqueDraws_.size() + transparentDraws_.size() +
             transmissionDraws_.size());
-    lastShadowCasters_ = static_cast<std::uint32_t>(shadowDraws_.size());
+    lastShadowCasters_ = shadowCasters;
 
     // Four regions share one instance buffer: opaque, then transparent, then
     // transmission, then shadow casters. Without OIT, blended draws never merge
@@ -12617,7 +12492,18 @@ void Renderer::buildDrawList(
         true,
         transparentBatches_);
     appendRegion(transmissionDraws_, false, true, transmissionBatches_);
-    appendRegion(shadowDraws_, instancingEnabled_, false, shadowBatches_);
+    if (shadowCascadeMode_) {
+        for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+            appendRegion(
+                shadowCascadeDraws_[cascade],
+                instancingEnabled_,
+                false,
+                shadowCascadeBatches_[cascade]);
+            shadowCascadeEmpty_[cascade] = shadowCascadeBatches_[cascade].empty();
+        }
+    } else {
+        appendRegion(shadowDraws_, instancingEnabled_, false, shadowBatches_);
+    }
 }
 
 SDL_GPUGraphicsPipeline* Renderer::pipelineFor(
@@ -12768,6 +12654,10 @@ void Renderer::renderContent(
     const glm::vec3 cameraPosition =
         viewOverride ? viewOverride->position : camera_.position();
     const float cameraRadius = viewOverride ? viewOverride->radius : camera_.radius();
+    const float cameraNear = viewOverride ? viewOverride->nearZ : camera_.nearPlane();
+    const float cameraFar = viewOverride ? viewOverride->farZ : camera_.farPlane();
+    const bool perspectiveCamera = viewOverride ? viewOverride->perspective : true;
+    updateShadowCascadeData(view, projection, cameraNear, cameraFar, perspectiveCamera);
 
     // Sprite batches sort against the view that records this pass, so a viewport
     // gets its own order. The upload precedes the HDR pass because that pass
@@ -12875,6 +12765,39 @@ void Renderer::renderContent(
             0.0f,
             0.0f,
             0.0f);
+        framePS.cascadeParams = glm::vec4(
+            shadowCascadeMode_ ? static_cast<float>(shadowCascadeCount_) : 1.0f,
+            shadowCascadeBlend_,
+            cameraNear,
+            cameraFar);
+        framePS.cascadeCameraView = view;
+        if (shadowCascadeMode_) {
+            const float baseTexel = shadowCascades_[0].fit.worldTexelSize;
+            for (std::uint32_t index = 0; index < shadow::kMaxCascades; ++index) {
+                const shadow::Cascade& cascade = shadowCascades_[index];
+                framePS.cascadeLightViewProjection[index] = cascade.fit.viewProjection;
+                float bias = shadowBias_;
+                if (index < shadowCascadeCount_ && baseTexel > 1.0e-6f) {
+                    bias *= std::clamp(cascade.fit.worldTexelSize / baseTexel, 1.0f, 4.0f);
+                }
+                framePS.cascadeShadowParams[index] = glm::vec4(
+                    bias,
+                    shadowNormalOffsetTexels_ * cascade.fit.worldTexelSize,
+                    shadowPcfRadius_,
+                    (index < shadowCascadeCount_ && !shadowCascadeEmpty_[index]) ? 1.0f : 0.0f);
+                framePS.cascadeTexel[index] = glm::vec4(
+                    1.0f / static_cast<float>(shadowMapSize_),
+                    cascade.fit.worldTexelSize,
+                    cascade.splitFar,
+                    cascade.splitNear);
+            }
+        } else {
+            for (std::uint32_t index = 0; index < shadow::kMaxCascades; ++index) {
+                framePS.cascadeLightViewProjection[index] = glm::mat4(1.0f);
+                framePS.cascadeShadowParams[index] = glm::vec4(0.0f);
+                framePS.cascadeTexel[index] = glm::vec4(0.0f);
+            }
+        }
     }
 
     // The transmission pass reads back the resolved colour and keeps depth
@@ -13525,79 +13448,6 @@ void Renderer::drawTransmissionBatches(
     }
 }
 
-void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& frame)
-{
-    lastShadowDrawCalls_ = 0;
-    lastShadowInstances_ = 0;
-    if (!shadowsEnabled_ || !shadowMap_ || shadowBatches_.empty() ||
-        !shadowPipelines_[static_cast<std::size_t>(VertexVariant::Static)]) {
-        return;
-    }
-
-    SDL_GPUDepthStencilTargetInfo depthTarget{};
-    depthTarget.texture = shadowMap_.get();
-    depthTarget.clear_depth = 1.0f;
-    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
-    depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-    depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-
-    SDL_GPURenderPass* renderPass =
-        SDL_BeginGPURenderPass(command, nullptr, 0, &depthTarget);
-    if (!renderPass) {
-        return;
-    }
-
-    SDL_GPUBufferBinding vertexBindings[2]{};
-    vertexBindings[0].buffer = vertexBuffer_;
-    vertexBindings[1].buffer = frame.instanceBuffer.get();
-    SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
-
-    SDL_GPUBufferBinding indexBinding{};
-    indexBinding.buffer = indexBuffer_;
-    indexBinding.offset = 0;
-    SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-
-    shader::SceneFrameVS frameVS{};
-    frameVS.viewProjection = shadowViewProjection_;
-    SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
-
-    SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
-    std::uint8_t boundVariant = kNoVariantBound;
-    for (const InstanceBatch& batch : shadowBatches_) {
-        const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
-        SDL_GPUGraphicsPipeline* pipeline =
-            shadowPipelines_[static_cast<std::size_t>(variant)];
-        if (pipeline != currentPipeline) {
-            SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-            currentPipeline = pipeline;
-        }
-        bindVariantStorage(renderPass, frame, variant, boundVariant);
-
-        const shader::SceneMaterialPS materialPS =
-            makeMaterialUniform(scene_.materials[batch.key.material]);
-        SDL_PushGPUFragmentUniformData(command, 0, &materialPS, sizeof(materialPS));
-
-        const MaterialBinding& binding = materialBindings_[batch.key.material];
-        SDL_GPUTextureSamplerBinding textureBinding{};
-        textureBinding.texture = binding.slots[0].texture;
-        textureBinding.sampler = binding.slots[0].sampler;
-        SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
-
-        SDL_DrawGPUIndexedPrimitives(
-            renderPass,
-            batch.key.indexCount,
-            batch.instanceCount,
-            batch.key.firstIndex,
-            0,
-            batch.firstInstance);
-        ++lastShadowDrawCalls_;
-        lastShadowInstances_ += batch.instanceCount;
-    }
-
-    SDL_EndGPURenderPass(renderPass);
-}
-
 void Renderer::renderSky(
     SDL_GPUCommandBuffer* command,
     SDL_GPURenderPass* renderPass,
@@ -13618,322 +13468,6 @@ void Renderer::renderSky(
     SDL_BindGPUFragmentSamplers(renderPass, 0, &binding, 1);
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    ++lastDrawCalls_;
-}
-
-void Renderer::renderTonemap(
-    SDL_GPUCommandBuffer* command,
-    SDL_GPUTexture* sourceColor,
-    SDL_GPUTexture* target,
-    SDL_GPUGraphicsPipeline* pipeline,
-    bool encodeSrgb,
-    const FrameResources& frame)
-{
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = target;
-    colorTarget.clear_color = SDL_FColor{ 0.0f, 0.0f, 0.0f, 1.0f };
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass =
-        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        return;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-
-    const bool resolveOit = oitComposited(frame);
-    SDL_GPUTextureSamplerBinding textureBindings[4]{};
-    textureBindings[0].texture = sourceColor;
-    textureBindings[0].sampler = samplerEntries_[defaultSamplerIndex_].sampler.get();
-    textureBindings[1].texture =
-        resolveOit ? frame.oitAccum.get() : oitPlaceholderAccum_.get();
-    textureBindings[1].sampler = textureBindings[0].sampler;
-    textureBindings[2].texture =
-        resolveOit ? frame.oitWeights.get() : oitPlaceholderWeights_.get();
-    textureBindings[2].sampler = textureBindings[0].sampler;
-    const bool bloomComposite = bloomEnabled_ && frame.bloomMips[0];
-    textureBindings[3].texture =
-        bloomComposite ? frame.bloomMips[0].get() : bloomPlaceholder_.get();
-    textureBindings[3].sampler = postSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 4);
-
-    shader::TonemapPSUniforms uniforms{};
-    uniforms.exposure = exposure_;
-    uniforms.outputSrgb = encodeSrgb ? 1u : 0u;
-    uniforms.oitEnabled = resolveOit ? 1u : 0u;
-    uniforms.bloomEnabled = bloomComposite ? 1u : 0u;
-    uniforms.bloomIntensity = bloomIntensity_;
-    uniforms.debugView = debugShadingCode(config_.debugView);
-    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
-
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
-    ++lastDrawCalls_;
-}
-
-void Renderer::runBloomPass(
-    SDL_GPUCommandBuffer* command,
-    SDL_GPUTexture* source,
-    SDL_GPUTexture* target,
-    SDL_GPUGraphicsPipeline* pipeline,
-    const shader::BloomPSUniforms& uniforms,
-    bool prefilter,
-    const FrameResources& frame)
-{
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = target;
-    // The upsample pass draws onto the parent level additively, so the stored
-    // value is what matters; every pass writes the whole target.
-    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass =
-        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        return;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-
-    if (prefilter) {
-        // The prefilter shader declares all three sampler slots, so a disabled
-        // OIT still needs live descriptors; the uniform's .w then tells the
-        // shader to skip the resolve and keep the raw HDR colour.
-        const bool resolveOit = oitComposited(frame);
-        SDL_GPUTextureSamplerBinding bindings[3]{};
-        bindings[0].texture = source;
-        bindings[0].sampler = postSampler_.get();
-        bindings[1].texture = resolveOit ? frame.oitAccum.get() : oitPlaceholderAccum_.get();
-        bindings[1].sampler = postSampler_.get();
-        bindings[2].texture =
-            resolveOit ? frame.oitWeights.get() : oitPlaceholderWeights_.get();
-        bindings[2].sampler = postSampler_.get();
-        SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 3);
-    } else {
-        SDL_GPUTextureSamplerBinding binding{};
-        binding.texture = source;
-        binding.sampler = postSampler_.get();
-        SDL_BindGPUFragmentSamplers(renderPass, 0, &binding, 1);
-    }
-
-    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
-    ++lastDrawCalls_;
-}
-
-void Renderer::renderBloom(
-    SDL_GPUCommandBuffer* command,
-    SDL_GPUTexture* sourceColor,
-    const FrameResources& frame)
-{
-    const bool resolveOit = oitComposited(frame);
-
-    shader::BloomPSUniforms uniforms{};
-    uniforms.thresholdKnee = glm::vec4(
-        bloomThreshold_,
-        bloom::kneeFor(bloomThreshold_),
-        exposure_,
-        resolveOit ? 1.0f : 0.0f);
-
-    // Level 0: half-resolution threshold of the composited 1x HDR target. The
-    // box taps sit half a source texel off the level-0 centre, which lands on
-    // the four source texel centres of the 2x2 block each level-0 texel covers.
-    uniforms.texelSize = glm::vec4(
-        1.0f / static_cast<float>(targetWidth_),
-        1.0f / static_cast<float>(targetHeight_),
-        0.0f,
-        0.0f);
-    runBloomPass(
-        command,
-        sourceColor,
-        frame.bloomMips[0].get(),
-        bloomPrefilterPipeline_.get(),
-        uniforms,
-        true,
-        frame);
-
-    for (std::uint32_t level = 1; level < kBloomLevelCount; ++level) {
-        const std::uint32_t sourceWidth = bloom::levelSize(
-            static_cast<std::uint32_t>(targetWidth_), level - 1);
-        const std::uint32_t sourceHeight = bloom::levelSize(
-            static_cast<std::uint32_t>(targetHeight_), level - 1);
-        uniforms.texelSize = glm::vec4(
-            1.0f / static_cast<float>(sourceWidth),
-            1.0f / static_cast<float>(sourceHeight),
-            0.0f,
-            0.0f);
-        runBloomPass(
-            command,
-            frame.bloomMips[level - 1].get(),
-            frame.bloomMips[level].get(),
-            bloomDownsamplePipeline_.get(),
-            uniforms,
-            false,
-            frame);
-    }
-
-    // Upsample from the smallest level back to level 0, each step tent-filtered
-    // and added onto the level below (the pipeline carries ONE/ONE blending).
-    for (std::uint32_t level = kBloomLevelCount - 1; level >= 1; --level) {
-        const std::uint32_t sourceWidth = bloom::levelSize(
-            static_cast<std::uint32_t>(targetWidth_), level);
-        const std::uint32_t sourceHeight = bloom::levelSize(
-            static_cast<std::uint32_t>(targetHeight_), level);
-        uniforms.texelSize = glm::vec4(
-            1.0f / static_cast<float>(sourceWidth),
-            1.0f / static_cast<float>(sourceHeight),
-            0.0f,
-            0.0f);
-        runBloomPass(
-            command,
-            frame.bloomMips[level].get(),
-            frame.bloomMips[level - 1].get(),
-            bloomUpsamplePipeline_.get(),
-            uniforms,
-            false,
-            frame);
-    }
-}
-
-void Renderer::renderFxaa(
-    SDL_GPUCommandBuffer* command,
-    SDL_GPUTexture* source,
-    SDL_GPUTexture* target,
-    SDL_GPUGraphicsPipeline* pipeline,
-    bool targetSrgb)
-{
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = target;
-    colorTarget.load_op = SDL_GPU_LOADOP_LOAD;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass =
-        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        return;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-
-    SDL_GPUTextureSamplerBinding binding{};
-    binding.texture = source;
-    binding.sampler = postSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, &binding, 1);
-
-    shader::FxaaPSUniforms uniforms{};
-    uniforms.rcpFrame = glm::vec2(
-        1.0f / static_cast<float>(targetWidth_),
-        1.0f / static_cast<float>(targetHeight_));
-    uniforms.targetSrgb = targetSrgb ? 1.0f : 0.0f;
-    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
-
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
-    ++lastDrawCalls_;
-}
-
-void Renderer::renderTaa(
-    SDL_GPUCommandBuffer* command,
-    FrameResources& frame,
-    SDL_GPUTexture* sourceColor,
-    SDL_GPUTexture* target)
-{
-    const std::uint32_t historyIndex = 1u - frame.taaIndex;
-
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = target;
-    // Every texel is written, so the old content is irrelevant.
-    colorTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass =
-        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        return;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, taaPipeline_.get());
-
-    SDL_GPUTextureSamplerBinding bindings[3]{};
-    bindings[0].texture = sourceColor;
-    bindings[0].sampler = postSampler_.get();
-    bindings[1].texture = frame.depth.get();
-    bindings[1].sampler = taaDepthSampler_.get();
-    bindings[2].texture = frame.taaColor[historyIndex].get();
-    bindings[2].sampler = postSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 3);
-
-    shader::TaaPSUniforms uniforms{};
-    uniforms.inverseViewProjection = glm::inverse(frame.taaViewProjection);
-    uniforms.previousViewProjection = frame.taaPrevViewProjection;
-    uniforms.params = glm::vec4(
-        1.0f / static_cast<float>(targetWidth_),
-        1.0f / static_cast<float>(targetHeight_),
-        kTaaBlend,
-        frame.taaHistoryValid ? 1.0f : 0.0f);
-    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
-
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
-    ++lastDrawCalls_;
-
-    // The frame just resolved becomes the history the next use of this slot
-    // reads, and the slot's write target flips to the one it just left.
-    frame.taaPrevViewProjection = frame.taaViewProjection;
-    frame.taaHistoryValid = true;
-    frame.taaIndex = historyIndex;
-}
-
-void Renderer::resetTaaHistory()
-{
-    for (FrameResources& frame : frames_) {
-        frame.taaHistoryValid = false;
-        frame.taaPrevViewProjection = glm::mat4(1.0f);
-    }
-    // Restarting the cycle makes a capture after a swap follow the same jitter
-    // sequence as the first capture of the run.
-    taaPhase_ = 0;
-}
-
-void Renderer::renderShadowMapDebug(
-    SDL_GPUCommandBuffer* command,
-    SDL_GPUTexture* target,
-    SDL_GPUGraphicsPipeline* pipeline,
-    float targetAspect,
-    bool encodeSrgb)
-{
-    SDL_GPUColorTargetInfo colorTarget{};
-    colorTarget.texture = target;
-    colorTarget.clear_color = SDL_FColor{ 0.02f, 0.035f, 0.07f, 1.0f };
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* renderPass =
-        SDL_BeginGPURenderPass(command, &colorTarget, 1, nullptr);
-    if (!renderPass) {
-        return;
-    }
-
-    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-
-    SDL_GPUTextureSamplerBinding textureBinding{};
-    textureBinding.texture = shadowMap_.get();
-    textureBinding.sampler = shadowSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
-
-    shader::ShadowDebugPSUniforms uniforms{};
-    uniforms.params = glm::vec4(
-        encodeSrgb ? 1.0f : 0.0f,
-        targetAspect,
-        0.0f,
-        0.0f);
-    SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
-
-    SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(renderPass);
     ++lastDrawCalls_;
 }
 

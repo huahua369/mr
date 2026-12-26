@@ -365,7 +365,11 @@ set(MR_CORE_SOURCES
   src/render/cluster.cpp
   src/render/cull.cpp
   src/render/mip.cpp
+  src/render/pass_environment.cpp
+  src/render/pass_post.cpp
+  src/render/pass_shadow.cpp
   src/render/renderer.cpp
+  src/render/shadow.cpp
   src/asset/gltf_write.cpp
 )
 add_library(mr_core STATIC ${MR_CORE_SOURCES})

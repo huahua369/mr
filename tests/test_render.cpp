@@ -14,6 +14,7 @@
 #include "render/post.h"
 #include "render/punctual_light.h"
 #include "render/renderer.h"
+#include "render/shadow.h"
 
 #include <SDL3/SDL_log.h>
 
@@ -1928,6 +1929,220 @@ void testIncidentBlockShape()
     check(!mr::incidentHandlersInstalled(), "the test binary leaves the handlers unarmed");
 }
 
+void testCascadeShadows()
+{
+    using namespace mr::shadow;
+
+    // ---- split scheme ----
+    const float nearZ = 0.1f;
+    const float farZ = 1000.0f;
+    const auto uniform = computeSplitDepths(nearZ, farZ, 4, 0.0f, 0.0f);
+    bool uniformOk = true;
+    for (int i = 0; i < 4; ++i) {
+        const float expected = nearZ + (farZ - nearZ) * static_cast<float>(i + 1) / 4.0f;
+        uniformOk = uniformOk && std::abs(uniform[i] - expected) < 1.0e-3f;
+    }
+    check(uniformOk, "lambda 0 splits are uniform");
+    check(std::abs(uniform[3] - farZ) < 1.0e-3f, "uniform last split is the camera far plane");
+
+    const auto logarithmic = computeSplitDepths(nearZ, farZ, 4, 1.0f, 0.0f);
+    const float expectedStep = std::pow(farZ / nearZ, 0.25f);
+    bool logarithmicOk = true;
+    float previousLog = nearZ;
+    for (int i = 0; i < 4; ++i) {
+        const float expected = nearZ * std::pow(farZ / nearZ, static_cast<float>(i + 1) / 4.0f);
+        logarithmicOk = logarithmicOk && std::abs(logarithmic[i] - expected) < 1.0e-2f;
+        logarithmicOk = logarithmicOk && std::abs(logarithmic[i] / previousLog - expectedStep) < 1.0e-3f;
+        previousLog = logarithmic[i];
+    }
+    check(logarithmicOk, "lambda 1 splits are logarithmic with equal step ratios");
+
+    const auto mixed = computeSplitDepths(nearZ, farZ, 4, 0.5f, 0.0f);
+    bool mixedOk = true;
+    for (int i = 0; i < 4; ++i) {
+        mixedOk = mixedOk && std::abs(mixed[i] - 0.5f * (uniform[i] + logarithmic[i])) < 1.0e-3f;
+    }
+    check(mixedOk, "lambda 0.5 splits sit halfway between uniform and logarithmic");
+
+    const auto capped = computeSplitDepths(nearZ, farZ, 4, 0.0f, 300.0f);
+    check(std::abs(capped[3] - 300.0f) < 1.0e-3f, "maxDistance caps the far-most split");
+    check(std::abs(capped[0] - (nearZ + (300.0f - nearZ) * 0.25f)) < 1.0e-3f, "capped splits scale inside maxDistance");
+
+    const auto single = computeSplitDepths(nearZ, farZ, 1, 0.5f, 0.0f);
+    check(std::abs(single[0] - farZ) < 1.0e-3f, "one cascade ends at the far plane");
+    check(sanitizeCascadeCount(0) == 1u && sanitizeCascadeCount(9) == kMaxCascades, "cascade count clamps to [1, 4]");
+    check(sanitizeLambda(-1.0f) == 0.0f && sanitizeLambda(2.0f) == 1.0f, "lambda clamps to [0, 1]");
+    check(sanitizeBlend(1.0f) == 0.5f && sanitizeBlend(-0.5f) == 0.0f, "blend clamps to [0, 0.5]");
+
+    // ---- camera slice geometry ----
+    const glm::vec3 cameraPosition(12.0f, 8.0f, 20.0f);
+    const glm::vec3 cameraTarget(-4.0f, 1.0f, -6.0f);
+    const glm::mat4 view = glm::lookAtRH(cameraPosition, cameraTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+    const float projNear = 0.1f;
+    const float projFar = 800.0f;
+    const glm::mat4 projection = glm::perspectiveRH_ZO(glm::radians(60.0f), 16.0f / 9.0f, projNear, projFar);
+    const CameraFrustum camera = makeCameraFrustum(view, projection, projNear, projFar);
+
+    const auto corners = computeSliceCorners(camera, projNear, projFar);
+    bool cornerOk = true;
+    for (int i = 0; i < 8; ++i) {
+        const float depth = (i & 4) ? projFar : projNear;
+        const glm::vec4 viewPoint = view * glm::vec4(corners[i], 1.0f);
+        const float tolerance = 1.0e-3f + depth * 2.0e-4f;
+        cornerOk = cornerOk && std::abs(viewPoint.z + depth) < tolerance;
+        cornerOk = cornerOk && std::abs(viewPoint.x - ((i & 1) ? 1.0f : -1.0f) * camera.tanHalfFovX * depth) < tolerance;
+        cornerOk = cornerOk && std::abs(viewPoint.y - ((i & 2) ? 1.0f : -1.0f) * camera.tanHalfFovY * depth) < tolerance;
+    }
+    check(cornerOk, "slice corners sit on the near/far planes at the projection slopes");
+
+    // ---- cascades over the camera frustum ----
+    CascadeConfig config{};
+    config.count = 4;
+    config.lambda = 0.5f;
+    config.maxDistance = 0.0f;
+    config.blend = 0.1f;
+    config.mapSize = 2048;
+    const glm::vec3 lightDirection(0.3f, -0.7f, 0.4f);
+    const auto cascades = buildCascades(camera, lightDirection, config);
+
+    bool contiguous = true;
+    bool sphereCovers = true;
+    bool fitCovers = true;
+    for (int i = 0; i < 4; ++i) {
+        const Cascade& cascade = cascades[i];
+        contiguous = contiguous && std::abs(cascade.splitNear - (i == 0 ? projNear : cascades[i - 1].splitFar)) < 1.0e-4f;
+        check(std::abs(cascade.splitNear - (i == 0 ? projNear : cascades[i - 1].splitFar)) < 1.0e-4f, "cascades are contiguous");
+        check(cascade.splitFar > cascade.splitNear, "cascade covers a non-empty depth range");
+        check(cascade.sphereRadius > 0.0f, "cascade sphere has positive radius");
+        check(cascade.fit.worldTexelSize > 0.0f, "cascade has a positive world texel size");
+
+        const auto sliceCorners = computeSliceCorners(camera, cascade.splitNear, cascade.splitFar);
+        for (const glm::vec3& corner : sliceCorners) {
+            sphereCovers = sphereCovers && glm::length(corner - cascade.sphereCenter) <= cascade.sphereRadius + 1.0e-3f;
+            const glm::vec4 clip = cascade.fit.viewProjection * glm::vec4(corner, 1.0f);
+            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            fitCovers = fitCovers
+                && std::abs(ndc.x) <= 1.0005f && std::abs(ndc.y) <= 1.0005f
+                && ndc.z >= -0.001f && ndc.z <= 1.001f;
+        }
+    }
+    check(contiguous, "cascades are contiguous from the camera near plane");
+    check(std::abs(cascades[3].splitFar - projFar) < 1.0e-3f, "last cascade reaches the camera far plane");
+    check(sphereCovers, "each slice sphere covers all eight slice corners");
+    check(fitCovers, "each cascade light frustum covers its slice corners in NDC");
+    check(cascades[0].fit.worldTexelSize < cascades[3].fit.worldTexelSize, "near cascades have finer texels");
+
+    CascadeConfig singleConfig{};
+    singleConfig.count = 1;
+    singleConfig.mapSize = 2048;
+    const auto singleCascades = buildCascades(camera, lightDirection, singleConfig);
+    const auto fullCorners = computeSliceCorners(camera, projNear, projFar);
+    bool singleCovers = true;
+    for (const glm::vec3& corner : fullCorners) {
+        const glm::vec4 clip = singleCascades[0].fit.viewProjection * glm::vec4(corner, 1.0f);
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        singleCovers = singleCovers && std::abs(ndc.x) <= 1.0005f && std::abs(ndc.y) <= 1.0005f
+            && ndc.z >= -0.001f && ndc.z <= 1.001f;
+    }
+    check(singleCovers, "one cascade covers the whole camera frustum");
+    check(std::abs(singleCascades[0].splitFar - projFar) < 1.0e-3f, "one cascade ends at the camera far plane");
+
+    // ---- per-cascade cull frustum (buildDrawList uses one per cascade) ----
+    bool cascadeCullOk = true;
+    bool cascadeOutsideRejected = true;
+    for (int i = 0; i < 4; ++i) {
+        mr::Frustum cull;
+        cull.fromViewProjection(cascades[i].fit.viewProjection);
+        for (const glm::vec3& corner : computeSliceCorners(camera, cascades[i].splitNear, cascades[i].splitFar)) {
+            cascadeCullOk = cascadeCullOk && cull.intersects(corner - glm::vec3(1.0e-3f), corner + glm::vec3(1.0e-3f));
+        }
+        const glm::vec3 farAway = cameraPosition + glm::vec3(-5000.0f, 3000.0f, 5000.0f);
+        cascadeOutsideRejected = cascadeOutsideRejected && !cull.intersects(farAway - glm::vec3(1.0f), farAway + glm::vec3(1.0f));
+    }
+    check(cascadeCullOk, "each cascade cull frustum contains its slice corners");
+    check(cascadeOutsideRejected, "each cascade cull frustum rejects a distant box");
+
+    // ---- texel snapping ----
+    const auto orthoCenter = [](const glm::mat4& ortho) {
+        return glm::vec2(-ortho[3][0] / ortho[0][0], -ortho[3][1] / ortho[1][1]);
+    };
+
+    const BoundingSphere sphereA{ glm::vec3(5.0f, 1.0f, -4.0f), 10.0f };
+    const BoundingSphere sphereB{ sphereA.center + glm::vec3(0.073f, 0.0f, -0.041f), 10.0f };
+    const BoundingSphere sphereC{ sphereA.center + glm::vec3(0.002f, 0.0f, 0.001f), 10.0f };
+    const ShadowFit fitA = fitSphereShadow(lightDirection, sphereA, 2048);
+    const ShadowFit fitB = fitSphereShadow(lightDirection, sphereB, 2048);
+    const ShadowFit fitC = fitSphereShadow(lightDirection, sphereC, 2048);
+    const float texel = fitA.worldTexelSize;
+    check(std::abs(texel - 2.0f / (fitA.lightProjection[0][0] * 2048.0f)) < 1.0e-5f, "texel size matches the ortho width");
+
+    const glm::vec2 centerA = orthoCenter(fitA.lightProjection);
+    const glm::vec2 centerB = orthoCenter(fitB.lightProjection);
+    const glm::vec2 centerC = orthoCenter(fitC.lightProjection);
+    const float residual = std::max(
+        std::abs(centerA.x / texel - std::round(centerA.x / texel)),
+        std::abs(centerA.y / texel - std::round(centerA.y / texel)));
+    check(residual < 0.02f, "sphere fit centre sits on a whole texel");
+    const glm::vec2 deltaAB = (centerB - centerA) / texel;
+    const glm::vec2 deltaAC = (centerC - centerA) / texel;
+    check(std::abs(deltaAB.x - std::round(deltaAB.x)) < 0.05f && std::abs(deltaAB.y - std::round(deltaAB.y)) < 0.05f,
+        "translated sphere snaps to a whole number of texels");
+    check(std::abs(deltaAC.x - std::round(deltaAC.x)) < 0.05f && std::abs(deltaAC.y - std::round(deltaAC.y)) < 0.05f,
+        "sub-texel sphere translation moves the matrix in texel steps only");
+
+    bool sphereVisible = true;
+    const std::array<glm::vec3, 7> samplePoints{ {
+        sphereA.center,
+        sphereA.center + glm::vec3(sphereA.radius, 0.0f, 0.0f),
+        sphereA.center - glm::vec3(sphereA.radius, 0.0f, 0.0f),
+        sphereA.center + glm::vec3(0.0f, sphereA.radius, 0.0f),
+        sphereA.center - glm::vec3(0.0f, sphereA.radius, 0.0f),
+        sphereA.center + glm::vec3(0.0f, 0.0f, sphereA.radius),
+        sphereA.center - glm::vec3(0.0f, 0.0f, sphereA.radius),
+    } };
+    for (const glm::vec3& point : samplePoints) {
+        const glm::vec4 clip = fitA.viewProjection * glm::vec4(point, 1.0f);
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        sphereVisible = sphereVisible
+            && std::abs(ndc.x) <= 1.0005f && std::abs(ndc.y) <= 1.0005f
+            && ndc.z >= -0.001f && ndc.z <= 1.001f;
+    }
+    check(sphereVisible, "sphere fit frames the whole sphere inside the shadow map");
+
+    const ShadowFit verticalFit = fitSphereShadow(
+        glm::vec3(0.0f, 1.0f, 0.0f), BoundingSphere{ glm::vec3(1.0f, 2.0f, 3.0f), 5.0f }, 2048);
+    check(std::isfinite(verticalFit.viewProjection[0][0]) && std::isfinite(verticalFit.viewProjection[3][2]),
+        "vertical light direction keeps a stable up vector");
+
+    // ---- legacy single-map fit (shadow_cascades == 1) ----
+    const glm::vec3 boundsMin(-50.0f, -10.0f, -40.0f);
+    const glm::vec3 boundsMax(60.0f, 20.0f, 30.0f);
+    const glm::vec3 legacyDirection(0.4f, -0.8f, 0.3f);
+    const ShadowFit legacy = fitAabbShadow(legacyDirection, boundsMin, boundsMax, 2048);
+    bool legacyCovers = true;
+    for (int corner = 0; corner < 8; ++corner) {
+        const glm::vec3 point(
+            (corner & 1) ? boundsMax.x : boundsMin.x,
+            (corner & 2) ? boundsMax.y : boundsMin.y,
+            (corner & 4) ? boundsMax.z : boundsMin.z);
+        const glm::vec4 clip = legacy.viewProjection * glm::vec4(point, 1.0f);
+        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+        legacyCovers = legacyCovers
+            && std::abs(ndc.x) <= 1.0005f && std::abs(ndc.y) <= 1.0005f
+            && ndc.z >= -0.001f && ndc.z <= 1.001f;
+    }
+    check(legacyCovers, "legacy AABB fit frames the scene bounds");
+    const glm::vec3 boundsShift(0.13f, 0.0f, 0.07f);
+    const ShadowFit legacyShifted = fitAabbShadow(legacyDirection, boundsMin + boundsShift, boundsMax + boundsShift, 2048);
+    check(std::abs(legacy.worldTexelSize - legacyShifted.worldTexelSize) < 1.0e-5f,
+        "translated bounds keep the legacy texel size");
+    const glm::vec2 legacyDelta =
+        (orthoCenter(legacyShifted.lightProjection) - orthoCenter(legacy.lightProjection)) / legacy.worldTexelSize;
+    check(std::abs(legacyDelta.x - std::round(legacyDelta.x)) < 0.05f
+            && std::abs(legacyDelta.y - std::round(legacyDelta.y)) < 0.05f,
+        "legacy fit snaps the centre to whole texels");
+}
+
 int main()
 {
     testCameraFraming();
@@ -1951,6 +2166,7 @@ int main()
     testLogFileLineFormat();
     testInjectedFailureShapes();
     testIncidentBlockShape();
+    testCascadeShadows();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

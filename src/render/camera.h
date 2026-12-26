@@ -85,6 +85,7 @@ public:
     bool mouseCaptured() const { return mouseCaptured_; }
     float radius() const { return radius_; }
     float nearPlane() const { return nearPlane_; }
+    float farPlane() const { return farPlane_; }
     float flySpeedScale() const { return flySpeedScale_; }
 
 private:

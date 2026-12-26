@@ -318,6 +318,28 @@ _Static_assert(
     MR_ENTITY_CLIP_INFO_V0_SIZE == 12,
     "MrEntityClipInfo v0 spans size, clip_index and duration");
 
+/* M21-00 appended the three cascade tunables to the shadow group and the
+ * cascade count to the scene resource group. Both V0 spans stay where they
+ * were published, so an older host leaves the tail fields untouched. */
+_Static_assert(
+    sizeof(MrShadowParams) == 40u &&
+        offsetof(MrShadowParams, cascade_lambda) == 28u &&
+        offsetof(MrShadowParams, cascade_max_distance) == 32u &&
+        offsetof(MrShadowParams, cascade_blend) == 36u,
+    "MrShadowParams is the 40-byte layout with the cascade tail");
+_Static_assert(
+    MR_SHADOW_PARAMS_V0_SIZE == 28u && MR_SHADOW_PARAMS_CASCADE_SIZE == 40u &&
+        MR_SHADOW_MAX_CASCADES == 4u,
+    "the shadow v0 span ends at pcf_radius and the cascade span at blend");
+_Static_assert(
+    sizeof(MrSceneResourceParams) == 24u &&
+        offsetof(MrSceneResourceParams, shadow_cascades) == 20u,
+    "MrSceneResourceParams is the 24-byte layout with the cascade count");
+_Static_assert(
+    MR_SCENE_RESOURCE_PARAMS_V0_SIZE == 20u &&
+        MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE == 24u,
+    "the scene resource v0 span ends at shadow_map_size");
+
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
 static void testVersionIsDerived(void)
@@ -380,6 +402,22 @@ static void testPassToggleInitialiser(void)
     CHECK(toggles.oit == 0u);
     CHECK(toggles.transmission == 0u);
     CHECK(toggles.taa == 0u);
+}
+
+/* M21-00: the shadow and scene-resource initialisers declare the enlarged
+ * structs and zero the appended tail; the V0 spans stay at the older sizes. */
+static void testShadowCascadeInitialisers(void)
+{
+    MrShadowParams shadow = MR_SHADOW_PARAMS_INIT;
+    MrSceneResourceParams resources = MR_SCENE_RESOURCE_PARAMS_INIT;
+    CHECK(shadow.size == (uint32_t)sizeof(MrShadowParams));
+    CHECK(shadow.size == MR_SHADOW_PARAMS_CASCADE_SIZE);
+    CHECK(shadow.cascade_lambda == 0.0f);
+    CHECK(shadow.cascade_max_distance == 0.0f);
+    CHECK(shadow.cascade_blend == 0.0f);
+    CHECK(resources.size == (uint32_t)sizeof(MrSceneResourceParams));
+    CHECK(resources.size == MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE);
+    CHECK(resources.shadow_cascades == 0u);
 }
 
 /* The event enumerators are what a host writes into MrEvent, so they are pinned
@@ -875,6 +913,7 @@ int main(void)
     testResultValues();
     testDescriptorInitialiser();
     testPassToggleInitialiser();
+    testShadowCascadeInitialisers();
     testEventEnumValues();
     testEntityTransformInitialiser();
     testEmptyErrorIsAValidCopy();
