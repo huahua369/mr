@@ -27,7 +27,7 @@ static void usage(void)
         "                   [--visibility-gaps]\n"
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
-        "                   [--sprites] [--ticks] [--structure]\n",
+        "                   [--sprites] [--ticks] [--structure] [--csm]\n",
         stderr);
 }
 
@@ -5014,6 +5014,309 @@ static int ticks_arm(MrRenderer* renderer)
 
 #undef TICK_EXPECT
 
+/* M21-03 cascade arm. The ABI half checks the appended fields first: the
+ * cascade trio applies as one group at MR_SHADOW_PARAMS_CASCADE_SIZE and is
+ * left untouched by a V0 write, the cascade count is stored as written while
+ * the load tail clamps it, and an undersized struct is refused without moving
+ * anything. The draw half needs --capture: it renders the same poses with the
+ * default single map and with four cascades, writes a blend-off comparison
+ * and a 120-frame lateral pan sequence for the gate's pixel statistics. */
+#define CSM_EXPECT(condition, text) ARM_EXPECT("csm", condition, text)
+#define CSM_REFUSE(entry, call) ARM_REFUSE("csm", entry, call, refusals)
+
+static int csm_set_view(
+    MrRenderer* renderer,
+    float eye_x, float eye_y, float eye_z,
+    float target_x, float target_y, float target_z)
+{
+    MrCameraView view = MR_CAMERA_VIEW_INIT;
+    view.size = (uint32_t)sizeof(view);
+    view.position[0] = eye_x;
+    view.position[1] = eye_y;
+    view.position[2] = eye_z;
+    view.target[0] = target_x;
+    view.target[1] = target_y;
+    view.target[2] = target_z;
+    return mr_set_camera_view(renderer, &view) == MR_OK;
+}
+
+static int csm_arm(MrRenderer* renderer, const char* model, int32_t scene_index, const char* capture)
+{
+    MrShadowParams shadow = MR_SHADOW_PARAMS_INIT;
+    MrShadowParams initialShadow = MR_SHADOW_PARAMS_INIT;
+    MrShadowParams readback = MR_SHADOW_PARAMS_INIT;
+    MrShadowParams tuned = MR_SHADOW_PARAMS_INIT;
+    MrSceneResourceParams resource = MR_SCENE_RESOURCE_PARAMS_INIT;
+    MrSceneResourceParams initialResource = MR_SCENE_RESOURCE_PARAMS_INIT;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int frame;
+    char path[600];
+
+    if (!wait_for_scene(renderer, "csm", &waited)) {
+        return 1;
+    }
+
+    shadow.size = (uint32_t)sizeof(shadow);
+    CSM_EXPECT(mr_get_shadow_params(renderer, &shadow) == MR_OK, "the initial shadow get failed");
+    initialShadow = shadow;
+    CSM_EXPECT(same_float(shadow.cascade_lambda, 0.5f) &&
+            same_float(shadow.cascade_max_distance, 0.0f) &&
+            same_float(shadow.cascade_blend, 0.0f),
+        "the shadow cascade defaults are not 0.5 / 0 / 0");
+
+    /* Grouped write at the cascade span: all three fields round-trip. */
+    shadow.cascade_lambda = 0.75f;
+    shadow.cascade_max_distance = 90.0f;
+    shadow.cascade_blend = 0.25f;
+    CSM_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK, "the cascade trio write failed");
+    readback.size = (uint32_t)sizeof(readback);
+    CSM_EXPECT(mr_get_shadow_params(renderer, &readback) == MR_OK &&
+            same_float(readback.cascade_lambda, 0.75f) &&
+            same_float(readback.cascade_max_distance, 90.0f) &&
+            same_float(readback.cascade_blend, 0.25f),
+        "the cascade trio did not round-trip");
+
+    /* The setters clamp: lambda to [0, 1], distance to >= 0, blend to [0, 0.5]. */
+    shadow.cascade_lambda = -2.0f;
+    shadow.cascade_max_distance = -5.0f;
+    shadow.cascade_blend = 2.0f;
+    CSM_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK, "the out-of-range trio write failed");
+    readback.size = (uint32_t)sizeof(readback);
+    CSM_EXPECT(mr_get_shadow_params(renderer, &readback) == MR_OK &&
+            same_float(readback.cascade_lambda, 0.0f) &&
+            same_float(readback.cascade_max_distance, 0.0f) &&
+            same_float(readback.cascade_blend, 0.5f),
+        "the cascade trio did not clamp to 0 / 0 / 0.5");
+
+    /* A V0 write changes the old fields and leaves the appended trio alone. */
+    shadow = readback;
+    shadow.size = (uint32_t)MR_SHADOW_PARAMS_V0_SIZE;
+    shadow.bias = 0.0025f;
+    shadow.cascade_lambda = 0.125f;
+    shadow.cascade_max_distance = 12.0f;
+    shadow.cascade_blend = 0.125f;
+    CSM_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK, "the v0 shadow write failed");
+    readback.size = (uint32_t)sizeof(readback);
+    CSM_EXPECT(mr_get_shadow_params(renderer, &readback) == MR_OK &&
+            same_float(readback.bias, 0.0025f) &&
+            same_float(readback.cascade_lambda, 0.0f) &&
+            same_float(readback.cascade_max_distance, 0.0f) &&
+            same_float(readback.cascade_blend, 0.5f),
+        "a v0 shadow write moved the cascade trio");
+
+    /* The tuned values the draw legs run with. */
+    tuned = initialShadow;
+    tuned.cascade_lambda = 0.6f;
+    tuned.cascade_max_distance = 120.0f;
+    tuned.cascade_blend = 0.25f;
+    CSM_EXPECT(mr_set_shadow_params(renderer, &tuned) == MR_OK, "the tuned shadow write failed");
+    readback.size = (uint32_t)sizeof(readback);
+    CSM_EXPECT(mr_get_shadow_params(renderer, &readback) == MR_OK &&
+            same_float(readback.cascade_lambda, 0.6f) &&
+            same_float(readback.cascade_max_distance, 120.0f) &&
+            same_float(readback.cascade_blend, 0.25f),
+        "the tuned cascade trio did not round-trip");
+
+    /* Refusals: undersized spans and null pointers leave the trio where it was. */
+    shadow = tuned;
+    shadow.size = (uint32_t)(MR_SHADOW_PARAMS_V0_SIZE - 1u);
+    CSM_REFUSE("mr_set_shadow_params", mr_set_shadow_params(renderer, &shadow));
+    CSM_REFUSE("mr_set_shadow_params", mr_set_shadow_params(NULL, &tuned));
+    CSM_REFUSE("mr_set_shadow_params", mr_set_shadow_params(renderer, NULL));
+    CSM_REFUSE("mr_get_shadow_params", mr_get_shadow_params(renderer, NULL));
+    readback = tuned;
+    readback.size = (uint32_t)(MR_SHADOW_PARAMS_V0_SIZE - 1u);
+    CSM_REFUSE("mr_get_shadow_params", mr_get_shadow_params(renderer, &readback));
+    readback = tuned;
+    readback.size = (uint32_t)sizeof(readback);
+    CSM_EXPECT(mr_get_shadow_params(renderer, &readback) == MR_OK &&
+            same_float(readback.cascade_lambda, 0.6f) &&
+            same_float(readback.cascade_max_distance, 120.0f) &&
+            same_float(readback.cascade_blend, 0.25f),
+        "a refused shadow call moved the cascade trio");
+
+    /* Scene resource params: the cascade count sits beyond the V0 span. */
+    resource.size = (uint32_t)sizeof(resource);
+    CSM_EXPECT(mr_get_scene_resource_params(renderer, &resource) == MR_OK,
+        "the initial scene resource get failed");
+    initialResource = resource;
+    CSM_EXPECT(resource.shadow_cascades == 1u, "the default shadow_cascades is not 1");
+    resource.shadow_cascades = 9u;
+    CSM_EXPECT(mr_set_scene_resource_params(renderer, &resource) == MR_OK,
+        "the cascade count write failed");
+    {
+        MrSceneResourceParams check = MR_SCENE_RESOURCE_PARAMS_INIT;
+        check.size = (uint32_t)sizeof(check);
+        CSM_EXPECT(mr_get_scene_resource_params(renderer, &check) == MR_OK &&
+                check.shadow_cascades == 9u,
+            "shadow_cascades does not read back the stored request");
+        /* V0-sized and partial-tail writes leave the count alone. */
+        check = resource;
+        check.size = (uint32_t)MR_SCENE_RESOURCE_PARAMS_V0_SIZE;
+        check.shadow_cascades = 7u;
+        check.shadow_map_size = initialResource.shadow_map_size;
+        CSM_EXPECT(mr_set_scene_resource_params(renderer, &check) == MR_OK,
+            "the v0 scene resource write failed");
+        check = resource;
+        check.size = (uint32_t)(MR_SCENE_RESOURCE_PARAMS_V0_SIZE + 3u);
+        check.shadow_cascades = 5u;
+        check.shadow_map_size = initialResource.shadow_map_size;
+        CSM_EXPECT(mr_set_scene_resource_params(renderer, &check) == MR_OK,
+            "the partial-tail scene resource write failed");
+        check = resource;
+        check.size = (uint32_t)sizeof(check);
+        CSM_EXPECT(mr_get_scene_resource_params(renderer, &check) == MR_OK &&
+                check.shadow_cascades == 9u,
+            "a shorter scene resource write moved shadow_cascades");
+    }
+    {
+        MrSceneResourceParams tiny = MR_SCENE_RESOURCE_PARAMS_INIT;
+        tiny.size = (uint32_t)(MR_SCENE_RESOURCE_PARAMS_V0_SIZE - 1u);
+        CSM_REFUSE("mr_set_scene_resource_params",
+            mr_set_scene_resource_params(renderer, &tiny));
+    }
+    CSM_REFUSE("mr_set_scene_resource_params", mr_set_scene_resource_params(NULL, &initialResource));
+    CSM_REFUSE("mr_set_scene_resource_params", mr_set_scene_resource_params(renderer, NULL));
+    CSM_REFUSE("mr_get_scene_resource_params", mr_get_scene_resource_params(renderer, NULL));
+    {
+        MrSceneResourceParams shortGet = MR_SCENE_RESOURCE_PARAMS_INIT;
+        shortGet.size = (uint32_t)(MR_SCENE_RESOURCE_PARAMS_V0_SIZE - 1u);
+        CSM_REFUSE("mr_get_scene_resource_params",
+            mr_get_scene_resource_params(renderer, &shortGet));
+    }
+    CSM_EXPECT(mr_get_scene_resource_params(renderer, &resource) == MR_OK &&
+            resource.shadow_cascades == 9u && resource.size == (uint32_t)sizeof(resource),
+        "a refused scene resource call moved shadow_cascades");
+
+    /* Restore the single-map request before the draw legs. */
+    resource = initialResource;
+    resource.size = (uint32_t)sizeof(resource);
+    CSM_EXPECT(mr_set_scene_resource_params(renderer, &resource) == MR_OK,
+        "restoring the initial scene resource request failed");
+
+    printf("mr_api_host: csm: API round trips held, clamped 0/0/0.5, %d refusal(s)\n", refusals);
+
+    if (capture) {
+        /* Single map at both poses. */
+        CSM_EXPECT(csm_set_view(renderer, 0.0f, 1.7f, 14.0f, 0.0f, 2.2f, -30.0f),
+            "the near camera override failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.csm-near-single.bmp", capture);
+        CSM_EXPECT(mr_capture(renderer, path) == MR_OK, "the near single capture failed");
+        CSM_EXPECT(csm_set_view(renderer, 24.0f, 34.0f, 16.0f, 0.0f, 0.0f, -80.0f),
+            "the far camera override failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.csm-far-single.bmp", capture);
+        CSM_EXPECT(mr_capture(renderer, path) == MR_OK, "the far single capture failed");
+
+        /* Four cascades: the request only lands at the load tail, so the arm
+         * reloads the resident model and waits for the swap. */
+        resource = initialResource;
+        resource.size = (uint32_t)sizeof(resource);
+        resource.shadow_cascades = 4u;
+        CSM_EXPECT(mr_set_scene_resource_params(renderer, &resource) == MR_OK,
+            "the four-cascade request failed");
+        if (!swap_and_wait(renderer, model, scene_index, "csm", &waited)) {
+            return 1;
+        }
+        {
+            MrSceneResourceParams check = MR_SCENE_RESOURCE_PARAMS_INIT;
+            check.size = (uint32_t)sizeof(check);
+            CSM_EXPECT(mr_get_scene_resource_params(renderer, &check) == MR_OK &&
+                    check.shadow_cascades == 4u,
+                "the load tail dropped the four-cascade request");
+        }
+        CSM_EXPECT(csm_set_view(renderer, 0.0f, 1.7f, 14.0f, 0.0f, 2.2f, -30.0f),
+            "the near camera override for four cascades failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.csm-near-four.bmp", capture);
+        CSM_EXPECT(mr_capture(renderer, path) == MR_OK, "the near four capture failed");
+        CSM_EXPECT(csm_set_view(renderer, 24.0f, 34.0f, 16.0f, 0.0f, 0.0f, -80.0f),
+            "the far camera override for four cascades failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.csm-far-four.bmp", capture);
+        CSM_EXPECT(mr_capture(renderer, path) == MR_OK, "the far four capture failed");
+
+        /* The tunables are per-frame uniforms: blend 0 needs no reload. */
+        shadow = tuned;
+        shadow.cascade_blend = 0.0f;
+        CSM_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK,
+            "the blend-off shadow write failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.csm-far-four-blend0.bmp", capture);
+        CSM_EXPECT(mr_capture(renderer, path) == MR_OK, "the blend-off capture failed");
+        CSM_EXPECT(mr_set_shadow_params(renderer, &tuned) == MR_OK,
+            "restoring the blend shadow write failed");
+
+        /* 120-frame lateral pan at the near pose, four cascades with blend on.
+         * The pan is captured in the grayscale shadow-debug view so the gate's
+         * flicker statistic counts shadow-factor edges rather than surface
+         * detail. */
+        shadow = tuned;
+        shadow.shadow_debug = 1u;
+        CSM_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK,
+            "the shadow-debug shadow write failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        for (frame = 0; frame < 120; ++frame) {
+            const float shift = -1.5f + 3.0f * ((float)frame / 119.0f);
+            if (!csm_set_view(renderer, shift, 1.7f, 14.0f, shift, 2.2f, -30.0f)) {
+                CSM_EXPECT(0, "the pan camera override failed");
+                break;
+            }
+            if (!run_frames(renderer, 1, "csm")) {
+                return 1;
+            }
+            snprintf(path, sizeof(path), "%s.csm-pan-%03d.bmp", capture, frame);
+            if (mr_capture(renderer, path) != MR_OK) {
+                CSM_EXPECT(0, "a pan capture failed");
+                break;
+            }
+        }
+        CSM_EXPECT(mr_set_shadow_params(renderer, &tuned) == MR_OK,
+            "restoring the tuned shadow after the pan failed");
+
+        /* Restore everything and prove the single map is back on the far pose. */
+        CSM_EXPECT(mr_set_shadow_params(renderer, &initialShadow) == MR_OK,
+            "restoring the initial shadow params failed");
+        CSM_EXPECT(mr_set_scene_resource_params(renderer, &initialResource) == MR_OK,
+            "restoring the initial scene resource params failed");
+        if (!swap_and_wait(renderer, model, scene_index, "csm", &waited)) {
+            return 1;
+        }
+        CSM_EXPECT(csm_set_view(renderer, 24.0f, 34.0f, 16.0f, 0.0f, 0.0f, -80.0f),
+            "the far camera override for the restore failed");
+        if (!run_frames(renderer, 2, "csm")) {
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s.csm-restored.bmp", capture);
+        CSM_EXPECT(mr_capture(renderer, path) == MR_OK, "the restored capture failed");
+        printf("mr_api_host: csm: single / four / blend-off / pan / restored captured\n");
+    } else {
+        printf("mr_api_host: csm: no --capture, the draw legs were skipped\n");
+    }
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: csm: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: csm: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -5043,6 +5346,7 @@ int main(int argc, char** argv)
     int want_sprites = 0;
     int want_ticks = 0;
     int want_structure = 0;
+    int want_csm = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -5155,6 +5459,10 @@ int main(int argc, char** argv)
             want_ticks = 1;
             continue;
         }
+        if (strcmp(argument, "--csm") == 0) {
+            want_csm = 1;
+            continue;
+        }
         if (strcmp(argument, "--retain") == 0) {
             desc.retain_geometry = 1u;
             retained = 1;
@@ -5242,6 +5550,12 @@ int main(int argc, char** argv)
      * leg, so both the model and the output prefix have to be given. */
     if (want_sprites && (!model || !capture)) {
         fputs("mr_api_host: --sprites needs --model PATH and --capture FILE\n", stderr);
+        return 1;
+    }
+    /* The cascade arm reloads the resident model to reach the load tail that
+     * rebuilds the shadow texture array, so it needs the path by name. */
+    if (want_csm && !model) {
+        fputs("mr_api_host: --csm needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -5423,6 +5737,11 @@ int main(int argc, char** argv)
     }
 
     if (want_ticks && ticks_arm(renderer) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_csm && csm_arm(renderer, model, desc.scene_index, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

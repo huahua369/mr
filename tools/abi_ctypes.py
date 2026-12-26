@@ -862,6 +862,14 @@ MR_TICK_PARAMS_V0_SIZE = 24
 MR_TICK_CONTEXT_V0_SIZE = 28
 MR_SYSTEM_DESC_V0_SIZE = 24
 
+# M21-00: both shadow-related groups grew a tail beyond their V0 span. The
+# cascade arm restates the spans so a mirror that stops at the old fields or
+# skips the tail cannot silently pass.
+MR_SHADOW_PARAMS_V0_SIZE = 28
+MR_SHADOW_PARAMS_CASCADE_SIZE = 40
+MR_SCENE_RESOURCE_PARAMS_V0_SIZE = 20
+MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE = 24
+
 
 # The parameter mirror is the class _GROUPS_TICKS built above: bind() annotates
 # the setter and getter with that class, and a second class of the same name
@@ -5657,6 +5665,367 @@ def run_structure_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_csm_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M21-03 cascade face: appended tails, clamps, the reload request and
+    the four-cascade draw leg.
+
+    The mirror is the only thing an FFI host can check before it calls, so the
+    40-byte MrShadowParams and 24-byte MrSceneResourceParams layouts come
+    first, then the two spans beyond the V0 sizes. The API half covers the
+    grouped cascade write, the three clamps, V0 writes that leave the tails
+    alone and the undersized / null refusals. The draw half captures the same
+    near and far poses with the single map and with four cascades, a blend-off
+    comparison and a 120-frame lateral pan for the gate's pixel statistics.
+    """
+    failures = 0
+    shadow_type = next(entry[2] for entry in _GROUP_TYPES_TIER_A
+                       if entry[0] == "MrShadowParams")
+    resource_type = next(entry[2] for entry in _GROUP_TYPES_TIER_B
+                         if entry[0] == "MrSceneResourceParams")
+    for label, got, want in (
+        ("MrShadowParams sizeof", ctypes.sizeof(shadow_type),
+         MR_SHADOW_PARAMS_CASCADE_SIZE),
+        ("MrShadowParams.size offset", shadow_type.size.offset, 0),
+        ("MrShadowParams.cascade_lambda offset", shadow_type.cascade_lambda.offset, 28),
+        ("MrShadowParams.cascade_max_distance offset",
+         shadow_type.cascade_max_distance.offset, 32),
+        ("MrShadowParams.cascade_blend offset", shadow_type.cascade_blend.offset, 36),
+        ("MrSceneResourceParams sizeof", ctypes.sizeof(resource_type),
+         MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE),
+        ("MrSceneResourceParams.size offset", resource_type.size.offset, 0),
+        ("MrSceneResourceParams.shadow_map_size offset",
+         resource_type.shadow_map_size.offset, 16),
+        ("MrSceneResourceParams.shadow_cascades offset",
+         resource_type.shadow_cascades.offset, 20),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        return 0
+
+    def read_shadow(handle):
+        value = shadow_type()
+        value.size = ctypes.sizeof(value)
+        if lib.mr_get_shadow_params(handle, ctypes.byref(value)) != MR_OK:
+            raise SystemExit(f"abi_ctypes: csm: mr_get_shadow_params: {last_error(lib)}")
+        return value
+
+    def read_resource(handle):
+        value = resource_type()
+        value.size = ctypes.sizeof(value)
+        if lib.mr_get_scene_resource_params(handle, ctypes.byref(value)) != MR_OK:
+            raise SystemExit(f"abi_ctypes: csm: mr_get_scene_resource_params: "
+                             f"{last_error(lib)}")
+        return value
+
+    def near(got, want) -> bool:
+        return abs(float(got) - float(want)) <= 1e-5
+
+    model = asset_root + b"/assets/models/csm_street.glb"
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL csm mr_create: {last_error(lib)}")
+        return 1
+    refused = 0
+    try:
+        ok, waited = wait_for_scene(lib, handle, "csm")
+        if not ok:
+            return failures + 1
+        print(f"abi_ctypes: csm: the scene arrived after {waited} frame(s)")
+
+        initial_shadow = read_shadow(handle)
+        if not (near(initial_shadow.cascade_lambda, 0.5)
+                and near(initial_shadow.cascade_max_distance, 0.0)
+                and near(initial_shadow.cascade_blend, 0.0)):
+            print("abi_ctypes: FAIL csm: the shadow cascade defaults are not 0.5 / 0 / 0")
+            failures += 1
+
+        shadow = read_shadow(handle)
+        shadow.cascade_lambda = 0.75
+        shadow.cascade_max_distance = 90.0
+        shadow.cascade_blend = 0.25
+        if lib.mr_set_shadow_params(handle, ctypes.byref(shadow)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the cascade trio write: {last_error(lib)}")
+            failures += 1
+        back = read_shadow(handle)
+        if not (near(back.cascade_lambda, 0.75) and near(back.cascade_max_distance, 90.0)
+                and near(back.cascade_blend, 0.25)):
+            print("abi_ctypes: FAIL csm: the cascade trio did not round-trip")
+            failures += 1
+
+        shadow = read_shadow(handle)
+        shadow.cascade_lambda = -2.0
+        shadow.cascade_max_distance = -5.0
+        shadow.cascade_blend = 2.0
+        if lib.mr_set_shadow_params(handle, ctypes.byref(shadow)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the out-of-range trio write: {last_error(lib)}")
+            failures += 1
+        back = read_shadow(handle)
+        if not (near(back.cascade_lambda, 0.0) and near(back.cascade_max_distance, 0.0)
+                and near(back.cascade_blend, 0.5)):
+            print("abi_ctypes: FAIL csm: the cascade trio did not clamp to 0 / 0 / 0.5")
+            failures += 1
+
+        shadow = read_shadow(handle)
+        shadow.size = MR_SHADOW_PARAMS_V0_SIZE
+        shadow.bias = 0.0025
+        shadow.cascade_lambda = 0.125
+        shadow.cascade_max_distance = 12.0
+        shadow.cascade_blend = 0.125
+        if lib.mr_set_shadow_params(handle, ctypes.byref(shadow)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the v0 shadow write: {last_error(lib)}")
+            failures += 1
+        back = read_shadow(handle)
+        if not (near(back.bias, 0.0025) and near(back.cascade_lambda, 0.0)
+                and near(back.cascade_max_distance, 0.0) and near(back.cascade_blend, 0.5)):
+            print("abi_ctypes: FAIL csm: a v0 shadow write moved the cascade trio")
+            failures += 1
+
+        tuned = shadow_type.from_buffer_copy(initial_shadow)
+        tuned.cascade_lambda = 0.6
+        tuned.cascade_max_distance = 120.0
+        tuned.cascade_blend = 0.25
+        if lib.mr_set_shadow_params(handle, ctypes.byref(tuned)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the tuned shadow write: {last_error(lib)}")
+            failures += 1
+        back = read_shadow(handle)
+        if not (near(back.cascade_lambda, 0.6) and near(back.cascade_max_distance, 120.0)
+                and near(back.cascade_blend, 0.25)):
+            print("abi_ctypes: FAIL csm: the tuned cascade trio did not round-trip")
+            failures += 1
+
+        tiny = shadow_type()
+        tiny.size = MR_SHADOW_PARAMS_V0_SIZE - 1
+        short_get = shadow_type()
+        short_get.size = MR_SHADOW_PARAMS_V0_SIZE - 1
+        for entry, call, text_want in (
+            ("mr_set_shadow_params",
+             lambda: lib.mr_set_shadow_params(handle, ctypes.byref(tiny)),
+             "mr_set_shadow_params: struct size is below the v0 layout size."),
+            ("mr_set_shadow_params",
+             lambda: lib.mr_set_shadow_params(None, ctypes.byref(tuned)),
+             "mr_set_shadow_params: renderer is null."),
+            ("mr_set_shadow_params",
+             lambda: lib.mr_set_shadow_params(handle, None),
+             "mr_set_shadow_params: params is null."),
+            ("mr_get_shadow_params",
+             lambda: lib.mr_get_shadow_params(handle, None),
+             "mr_get_shadow_params: params is null."),
+            ("mr_get_shadow_params",
+             lambda: lib.mr_get_shadow_params(handle, ctypes.byref(short_get)),
+             "mr_get_shadow_params: struct size is below the v0 layout size."),
+        ):
+            failures += refuse(entry, call, text_want)
+            refused += 1
+        back = read_shadow(handle)
+        if not (near(back.cascade_lambda, 0.6) and near(back.cascade_max_distance, 120.0)
+                and near(back.cascade_blend, 0.25)):
+            print("abi_ctypes: FAIL csm: a refused shadow call moved the cascade trio")
+            failures += 1
+
+        initial_resource = read_resource(handle)
+        if initial_resource.shadow_cascades != 1:
+            print("abi_ctypes: FAIL csm: the default shadow_cascades is not 1")
+            failures += 1
+        resource = read_resource(handle)
+        resource.shadow_cascades = 9
+        if lib.mr_set_scene_resource_params(handle, ctypes.byref(resource)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the cascade count write: {last_error(lib)}")
+            failures += 1
+        if read_resource(handle).shadow_cascades != 9:
+            print("abi_ctypes: FAIL csm: shadow_cascades did not read back 9")
+            failures += 1
+        v0_resource = read_resource(handle)
+        v0_resource.size = MR_SCENE_RESOURCE_PARAMS_V0_SIZE
+        v0_resource.shadow_cascades = 7
+        v0_resource.shadow_map_size = initial_resource.shadow_map_size
+        if lib.mr_set_scene_resource_params(handle, ctypes.byref(v0_resource)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the v0 resource write: {last_error(lib)}")
+            failures += 1
+        part_resource = read_resource(handle)
+        part_resource.size = MR_SCENE_RESOURCE_PARAMS_V0_SIZE + 3
+        part_resource.shadow_cascades = 5
+        part_resource.shadow_map_size = initial_resource.shadow_map_size
+        if lib.mr_set_scene_resource_params(handle, ctypes.byref(part_resource)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: the partial-tail resource write: "
+                  f"{last_error(lib)}")
+            failures += 1
+        if read_resource(handle).shadow_cascades != 9:
+            print("abi_ctypes: FAIL csm: a shorter resource write moved shadow_cascades")
+            failures += 1
+        tiny_resource = resource_type()
+        tiny_resource.size = MR_SCENE_RESOURCE_PARAMS_V0_SIZE - 1
+        short_resource = resource_type()
+        short_resource.size = MR_SCENE_RESOURCE_PARAMS_V0_SIZE - 1
+        for entry, call, text_want in (
+            ("mr_set_scene_resource_params",
+             lambda: lib.mr_set_scene_resource_params(handle, ctypes.byref(tiny_resource)),
+             "mr_set_scene_resource_params: struct size is below the v0 layout size."),
+            ("mr_set_scene_resource_params",
+             lambda: lib.mr_set_scene_resource_params(
+                 None, ctypes.byref(initial_resource)),
+             "mr_set_scene_resource_params: renderer is null."),
+            ("mr_set_scene_resource_params",
+             lambda: lib.mr_set_scene_resource_params(handle, None),
+             "mr_set_scene_resource_params: params is null."),
+            ("mr_get_scene_resource_params",
+             lambda: lib.mr_get_scene_resource_params(handle, None),
+             "mr_get_scene_resource_params: params is null."),
+            ("mr_get_scene_resource_params",
+             lambda: lib.mr_get_scene_resource_params(handle, ctypes.byref(short_resource)),
+             "mr_get_scene_resource_params: struct size is below the v0 layout size."),
+        ):
+            failures += refuse(entry, call, text_want)
+            refused += 1
+        back = read_resource(handle)
+        if back.shadow_cascades != 9 or back.size != MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE:
+            print("abi_ctypes: FAIL csm: a refused resource call moved shadow_cascades")
+            failures += 1
+        resource = initial_resource
+        resource.size = MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE
+        if lib.mr_set_scene_resource_params(handle, ctypes.byref(resource)) != MR_OK:
+            print(f"abi_ctypes: FAIL csm: restoring the scene resource request: "
+                  f"{last_error(lib)}")
+            failures += 1
+
+        print(f"abi_ctypes: csm: API round trips held, clamped 0/0/0.5, "
+              f"{refused} refusal(s)")
+
+        def frames(count: int) -> bool:
+            for index in range(count):
+                if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                    print(f"abi_ctypes: FAIL csm: mr_begin_frame at frame {index}: "
+                          f"{last_error(lib)}")
+                    return False
+            return True
+
+        def set_view(position, target) -> bool:
+            view = MrCameraView()
+            view.size = MR_CAMERA_VIEW_V0_SIZE
+            view.position = position
+            view.target = target
+            view.up = (0.0, 1.0, 0.0)
+            if lib.mr_set_camera_view(handle, ctypes.byref(view)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: mr_set_camera_view: {last_error(lib)}")
+                return False
+            return True
+
+        def reload_scene(label: str) -> bool:
+            if lib.mr_load_model(handle, model, -1) != MR_OK:
+                print(f"abi_ctypes: FAIL csm {label}: mr_load_model: {last_error(lib)}")
+                return False
+            ok, _wait = wait_for_scene(lib, handle, f"csm {label}")
+            return ok and frames(2)
+
+        if args.capture:
+            base = Path(args.capture)
+            base.parent.mkdir(parents=True, exist_ok=True)
+
+            def shoot(suffix: str) -> bool:
+                target = base.with_name(f"{base.stem}-csm-{suffix}{base.suffix}")
+                if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+                    print(f"abi_ctypes: FAIL csm: mr_capture {target}: {last_error(lib)}")
+                    return False
+                return True
+
+            near_pose = ((0.0, 1.7, 14.0), (0.0, 2.2, -30.0))
+            far_pose = ((24.0, 34.0, 16.0), (0.0, 0.0, -80.0))
+            if not (set_view(*near_pose) and frames(2)):
+                failures += 1
+            elif not shoot("near-single"):
+                failures += 1
+            if not (set_view(*far_pose) and frames(2)):
+                failures += 1
+            elif not shoot("far-single"):
+                failures += 1
+
+            four = read_resource(handle)
+            four.shadow_cascades = 4
+            if lib.mr_set_scene_resource_params(handle, ctypes.byref(four)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: the four-cascade request: {last_error(lib)}")
+                failures += 1
+            elif not reload_scene("four"):
+                failures += 1
+            elif read_resource(handle).shadow_cascades != 4:
+                print("abi_ctypes: FAIL csm: the load tail dropped the four-cascade request")
+                failures += 1
+            if not (set_view(*near_pose) and frames(2)):
+                failures += 1
+            elif not shoot("near-four"):
+                failures += 1
+            if not (set_view(*far_pose) and frames(2)):
+                failures += 1
+            elif not shoot("far-four"):
+                failures += 1
+
+            blend0 = read_shadow(handle)
+            blend0.cascade_blend = 0.0
+            if lib.mr_set_shadow_params(handle, ctypes.byref(blend0)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: the blend-off write: {last_error(lib)}")
+                failures += 1
+            elif not frames(2) or not shoot("far-four-blend0"):
+                failures += 1
+            if lib.mr_set_shadow_params(handle, ctypes.byref(tuned)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: restoring the tuned shadow: {last_error(lib)}")
+                failures += 1
+
+            debug_shadow = shadow_type.from_buffer_copy(tuned)
+            debug_shadow.shadow_debug = 1
+            if lib.mr_set_shadow_params(handle, ctypes.byref(debug_shadow)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: the shadow-debug write: {last_error(lib)}")
+                failures += 1
+            elif not frames(2):
+                failures += 1
+            for frame in range(120):
+                shift = -1.5 + 3.0 * (frame / 119.0)
+                if not set_view((shift, 1.7, 14.0), (shift, 2.2, -30.0)) or not frames(1):
+                    failures += 1
+                    break
+                if not shoot(f"pan-{frame:03d}"):
+                    failures += 1
+                    break
+            if lib.mr_set_shadow_params(handle, ctypes.byref(tuned)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: restoring the tuned shadow after the pan: "
+                      f"{last_error(lib)}")
+                failures += 1
+
+            if lib.mr_set_shadow_params(handle, ctypes.byref(initial_shadow)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: restoring the initial shadow: {last_error(lib)}")
+                failures += 1
+            if lib.mr_set_scene_resource_params(
+                    handle, ctypes.byref(initial_resource)) != MR_OK:
+                print(f"abi_ctypes: FAIL csm: restoring the initial resource: "
+                      f"{last_error(lib)}")
+                failures += 1
+            elif not reload_scene("restored"):
+                failures += 1
+            if not (set_view(*far_pose) and frames(2)):
+                failures += 1
+            elif not shoot("restored"):
+                failures += 1
+            print("abi_ctypes: csm: single / four / blend-off / pan / restored captured")
+        else:
+            print("abi_ctypes: csm: no --capture, the draw legs were skipped")
+    finally:
+        lib.mr_destroy(handle)
+
+    if failures:
+        print(f"abi_ctypes: csm: FAIL ({failures} problem(s))")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -5681,7 +6050,7 @@ def main() -> int:
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
-                 "world-sources", "ticks", "structure"),
+                 "world-sources", "ticks", "structure", "csm"),
         default="both")
     args = parser.parse_args()
 
@@ -5758,6 +6127,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "structure":
         failures += run_structure_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "csm":
+        failures += run_csm_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

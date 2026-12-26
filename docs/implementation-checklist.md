@@ -5626,7 +5626,46 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **验证**：`out/build/x64-debug` 与 `out/build/x64-release` 重建 `mr_core` / `mr` / `mr_render_tests` / `mr_capi_tests` 通过；两配置 `mr_render_tests` 输出 `all render checks passed`（`testCascadeShadows` 新增逐级剔除视锥断言：各级切片 8 角点落入对应 `Frustum`、远处包围盒被剔除）、`mr_capi_tests` 输出 `all capi checks passed`；`tools/check_capi.py --manifest out/build/x64-debug/api-manifest.txt --dll out/build/x64-debug/abi/mr.dll` PASS（manifest=115 / header=115 / exported=115）；`tools/check_docs.py` 仅剩清理 `out/` 后的两条既有失败（`docs/implementation-checklist.md -> ../out/m6-01-verify.sh` 与缺 `out/dist/mr-0.1.0-windows-x64.zip`），CLI 84 旗标全过。像素：`--driver direct3d12` 默认 `3c494bde0b94c811178b775e63641379`、`--shadow-map-debug` `90ceae5de78ceaf9516e76bdfb36842d`、`--msaa 1 --taa` `df6166621074f6344c849beb39bfa2cf` 与 M21-00 基线逐字节一致（`--cascade-lambda 1` / `--cascade-distance 50` 在单级下同样一致）。级联：`--shadow-cascades 4 --cascade-distance 20`（`02bee6a7732f90cf3cba6d68f114526a`）、加 `--cascade-blend 0.2`（`68954f50fc081ec2be7801d35fbdbba2`）、加 `--cascade-lambda 1`（`4ee307bcc32e970f740362185301a7dc`）、`--shadow-cascades 2 --cascade-distance 20`（`b222f9c0bcf9329f303031abbd78d53b`）均 exit 0，日志 `x 4 cascade(s)` / `lambda 1.00 | max distance 20 | blend 0.20`，Vulkan `--driver vulkan --shadow-cascades 4` 同样 exit 0（`607b135e…`）；`--shadow-map-debug` 4 级 2×2 平铺可见近级全屏有效、远级有几何深度，`--shadow-debug` 正常出图；4 级 `--cascade-distance 20` 与单图对照约 2.1 万像素不同（集中于阴影边缘，红球右侧单图漏光处 4 级阴影更贴合）。
 
-**已知限制 / 未做**：正交相机（含离屏 viewport 正交投影）回落单图路径；`--shadow-frustum-debug` 仍绘单图 legacy 视锥；`logSceneSummary` 的 `normal offset` 读数仍用基准 texel；每级同分辨率（未做逐级减半）；无 AO 孪生 / 地形阴影（M22 对接）；M21-03 的长条街区夹具、`out/m21-verify.sh`、`--csm` 宿主臂与 ctypes `csm` 臂、120 帧相机平移闪烁统计、1080p 4× 性能门禁未做；Release 与 `check_capi` 只跑本机。
+**已知限制 / 未做**：正交相机（含离屏 viewport 正交投影）回落单图路径；`--shadow-frustum-debug` 仍绘单图 legacy 视锥；`logSceneSummary` 的 `normal offset` 读数仍用基准 texel；每级同分辨率（未做逐级减半）；无 AO 孪生 / 地形阴影（M22 对接）；M21-03 的长条街区夹具、`out/m21-verify.sh`、`--csm` 宿主臂与 ctypes `csm` 臂、120 帧相机平移闪烁统计、1080p 4× 性能门禁在本节时点未做（同日后半由下节 M21-03 补齐）；Release 与 `check_capi` 只跑本机。
+
+## M21-03 级联阴影验收：街区夹具、`--csm` / ctypes `csm` 臂与门禁（2026-12-26，续 M21-02）
+
+**目标**：按冻结表 §2.3 把 M21 画上句号——≥200 m 进深的长条街区夹具、可复现门禁 `out/m21-verify.sh`、C 宿主 `--csm` 臂、ctypes `csm` 臂、像素统计（近景一致 / 混合带 / 120 帧平移闪烁）与 1080p 4× 性能 / 显存读数。
+
+**夹具与许可**：
+- 新增 `tools/generate_csm_assets.py`（确定性、无外部输入，复用 `generate_test_assets` 的 `GltfBuilder` / `box` / `ground_rect` / `make_alpha` / `add_punctual_lights` / `write_glb`）：沿 −Z 的 280 m 街道（路面 + 两侧人行道 + 外侧地块 5 张地平面）、两侧 40 栋建筑（宽 10–13 m、高 7–16 m、部分挂 awning）、每 13.5 m 一对带树干的交叉面片 `alpha_mode=MASK` 植被（36 对）、8 个木箱、6 根钢柱、低角度关键方向光 `sun_direction = (0.55, -0.6, 0.45)`（intensity 3.2）；进深不足 200 m 时退出码非 0。
+- 产出 `assets/models/csm_street.glb`：45,188 B，md5 `b0588136ca0d0436ff4b3bc0fedde107`（两次生成逐字节一致）；读数 nodes 146 / meshes 12 / materials 9 / images 3 / buildings 40 / trees 36 / alphaMask primitives 36 / triangles 1,474 / building span 252.0 m / ground depth 280.0 m。因 `*.glb` 在 `.gitignore`，提交时用 `git add -f`。
+- `docs/third-party-licenses.md` 资产表追加该 GLB；prose 计数改为 157 份 / 21,190,800 B；`python tools/check_licenses.py` → `0 failure(s)`。
+
+**C 宿主 `--csm` 臂（`sample/api/host.c`）**：
+- 用法与参数校验补 `--csm`（缺 `--model PATH` 拒绝）；`CSM_EXPECT` / `CSM_REFUSE` 宏、`csm_set_view` 与 `csm_arm`。
+- API 半：`MrShadowParams` 默认 `0.5 / 0 / 0`，整组写入 `0.75 / 90 / 0.25` 回读，越界 `-2 / -5 / 2` 夹取 `0 / 0 / 0.5`，`MR_SHADOW_PARAMS_V0_SIZE`（28 B）写入改 `bias=0.0025` 不动级联三字段，`tuned = initialShadow` 写 `0.6 / 120 / 0.25`；5 条拒绝（`size = V0 - 1`、null renderer / params、get null / undersized）后三字段不动。`MrSceneResourceParams` 默认 `shadow_cascades == 1`、写 9 读 9、V0（20 B）与 partial tail（23 B）写入均不动级联数、5 条拒绝后仍为 9。合计 `10 refusal(s)`。
+- 绘制半（需 `--capture`）：单图近机位 `(0,1.7,14)→(0,2.2,-30)` 与远机位 `(24,34,16)→(0,0,-80)`；写 `shadow_cascades = 4` 后经 `swap_and_wait` 重载同模型触发尾段重建并回读 4；四图近/远；`cascade_blend = 0` 远机位对照；120 帧横移 `shift = -1.5 + 3 · frame/119` 在 **shadow-debug 灰度视图** 下逐帧截图（使闪烁统计只计阴影因子边缘而非表面纹理）；恢复 `initialShadow` / `initialResource` 重载后再拍远机位 `restored`。
+- 输出文件名：`<capture>.csm-{near,far}-{single,four}.bmp`、`.csm-far-four-blend0.bmp`、`.csm-pan-000..119.bmp`、`.csm-restored.bmp`。
+
+**ctypes `csm` 臂（`tools/abi_ctypes.py`）**：
+- 新增常量 `MR_SHADOW_PARAMS_V0_SIZE = 28` / `MR_SHADOW_PARAMS_CASCADE_SIZE = 40` / `MR_SCENE_RESOURCE_PARAMS_V0_SIZE = 20` / `MR_SCENE_RESOURCE_PARAMS_CASCADE_SIZE = 24`，`--arm` 选项与分派追加 `csm`，新增 `run_csm_arm`。
+- 布局断言（shadow 40 B / 偏移 0,28,32,36；resource 24 B / `shadow_cascades` 偏移 20）后镜像宿主 API 半（10 条拒绝逐条比对冻结文本、夹取、V0 / partial tail 保护）；绘制半复用 `MrCameraView`、`mr_load_model` + `wait_for_scene` 重载、120 帧 pan 与恢复，静帧命名 `<stem>-csm-<suffix>.bmp`。
+- 实测：宿主 Release 与 ctypes ctypes 臂的 6 张静帧（near/far × single/four、blend0、restored）**逐字节一致**；`restored` 与初始 `far-single` 逐字节一致；120 帧 pan 在极少数帧因 C `float` 与 Python `float` 的平移量末位舍入有 1–2 LSB 的个别像素差，门禁不对 pan 做跨臂逐字节比较，只统计各自序列。
+
+**门禁 `out/m21-verify.sh`（全绿，末行 `M21-03 verify: PASS`）**：
+1. 夹具复现：`csm_street.glb` md5/字节数、门窗/树/alphaMask/三角形/跨度读数与 ≥200 m 断言。
+2. 静态检查：`check_capi.py --manifest out/build/x64-release/api-manifest.txt --dll out/build/x64-release/abi/mr.dll` → `manifest=115 header=115 exported=115` PASS；`check_licenses.py` 0 失败；`check_docs.py` 仅剩清理 `out/` 后的两条既有失败（缺 `out/m6-01-verify.sh` 与 `out/dist/mr-0.1.0-windows-x64.zip`），脚本断言恰为这 2 条。
+3. 构建与测试：Release `mr` / `mr_api_host` / `mr_render_tests` / `mr_capi_tests` 与 Debug `mr_api_host` / `mr_render_tests` / `mr_capi_tests` 构建通过；两配置 `mr_render_tests`（含 `testCascadeShadows` 逐级视锥剔除断言）与 `mr_capi_tests` 均 exit 0。
+4. 臂：D3D12 Release 宿主 `--csm --capture` 与 ctypes `--arm csm --capture` 均 PASS、`API round trips held, clamped 0/0/0.5, 10 refusal(s)`；Debug 宿主 `--csm` 与 Vulkan（`--driver vulkan`）宿主 / ctypes 的 API 半均 PASS。
+5. 像素统计（Pillow + numpy）：
+   - 6 对静帧宿主 vs ctypes 逐字节一致；
+   - 恢复后单图 `restored == far-single` 逐字节一致（默认单图路径未被污染）；
+   - 近景单图 vs 四图：PSNR 29.81 dB、改动 71,381 px（7.75 %）；阈值 PSNR ≥ 25 dB 且改动 > 1 %（证明级联可见且主体一致）；
+   - 远机位单图 vs 四图：改动 5,317 px（0.58 %，其中 2,613 px 变暗），作为远景阴影覆盖率对照；
+   - 混合带：`blend 0.25` vs `0` 仅 636 px（0.069 %）不同，断言落在 0 < x < 0.5 % 的窄带（无大面积接缝）；
+   - 120 帧 pan（shadow-debug）：定义空间梯度 > 64 的阴影因子边缘像素上、连续两帧步长反向且幅度均 > 24 的翻转像素（flicker）为 48,803 / 1,207,464 边缘样本（`edge_ratio = 0.0404`，`frame_ratio = 0.00045`），阈值 `edge_ratio ≤ 0.08` 且 `frame_ratio ≤ 0.001`。
+6. 性能与显存（Release `mr.exe`，1920×1080、MSAA 4×、`--novsync --hidden --benchmark --frames 120 --no-animation`，`csm_street.glb`）：
+   - 单图：GPU submit-span 中位 1.27 ms、shadow map 16.00 MiB；
+   - 四级联（`--shadow-cascades 4 --cascade-distance 120 --cascade-blend 0.25`）：GPU 中位 1.18 ms、`2048x2048 D32 x 4 cascade(s)`、shadow map 64.00 MiB；
+   - 断言两者中位 ≤ 16.7 ms（M3-10 预算）、账本 `16.0 → 64.0`（+48.00 MiB），四级联 `shadow instances` 由 145 降到 94（逐级视锥剔除可见）。
+
+**已知限制 / 未做**：正交相机 / 离屏视图仍回落单图；`--shadow-frustum-debug` 只画 legacy 单图视锥；每级同分辨率（未逐级减半）；AO 孪生与地形阴影留 M22；`shadow_debug` 仍是单值灰度，不按级着色；门禁性能读数取自本机、非参考机绝对值；`out/` 不入库，`out/m21-verify.sh` 作为本轮交付物留在工作区并按惯例不提交。
 
 ## 需尽早拍板的开放项
 

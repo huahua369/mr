@@ -57,9 +57,9 @@
 
 **M21-03 验收**
 - [x] 单元测试：分割区间连续无重叠、每级矩阵落在场景内、texel snapping 对相机平移不变（`testCascadeShadows`，M21-00 落；2026-12-26 补逐级剔除视锥覆盖：切片角点在各级 `Frustum` 内、远处包围盒被剔除）；`cascade_count=1` 输出与当前逐字节相同（D3D12 默认 / shadow map debug / `--msaa 1 --taa` 三份基线 md5 一致；Vulkan 与其余门禁臂待 M21-03 全跑）。
-- [ ] 资产：`tools/generate_*.py` 产出长条街区夹具（≥ 200 m 进深），含 alphaMask 植被。
-- [ ] 门禁：近景与旧单图一致；远景阴影覆盖率对照图；相机平移 120 帧的阴影边缘闪烁像素统计低于阈值；1080p 4× 主档 GPU 中位仍在 M3-10 预算内。
-- [x] 文档：架构 §5.7 已扩为 CSM 机制（分割 / 纹理数组 / 逐级剔除与录制 / 片元选级与混合 / 2×2 调试视图），已知限制改为「默认单图、2–4 级 opt-in」并补每级同分辨率与线框限制（2026-12-26）；`out/m21-verify.sh` 门禁脚本待 M21-03 落地。
+- [x] 资产：`tools/generate_csm_assets.py` 产出 `assets/models/csm_street.glb`（45,188 B，md5 `b0588136ca0d0436ff4b3bc0fedde107`，146 节点 / 145 图元 / 40 栋建筑 / 36 对 alphaMask 植被 / 1,474 三角形；建筑跨度 252 m、地面进深 280 m；两次生成逐字节一致），并登记进 `docs/third-party-licenses.md`（157 份资产 / 21,190,800 B，`check_licenses` 0 失败；2026-12-26）。
+- [x] 门禁：`out/m21-verify.sh` 全绿（`M21-03 verify: PASS`）——`check_capi` 115、Debug/Release 两配置 `mr_render_tests` + `mr_capi_tests`、`--csm` 宿主臂与 `--arm csm` ctypes 臂（D3D12 含截图、Vulkan API 半、Debug 宿主）、宿主与 ctypes 六张静帧逐字节一致、恢复后单图 == 初始单图、近景单/四 PSNR 29.81 dB（7.75 % 像素差）、混合开关差异 636 px（0.069 %）、120 帧 shadow-debug 平移边缘闪烁 48,803 / 1,207,464（4.04 %，帧占比 0.045 %）；1080p 4× 主档 GPU 中位单图 1.27 ms / 四图 1.18 ms（≤16.7 ms 预算），显存账本 shadow map 16.00 → 64.00 MiB（+48.00；2026-12-26）。
+- [x] 文档：架构 §5.7 已扩为 CSM 机制（分割 / 纹理数组 / 逐级剔除与录制 / 片元选级与混合 / 2×2 调试视图），已知限制改为「默认单图、2–4 级 opt-in」并补每级同分辨率与线框限制（2026-12-26）；`out/m21-verify.sh` 门禁脚本已落地并全绿（2026-12-26）。
 
 ---
 
@@ -281,4 +281,4 @@
 
 ## 11. 状态
 
-原第 1–7 项与 M27 的三点（5 个新符号 / 3 个结构体布局与上限、新的帧次序与 `waterDepthCopy`、同水位重叠由宿主避免 + 水面不写运动矢量 + 不建平面反射相机）已于 2026-12-26 由作者确认，全部冻结在 [`m21-m27-freeze.md`](m21-m27-freeze.md)；**M21-00 已全部完成**（同日）：`src/render/shadow.*` 纯函数与 `testCascadeShadows`、两结构体字段追加与跨度宏 / C ABI / ctypes / 静态断言、四个 CLI 旗标、SDL_gpu 级联存储探针（D3D12 / Vulkan 纹理数组逐层录制均通过），以及阴影 / 后处理 / 环境烘焙 pass 录制纯搬移到 `src/render/pass_{shadow,post,environment}.cpp`（搬移不改像素）。下一步按计划进入 M21-01（级联 GPU 资源与逐级剔除）。）**M21-01 / M21-02 已完成**（2026-12-26，续同日前一批）：`D32_FLOAT` 纹理数组逐层录制、逐级视锥剔除与空级跳过、`SceneFramePS` 尾部级联参数（224 → 688 B，旧偏移不变）、scene / OIT / transmission 片元按视空间深度选级 + 逐级 bias / normal offset / 3×3 PCF + `cascade_blend` 过渡带双采样、shadow map debug 级联 2×2 平铺；`shadow_cascades == 1` 三份 D3D12 基线逐字节不变，4 级 / 2 级在 D3D12 与 Vulkan 均出图；Debug / Release 两配置 `mr_render_tests` 与 `mr_capi_tests` 通过、`check_capi` PASS（manifest 115）。（`M21-03` 验收的夹具 / 门禁 / 闪烁与性能项仍待做。）
+原第 1–7 项与 M27 的三点（5 个新符号 / 3 个结构体布局与上限、新的帧次序与 `waterDepthCopy`、同水位重叠由宿主避免 + 水面不写运动矢量 + 不建平面反射相机）已于 2026-12-26 由作者确认，全部冻结在 [`m21-m27-freeze.md`](m21-m27-freeze.md)；**M21-00 已全部完成**（同日）：`src/render/shadow.*` 纯函数与 `testCascadeShadows`、两结构体字段追加与跨度宏 / C ABI / ctypes / 静态断言、四个 CLI 旗标、SDL_gpu 级联存储探针（D3D12 / Vulkan 纹理数组逐层录制均通过），以及阴影 / 后处理 / 环境烘焙 pass 录制纯搬移到 `src/render/pass_{shadow,post,environment}.cpp`（搬移不改像素）。下一步按计划进入 M21-01（级联 GPU 资源与逐级剔除）。）**M21-01 / M21-02 已完成**（2026-12-26，续同日前一批）：`D32_FLOAT` 纹理数组逐层录制、逐级视锥剔除与空级跳过、`SceneFramePS` 尾部级联参数（224 → 688 B，旧偏移不变）、scene / OIT / transmission 片元按视空间深度选级 + 逐级 bias / normal offset / 3×3 PCF + `cascade_blend` 过渡带双采样、shadow map debug 级联 2×2 平铺；`shadow_cascades == 1` 三份 D3D12 基线逐字节不变，4 级 / 2 级在 D3D12 与 Vulkan 均出图；Debug / Release 两配置 `mr_render_tests` 与 `mr_capi_tests` 通过、`check_capi` PASS（manifest 115）。**M21-03 已完成**（2026-12-26 续）：`tools/generate_csm_assets.py` 与 `assets/models/csm_street.glb`（252 m 建筑跨度 / 280 m 地面、36 对 alphaMask 植被，进许可表）、`--csm` 宿主臂与 ctypes `csm` 臂、`out/m21-verify.sh` 全绿——静帧逐字节、近景 PSNR 29.81 dB（7.75 % 像素差）、混合带 636 px、120 帧 shadow-debug 平移边缘闪烁 4.04 %、1080p 4× GPU 中位 1.18 / 1.27 ms（<16.7 ms）、4 级 shadow map 64.00 MiB（+48.00 入账本）。
