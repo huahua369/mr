@@ -452,6 +452,62 @@ _Static_assert(
     MR_SKY_MODE_LEGACY == 0u && MR_SKY_MODE_RUNTIME == 1u &&
         MR_SKY_BAKE_QUICK == 0u && MR_SKY_BAKE_FULL == 1u,
     "MrSky mode constants drifted");
+_Static_assert(
+    sizeof(MrWaterDesc) == 100u &&
+        offsetof(MrWaterDesc, flags) == 4u &&
+        offsetof(MrWaterDesc, min_x) == 8u &&
+        offsetof(MrWaterDesc, min_z) == 12u &&
+        offsetof(MrWaterDesc, max_x) == 16u &&
+        offsetof(MrWaterDesc, max_z) == 20u &&
+        offsetof(MrWaterDesc, level) == 24u &&
+        offsetof(MrWaterDesc, bed_height) == 28u &&
+        offsetof(MrWaterDesc, flow_x) == 32u &&
+        offsetof(MrWaterDesc, flow_z) == 36u &&
+        offsetof(MrWaterDesc, wave_height) == 40u &&
+        offsetof(MrWaterDesc, wave_length) == 44u &&
+        offsetof(MrWaterDesc, wave_speed) == 48u &&
+        offsetof(MrWaterDesc, shallow_color) == 52u &&
+        offsetof(MrWaterDesc, deep_color) == 64u &&
+        offsetof(MrWaterDesc, absorption) == 76u &&
+        offsetof(MrWaterDesc, roughness) == 80u &&
+        offsetof(MrWaterDesc, refraction) == 84u &&
+        offsetof(MrWaterDesc, foam_width) == 88u &&
+        offsetof(MrWaterDesc, foam_intensity) == 92u &&
+        offsetof(MrWaterDesc, reserved) == 96u &&
+        MR_WATER_DESC_V0_SIZE == 100u,
+    "MrWaterDesc is the frozen 100-byte v0 layout");
+_Static_assert(
+    sizeof(MrWaterParams) == 36u &&
+        offsetof(MrWaterParams, visible) == 4u &&
+        offsetof(MrWaterParams, level) == 8u &&
+        offsetof(MrWaterParams, flow_x) == 12u &&
+        offsetof(MrWaterParams, flow_z) == 16u &&
+        offsetof(MrWaterParams, wave_height) == 20u &&
+        offsetof(MrWaterParams, wave_speed) == 24u &&
+        offsetof(MrWaterParams, foam_intensity) == 28u &&
+        offsetof(MrWaterParams, roughness) == 32u &&
+        MR_WATER_PARAMS_V0_SIZE == 36u,
+    "MrWaterParams is the frozen 36-byte v0 layout");
+_Static_assert(
+    sizeof(MrWaterSample) == 28u &&
+        offsetof(MrWaterSample, inside) == 4u &&
+        offsetof(MrWaterSample, surface_y) == 8u &&
+        offsetof(MrWaterSample, depth) == 12u &&
+        offsetof(MrWaterSample, normal) == 16u &&
+        MR_WATER_SAMPLE_V0_SIZE == 28u,
+    "MrWaterSample is the frozen 28-byte v0 layout");
+_Static_assert(
+    MR_WATER_MAX_BODIES == 8u &&
+        MR_WATER_MAX_WAVE_HEIGHT == 4.0f &&
+        MR_WATER_MAX_FLOW == 50.0f &&
+        MR_WATER_MAX_ABSORPTION == 20.0f &&
+        MR_WATER_FLAG_WAVES == 1u &&
+        MR_WATER_FLAG_FLOW == (1u << 1) &&
+        MR_WATER_FLAG_FOAM == (1u << 2) &&
+        MR_WATER_FLAG_REFRACTION == (1u << 3) &&
+        MR_WATER_FLAG_REFLECTION == (1u << 4) &&
+        MR_WATER_FLAG_RECEIVE_SHADOWS == (1u << 5),
+    "MrWater constants drifted");
 
 static void testVersionIsDerived(void)
 {
@@ -1127,6 +1183,31 @@ static void testSkyInitialisers(void)
     CHECK(mr_sky_status(0, &status) == MR_ERR_INVALID_ARGUMENT);
 }
 
+static void testWaterInitialisers(void)
+{
+    MrWaterDesc desc = MR_WATER_DESC_INIT;
+    MrWaterParams params = MR_WATER_PARAMS_INIT;
+    MrWaterSample sample = MR_WATER_SAMPLE_INIT;
+    uint32_t id = 0;
+    char text[128];
+
+    CHECK(desc.size == sizeof(MrWaterDesc) &&
+          desc.flags == (MR_WATER_FLAG_WAVES | MR_WATER_FLAG_FLOW |
+                         MR_WATER_FLAG_FOAM | MR_WATER_FLAG_REFRACTION |
+                         MR_WATER_FLAG_REFLECTION | MR_WATER_FLAG_RECEIVE_SHADOWS));
+    CHECK(desc.wave_length == 8.0f && desc.absorption == 0.35f && desc.reserved == 0u);
+    CHECK(params.size == sizeof(MrWaterParams) && params.visible == 1u);
+    CHECK(params.wave_height == 0.25f && params.roughness == 0.12f);
+    CHECK(sample.size == sizeof(MrWaterSample) && sample.inside == 0u);
+    CHECK(mr_water_create(0, &desc, &id) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_water_create: renderer is null.") == 0);
+    CHECK(mr_water_destroy(0, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_water_set_params(0, 1u, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_water_get_params(0, 1u, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_water_sample(0, 1u, 0.0f, 0.0f, &sample) == MR_ERR_INVALID_ARGUMENT);
+}
+
 int main(void)
 {
     testVersionIsDerived();
@@ -1156,6 +1237,7 @@ int main(void)
     testErrorBufferContract();
     testFogWeatherParticleInitialisers();
     testSkyInitialisers();
+    testWaterInitialisers();
 
     if (failures != 0) {
         (void)printf("%d check(s) failed\n", failures);

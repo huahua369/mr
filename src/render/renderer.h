@@ -20,6 +20,7 @@
 #include "render/shader_types.h"
 #include "render/shadow.h"
 #include "render/terrain_runtime.h"
+#include "render/water.h"
 
 #include <SDL3/SDL_gpu.h>
 
@@ -597,6 +598,10 @@ public:
     // Successful installs since construction; 0 while no scene is installed.
     std::uint64_t worldGeneration() const { return worldGeneration_; }
     const std::string& modelName() const { return modelName_; }
+    std::pair<glm::vec3, glm::vec3> sceneBounds() const
+    {
+        return { scene_.boundsMin, scene_.boundsMax };
+    }
 
     // M22 terrain. At most one terrain exists per renderer (MR_TERRAIN_MAX_COUNT).
     // createTerrain validates and copies the descriptor synchronously, uploads
@@ -616,6 +621,25 @@ public:
         float& outHeight) const;
     bool terrainRaycast(std::uint32_t id, const glm::vec3& origin,
         const glm::vec3& direction, terrain::Result& out) const;
+
+    // M27 water. Up to 8 bodies with monotonic session ids; creation requires
+    // a ready scene and is cleared on every successful adopt. The synchronous
+    // sample query uses the same analytic wave field as the GPU stage.
+    struct WaterBody
+    {
+        std::uint32_t id = 0;
+        water::Desc desc;
+        water::Params params;
+    };
+    bool createWater(const water::Desc& desc, std::uint32_t& outId,
+        std::string& error);
+    bool destroyWater(std::uint32_t id);
+    bool waterExists(std::uint32_t id) const;
+    bool waterSetParams(std::uint32_t id, const water::Params& params);
+    bool waterGetParams(std::uint32_t id, water::Params& out) const;
+    bool waterSample(std::uint32_t id, float x, float z,
+        water::Sample& out) const;
+    std::size_t waterBodyCount() const { return waterBodies_.size(); }
 
     // M23 fog and weather tunables. Defaults are the all-zero identity state:
     // fog mode 0 leaves every shade formula untouched and weather zero draws no
@@ -1325,6 +1349,9 @@ private:
         // The resolved HDR colour as it stood before the transmission pass,
         // which is what a transmissive surface refracts.
         gpu::Texture sceneColorCopy;
+        // M27 water copies, allocated only when at least one body is visible.
+        gpu::Texture waterColorCopy;
+        gpu::Texture waterDepthCopy;
         gpu::Texture msaaColor;
         gpu::Texture depth;
         gpu::Fence fence;
@@ -1708,6 +1735,21 @@ private:
     void drawTerrainShadow(SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass, const glm::mat4& lightViewProjection);
     std::string resolveTerrainAssetPath(const std::string& path);
+    // M27 water resource and pass helpers (pass_water.cpp).
+    bool setWaterSingleSample(bool active, std::string& error);
+    bool ensureWaterResources(std::string& error);
+    void releaseWaterResources();
+    void releaseWaterCopyTargets();
+    void invalidateWaterForSceneAdopt();
+    void computeWaterFrameUniforms(const shader::SceneFramePS& scenePS,
+        shader::WaterFramePS& outPS) const;
+    void recordWaterCopies(SDL_GPUCommandBuffer* command,
+        FrameResources& frame, float nearZ, float farZ, bool perspective);
+    void drawWaterPass(SDL_GPUCommandBuffer* command, FrameResources& frame,
+        const glm::mat4& viewProjection,
+        const shader::SceneFramePS& scenePS,
+        SDL_GPUTexture* depthTexture);
+    bool visibleWaterBodies(std::vector<const WaterBody*>& out) const;
     // M21-01: per-frame cascade matrices from the active camera. `perspective`
     // is false for an orthographic viewport, which stays on the legacy single map.
     void updateShadowCascadeData(
@@ -2331,6 +2373,31 @@ private:
     // Per-frame terrain clipmap centre (xy, snapped to the base cell) and
     // base-cell scale from lod_bias; shared by main, prepass and shadow draws.
     glm::vec4 terrainClusterCenter_{ 0.0f, 0.0f, 0.0f, 1.0f };
+    // M27 water state and GPU objects. All stay empty/null until the host
+    // creates a visible water body, so the default path owns zero extra
+    // pipeline, texture or buffer and records zero extra pass.
+    std::vector<WaterBody> waterBodies_;
+    std::uint32_t nextWaterId_ = 1;
+    gpu::Shader waterVertexShader_;
+    gpu::Shader waterFragmentShader_;
+    gpu::Shader waterFpFragmentShader_;
+    gpu::Shader waterDepthCopyVertexShader_;
+    gpu::Shader waterDepthCopyFragmentShader_;
+    gpu::GraphicsPipeline waterPipeline_;
+    gpu::GraphicsPipeline waterFpPipeline_;
+    gpu::GraphicsPipeline waterDepthCopyPipeline_;
+    gpu::Sampler waterClampSampler_;
+    gpu::Texture waterHeightFallback_;
+    gpu::Buffer waterGridVertexBuffer_;
+    gpu::Buffer waterGridIndexBuffer_;
+    std::uint32_t waterGridIndexCount_ = 0;
+    std::size_t waterGridBytes_ = 0;
+    std::size_t waterPipelineBytes_ = 0;
+    std::size_t waterCopyBytes_ = 0;
+    bool waterCopyActive_ = false;
+    // Original MSAA count before a visible water body forced single-sample
+    // depth (SDL has no depth multisample resolve for the water depth copy).
+    int configuredMsaa_ = 0;
     // Linear clamp-to-edge sampler for the post chain: the FXAA taps step past
     // the border at the frame edges, where repeat wrapping would sample the
     // opposite edge instead of the edge texel.

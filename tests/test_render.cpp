@@ -16,6 +16,7 @@
 #include "render/renderer.h"
 #include "render/shadow.h"
 #include "render/terrain.h"
+#include "render/water.h"
 
 #include <SDL3/SDL_log.h>
 
@@ -2414,6 +2415,105 @@ void testSkyRuntimeContract()
         "sky status defaults to the zero generation");
 }
 
+void testWaterContract()
+{
+    check(sizeof(mr::shader::WaterFrameVS) == 128u, "WaterFrameVS stays 128 bytes");
+    check(sizeof(mr::shader::WaterFramePS) == 800u, "WaterFramePS stays 800 bytes");
+    check(sizeof(mr::shader::WaterBodyPS) == 144u, "WaterBodyPS stays 144 bytes");
+    check(mr::shader::kWaterFragmentSamplers == 7u &&
+        mr::shader::kWaterClusterStorageFirstSlot == 7u,
+        "water sampler budget stays at 7 of 16");
+    check(mr::water::kMaxBodies == 8u && mr::water::kMaxWaveHeight == 4.0f &&
+        mr::water::kMaxFlow == 50.0f && mr::water::kMaxAbsorption == 20.0f,
+        "water limits stay frozen");
+    mr::DebugView view = mr::DebugView::None;
+    check(mr::parseDebugView("water", view) && view == mr::DebugView::Water &&
+        mr::debugShading(mr::DebugView::Water) &&
+        mr::debugShadingCode(mr::DebugView::Water) == 5u,
+        "water debug view round-trips");
+
+    mr::water::Desc desc;
+    desc.minX = -20.0f; desc.minZ = -20.0f;
+    desc.maxX = 20.0f; desc.maxZ = 20.0f;
+    desc.level = 1.0f; desc.bedHeight = -3.0f;
+    desc.flowX = 0.0f; desc.flowZ = 1.0f;
+    desc.waveHeight = 0.5f; desc.waveLength = 8.0f; desc.waveSpeed = 2.0f;
+    desc.flags = mr::water::kFlagWaves | mr::water::kFlagFlow;
+    std::string error;
+    check(mr::water::validateDesc(desc, error), "a valid water descriptor is accepted");
+
+    desc.reserved = 1u;
+    check(!mr::water::validateDesc(desc, error), "reserved must be zero");
+    desc.reserved = 0u;
+    desc.flags = 0x40u;
+    check(!mr::water::validateDesc(desc, error), "unknown flags are refused");
+    desc.flags = mr::water::kFlagWaves;
+    desc.minX = 10.0f; desc.maxX = 5.0f;
+    check(!mr::water::validateDesc(desc, error), "inverted bounds are refused");
+    desc.minX = -20.0f; desc.maxX = 20.0f;
+    desc.flowX = std::numeric_limits<float>::quiet_NaN();
+    check(!mr::water::validateDesc(desc, error), "non-finite flow is refused");
+    desc.flowX = 0.0f;
+    desc.waveHeight = 9.0f;
+    desc.shallowColor = glm::vec3(-0.5f, 2.0f, 1.0f);
+    const mr::water::Desc clamped = mr::water::clampDesc(desc);
+    check(clamped.waveHeight == 4.0f && clamped.shallowColor.x == 0.0f &&
+        clamped.shallowColor.y == 2.0f,
+        "descriptor clamps wave height and negative colours");
+
+    const mr::water::Params params = mr::water::initialParams(clamped);
+    check(params.visible == 1u && params.level == 1.0f && params.waveSpeed == 2.0f,
+        "params inherit the descriptor");
+    mr::water::Params badParams = params;
+    badParams.foamIntensity = std::numeric_limits<float>::infinity();
+    check(!mr::water::validateParams(badParams, error), "non-finite params are refused");
+    badParams = params;
+    badParams.level = 5.0e5f;
+    badParams.flowX = 120.0f;
+    badParams.waveHeight = -1.0f;
+    badParams.roughness = 3.0f;
+    const mr::water::Params clampedParams = mr::water::clampParams(badParams);
+    check(clampedParams.level == 1.0e5f && clampedParams.waveHeight == 0.0f &&
+        clampedParams.roughness == 1.0f &&
+        std::abs(std::sqrt(clampedParams.flowX * clampedParams.flowX +
+                               clampedParams.flowZ * clampedParams.flowZ) - 50.0f) < 1.0e-3f,
+        "params clamp coordinates, height, roughness and flow length");
+
+    const mr::water::Sample inside = mr::water::sampleAt(clamped, params,
+        0.0f, 0.0f, -3.0f, 0.0f, glm::vec2(0.0f));
+    check(inside.inside == 1u && inside.depth > 3.0f && inside.normal.y > 0.0f &&
+        std::abs(glm::length(inside.normal) - 1.0f) < 1.0e-4f,
+        "an interior sample reports water depth and an upward normal");
+    const mr::water::Sample outside = mr::water::sampleAt(clamped, params,
+        40.0f, 0.0f, -3.0f, 0.0f, glm::vec2(0.0f));
+    check(outside.inside == 0u && outside.surfaceY == 0.0f &&
+        outside.normal == glm::vec3(0.0f),
+        "an out-of-bounds sample is empty");
+    const mr::water::Sample dry = mr::water::sampleAt(clamped, params,
+        0.0f, 0.0f, 8.0f, 0.0f, glm::vec2(0.0f));
+    check(dry.inside == 0u, "a point where the bed rises above water is empty");
+    mr::water::Params hidden = params;
+    hidden.visible = 0u;
+    check(mr::water::sampleAt(clamped, hidden, 0.0f, 0.0f, -3.0f, 0.0f,
+        glm::vec2(0.0f)).inside == 0u, "a hidden body reports no water");
+
+    const float h = mr::water::waveHeightAt(clamped, params, 3.0f, -4.0f,
+        1.25f, glm::vec2(0.0f));
+    const float eps = 0.01f;
+    const float dx = (mr::water::waveHeightAt(clamped, params, 3.0f + eps, -4.0f,
+        1.25f, glm::vec2(0.0f)) - mr::water::waveHeightAt(clamped, params,
+        3.0f - eps, -4.0f, 1.25f, glm::vec2(0.0f))) / (2.0f * eps);
+    const float dz = (mr::water::waveHeightAt(clamped, params, 3.0f, -4.0f + eps,
+        1.25f, glm::vec2(0.0f)) - mr::water::waveHeightAt(clamped, params,
+        3.0f, -4.0f - eps, 1.25f, glm::vec2(0.0f))) / (2.0f * eps);
+    const glm::vec3 expectedNormal = glm::normalize(glm::vec3(-dx, 1.0f, -dz));
+    const glm::vec3 analyticNormal = mr::water::waveNormalAt(clamped, params,
+        3.0f, -4.0f, 1.25f, glm::vec2(0.0f));
+    check(std::isfinite(h) && std::abs(h) <= 4.0f, "wave height stays finite and bounded");
+    check(glm::length(analyticNormal - expectedNormal) < 0.002f,
+        "analytic wave normal matches the finite-difference height gradient");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2442,6 +2542,7 @@ int main()
     testParticleSimulation();
     testFogAndDebugContract();
     testSkyRuntimeContract();
+    testWaterContract();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

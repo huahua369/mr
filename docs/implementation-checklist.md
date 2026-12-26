@@ -5744,6 +5744,27 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **已知限制 / 未做**：重烘只在参数变化 / 显式调用时发生，不做逐帧实时 GI、体积云、大气物理级联或自动曝光；QUICK / FULL 尺寸与 mip 档固定，宿主不能指定自定义烘焙尺寸或外部 HDR 环境；`last_bake_ms` 是墙钟耗时、不进入确定性口径；`pending` 只表示环境代差，`ibl = 0` 时恒为 0；太阳盘大小与夜间环境底色按冻结表不进 `MrSkyParams`；`out/` 不入库，`out/m26-verify.sh` 留在工作区不提交。
 
+## M27 水体（河流 / 湖泊 / 海岸，2026-12-26，续 M26-04）
+
+**范围**：按 `docs/m21-m27-freeze.md` §8 全量落地：公开面 +5 符号（134 → **139**，末尾追加）、3 个新结构体（`MrWaterDesc` 100 B、`MrWaterParams` 36 B、`MrWaterSample` 28 B，`_V0` 覆全字段）、常量 `MR_WATER_MAX_BODIES = 8` / `MR_WATER_MAX_WAVE_HEIGHT = 4.0f` / `MR_WATER_MAX_FLOW = 50.0f` / `MR_WATER_MAX_ABSORPTION = 20.0f` 与 6 个 `MR_WATER_FLAG_*`；新增 `shaders/water.slang`、`shaders/water_fp.slang`、`shaders/water_depth_copy.slang`，变体 67 → **72**、产物 134 → **144 = 72 DXIL + 72 SPIR-V**；CLI **+5 旗标（97 → 102）**与 `--debug-view water`。主要文件：`include/mr/mr.h`、`CMakeLists.txt`、`src/api/capi.cpp`、`src/render/{water.h,water.cpp,pass_water.cpp,debug_view.h,shader_types.h,renderer.h,renderer.cpp}`、`shaders/{water.slang,water_fp.slang,water_depth_copy.slang,include/scene_shade.slang,terrain.slang,sky.slang,transmission.slang}`、`sample/api/host.c`、`sample/app/main.cpp`、`tools/{abi_ctypes.py,generate_water_assets.py,ci_shader_census.py,check_sdk.py}`、`tests/{test_capi.c,test_render.cpp}`、`docs/third-party-licenses.md`。
+
+**CPU 校验、夹取与波场**：`mr::water::validateDesc()` / `clampDesc()` / `validateParams()` / `clampParams()`  reject 非有限、未知 flags、reserved 非 0、clamp 后 XZ 边界反转与非法 `wave_length`，按冻结区间夹取向量长度、波高 / 波速 / 吸收 / 粗糙度 / 折射 / 泡沫；`mr_water_create` 在 `applyKnob()` 前先做 `validateDesc()`，非法描述直接 `MR_ERR_INVALID_ARGUMENT`。`makeWavePhase()` / `waveHeightAt()` / `waveNormalAt()` / `sampleAt()` 与 `water.slang` 的 `waterLongWave()` / `waterWaveNormal()` 同公式、同相位、同固定步长累计时钟 `particleClock_`；`wave_speed = 0` 时 `advect = 0`（不叠加 flow / wind 平流速度）冻结解析波，`inside` 由 `visible`、XZ 矩形与 `surface_y > bed` 判据决定。`tests/test_capi.c` 追加 4 条 `_Static_assert`（75 → **79** 处，`add_test(` 仍 8 条）；`tests/test_render.cpp` 新增 `testWaterContract`；`tools/abi_ctypes.py` `--arm` 27 → **28**（新增 `water`），绑定 134 → **139**。
+
+**管线、拷贝与调试视图**：`WaterFrameVS` 128 B / `WaterFramePS` 800 B / `WaterBodyPS` 144 B 在 `shader_types.h` 静态断言；片元采样器 **7 / 16**（`colorCopy` / `depthCopy` / `shadow` / `height` / `irradiance` / `prefiltered` / `brdfLut`），Forward+ 变体 `water_fp.slang` 的 cluster storage 从槽 7 起，不改 scene / OIT / transmission 片元族；D3D12 DXIL 反射需 `3` 个 CBV，且 `SDL_PushGPUFragmentUniformData` 必须排在 `SDL_BindGPUGraphicsPipeline` 之后。**M27-00 探针结论**：SDL_GPU 3.4.14 既不支持 depth/stencil multisample resolve，也不允许 multisample depth 带 `SAMPLER`，因此 `waterDepthCopy` 走全屏复制 `shaders/water_depth_copy.slang`（透视 `far * near / max(far - raw * (far - near), 1e-4)`、正交 `near + raw * (far - near)`，与 `particle.slang` 一致），并以 `setWaterSingleSample(true)` 在可见水体期间把离屏 MSAA 从配置值切到 1、最后一块隐藏 / 销毁后恢复。`recordWaterCopies()` 自身调用 `ensureWaterResources()`，修复 `--screenshot` 首帧无前置 `renderFrame()` 时拷贝管线为空导致 `softEdge = 0` 全 discard 的问题；PS 的 `softEdge = saturate((sceneDepth - waterViewDepth) / 0.25)`、`< 0.01` discard。`--debug-view water` 编码为 5，故把 `scene_shade.slang` / `terrain.slang` / `sky.slang` / `transmission.slang` 中雾调试条件统一限定到 `(3.5, 4.5)`，避免水体视图被覆盖成雾灰度。
+
+**夹具**：`tools/generate_water_assets.py` 自绘确定性 glTF 产出 `water_river.glb`（131,860 B，弯曲河道 + 4 栋临水建筑 + 半没入水中的树）、`water_lake.glb`（124,684 B，高山湖泊 + 2 栋小屋 + 半没入水中的树）、`water_coast.glb`（117,080 B，海岸斜坡 + 2 栋滨海建筑 + 半没入水中的树），均带 `KHR_lights_punctual` 主光，两次生成 sha256 逐字节一致；3 张夹具已进 `docs/third-party-licenses.md`（178 份 / 23,416,951 B）。
+
+**门禁 `out/m27-verify.sh` 读数（全绿，末行 `M27 verify: PASS`）**：
+1. 静态：`check_capi` `manifest=139 header=139 exported=139` PASS；`check_licenses` 178 文件 / 23,416,951 B / 0 failure；`check_docs` 102 CLI 旗标 + 恰 2 条既有 out/ 失败；`check_ci_workflow` PASS；`ci_shader_census` `manifest=144 dxil=72 spv=72 metallib=0 variants=72` PASS 且 `--selftest` PASS。
+2. 构建与单测：Release / Debug 两配置 `mr` / `mr_api_host` / `mr_render_tests` / `mr_capi_tests` 构建；两配置 `mr_render_tests`（含 `testWaterContract`）与 `mr_capi_tests` 退出 0。Debug 串行链接避开 MSVC `/INCREMENTAL` 并行归档 `mr_core.lib` 的 `LNK1235`。
+3. 臂：D3D12 Release 宿主 `--water` 与 ctypes `water` PASS（17 / 20 条拒绝、8 体上限、第 9 个拒绝、id 不复用、120 帧扫掠），Debug 宿主与 Vulkan 宿主 / ctypes 臂 PASS，`MR_GPU_DEBUG=1` 0 验证错误、账本 `0 live`；两臂 base / visible / hidden / after 中 hidden 与 after 均逐字节回到 base。
+4. 夹具与像素：河 / 湖 / 海岸 base vs water 分别改 **102,448 / 121,799 / 150,820 px**；`--debug-view water` 改 921,600 px（mean 23.438，不黑屏）；host / ctypes visible 分别改 11,984 / 21,572 px。
+5. 天空 / 天气 / 解析波场：M26 dusk 对照 day 改 921,600 px（mean 30.635），M23 rain 对照 day 改 921,600 px（mean 91.205），dusk vs rain 改 921,600 px（mean 88.344）；`wave_speed = 0` 时 `mr_water_sample` 冻结 `surface_y = -0.246126`（depth 2.754、normal `(-0.0279, 0.9995, -0.0127)`），矩形外 `inside = 0`，账本 `0 live`。
+6. 1080p 主档：`terrain_village.glb` + 1920×1080 + `--msaa 4`（可见水体自动切单样本）+ `--novsync`，GPU submit-span mean **1.18 ms**（median 1.28 / p95 1.75 / max 2.50）、wall mean 2.74 ms，远低于 16.7 ms 预算；账本 `0 live`。
+7. 历史门禁：`out/m26-verify.sh` + 内嵌 `m23` / `m22` / `m21` 重放全绿，只把 C ABI / 着色器 / 资产 / CLI 普查抬到 139 / 144 / 178 / 102，其余渲染 / 像素 / 天空 / 粒子 / 基准断言原样；关闭 M27 时历史 12 臂逐字节不变。
+
+**已知限制 / 未做**：因 SDL_GPU 3.4.14 无 depth multisample resolve 且 MSAA 深度不可采样，可见水体期间离屏 MSAA 从配置值切到 1×（最后一块隐藏 / 销毁后恢复），故冻结的 1080p 4× 预算在有可见水体时按单样本深度路径验收；无流场 / 浮力 / 船只 / 水下后处理 / 结冰 / 焦散；不建平面反射相机（反射仅 IBL + 屏幕空间）；同水位重叠会 z-fighting，由宿主用相邻不重叠矩形拼接；水面不写运动矢量，TAA 下细波可能轻微抖动；水面不入 `mr_query_ray` / `mr_query_box`；`out/` 不入库，`out/m27-verify.sh` 与 3 张水夹具留在工作区不提交（夹具由 `tools/generate_water_assets.py` 确定性复现）。
+
 ## 需尽早拍板的开放项
 
 

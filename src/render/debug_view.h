@@ -13,9 +13,11 @@ enum class DebugView : std::uint8_t {
     Normals = 3,
     Material = 4,
     Ao = 5,
-    // CLI-only M23 fog coverage view. The C ABI still publishes 0..5 and
-    // refuses 6, so this value never crosses the library boundary.
+    // CLI-only M23 fog coverage view and M27 water shading view. The C ABI
+    // still publishes 0..5 and refuses 6 and above, so neither value crosses
+    // the library boundary.
     Fog = 6,
+    Water = 7,
 };
 
 inline constexpr std::uint32_t kDebugBoxEdges = 12;
@@ -44,6 +46,8 @@ inline const char* debugViewName(DebugView view)
         return "ao";
     case DebugView::Fog:
         return "fog";
+    case DebugView::Water:
+        return "water";
     case DebugView::None:
         break;
     }
@@ -79,6 +83,8 @@ inline bool parseDebugView(std::string_view text, DebugView& view)
         view = DebugView::Ao;
     } else if (name == "fog") {
         view = DebugView::Fog;
+    } else if (name == "water") {
+        view = DebugView::Water;
     } else {
         return false;
     }
@@ -93,7 +99,8 @@ inline bool debugViewIsLines(DebugView view)
 inline bool debugShading(DebugView view)
 {
     return view == DebugView::Normals || view == DebugView::Material ||
-        view == DebugView::Ao || view == DebugView::Fog;
+        view == DebugView::Ao || view == DebugView::Fog ||
+        view == DebugView::Water;
 }
 
 // Encoded into SceneFramePS::debugParams.x and TonemapPSUniforms::debugView.
@@ -111,6 +118,8 @@ inline std::uint32_t debugShadingCode(DebugView view)
         return 3;
     case DebugView::Fog:
         return 4;
+    case DebugView::Water:
+        return 5;
     default:
         break;
     }

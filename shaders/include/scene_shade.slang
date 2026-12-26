@@ -922,7 +922,7 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
         }
-        if (framePS.debugParams.x > 3.5)
+        if (framePS.debugParams.x > 3.5 && framePS.debugParams.x < 4.5)
         {
             const float fogAmount = mrFogAmount(
                 framePS.cameraPosition.xyz, input.worldPosition, framePS.fogWeather);
@@ -1567,7 +1567,7 @@ float4 shadeScene(PSInput input)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
         }
-        if (framePS.debugParams.x > 3.5)
+        if (framePS.debugParams.x > 3.5 && framePS.debugParams.x < 4.5)
         {
             const float fogAmount = mrFogAmount(
                 framePS.cameraPosition.xyz, input.worldPosition, framePS.fogWeather);

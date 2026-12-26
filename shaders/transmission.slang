@@ -955,7 +955,7 @@ float4 PSMain(PSInput input) : SV_Target
         materialPS.emissiveFactor.rgb;
 
     // M23 unified fog evaluation on the shaded result (mode 0 is exact no-op).
-    if (framePS.debugParams.x > 3.5)
+    if (framePS.debugParams.x > 3.5 && framePS.debugParams.x < 4.5)
     {
         const float fogAmount = mrFogAmount(
             framePS.cameraPosition.xyz, input.worldPosition, framePS.fogWeather);

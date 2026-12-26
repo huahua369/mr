@@ -55,9 +55,9 @@ mr-0.1.0-windows-x64/
 | 包 | `mr-0.1.0-windows-x64-sdk.zip` |
 | 字节 | `47,812,692` |
 | sha256 | `60df9cbe43efed3849e3eb18176be0a4c580a72247ac470963f299934300cc68` |
-| 文件 | `258`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 134 着色器 + 47 许可 + 1 声明 + 1 README） |
-| 着色器 | `134` = `67` `.dxil` + `67` `.spv` |
-| 导出 | `134` |
+| 文件 | `284`（1 dll + 1 lib + 1 SDL3.dll + 1 SDL3.lib + 8 静态库 + 78 头 + 1 清单 + 144 着色器 + 47 许可 + 1 声明 + 1 README） |
+| 着色器 | `144` = `72` `.dxil` + `72` `.spv` |
+| 导出 | `139` |
 
 包内布局（解压后顶层目录即 `mr-0.1.0-windows-x64-sdk/`）：
 
@@ -130,6 +130,7 @@ mr.exe --model assets\models\scale_block.glb --benchmark --hidden --novsync
 
 - **M23 雾 / 天气与粒子**（2026-12-26，源码后于本包）：公开面 121 → **130**（`mr_set_fog_params` / `mr_get_fog_params`、`mr_set_weather_params` / `mr_get_weather_params`、五个发射器入口与 `mr_particle_stats`），新增 `MrFogParams` 44 B / `MrWeatherParams` 28 B / `MrParticleEmitterDesc` 144 B / `MrParticleStats` 24 B；共享 `shaders/include/fog.slang` 统一求值雾（off / exp / exp2 / height + 前向太阳散射）与 `wetness` / `snow_cover` 表面响应，独立 `shaders/particle.slang` 管公告板 / 速度拉伸 / 图集 / 软粒子 / 加色 / Alpha / 受光与无状态 GPU 雨 / 雪降水；CPU 确定性模拟上限 `16384 / emitter`、`65536 total`、`64 emitters`，在 OIT 之后、Bloom 之前合成，不写运动矢量、不入 TAA 历史，零发射器 / 零降水时零目标与零绘制。CLI **+13 旗标（84 → 97）**，变体 65 → **67**、产物 130 → **134 = 67 DXIL + 67 SPIR-V**，五张粒子图集夹具进许可表（175 文件 / 23,043,327 B）；`--debug-view fog` 仅 CLI 可用。宿主 `--fog-particles`、ctypes `fog-particles` 与 `out/m23-verify.sh` 全绿，关闭时默认像素与历史门禁逐字节不变。机制见[架构](architecture.md) §5.71、验收见[实施清单](implementation-checklist.md)「M23 雾 / 天气与粒子」。
 - **M26 天空 / IBL 运行期重烘**（2026-12-26，源码后于本包）：公开面 130 → **134**（`mr_set_sky_params` / `mr_get_sky_params`、`mr_sky_bake`、`mr_sky_status`），新增 `MrSkyParams` 68 B 与只读 `MrSkyStatus` 20 B；`MR_SKY_MODE_RUNTIME` 下太阳方向 / 颜色接管关键方向光与 M21 级联，双缓冲 `EnvironmentSet`（天空立方图 + 辐照度 + 预过滤）按固定 12 pass/帧切片重烘、fence 延迟回收、帧边界原子换集，QUICK 66 pass / FULL 102 pass，BRDF LUT 静态只算一次，`ibl = 0` 时仅重烘天空且 `pending` 恒 0；`mode = 0` 逐字节恢复启动环境与 glTF 灯。复用现解析天空着色器，产物仍 **134 = 67 DXIL + 67 SPIR-V**，CLI **0 新旗标（97 不变）**；C 宿主可用环境变量 `MR_GPU_DEBUG=1` 打开设备校验层。宿主 `--sky`、ctypes `sky` 与 `out/m26-verify.sh` 全绿，关闭时默认像素与历史门禁逐字节不变。机制见[架构](architecture.md) §5.72、验收见[实施清单](implementation-checklist.md)「M26 天空 / IBL 运行期重烘」。
+- **M27 水体（河流 / 湖泊 / 海岸）**（2026-12-26，源码后于本包）：公开面 134 → **139**（`mr_water_create` / `mr_water_destroy` / `mr_water_set_params` / `mr_water_get_params` / `mr_water_sample`），新增 `MrWaterDesc` 100 B / `MrWaterParams` 36 B / `MrWaterSample` 28 B、8 体上限与单调 id；独立 `water.slang`（以及 Forward+ `water_fp.slang`、`water_depth_copy.slang`）、复用 M22 环形 clipmap 网格、CPU/GPU 共享解析波场、Beer–Lambert 吸收、0.25 m 软岸线、屏幕空间折射 / 反射、CSM / Forward+ / IBL 与 M23 雾 / 风 / 雨耦合，帧次序「不透明 → 水面拷贝 → 水面 → 透射 → OIT → 精灵 / 粒子 → 后处理」；新增 `--water`、`--water-level`、`--water-flow-x`、`--water-flow-z`、`--water-wave-height` 与 `--debug-view water`，CLI **97 → 102**、变体 67 → **72**、产物 **144 = 72 DXIL + 72 SPIR-V**，3 张水夹具进许可表（178 文件 / 23,416,951 B）。M27-00 探针确定 SDL_GPU 3.4.14 无 depth resolve 且 MSAA 深度不可采样，故走全屏深度复制并在可见水体期间切到单样本深度（隐藏 / 销毁后恢复配置值）；无可见水体时零额外资源与像素不变。宿主 `--water`、ctypes `water` 与 `out/m27-verify.sh` 全绿。机制见[架构](architecture.md) §5.73、验收见[实施清单](implementation-checklist.md)「M27 水体」。
 
 逐项机制与数字见架构 §5 与 §10；里程碑状态见[实施清单](implementation-checklist.md)。
 

@@ -2612,6 +2612,122 @@ extern "C"
         MrRenderer* renderer,
         MrSkyStatus* status);
 
+    /* M27: water bodies (river / lake / coast). */
+#define MR_WATER_MAX_BODIES                                                   8u
+#define MR_WATER_MAX_WAVE_HEIGHT                                              4.0f
+#define MR_WATER_MAX_FLOW                                                     50.0f
+#define MR_WATER_MAX_ABSORPTION                                               20.0f
+#define MR_WATER_FLAG_WAVES                                                   1u
+#define MR_WATER_FLAG_FLOW                                                     (1u << 1)
+#define MR_WATER_FLAG_FOAM                                                     (1u << 2)
+#define MR_WATER_FLAG_REFRACTION                                               (1u << 3)
+#define MR_WATER_FLAG_REFLECTION                                               (1u << 4)
+#define MR_WATER_FLAG_RECEIVE_SHADOWS                                          (1u << 5)
+
+    /* World XZ rectangle at level; bed_height is only used when no terrain
+     * exists, otherwise the terrain height field supplies the bed. */
+    typedef struct MrWaterDesc
+    {
+        uint32_t size;
+        uint32_t flags;
+        float min_x;
+        float min_z;
+        float max_x;
+        float max_z;
+        float level;
+        float bed_height;
+        float flow_x;
+        float flow_z;
+        float wave_height;
+        float wave_length;
+        float wave_speed;
+        float shallow_color[3];
+        float deep_color[3];
+        float absorption;
+        float roughness;
+        float refraction;
+        float foam_width;
+        float foam_intensity;
+        uint32_t reserved;
+    } MrWaterDesc;
+
+#define MR_WATER_DESC_V0_SIZE MR_FIELD_SPAN(MrWaterDesc, reserved)
+
+#define MR_WATER_DESC_INIT                                                     \
+    { (uint32_t)sizeof(MrWaterDesc),                                           \
+      MR_WATER_FLAG_WAVES | MR_WATER_FLAG_FLOW | MR_WATER_FLAG_FOAM |          \
+          MR_WATER_FLAG_REFRACTION | MR_WATER_FLAG_REFLECTION |                \
+          MR_WATER_FLAG_RECEIVE_SHADOWS,                                       \
+      -20.0f, -20.0f, 20.0f, 20.0f, 0.0f, -3.0f, 0.0f, 1.0f, 0.25f,           \
+      8.0f, 2.0f, { 0.18f, 0.55f, 0.48f }, { 0.01f, 0.09f, 0.19f },           \
+      0.35f, 0.12f, 0.35f, 1.2f, 0.6f, 0u }
+
+    /* Tier A runtime water parameters, applied on the next frame. */
+    typedef struct MrWaterParams
+    {
+        uint32_t size;
+        uint32_t visible;
+        float level;
+        float flow_x;
+        float flow_z;
+        float wave_height;
+        float wave_speed;
+        float foam_intensity;
+        float roughness;
+    } MrWaterParams;
+
+#define MR_WATER_PARAMS_V0_SIZE MR_FIELD_SPAN(MrWaterParams, roughness)
+
+#define MR_WATER_PARAMS_INIT                                                   \
+    { (uint32_t)sizeof(MrWaterParams), 1u, 0.0f, 0.0f, 1.0f, 0.25f,            \
+      2.0f, 0.6f, 0.12f }
+
+    /* Read-only synchronous CPU water query; size must be set before the call. */
+    typedef struct MrWaterSample
+    {
+        uint32_t size;
+        uint32_t inside;
+        float surface_y;
+        float depth;
+        float normal[3];
+    } MrWaterSample;
+
+#define MR_WATER_SAMPLE_V0_SIZE MR_FIELD_SPAN(MrWaterSample, normal)
+
+#define MR_WATER_SAMPLE_INIT                                                   \
+    { (uint32_t)sizeof(MrWaterSample), 0u, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } }
+
+    /* Creates a water body and returns its monotonic session id (1..8). */
+    MR_API MrResult mr_water_create(
+        MrRenderer* renderer,
+        const MrWaterDesc* desc,
+        uint32_t* out_water);
+
+    /* Destroys a water body; existing ids are never reused. */
+    MR_API MrResult mr_water_destroy(
+        MrRenderer* renderer,
+        uint32_t water);
+
+    /* Updates tier A parameters as one group on the next frame. */
+    MR_API MrResult mr_water_set_params(
+        MrRenderer* renderer,
+        uint32_t water,
+        const MrWaterParams* params);
+
+    /* Reads the currently active parameters. */
+    MR_API MrResult mr_water_get_params(
+        MrRenderer* renderer,
+        uint32_t water,
+        MrWaterParams* params);
+
+    /* Synchronous CPU query of the same analytic wave field the GPU renders. */
+    MR_API MrResult mr_water_sample(
+        MrRenderer* renderer,
+        uint32_t water,
+        float x,
+        float z,
+        MrWaterSample* sample);
+
 #if defined(__cplusplus)
 }
 #endif

@@ -541,7 +541,7 @@ float4 PSMain(TerrainPSInput input) : SV_Target
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
         }
-        if (framePS.debugParams.x > 3.5)
+        if (framePS.debugParams.x > 3.5 && framePS.debugParams.x < 4.5)
         {
             const float fogAmount = mrFogAmount(
                 framePS.cameraPosition.xyz, worldPos, framePS.fogWeather);
@@ -650,7 +650,7 @@ float4 PSMain(TerrainPSInput input) : SV_Target
     // M23 unified fog evaluation on the terrain result (mode 0 is exact no-op;
     // the fog debug view already returned its grayscale coverage).
     const float3 terrainLit = direct + ambient;
-    if (framePS.debugParams.x > 3.5)
+    if (framePS.debugParams.x > 3.5 && framePS.debugParams.x < 4.5)
     {
         return float4(terrainLit, 1.0);
     }

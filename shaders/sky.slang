@@ -55,7 +55,7 @@ float4 PSMain(VSOutput input) : SV_Target
     // M23: the sky shares the fog block; a representative far distance of
     // 1000 m keeps mode 0 bit-identical and lets dense fog close the horizon.
     const float3 fogPoint = skyUniforms.cameraPosition.xyz + direction * 1000.0;
-    if (skyUniforms.debugParams.x > 3.5)
+    if (skyUniforms.debugParams.x > 3.5 && skyUniforms.debugParams.x < 4.5)
     {
         const float fogAmount = mrFogAmount(
             skyUniforms.cameraPosition.xyz, fogPoint, skyUniforms.fogWeather);

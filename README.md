@@ -319,6 +319,11 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--weather-snow-cover V` | 朝上表面积雪覆盖 0–1，默认 0 |
 | `--weather-rain V` | 雨强 0–1，默认 0；驱动无状态相机空间 GPU 降水，不占发射器池 |
 | `--weather-snow V` | 雪强 0–1，默认 0；驱动无状态相机空间 GPU 降水，不占发射器池 |
+| `--water` | M27 水体：在场景 XZ 边界外扩 10 m 的矩形上加一块运行时水面（按 `--water-*` 参数配置）；默认 OFF，无水体时旧路径零额外资源与零像素变化 |
+| `--water-level F` | 世界 Y 水位，默认 0；隐含启用 `--water` |
+| `--water-flow-x F` | 水流 X 分量（m/s），默认 0；隐含启用 `--water` |
+| `--water-flow-z F` | 水流 Z 分量（m/s），默认 1；隐含启用 `--water` |
+| `--water-wave-height F` | 长波振幅（m，0–4），默认 0.25；隐含启用 `--water` |
 | `--no-ibl` | 关闭图像化环境光，回退到半球环境光近似 |
 | `--no-instancing` | 关闭实例化合批，逐 primitive 发一次 draw（用于对比与回归） |
 | `--no-oit` | 关闭逐像素半透明合成，退回 M1 的物体级远到近排序（用于对比与回归） |
@@ -364,7 +369,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--no-ssao` | 显式关闭 SSAO：预分配、两条 compute dispatch 与 AO 片元孪生全部不存在，与不带 `--ssao` 的运行逐字节相同（对照臂用） |
 | `--ssao-intensity V` | 模糊后 AO 因子的插值权重，0–1，默认 1；写法是 `lerp(1.0, ao, V)` 且折在 blur 里，所以 `--ssao --ssao-intensity 0` 与 `--no-ssao` 逐字节相同 |
 | `--ssao-radius V` | AO 遮蔽半径，视空间单位，0.01–10，默认 0.5；半径与投影/视口一起走 compute 阶段的 uniform，不新增片元 UBO 槽 |
-| `--debug-view MODE` | 启动期调试可视化：`none`（默认）/`aabb`（逐可见图元世界 AABB 线框，按 LOD 级着色，上限 4,096 框）/`frustum`（冻结的自动取景视锥 + 场景 AABB）/`normals`/`material`（无光照法线/基色，绕过 OIT/Bloom/FXAA）/`ao`（直接输出本帧 AO 因子本身，只在 `--ssao` 下有意义，否则 warning 并复位为 `none`）/`fog`（CLI-only 雾覆盖度灰度，不越过 C ABI 的 `MR_DEBUG_VIEW_AO`）；非法值退出码 1，`--shadow-map-debug` 优先 |
+| `--debug-view MODE` | 启动期调试可视化：`none`（默认）/`aabb`（逐可见图元世界 AABB 线框，按 LOD 级着色，上限 4,096 框）/`frustum`（冻结的自动取景视锥 + 场景 AABB）/`normals`/`material`（无光照法线/基色，绕过 OIT/Bloom/FXAA）/`ao`（直接输出本帧 AO 因子本身，只在 `--ssao` 下有意义，否则 warning 并复位为 `none`）/`fog`（CLI-only 雾覆盖度灰度，不越过 C ABI 的 `MR_DEBUG_VIEW_AO`）/`water`（M27 水面掩码与深浅着色视图）；非法值退出码 1，`--shadow-map-debug` 优先 |
 | `--no-gltf-lights` | 忽略 `KHR_lights_punctual`，完全退回内置太阳与无 punctual 灯（用于对比与回归） |
 | `--light-scale K` | 缩放导入灯强度，0–1000，默认 1；不影响内置太阳 |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
@@ -741,8 +746,9 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 - 雾 / 天气 / 粒子（M23，2026-12-26）：全局雾（`mode 0=off / 1=exp / 2=exp2 / 3=height`）由 `shaders/include/fog.slang` 在 scene / OIT / transmission / terrain / sky / particle 统一求值，`wetness` / `snow_cover` 只改表面粗糙度与基色；雨 / 雪降水是无状态相机空间 GPU 实例，wind 与固定步长时钟驱动，不占发射器池、不计 `MrParticleStats`。CPU 确定性粒子模拟上限 `16384 / emitter`、`65536 total`、`64 emitters`，id 从 1 单调不复用，成功 adopt 清空发射器但保留雾 / 天气旋钮；`--debug-view fog` 仅 CLI 可用，C ABI 的 `MR_DEBUG_VIEW_*` 仍止于 `MR_DEBUG_VIEW_AO`。粒子层在 OIT 之后、Bloom 之前合成，不写运动矢量、不入 TAA 历史；零发射器 / 零降水时不做粒子目标分配与绘制，默认画面与历史门禁逐字节一致（`docs/m21-m27-freeze.md` §4）。
 - 天空为程序化立方图（启动烘焙 512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产；M26 起 `MrSkyParams.mode = MR_SKY_MODE_RUNTIME` 可由太阳方向 / 颜色与天顶 / 地平 / 地面色驱动运行期重烘（QUICK 256² / FULL 512²），按固定 12 pass/帧切片推进、双缓冲帧边界切换，默认 `mode = 0` 仍走启动环境并逐字节保持旧基线；`mr_sky_bake` 在 legacy 模式返回 `MR_ERR_UNAVAILABLE`。运行期太阳接管关键方向光与 M21 CSM，但不受 `mr_set_light_tuning_params.scale` 影响；BRDF LUT 静态只算一次，不引入体积云 / 大气物理级联 / 逐帧实时 GI，也不自动曝光。
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；运行期重烘按 `ibl` 开关生成漫反射辐照度与镜面预过滤（`ibl = 0` 时只重烘天空立方图、状态 `pending` 恒为 0、1×1 占位贴图保持采样槽有效）；辐照度 / 预过滤尺寸与采样档位在 QUICK / FULL 两档中固定，不支持宿主自定义尺寸或外部 HDR 环境切换。
-- C 宿主验收可用环境变量 `MR_GPU_DEBUG=1` 打开设备校验层（不改变 `MrDesc` 布局与 CLI 旗标数，CLI 仍 97 个）。
-- MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve；后处理 AA 只有 M3-08 的单档 FXAA，无 TAA/SMAA/CMAA；MASK `discard` 轮廓与阴影贴图不额外平滑（后者仍靠 PCF）；OIT 的 MSAA 合成是近似；采样数启动时固定，运行期不能切换；显存随采样数线性增长（8× 4K 约 3.3 GiB）。
+- 水体（M27，2026-12-26）：世界水平面 + XZ 矩形边界，同屏至多 8 体、id 单调不复用；独立 `water.slang` 管线与 CPU/GPU 共享解析波场，`mr_water_sample` 查询水面高度 / 水深 / 法线，`--water*` 与 `--debug-view water` 供 CLI 验收。水深取 M22 地形或 `bed_height`，Beer–Lambert 吸收、0.25 m 软岸线、屏幕空间折射 / 反射、CSM 与 Forward+ 光照、M23 雾 / 风 / 雨联动。无流场 / 浮力 / 船只 / 水下后处理 / 结冰 / 焦散，不建平面反射相机，水面不写运动矢量（TAA 下细波可能轻微抖动），同水位重叠由宿主用不重叠矩形避免；**因 SDL_GPU 3.4.14 不支持 depth multisample resolve 且 MSAA 深度不可采样，可见水体期间离屏 MSAA 会切到 1× 以完成 `waterDepthCopy` 全屏深度复制，最后一块隐藏 / 销毁后恢复配置值**（见 `docs/architecture.md` §5.73）。无可见水体时零额外拷贝 / 零额外 RT / 零额外 pass，历史 12 臂逐字节不变。
+- C 宿主验收可用环境变量 `MR_GPU_DEBUG=1` 打开设备校验层（不改变 `MrDesc` 布局与 CLI 旗标数，CLI 现 102 个）。
+- MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve；后处理 AA 只有 M3-08 的单档 FXAA，无 TAA/SMAA/CMAA；MASK `discard` 轮廓与阴影贴图不额外平滑（后者仍靠 PCF）；OIT 的 MSAA 合成是近似；采样数启动时固定，宿主不能热切换（唯一例外是 M27 可见水体期间的自动单样本路径）；显存随采样数线性增长（8× 4K 约 3.3 GiB）。
 - 点光/聚光：只有关键方向光投影，punctual 灯无阴影、无 cookie/IES；Forward+ 2D 分簇已完成（M6-01，见 §5.42，门禁 `M6-01 verify: PASS`）：非 key 灯超过 8 个且存在有限范围 point/spot 时自动启用，`--forward-plus`/`--no-forward-plus` 可强制开关；有限范围灯进 256 分簇池、其余非 key 灯仍走 8 个全局槽，未启用时仍是全局 8 灯循环。2D tile 只做保守包含，没有逐光源视锥剔除，溢出 tile 回退遍历全部分簇灯（只损性能）；directional 按 lux、point/spot 按 candela，单位不一致，需 `--light-scale` 校准；range 窗为 UE4 平滑近似，spot 半影为固定 `smoothstep`、无纹理调制。FP 家族首次激活要同步编译并缓存管线：冷缓存一次约 1–2 s（`scale_block --forward-plus` 首交换 1,058 ms D3D12 / 1,782 ms Vulkan），驱动缓存命中后为毫秒级，未做预热、登记为启动期成本（见 release-notes「未做 / 下一步」）。
 - 节点动画只支持 TRS 与 morph 权重轨道（蒙皮见下文、变形目标见再下文），无动画混合/事件/时间轴 UI/倒放；matrix 节点不参与 TRS 动画；动画包围盒采样上限 256 个关键帧+中点，cubic 过冲可能漏检；动画绕序符号变化不自动修正；`--shadow-frustum-debug` 停留在初始化姿态；关键方向光动画路径已实现但当前夹具未做像素级覆盖。
 - 异步加载（M3-04）：解码不可中断，「取消」只是丢弃结果，延迟上界为该任务剩余解码时间；只有一个待上传槽，无上传优先级与可见性驱动的作业排序，被 latest-wins 取代的槽已提交字节白花；单张 2048² 的 level 0 拷贝仍是 16 MiB 的原子块（≈9–15 ms）；CPU 派生状态（skin/morph/animation 初始化）仍在主线程，构成换入成本的主要部分；无加载进度显示。`--no-async-load` 回到同步阻塞路径。

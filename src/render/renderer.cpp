@@ -1204,6 +1204,7 @@ bool Renderer::initialize(
     sceneReady_ = true;
     // A different scene has no relationship to the retained history.
     invalidateTerrainForSceneAdopt();
+    invalidateWaterForSceneAdopt();
     particleSim_.clearForAdopt();
     retireAllParticleTextures();
     resetTaaHistory();
@@ -1446,6 +1447,9 @@ void Renderer::logResidentMemory() const
     if (skyBakeJob_) {
         overlays += skyBakeJob_->target.residentBytes(kHdrBytes);
     }
+    if (waterGridVertexBuffer_) {
+        overlays += waterGridBytes_;
+    }
     const bool runtimeEnv = sky_.mode == SkyMode::Runtime;
     const std::uint32_t envSkySize = runtimeEnv ? activeEnv_.skyCubeSize : kSkyCubeSize;
     const std::uint32_t envSkyMips = runtimeEnv ? activeEnv_.skyCubeMips : kSkyCubeMipLevels;
@@ -1507,6 +1511,9 @@ void Renderer::logResidentMemory() const
         }
         if (frames_[0].particleDepth) {
             slotBytes += pixels * kDepthBytes;
+        }
+        if (frames_[0].waterColorCopy) {
+            slotBytes += pixels * (kHdrBytes + kDepthBytes);
         }
         targets += slotBytes * kFramesInFlight;
     }
@@ -1612,6 +1619,7 @@ void Renderer::shutdown()
     }
 
     releaseTerrain();
+    releaseWaterResources();
     retiredTargets_.clear();
     // The viewports' colour/depth pairs are released here, after the idle wait
     // above, so the device ledger reaches zero with the frame targets.
@@ -8641,6 +8649,7 @@ void Renderer::finishSceneInstall(SwapReport& report)
     loadFailed_ = false;
     // A different scene has no relationship to the retained history or terrain.
     invalidateTerrainForSceneAdopt();
+    invalidateWaterForSceneAdopt();
     particleSim_.clearForAdopt();
     retireAllParticleTextures();
     resetTaaHistory();
@@ -10703,6 +10712,10 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         if (transmissionEnabled_) {
             targetsReady = targetsReady && frame.sceneColorCopy;
         }
+        if (waterCopyActive_) {
+            targetsReady = targetsReady && frame.waterColorCopy &&
+                frame.waterDepthCopy;
+        }
         if (msaaEnabled()) {
             targetsReady = targetsReady && frame.msaaColor;
         }
@@ -10737,6 +10750,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     for (FrameResources& frame : frames_) {
         oldTargets.push_back(std::move(frame.hdrColor));
         oldTargets.push_back(std::move(frame.sceneColorCopy));
+        oldTargets.push_back(std::move(frame.waterColorCopy));
+        oldTargets.push_back(std::move(frame.waterDepthCopy));
         oldTargets.push_back(std::move(frame.msaaColor));
         oldTargets.push_back(std::move(frame.depth));
         oldTargets.push_back(std::move(frame.oitAccum));
@@ -10758,6 +10773,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     screenshotWidth_ = 0;
     screenshotHeight_ = 0;
     retireTargets(std::move(oldTargets));
+    waterCopyBytes_ = 0;
 
     const Uint32 targetWidth = static_cast<Uint32>(width);
     const Uint32 targetHeight = static_cast<Uint32>(height);
@@ -10799,6 +10815,41 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             }
         }
 
+        if (waterCopyActive_) {
+            const std::string waterColorName =
+                "water-color-copy-" + std::to_string(slot);
+            frame.waterColorCopy = createTexture(
+                *device_,
+                kHdrFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                waterColorName.c_str(),
+                error);
+            if (!frame.waterColorCopy) {
+                return false;
+            }
+            const std::string waterDepthName =
+                "water-depth-copy-" + std::to_string(slot);
+            frame.waterDepthCopy = createTexture(
+                *device_,
+                SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                waterDepthName.c_str(),
+                error);
+            if (!frame.waterDepthCopy) {
+                return false;
+            }
+            waterCopyBytes_ += static_cast<std::size_t>(targetWidth) *
+                targetHeight * (8u + 4u);
+        }
+
         if (msaaEnabled()) {
             const std::string msaaName = "msaa-hdr-color-" + std::to_string(slot);
             frame.msaaColor = createTexture(
@@ -10823,7 +10874,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             // added only in that mode so the default targets keep the exact
             // usage set the historical gates measured.
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                ((taaEnabled_ || (wantParticleTargets && !msaaEnabled()))
+                ((taaEnabled_ || waterCopyActive_ ||
+                     (wantParticleTargets && !msaaEnabled()))
                     ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0u),
             targetWidth,
             targetHeight,
@@ -11741,6 +11793,25 @@ bool Renderer::renderFrame(std::string& error)
         return true;
     }
 
+    {
+        std::vector<const WaterBody*> visibleWater;
+        const bool wantWaterCopies = visibleWaterBodies(visibleWater);
+        if (waterCopyActive_ != wantWaterCopies) {
+            waterCopyActive_ = wantWaterCopies;
+            if (!wantWaterCopies) {
+                releaseWaterCopyTargets();
+            }
+            // SDL_GPU 3.4.14 has no depth resolve or sampleable MSAA depth, so
+            // the scene switches to single-sample while a visible body needs
+            // the pre-water depth copy and restores the configured MSAA when
+            // the last body is hidden or destroyed.
+            if (!setWaterSingleSample(wantWaterCopies, error)) {
+                logError("Water sample-count switch failed: %s", error.c_str());
+                return false;
+            }
+            targetWidth_ = 0;
+        }
+    }
     if (!ensureTargets(width, height, error)) {
         return false;
     }
@@ -13157,6 +13228,18 @@ void Renderer::renderContent(
 
     SDL_EndGPURenderPass(renderPass);
     recordPassTiming(PassTimingScene, elapsedMilliseconds(sceneStart));
+
+    // M27: the frozen order is opaque -> water copies -> water -> transmission
+    // -> OIT -> sprites/particles -> post. Both copies and the water pass are
+    // recorded only when a visible body survives culling, so the default path
+    // pays zero extra pass and zero extra target.
+    if (waterCopyActive_ && frame.waterColorCopy && frame.waterDepthCopy) {
+        const auto waterStart = std::chrono::steady_clock::now();
+        recordWaterCopies(command, frame, cameraNear, cameraFar, perspectiveCamera);
+        drawWaterPass(
+            command, frame, viewProjection, framePS, sceneDepth);
+        recordPassTiming(PassTimingScene, elapsedMilliseconds(waterStart));
+    }
 
     if (hasTransmission) {
         const auto transmissionStart = std::chrono::steady_clock::now();

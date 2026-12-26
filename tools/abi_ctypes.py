@@ -631,6 +631,104 @@ def m26_sky_status() -> MrSkyStatus:
     return value
 
 
+MR_WATER_MAX_BODIES = 8
+MR_WATER_MAX_WAVE_HEIGHT = 4.0
+MR_WATER_MAX_FLOW = 50.0
+MR_WATER_MAX_ABSORPTION = 20.0
+MR_WATER_FLAG_WAVES = 1
+MR_WATER_FLAG_FLOW = 1 << 1
+MR_WATER_FLAG_FOAM = 1 << 2
+MR_WATER_FLAG_REFRACTION = 1 << 3
+MR_WATER_FLAG_REFLECTION = 1 << 4
+MR_WATER_FLAG_RECEIVE_SHADOWS = 1 << 5
+MR_WATER_DESC_V0_SIZE = 100
+MR_WATER_PARAMS_V0_SIZE = 36
+MR_WATER_SAMPLE_V0_SIZE = 28
+
+
+class MrWaterDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("min_x", ctypes.c_float),
+        ("min_z", ctypes.c_float),
+        ("max_x", ctypes.c_float),
+        ("max_z", ctypes.c_float),
+        ("level", ctypes.c_float),
+        ("bed_height", ctypes.c_float),
+        ("flow_x", ctypes.c_float),
+        ("flow_z", ctypes.c_float),
+        ("wave_height", ctypes.c_float),
+        ("wave_length", ctypes.c_float),
+        ("wave_speed", ctypes.c_float),
+        ("shallow_color", ctypes.c_float * 3),
+        ("deep_color", ctypes.c_float * 3),
+        ("absorption", ctypes.c_float),
+        ("roughness", ctypes.c_float),
+        ("refraction", ctypes.c_float),
+        ("foam_width", ctypes.c_float),
+        ("foam_intensity", ctypes.c_float),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class MrWaterParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("visible", ctypes.c_uint32),
+        ("level", ctypes.c_float),
+        ("flow_x", ctypes.c_float),
+        ("flow_z", ctypes.c_float),
+        ("wave_height", ctypes.c_float),
+        ("wave_speed", ctypes.c_float),
+        ("foam_intensity", ctypes.c_float),
+        ("roughness", ctypes.c_float),
+    ]
+
+
+class MrWaterSample(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("inside", ctypes.c_uint32),
+        ("surface_y", ctypes.c_float),
+        ("depth", ctypes.c_float),
+        ("normal", ctypes.c_float * 3),
+    ]
+
+
+def m27_water_desc() -> MrWaterDesc:
+    value = MrWaterDesc()
+    value.size = MR_WATER_DESC_V0_SIZE
+    value.flags = (MR_WATER_FLAG_WAVES | MR_WATER_FLAG_FLOW | MR_WATER_FLAG_FOAM |
+                   MR_WATER_FLAG_REFRACTION | MR_WATER_FLAG_REFLECTION |
+                   MR_WATER_FLAG_RECEIVE_SHADOWS)
+    value.min_x, value.min_z, value.max_x, value.max_z = -20.0, -20.0, 20.0, 20.0
+    value.level, value.bed_height = 0.0, -3.0
+    value.flow_x, value.flow_z = 0.0, 1.0
+    value.wave_height, value.wave_length, value.wave_speed = 0.25, 8.0, 2.0
+    value.shallow_color[0], value.shallow_color[1], value.shallow_color[2] = 0.18, 0.55, 0.48
+    value.deep_color[0], value.deep_color[1], value.deep_color[2] = 0.01, 0.09, 0.19
+    value.absorption, value.roughness, value.refraction = 0.35, 0.12, 0.35
+    value.foam_width, value.foam_intensity = 1.2, 0.6
+    return value
+
+
+def m27_water_params() -> MrWaterParams:
+    value = MrWaterParams()
+    value.size = MR_WATER_PARAMS_V0_SIZE
+    value.visible = 1
+    value.level, value.flow_x, value.flow_z = 0.0, 0.0, 1.0
+    value.wave_height, value.wave_speed = 0.25, 2.0
+    value.foam_intensity, value.roughness = 0.6, 0.12
+    return value
+
+
+def m27_water_sample() -> MrWaterSample:
+    value = MrWaterSample()
+    value.size = MR_WATER_SAMPLE_V0_SIZE
+    return value
+
+
 def m23_fog_params() -> MrFogParams:
     value = MrFogParams()
     value.size = MR_FOG_PARAMS_V0_SIZE
@@ -1395,6 +1493,18 @@ _PLAIN_FUNCTIONS = {
     "mr_sky_bake": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
     "mr_sky_status": (ctypes.c_uint32, [ctypes.c_void_p,
                                         ctypes.POINTER(MrSkyStatus)]),
+    # M27: water bodies and synchronous CPU water sampling.
+    "mr_water_create": (ctypes.c_uint32, [ctypes.c_void_p,
+                                          ctypes.POINTER(MrWaterDesc),
+                                          ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_water_destroy": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_water_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(MrWaterParams)]),
+    "mr_water_get_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(MrWaterParams)]),
+    "mr_water_sample": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                          ctypes.c_float, ctypes.c_float,
+                                          ctypes.POINTER(MrWaterSample)]),
 }
 
 
@@ -7640,6 +7750,323 @@ def run_sky_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_water_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M27 water body, tier-A params and synchronous analytic sample face."""
+    failures = 0
+    layout = (
+        ("MrWaterDesc sizeof", ctypes.sizeof(MrWaterDesc), 100),
+        ("MrWaterDesc.flags", MrWaterDesc.flags.offset, 4),
+        ("MrWaterDesc.min_x", MrWaterDesc.min_x.offset, 8),
+        ("MrWaterDesc.min_z", MrWaterDesc.min_z.offset, 12),
+        ("MrWaterDesc.max_x", MrWaterDesc.max_x.offset, 16),
+        ("MrWaterDesc.max_z", MrWaterDesc.max_z.offset, 20),
+        ("MrWaterDesc.level", MrWaterDesc.level.offset, 24),
+        ("MrWaterDesc.bed_height", MrWaterDesc.bed_height.offset, 28),
+        ("MrWaterDesc.flow_x", MrWaterDesc.flow_x.offset, 32),
+        ("MrWaterDesc.flow_z", MrWaterDesc.flow_z.offset, 36),
+        ("MrWaterDesc.wave_height", MrWaterDesc.wave_height.offset, 40),
+        ("MrWaterDesc.wave_length", MrWaterDesc.wave_length.offset, 44),
+        ("MrWaterDesc.wave_speed", MrWaterDesc.wave_speed.offset, 48),
+        ("MrWaterDesc.shallow_color", MrWaterDesc.shallow_color.offset, 52),
+        ("MrWaterDesc.deep_color", MrWaterDesc.deep_color.offset, 64),
+        ("MrWaterDesc.absorption", MrWaterDesc.absorption.offset, 76),
+        ("MrWaterDesc.roughness", MrWaterDesc.roughness.offset, 80),
+        ("MrWaterDesc.refraction", MrWaterDesc.refraction.offset, 84),
+        ("MrWaterDesc.foam_width", MrWaterDesc.foam_width.offset, 88),
+        ("MrWaterDesc.foam_intensity", MrWaterDesc.foam_intensity.offset, 92),
+        ("MrWaterDesc.reserved", MrWaterDesc.reserved.offset, 96),
+        ("MR_WATER_DESC_V0_SIZE", MR_WATER_DESC_V0_SIZE, 100),
+        ("MrWaterParams sizeof", ctypes.sizeof(MrWaterParams), 36),
+        ("MrWaterParams.visible", MrWaterParams.visible.offset, 4),
+        ("MrWaterParams.level", MrWaterParams.level.offset, 8),
+        ("MrWaterParams.flow_x", MrWaterParams.flow_x.offset, 12),
+        ("MrWaterParams.flow_z", MrWaterParams.flow_z.offset, 16),
+        ("MrWaterParams.wave_height", MrWaterParams.wave_height.offset, 20),
+        ("MrWaterParams.wave_speed", MrWaterParams.wave_speed.offset, 24),
+        ("MrWaterParams.foam_intensity", MrWaterParams.foam_intensity.offset, 28),
+        ("MrWaterParams.roughness", MrWaterParams.roughness.offset, 32),
+        ("MR_WATER_PARAMS_V0_SIZE", MR_WATER_PARAMS_V0_SIZE, 36),
+        ("MrWaterSample sizeof", ctypes.sizeof(MrWaterSample), 28),
+        ("MrWaterSample.inside", MrWaterSample.inside.offset, 4),
+        ("MrWaterSample.surface_y", MrWaterSample.surface_y.offset, 8),
+        ("MrWaterSample.depth", MrWaterSample.depth.offset, 12),
+        ("MrWaterSample.normal", MrWaterSample.normal.offset, 16),
+        ("MR_WATER_SAMPLE_V0_SIZE", MR_WATER_SAMPLE_V0_SIZE, 28),
+        ("MR_WATER_MAX_BODIES", MR_WATER_MAX_BODIES, 8),
+        ("MR_WATER_MAX_WAVE_HEIGHT", MR_WATER_MAX_WAVE_HEIGHT, 4.0),
+        ("MR_WATER_MAX_FLOW", MR_WATER_MAX_FLOW, 50.0),
+        ("MR_WATER_MAX_ABSORPTION", MR_WATER_MAX_ABSORPTION, 20.0),
+        ("MR_WATER_FLAG_WAVES", MR_WATER_FLAG_WAVES, 1),
+        ("MR_WATER_FLAG_FLOW", MR_WATER_FLAG_FLOW, 2),
+        ("MR_WATER_FLAG_FOAM", MR_WATER_FLAG_FOAM, 4),
+        ("MR_WATER_FLAG_REFRACTION", MR_WATER_FLAG_REFRACTION, 8),
+        ("MR_WATER_FLAG_REFLECTION", MR_WATER_FLAG_REFLECTION, 16),
+        ("MR_WATER_FLAG_RECEIVE_SHADOWS", MR_WATER_FLAG_RECEIVE_SHADOWS, 32),
+    )
+    for label, got, want in layout:
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    refusals = 0
+
+    def refuse(entry: str, call, want: int = MR_INVALID_ARGUMENT) -> None:
+        nonlocal refusals, failures
+        got = call()
+        message = last_error(lib)
+        if got != want or not message:
+            print(f"abi_ctypes: FAIL water: {entry} answered {got} {message!r}, "
+                  f"wanted {want} with a reason")
+            failures += 1
+        else:
+            refusals += 1
+
+    def expect(condition: bool, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL water: {text}")
+            failures += 1
+
+    def f32(value: float) -> float:
+        return ctypes.c_float(value).value
+
+    def frames(handle, count: int) -> None:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL water mr_begin_frame {index}: {last_error(lib)}")
+                failures += 1
+                return
+
+    def shoot(handle, base: Path, suffix: str) -> Path | None:
+        target = base.with_name(f"{base.stem}-water-{suffix}{base.suffix}")
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL water mr_capture {target}: {last_error(lib)}")
+            failures += 1
+            return None
+        return target
+
+    def get_params(handle, wid: int) -> MrWaterParams:
+        value = m27_water_params()
+        expect(lib.mr_water_get_params(handle, wid, ctypes.byref(value)) == MR_OK,
+               f"mr_water_get_params({wid}) failed")
+        return value
+
+    def sample(handle, wid: int, x: float, z: float) -> MrWaterSample:
+        value = m27_water_sample()
+        expect(lib.mr_water_sample(handle, wid, x, z, ctypes.byref(value)) == MR_OK,
+               f"mr_water_sample({wid}, {x}, {z}) failed")
+        return value
+
+    def create(handle, desc: MrWaterDesc) -> int:
+        wid = ctypes.c_uint32(0)
+        rc = lib.mr_water_create(handle, ctypes.byref(desc), ctypes.byref(wid))
+        if rc != MR_OK:
+            print(f"abi_ctypes: FAIL water mr_water_create: {last_error(lib)}")
+            failures += 1
+            return 0
+        return wid.value
+
+    null_desc = m27_water_desc()
+    null_params = m27_water_params()
+    null_sample = m27_water_sample()
+    refuse("mr_water_create?null", lambda: lib.mr_water_create(None, None, None))
+    refuse("mr_water_destroy?null", lambda: lib.mr_water_destroy(None, 1))
+    refuse("mr_water_set_params?null",
+           lambda: lib.mr_water_set_params(None, 1, None))
+    refuse("mr_water_get_params?null",
+           lambda: lib.mr_water_get_params(None, 1, None))
+    refuse("mr_water_sample?null",
+           lambda: lib.mr_water_sample(None, 1, 0.0, 0.0, None))
+
+    desc = MrDescRetain()
+    create_args = argparse.Namespace(driver=args.driver, width=args.width,
+                                     height=args.height, msaa=args.msaa,
+                                     scene_index=-1)
+    fill(desc, create_args, asset_root, shader_dir,
+         asset_root + b"/assets/models/csm_street.glb")
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL water mr_create: {last_error(lib)}")
+        return failures + 1
+    try:
+        for _ in range(40):
+            ready = ctypes.c_uint32(0)
+            pending = ctypes.c_uint32(0)
+            assert lib.mr_is_scene_ready(handle, ctypes.byref(ready)) == MR_OK
+            assert lib.mr_is_pending_load(handle, ctypes.byref(pending)) == MR_OK
+            if ready.value and not pending.value:
+                break
+            frames(handle, 1)
+        frames(handle, 3)
+        # Unknown id is rejected before any body exists.
+        refuse("destroy?unknown", lambda: lib.mr_water_destroy(handle, 999))
+        refuse("set_params?unknown",
+               lambda: lib.mr_water_set_params(handle, 999, ctypes.byref(null_params)))
+        refuse("get_params?unknown",
+               lambda: lib.mr_water_get_params(handle, 999, ctypes.byref(null_params)))
+        refuse("sample?unknown",
+               lambda: lib.mr_water_sample(handle, 999, 0.0, 0.0,
+                                           ctypes.byref(null_sample)))
+
+        capture_base = Path(args.capture) if args.capture else None
+        if capture_base:
+            shoot(handle, capture_base, "base")
+
+        # Whole-field desc rejection: size, flags, reserved, bounds, finite and
+        # wave_length; a failed create must not consume an id.
+        bad = m27_water_desc()
+        bad.size = MR_WATER_DESC_V0_SIZE - 4
+        refuse("create?size", lambda: lib.mr_water_create(
+            handle, ctypes.byref(bad), ctypes.byref(ctypes.c_uint32())))
+        bad = m27_water_desc()
+        bad.flags = 1 << 10
+        refuse("create?unknown-flags", lambda: lib.mr_water_create(
+            handle, ctypes.byref(bad), ctypes.byref(ctypes.c_uint32())))
+        bad = m27_water_desc()
+        bad.reserved = 1
+        refuse("create?reserved", lambda: lib.mr_water_create(
+            handle, ctypes.byref(bad), ctypes.byref(ctypes.c_uint32())))
+        bad = m27_water_desc()
+        bad.min_x = 30.0
+        refuse("create?inverted-bounds", lambda: lib.mr_water_create(
+            handle, ctypes.byref(bad), ctypes.byref(ctypes.c_uint32())))
+        bad = m27_water_desc()
+        bad.wave_length = 0.0
+        refuse("create?wave-length", lambda: lib.mr_water_create(
+            handle, ctypes.byref(bad), ctypes.byref(ctypes.c_uint32())))
+        bad = m27_water_desc()
+        bad.flow_x = float("nan")
+        refuse("create?non-finite", lambda: lib.mr_water_create(
+            handle, ctypes.byref(bad), ctypes.byref(ctypes.c_uint32())))
+
+        # Clamping is landed at create and echoed by get_params.
+        clamped = m27_water_desc()
+        clamped.flow_x, clamped.flow_z = 80.0, 0.0
+        clamped.wave_height = 9.0
+        clamped.wave_speed = 99.0
+        clamped.absorption = 77.0
+        clamped.roughness = -0.5
+        clamped.shallow_color[0] = -1.0
+        wid = create(handle, clamped)
+        expect(wid == 1, f"first id should be 1, got {wid}")
+        cp = get_params(handle, wid)
+        expect(f32(cp.flow_x) == MR_WATER_MAX_FLOW and f32(cp.flow_z) == 0.0,
+               f"flow clamp lost direction: {cp.flow_x}, {cp.flow_z}")
+        expect(f32(cp.wave_height) == MR_WATER_MAX_WAVE_HEIGHT,
+               f"wave_height clamp: {cp.wave_height}")
+        expect(f32(cp.wave_speed) == MR_WATER_MAX_FLOW,
+               f"wave_speed clamp: {cp.wave_speed}")
+        expect(f32(cp.roughness) == 0.0, f"roughness clamp: {cp.roughness}")
+
+        bad_params = m27_water_params()
+        bad_params.size = MR_WATER_PARAMS_V0_SIZE - 4
+        refuse("set_params?size", lambda: lib.mr_water_set_params(
+            handle, wid, ctypes.byref(bad_params)))
+        bad_params = m27_water_params()
+        bad_params.level = float("inf")
+        refuse("set_params?non-finite", lambda: lib.mr_water_set_params(
+            handle, wid, ctypes.byref(bad_params)))
+        bad_sample = m27_water_sample()
+        bad_sample.size = MR_WATER_SAMPLE_V0_SIZE - 4
+        refuse("sample?size", lambda: lib.mr_water_sample(
+            handle, wid, 0.0, 0.0, ctypes.byref(bad_sample)))
+        refuse("sample?nan-x", lambda: lib.mr_water_sample(
+            handle, wid, float("nan"), 0.0, ctypes.byref(m27_water_sample())))
+
+        # Reset to the canonical water body for sampling, visibility and sweep.
+        p = m27_water_params()
+        expect(lib.mr_water_set_params(handle, wid, ctypes.byref(p)) == MR_OK,
+               "canonical set_params failed")
+        frames(handle, 6)
+        s = sample(handle, wid, 0.0, 0.0)
+        expect(s.inside == 1 and abs(f32(s.surface_y)) <= 0.25 + 1.0e-4,
+               f"interior sample is inconsistent: inside={s.inside}, y={s.surface_y}")
+        nlen = math.sqrt(sum(v * v for v in s.normal))
+        expect(s.normal[1] > 0.0 and abs(nlen - 1.0) < 1.0e-3,
+               f"interior normal is not a unit upward vector: {list(s.normal)}")
+        expect(f32(s.surface_y - 0.0) <= f32(s.depth) + 1.0e-3,
+               "sample depth is smaller than surface height over the flat bed")
+        outside = sample(handle, wid, 1000.0, 1000.0)
+        expect(outside.inside == 0 and outside.surface_y == 0.0 and
+               outside.depth == 0.0 and list(outside.normal) == [0.0, 0.0, 0.0],
+               "outside sample must be zeroed")
+        first_surface = f32(s.surface_y)
+        frames(handle, 12)
+        second_surface = f32(sample(handle, wid, 0.0, 0.0).surface_y)
+        expect(abs(second_surface - first_surface) > 1.0e-4,
+               "wave phase did not advance across frames")
+        p.wave_speed = 0.0
+        expect(lib.mr_water_set_params(handle, wid, ctypes.byref(p)) == MR_OK,
+               "freeze set_params failed")
+        frames(handle, 2)
+        frozen = f32(sample(handle, wid, 0.0, 0.0).surface_y)
+        frames(handle, 6)
+        expect(f32(sample(handle, wid, 0.0, 0.0).surface_y) == frozen,
+               "wave_speed = 0 must freeze the analytic phase")
+        p.wave_speed = 2.0
+        expect(lib.mr_water_set_params(handle, wid, ctypes.byref(p)) == MR_OK,
+               "resume set_params failed")
+
+        if capture_base:
+            shoot(handle, capture_base, "visible")
+
+        # Visible toggle drives the zero-copy / zero-pass branch and back.
+        p.visible = 0
+        expect(lib.mr_water_set_params(handle, wid, ctypes.byref(p)) == MR_OK,
+               "hide set_params failed")
+        frames(handle, 3)
+        hidden = sample(handle, wid, 0.0, 0.0)
+        expect(hidden.inside == 0 and hidden.surface_y == 0.0,
+               "hidden body must report inside = 0")
+        if capture_base:
+            shoot(handle, capture_base, "hidden")
+        p.visible = 1
+        expect(lib.mr_water_set_params(handle, wid, ctypes.byref(p)) == MR_OK,
+               "show set_params failed")
+
+        # Eight simultaneous bodies, ninth rejected, ids monotonic after destroy.
+        ids = [wid]
+        for index in range(1, MR_WATER_MAX_BODIES):
+            extra = m27_water_desc()
+            offset = 40.0 * index
+            extra.min_x, extra.max_x = offset - 15.0, offset + 15.0
+            extra.min_z, extra.max_z = -15.0, 15.0
+            ids.append(create(handle, extra))
+        expect(ids == list(range(1, MR_WATER_MAX_BODIES + 1)),
+               f"water ids are not monotonic: {ids}")
+        ninth = m27_water_desc()
+        ninth.min_x, ninth.max_x = 400.0, 430.0
+        refused_id = ctypes.c_uint32(0)
+        refuse("create?ninth", lambda: lib.mr_water_create(
+            handle, ctypes.byref(ninth), ctypes.byref(refused_id)))
+        frames(handle, 3)
+        expect(lib.mr_water_destroy(handle, ids[-1]) == MR_OK,
+               "destroy last water failed")
+        # 120-frame sweep along the shoreline with the remaining bodies active.
+        frames(handle, 120)
+        replacement = m27_water_desc()
+        replacement.min_x, replacement.max_x = 400.0, 430.0
+        next_id = create(handle, replacement)
+        expect(next_id == MR_WATER_MAX_BODIES + 1,
+               f"destroyed id was reused: {next_id}")
+        for body_id in ids[:-1] + [next_id]:
+            expect(lib.mr_water_destroy(handle, body_id) == MR_OK,
+                   f"destroy({body_id}) failed")
+        frames(handle, 4)
+        if capture_base:
+            shoot(handle, capture_base, "after")
+        print(f"abi_ctypes: water: {refusals} refusal(s) verified, "
+              f"8-body cap, id monotonicity and 120-frame sweep held")
+    finally:
+        lib.mr_destroy(handle)
+
+    if failures:
+        print(f"abi_ctypes: water: FAIL ({failures} problem(s))")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -7665,7 +8092,7 @@ def main() -> int:
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
                  "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles",
-                 "sky"),
+                 "sky", "water"),
         default="both")
     args = parser.parse_args()
 
@@ -7754,6 +8181,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "sky":
         failures += run_sky_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "water":
+        failures += run_water_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

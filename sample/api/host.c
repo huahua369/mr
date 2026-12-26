@@ -28,7 +28,7 @@ static void usage(void)
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
         "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n"
-        "                   [--fog-particles] [--sky]\n",
+        "                   [--fog-particles] [--sky] [--water]\n",
         stderr);
 }
 
@@ -6537,6 +6537,182 @@ static int sky_arm(MrRenderer* renderer, const char* capture)
     return 0;
 }
 
+/* M27 water body / tier-A params / synchronous analytic sample arm (C host). */
+#define M27_EXPECT(condition, text) ARM_EXPECT("water", condition, text)
+#define M27_REFUSE(entry, call) ARM_REFUSE("water", entry, call, refusals)
+
+static int m27_water_path(const char* capture, const char* suffix,
+    char* path, size_t size)
+{
+    const int written = snprintf(path, size, "%s-water-%s.bmp", capture, suffix);
+    return written > 0 && (size_t)written < size;
+}
+
+static void m27_water_capture(MrRenderer* renderer, const char* capture,
+    const char* suffix, int* failures)
+{
+    char path[1024];
+    if (!capture || !m27_water_path(capture, suffix, path, sizeof(path))) {
+        return;
+    }
+    if (mr_capture(renderer, path) != MR_OK) {
+        fprintf(stderr, "mr_api_host: water: capture %s failed\n", path);
+        ++(*failures);
+    }
+}
+
+static int water_arm(MrRenderer* renderer, const char* capture)
+{
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    uint32_t wid = 0u;
+    uint32_t next_id = 0u;
+    const MrWaterDesc clean_desc = MR_WATER_DESC_INIT;
+    MrWaterDesc desc = MR_WATER_DESC_INIT;
+    MrWaterDesc bad_desc;
+    MrWaterParams params = MR_WATER_PARAMS_INIT;
+    MrWaterParams read = MR_WATER_PARAMS_INIT;
+    MrWaterSample sample = MR_WATER_SAMPLE_INIT;
+    MrWaterSample bad_sample = MR_WATER_SAMPLE_INIT;
+    uint32_t ids[MR_WATER_MAX_BODIES];
+    int index;
+
+    _Static_assert(sizeof(MrWaterDesc) == 100, "MrWaterDesc must be 100 bytes");
+    _Static_assert(sizeof(MrWaterParams) == 36, "MrWaterParams must be 36 bytes");
+    _Static_assert(sizeof(MrWaterSample) == 28, "MrWaterSample must be 28 bytes");
+    _Static_assert(MR_WATER_DESC_V0_SIZE == 100, "MrWaterDesc v0 span");
+    _Static_assert(MR_WATER_PARAMS_V0_SIZE == 36, "MrWaterParams v0 span");
+    _Static_assert(MR_WATER_SAMPLE_V0_SIZE == 28, "MrWaterSample v0 span");
+
+    if (!wait_for_scene(renderer, "water", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: water: the scene arrived after %d frame(s)\n", waited);
+
+    M27_REFUSE("create null", mr_water_create(NULL, &desc, &wid));
+    M27_REFUSE("destroy null", mr_water_destroy(NULL, 1u));
+    M27_REFUSE("set_params null", mr_water_set_params(NULL, 1u, &params));
+    M27_REFUSE("get_params null", mr_water_get_params(NULL, 1u, &read));
+    M27_REFUSE("sample null", mr_water_sample(NULL, 1u, 0.0f, 0.0f, &sample));
+    M27_REFUSE("destroy unknown", mr_water_destroy(renderer, 999u));
+    M27_REFUSE("get_params unknown", mr_water_get_params(renderer, 999u, &read));
+    M27_REFUSE("sample unknown",
+        mr_water_sample(renderer, 999u, 0.0f, 0.0f, &sample));
+
+    m27_water_capture(renderer, capture, "base", &failures);
+
+    bad_desc = desc;
+    bad_desc.size = MR_WATER_DESC_V0_SIZE - 4u;
+    M27_REFUSE("create short", mr_water_create(renderer, &bad_desc, &next_id));
+    bad_desc = desc;
+    bad_desc.flags = 1u << 10;
+    M27_REFUSE("create flags", mr_water_create(renderer, &bad_desc, &next_id));
+    bad_desc = desc;
+    bad_desc.reserved = 1u;
+    M27_REFUSE("create reserved", mr_water_create(renderer, &bad_desc, &next_id));
+    bad_desc = desc;
+    bad_desc.min_x = 30.0f;
+    M27_REFUSE("create bounds", mr_water_create(renderer, &bad_desc, &next_id));
+    bad_desc = desc;
+    bad_desc.wave_length = 0.0f;
+    M27_REFUSE("create wave_length", mr_water_create(renderer, &bad_desc, &next_id));
+    bad_desc = desc;
+    bad_desc.flow_x = NAN;
+    M27_REFUSE("create nan", mr_water_create(renderer, &bad_desc, &next_id));
+
+    /* Clamping lands on create and reads back through get_params. */
+    desc.flow_x = 80.0f;
+    desc.flow_z = 0.0f;
+    desc.wave_height = 9.0f;
+    desc.wave_speed = 99.0f;
+    desc.absorption = 77.0f;
+    desc.roughness = -0.5f;
+    M27_EXPECT(mr_water_create(renderer, &desc, &wid) == MR_OK && wid == 1u,
+        "clamped water create failed or consumed the wrong id");
+    M27_EXPECT(mr_water_get_params(renderer, wid, &read) == MR_OK &&
+        read.flow_x == MR_WATER_MAX_FLOW && read.flow_z == 0.0f &&
+        read.wave_height == MR_WATER_MAX_WAVE_HEIGHT &&
+        read.wave_speed == MR_WATER_MAX_FLOW && read.roughness == 0.0f,
+        "the water clamps did not read back");
+
+    M27_EXPECT(mr_water_set_params(renderer, wid, &params) == MR_OK,
+        "canonical set_params failed");
+    M27_EXPECT(run_frames(renderer, 6, "water"), "water frames failed");
+    M27_EXPECT(mr_water_sample(renderer, wid, 0.0f, 0.0f, &sample) == MR_OK &&
+        sample.inside == 1u && fabsf(sample.surface_y) <= 0.25f + 1.0e-4f,
+        "interior water sample is inconsistent");
+    M27_EXPECT(mr_water_sample(renderer, wid, 1000.0f, 1000.0f, &sample) == MR_OK &&
+        sample.inside == 0u && sample.surface_y == 0.0f && sample.depth == 0.0f &&
+        sample.normal[0] == 0.0f && sample.normal[1] == 0.0f &&
+        sample.normal[2] == 0.0f,
+        "outside water sample is not zeroed");
+    M27_REFUSE("sample nan x",
+        mr_water_sample(renderer, wid, NAN, 0.0f, &sample));
+    bad_sample.size = MR_WATER_SAMPLE_V0_SIZE - 4u;
+    M27_REFUSE("sample short",
+        mr_water_sample(renderer, wid, 0.0f, 0.0f, &bad_sample));
+
+    m27_water_capture(renderer, capture, "visible", &failures);
+
+    params.visible = 0u;
+    M27_EXPECT(mr_water_set_params(renderer, wid, &params) == MR_OK,
+        "hide set_params failed");
+    M27_EXPECT(run_frames(renderer, 3, "water"), "hidden frames failed");
+    M27_EXPECT(mr_water_sample(renderer, wid, 0.0f, 0.0f, &sample) == MR_OK &&
+        sample.inside == 0u, "hidden water must report inside = 0");
+    m27_water_capture(renderer, capture, "hidden", &failures);
+    params.visible = 1u;
+    M27_EXPECT(mr_water_set_params(renderer, wid, &params) == MR_OK,
+        "show set_params failed");
+
+    ids[0] = wid;
+    for (index = 1; index < MR_WATER_MAX_BODIES; ++index) {
+        MrWaterDesc extra = clean_desc;
+        const float offset = 40.0f * (float)index;
+        extra.min_x = offset - 15.0f;
+        extra.max_x = offset + 15.0f;
+        extra.min_z = -15.0f;
+        extra.max_z = 15.0f;
+        M27_EXPECT(mr_water_create(renderer, &extra, &ids[index]) == MR_OK &&
+            ids[index] == (uint32_t)(index + 1),
+            "the water id sequence is not monotonic");
+    }
+    bad_desc = clean_desc;
+    bad_desc.min_x = 400.0f;
+    bad_desc.max_x = 430.0f;
+    M27_REFUSE("create ninth", mr_water_create(renderer, &bad_desc, &next_id));
+    M27_EXPECT(run_frames(renderer, 120, "water"), "120-frame sweep failed");
+    M27_EXPECT(mr_water_destroy(renderer, ids[MR_WATER_MAX_BODIES - 1]) == MR_OK,
+        "destroy last water failed");
+    bad_desc = clean_desc;
+    bad_desc.min_x = 400.0f;
+    bad_desc.max_x = 430.0f;
+    M27_EXPECT(mr_water_create(renderer, &bad_desc, &next_id) == MR_OK &&
+        next_id == MR_WATER_MAX_BODIES + 1u,
+        "destroyed water id was reused");
+    M27_EXPECT(mr_water_destroy(renderer, next_id) == MR_OK,
+        "destroy replacement failed");
+    for (index = 0; index < MR_WATER_MAX_BODIES - 1; ++index) {
+        M27_EXPECT(mr_water_destroy(renderer, ids[index]) == MR_OK,
+            "destroy water failed");
+    }
+    M27_EXPECT(run_frames(renderer, 4, "water"), "post-destroy frames failed");
+    m27_water_capture(renderer, capture, "after", &failures);
+
+    if (failures != 0 || refusals < 16) {
+        fprintf(stderr, "mr_api_host: water: FAIL (%d check(s), %d refusal(s))\n",
+            failures, refusals);
+        return 1;
+    }
+    printf("mr_api_host: water: API round trips held, %d refusal(s)\n", refusals);
+    if (capture) {
+        printf("mr_api_host: water: base / visible / hidden / after captured\n");
+    }
+    printf("mr_api_host: water: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -6570,6 +6746,7 @@ int main(int argc, char** argv)
     int want_terrain = 0;
     int want_fog_particles = 0;
     int want_sky = 0;
+    int want_water = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -6694,6 +6871,10 @@ int main(int argc, char** argv)
             want_fog_particles = 1;
             continue;
         }
+        if (strcmp(argument, "--water") == 0) {
+            want_water = 1;
+            continue;
+        }
         if (strcmp(argument, "--sky") == 0) {
             want_sky = 1;
             continue;
@@ -6805,6 +6986,10 @@ int main(int argc, char** argv)
     }
     if (want_sky && !model) {
         fputs("mr_api_host: --sky needs --model PATH\n", stderr);
+        return 1;
+    }
+    if (want_water && !model) {
+        fputs("mr_api_host: --water needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -7007,6 +7192,11 @@ int main(int argc, char** argv)
     }
 
     if (want_sky && sky_arm(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_water && water_arm(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

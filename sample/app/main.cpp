@@ -103,6 +103,12 @@ struct Options
     float weatherSnowCover = 0.0f;
     float weatherRain = 0.0f;
     float weatherSnow = 0.0f;
+    // M27 water knobs. Off by default so the historical frames stay untouched.
+    bool water = false;
+    float waterLevel = 0.0f;
+    float waterFlowX = 0.0f;
+    float waterFlowZ = 1.0f;
+    float waterWaveHeight = 0.25f;
     bool cullProbe = false;
     bool clusterProbe = false;
     mr::cluster::ForwardPlusMode forwardPlus = mr::cluster::ForwardPlusMode::Auto;
@@ -202,7 +208,7 @@ void printUsage()
         "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
         "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
-        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material, ao, fog\n"
+        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material, ao, fog, water\n"
         "  --fog               enable exponential fog\n"
         "  --fog-density F     fog extinction density (clamped >= 0)\n"
         "  --fog-height-falloff F  height fog falloff (clamped >= 0)\n"
@@ -216,6 +222,11 @@ void printUsage()
         "  --weather-snow-cover F  surface snow cover (0..1)\n"
         "  --weather-rain F    rain intensity (0..1)\n"
         "  --weather-snow F    snow intensity (0..1)\n"
+        "  --water             add a runtime water plane over the scene bounds\n"
+        "  --water-level F     world Y water level\n"
+        "  --water-flow-x F    water flow X in m/s\n"
+        "  --water-flow-z F    water flow Z in m/s\n"
+        "  --water-wave-height F  wave amplitude in metres (0..4)\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --cluster-probe      build the Forward+ tile lists on the GPU and check them, then exit\n"
         "  --forward-plus       force Forward+ 2D light clustering on\n"
@@ -565,7 +576,7 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
             if (!mr::parseDebugView(argv[++index], options.debugView)) {
                 mr::logError(
-                    "Debug view must be one of none, aabb, frustum, normals, material, ao, fog.");
+                    "Debug view must be one of none, aabb, frustum, normals, material, ao, fog, water.");
                 return false;
             }
         } else if (argument == "--fog") {
@@ -632,6 +643,35 @@ bool parseOptions(int argc, char** argv, Options& options)
             } else {
                 options.weatherSnow = value;
             }
+        } else if (argument == "--water") {
+            options.water = true;
+        } else if (argument == "--water-level" || argument == "--water-flow-x" ||
+            argument == "--water-flow-z" || argument == "--water-wave-height") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for %s", argument);
+                return false;
+            }
+            float value = 0.0f;
+            float low = -1000.0f;
+            float high = 1000.0f;
+            if (argument == "--water-wave-height") {
+                low = 0.0f;
+                high = 4.0f;
+            }
+            if (!parseFloat(argv[++index], value, low, high)) {
+                mr::logError("Value for %s is outside %.3f..%.3f.", argument, low, high);
+                return false;
+            }
+            if (argument == "--water-level") {
+                options.waterLevel = value;
+            } else if (argument == "--water-flow-x") {
+                options.waterFlowX = value;
+            } else if (argument == "--water-flow-z") {
+                options.waterFlowZ = value;
+            } else {
+                options.waterWaveHeight = value;
+            }
+            options.water = true;
         } else if (argument == "--cull-probe") {
             options.cullProbe = true;
         } else if (argument == "--cluster-probe") {
@@ -1321,6 +1361,7 @@ int main(int argc, char** argv)
                 "--camera-yaw/--camera-pitch/--camera-zoom apply to orbit mode only; ignored for fly.");
         }
         bool applyCameraOverride = orbitOverride;
+        bool applyWater = options.water;
 
         if (!options.hidden) {
             const std::string model =
@@ -1616,6 +1657,36 @@ int main(int argc, char** argv)
             // real bounds; later poses are applied the frame after the flush.
             if (multiPose && renderer.sceneReady() && !poseApplied) {
                 applyPose(poseIndex);
+            }
+            if (applyWater && renderer.sceneReady() && !renderer.pendingLoad()) {
+                applyWater = false;
+                mr::water::Desc desc;
+                const glm::vec3 lo = renderer.sceneBounds().first;
+                const glm::vec3 hi = renderer.sceneBounds().second;
+                desc.minX = lo.x - 10.0f;
+                desc.minZ = lo.z - 10.0f;
+                desc.maxX = hi.x + 10.0f;
+                desc.maxZ = hi.z + 10.0f;
+                desc.level = options.waterLevel;
+                desc.bedHeight = lo.y - 2.0f;
+                desc.flowX = options.waterFlowX;
+                desc.flowZ = options.waterFlowZ;
+                desc.waveHeight = options.waterWaveHeight;
+                desc.waveLength = 8.0f;
+                desc.waveSpeed = 2.0f;
+                desc.absorption = 0.35f;
+                desc.roughness = 0.12f;
+                desc.refraction = 0.35f;
+                desc.foamWidth = 1.2f;
+                desc.foamIntensity = 0.6f;
+                desc.flags = mr::water::kFlagWaves | mr::water::kFlagFlow |
+                    mr::water::kFlagFoam | mr::water::kFlagRefraction |
+                    mr::water::kFlagReflection | mr::water::kFlagReceiveShadows;
+                std::string waterError;
+                std::uint32_t waterId = 0;
+                if (!renderer.createWater(desc, waterId, waterError)) {
+                    mr::logWarn("--water was refused: %s", waterError.c_str());
+                }
             }
 
             while (loadDuringIndex < options.loadDuring.size() &&

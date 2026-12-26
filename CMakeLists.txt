@@ -317,6 +317,11 @@ mr_add_shader_variant(terrain_shadow fragment PSMain)
 # atlas / soft-depth / procedural precipitation fragment stage.
 mr_add_shader_variant(particle vertex VSMain)
 mr_add_shader_variant(particle fragment PSMain)
+mr_add_shader_variant(water vertex VSMain)
+mr_add_shader_variant(water fragment PSMain)
+mr_add_shader_variant(water_fp fragment PSMain)
+mr_add_shader_variant(water_depth_copy vertex VSMain)
+mr_add_shader_variant(water_depth_copy fragment PSMain)
 
 # CI (M4-05) reads the registered product list and the dxil.dll the build
 # validated with instead of globbing the shader dir or guessing vcpkg's layout;
@@ -385,8 +390,10 @@ set(MR_CORE_SOURCES
   src/render/pass_post.cpp
   src/render/pass_shadow.cpp
   src/render/pass_terrain.cpp
+  src/render/pass_water.cpp
   src/render/particle.cpp
   src/render/terrain.cpp
+  src/render/water.cpp
   src/render/renderer.cpp
   src/render/shadow.cpp
   src/asset/gltf_write.cpp
@@ -728,7 +735,12 @@ set(MR_CAPI_SYMBOLS
   mr_set_sky_params
   mr_get_sky_params
   mr_sky_bake
-  mr_sky_status)
+  mr_sky_status
+  mr_water_create
+  mr_water_destroy
+  mr_water_set_params
+  mr_water_get_params
+  mr_water_sample)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

@@ -4990,4 +4990,254 @@ MR_API MrResult mr_sky_status(MrRenderer* renderer, MrSkyStatus* status)
     });
 }
 
+// ---------------------------------------------------------------------------
+// M27: water bodies and synchronous CPU sampling.
+// ---------------------------------------------------------------------------
+
+static_assert(
+    sizeof(MrWaterDesc) == 100 &&
+        MR_WATER_DESC_V0_SIZE == 100 &&
+        offsetof(MrWaterDesc, flags) == 4 &&
+        offsetof(MrWaterDesc, min_x) == 8 &&
+        offsetof(MrWaterDesc, min_z) == 12 &&
+        offsetof(MrWaterDesc, max_x) == 16 &&
+        offsetof(MrWaterDesc, max_z) == 20 &&
+        offsetof(MrWaterDesc, level) == 24 &&
+        offsetof(MrWaterDesc, bed_height) == 28 &&
+        offsetof(MrWaterDesc, flow_x) == 32 &&
+        offsetof(MrWaterDesc, flow_z) == 36 &&
+        offsetof(MrWaterDesc, wave_height) == 40 &&
+        offsetof(MrWaterDesc, wave_length) == 44 &&
+        offsetof(MrWaterDesc, wave_speed) == 48 &&
+        offsetof(MrWaterDesc, shallow_color) == 52 &&
+        offsetof(MrWaterDesc, deep_color) == 64 &&
+        offsetof(MrWaterDesc, absorption) == 76 &&
+        offsetof(MrWaterDesc, roughness) == 80 &&
+        offsetof(MrWaterDesc, refraction) == 84 &&
+        offsetof(MrWaterDesc, foam_width) == 88 &&
+        offsetof(MrWaterDesc, foam_intensity) == 92 &&
+        offsetof(MrWaterDesc, reserved) == 96,
+    "MrWaterDesc has drifted from its frozen 100-byte layout");
+static_assert(
+    sizeof(MrWaterParams) == 36 &&
+        MR_WATER_PARAMS_V0_SIZE == 36 &&
+        offsetof(MrWaterParams, visible) == 4 &&
+        offsetof(MrWaterParams, level) == 8 &&
+        offsetof(MrWaterParams, flow_x) == 12 &&
+        offsetof(MrWaterParams, flow_z) == 16 &&
+        offsetof(MrWaterParams, wave_height) == 20 &&
+        offsetof(MrWaterParams, wave_speed) == 24 &&
+        offsetof(MrWaterParams, foam_intensity) == 28 &&
+        offsetof(MrWaterParams, roughness) == 32,
+    "MrWaterParams has drifted from its frozen 36-byte layout");
+static_assert(
+    sizeof(MrWaterSample) == 28 &&
+        MR_WATER_SAMPLE_V0_SIZE == 28 &&
+        offsetof(MrWaterSample, inside) == 4 &&
+        offsetof(MrWaterSample, surface_y) == 8 &&
+        offsetof(MrWaterSample, depth) == 12 &&
+        offsetof(MrWaterSample, normal) == 16,
+    "MrWaterSample has drifted from its frozen 28-byte layout");
+static_assert(
+    MR_WATER_MAX_BODIES == 8u &&
+        MR_WATER_MAX_WAVE_HEIGHT == 4.0f &&
+        MR_WATER_MAX_FLOW == 50.0f &&
+        MR_WATER_MAX_ABSORPTION == 20.0f &&
+        MR_WATER_FLAG_WAVES == (1u << 0) &&
+        MR_WATER_FLAG_FLOW == (1u << 1) &&
+        MR_WATER_FLAG_FOAM == (1u << 2) &&
+        MR_WATER_FLAG_REFRACTION == (1u << 3) &&
+        MR_WATER_FLAG_REFLECTION == (1u << 4) &&
+        MR_WATER_FLAG_RECEIVE_SHADOWS == (1u << 5),
+    "MrWater constants drifted");
+
+MR_API MrResult mr_water_create(
+    MrRenderer* renderer,
+    const MrWaterDesc* desc,
+    uint32_t* out_water)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_water_create", renderer, desc,
+            MR_WATER_DESC_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_water) {
+        remember("mr_water_create: out_water is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady() || session->renderer.pendingLoad()) {
+        remember("mr_water_create: requires a ready scene with no pending load.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    const auto reject = [](const char* message) {
+        remember(std::string("mr_water_create: ") + message);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    };
+    if (desc->reserved != 0u) {
+        return reject("reserved must be zero.");
+    }
+    if ((desc->flags & ~mr::water::kAllFlags) != 0u) {
+        return reject("unknown water flags.");
+    }
+    const float bounds[4] = { desc->min_x, desc->min_z, desc->max_x, desc->max_z };
+    for (float value : bounds) {
+        if (!std::isfinite(value)) {
+            return reject("XZ bounds must be finite.");
+        }
+    }
+    if (!std::isfinite(desc->level) || !std::isfinite(desc->bed_height) ||
+        !std::isfinite(desc->flow_x) || !std::isfinite(desc->flow_z) ||
+        !std::isfinite(desc->wave_height) || !std::isfinite(desc->wave_length) ||
+        !std::isfinite(desc->wave_speed) || !std::isfinite(desc->absorption) ||
+        !std::isfinite(desc->roughness) || !std::isfinite(desc->refraction) ||
+        !std::isfinite(desc->foam_width) || !std::isfinite(desc->foam_intensity) ||
+        !skyColoursFinite(desc->shallow_color, 3) ||
+        !skyColoursFinite(desc->deep_color, 3)) {
+        return reject("water descriptor scalars and colours must be finite.");
+    }
+    if (desc->wave_length < 0.5f || desc->wave_length > 1000.0f) {
+        return reject("wave_length must be within [0.5, 1000].");
+    }
+    if (session->renderer.waterBodyCount() >= mr::water::kMaxBodies) {
+        return reject("at most 8 water bodies may exist at once.");
+    }
+    mr::water::Desc body;
+    body.flags = desc->flags;
+    body.minX = desc->min_x;
+    body.minZ = desc->min_z;
+    body.maxX = desc->max_x;
+    body.maxZ = desc->max_z;
+    body.level = desc->level;
+    body.bedHeight = desc->bed_height;
+    body.flowX = desc->flow_x;
+    body.flowZ = desc->flow_z;
+    body.waveHeight = desc->wave_height;
+    body.waveLength = desc->wave_length;
+    body.waveSpeed = desc->wave_speed;
+    body.shallowColor = glm::vec3(
+        desc->shallow_color[0], desc->shallow_color[1], desc->shallow_color[2]);
+    body.deepColor = glm::vec3(
+        desc->deep_color[0], desc->deep_color[1], desc->deep_color[2]);
+    body.absorption = desc->absorption;
+    body.roughness = desc->roughness;
+    body.refraction = desc->refraction;
+    body.foamWidth = desc->foam_width;
+    body.foamIntensity = desc->foam_intensity;
+    body.reserved = desc->reserved;
+    std::string error;
+    if (!mr::water::validateDesc(body, error)) {
+        return reject(error.c_str());
+    }
+    return applyKnob("mr_water_create", [&] {
+        uint32_t created = 0;
+        if (!session->renderer.createWater(body, created, error)) {
+            throw std::runtime_error(error.empty() ? "water create failed" : error);
+        }
+        *out_water = created;
+    });
+}
+
+MR_API MrResult mr_water_destroy(MrRenderer* renderer, uint32_t water)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_water_destroy", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.destroyWater(water)) {
+        remember("mr_water_destroy: unknown water id.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_water_set_params(
+    MrRenderer* renderer,
+    uint32_t water,
+    const MrWaterParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_water_set_params", renderer, params,
+            MR_WATER_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::water::Params body;
+    body.visible = params->visible;
+    body.level = params->level;
+    body.flowX = params->flow_x;
+    body.flowZ = params->flow_z;
+    body.waveHeight = params->wave_height;
+    body.waveSpeed = params->wave_speed;
+    body.foamIntensity = params->foam_intensity;
+    body.roughness = params->roughness;
+    if (!session->renderer.waterSetParams(water, body)) {
+        remember("mr_water_set_params: unknown water id or non-finite parameter.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_water_get_params(
+    MrRenderer* renderer,
+    uint32_t water,
+    MrWaterParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_water_get_params", renderer, params,
+            MR_WATER_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::water::Params body;
+    if (!session->renderer.waterGetParams(water, body)) {
+        remember("mr_water_get_params: unknown water id.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    params->visible = body.visible;
+    params->level = body.level;
+    params->flow_x = body.flowX;
+    params->flow_z = body.flowZ;
+    params->wave_height = body.waveHeight;
+    params->wave_speed = body.waveSpeed;
+    params->foam_intensity = body.foamIntensity;
+    params->roughness = body.roughness;
+    return MR_OK;
+}
+
+MR_API MrResult mr_water_sample(
+    MrRenderer* renderer,
+    uint32_t water,
+    float x,
+    float z,
+    MrWaterSample* sample)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_water_sample", renderer, sample,
+            MR_WATER_SAMPLE_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(x) || !std::isfinite(z)) {
+        remember("mr_water_sample: x and z must be finite.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::water::Sample value;
+    if (!session->renderer.waterSample(water, x, z, value)) {
+        remember("mr_water_sample: unknown water id.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    sample->inside = value.inside;
+    sample->surface_y = value.surfaceY;
+    sample->depth = value.depth;
+    sample->normal[0] = value.normal.x;
+    sample->normal[1] = value.normal.y;
+    sample->normal[2] = value.normal.z;
+    return MR_OK;
+}
+
 }

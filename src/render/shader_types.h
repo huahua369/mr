@@ -170,6 +170,66 @@ struct TerrainPrepassPS
 {
     glm::mat4 view;
 };
+
+// M27 water. Kept out of mr_shared.slang so every pre-M27 shader product
+// preprocesses byte for byte as before; water.slang repeats these definitions.
+// WaterFrameVS is pushed per body: center.xy is the snapped grid centre,
+// center.z is the per-body grid scale and center.w is the wave LOD fade base.
+struct WaterFrameVS
+{
+    glm::mat4 viewProjection;
+    glm::vec4 center;
+    glm::vec4 bounds;
+    glm::vec4 waveA;       // level, waveHeight, waveLength, waveSpeed
+    glm::vec4 advection;   // dir.x, dir.y, advect, time
+};
+
+// Mirrors WaterFramePS in shaders/water.slang. The CSM prefix matches
+// TerrainFramePS so both stages can use the same cascade selection equations.
+struct WaterFramePS
+{
+    glm::vec4 cameraPosition;
+    glm::vec4 lightDirectionIntensity;
+    glm::vec4 lightColor;
+    glm::vec4 skyAmbient;
+    glm::vec4 groundAmbient;
+    glm::mat4 lightViewProjection;
+    glm::vec4 shadowParams;
+    glm::vec4 shadowTexel;
+    glm::vec4 iblParams;
+    glm::vec4 debugParams;
+    glm::mat4 cascadeLightViewProjection[4];
+    glm::mat4 cascadeCameraView;
+    glm::vec4 cascadeShadowParams[4];
+    glm::vec4 cascadeTexel[4];
+    glm::vec4 cascadeParams;
+    glm::vec4 screenParams;    // 1/w, 1/h, near, far
+    FogWeatherBlock fogWeather;
+};
+
+// Per-body tail pushed in its own fragment uniform slot so the frame block
+// above is pushed once for the entire water pass.
+struct WaterBodyPS
+{
+    glm::vec4 waterBounds;     // minX, minZ, maxX, maxZ
+    glm::vec4 waterLevel;      // level, absorption, roughness, flags
+    glm::vec4 waveParams;      // waveHeight, waveLength, waveSpeed, time
+    glm::vec4 waveAdvection;   // dir.x, dir.y, advect, hasTerrain
+    glm::vec4 shallowColor;
+    glm::vec4 deepColor;
+    glm::vec4 waterExtra;      // refraction, foamWidth, foamIntensity, bedHeight
+    glm::vec4 heightGrid;      // width, height, 1 / spacing, spacing
+    glm::vec4 heightWorld;     // originX, originZ, 1 / width, 1 / height
+};
+
+inline constexpr std::uint32_t kWaterFragmentSamplers = 7u;
+inline constexpr std::uint32_t kWaterSlotColorCopy = 0u;
+inline constexpr std::uint32_t kWaterSlotDepthCopy = 1u;
+inline constexpr std::uint32_t kWaterSlotShadow = 2u;
+inline constexpr std::uint32_t kWaterSlotHeight = 3u;
+inline constexpr std::uint32_t kWaterSlotIblFirst = 4u;
+inline constexpr std::uint32_t kWaterClusterStorageFirstSlot =
+    kWaterFragmentSamplers;
 static_assert(sizeof(TerrainFrameVS) == 112, "TerrainFrameVS drifted from 112 B");
 static_assert(sizeof(TerrainFramePS) == 960, "TerrainFramePS drifted from 960 B");
 static_assert(offsetof(TerrainFramePS, fogWeather) == 848,
@@ -180,6 +240,19 @@ static_assert(offsetof(TerrainFramePS, layerTiling) == 704);
 static_assert(offsetof(TerrainFramePS, layerInfo) == 768);
 static_assert(offsetof(TerrainFramePS, heightGrid) == 832);
 static_assert(sizeof(TerrainPrepassPS) == 64);
+static_assert(sizeof(WaterFrameVS) == 128);
+static_assert(offsetof(WaterFrameVS, center) == 64);
+static_assert(sizeof(WaterFramePS) == 800);
+static_assert(offsetof(WaterFramePS, cascadeLightViewProjection) == 208);
+static_assert(offsetof(WaterFramePS, cascadeParams) == 656);
+static_assert(offsetof(WaterFramePS, screenParams) == 672);
+static_assert(offsetof(WaterFramePS, fogWeather) == 688);
+static_assert(sizeof(WaterBodyPS) == 144);
+static_assert(kWaterFragmentSamplers == 7u);
+static_assert(kWaterClusterStorageFirstSlot == 7u);
+static_assert(std::is_trivially_copyable_v<WaterFrameVS>);
+static_assert(std::is_trivially_copyable_v<WaterFramePS>);
+static_assert(std::is_trivially_copyable_v<WaterBodyPS>);
 static_assert(std::is_trivially_copyable_v<TerrainFrameVS>);
 static_assert(std::is_trivially_copyable_v<TerrainFramePS>);
 static_assert(std::is_trivially_copyable_v<TerrainPrepassPS>);

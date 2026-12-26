@@ -1319,6 +1319,18 @@ TAA 在本树可做，但不能直接替换默认的 MSAA 4×，因为现役有�
 
 **已知限制**：重烘只在参数变化 / 显式调用时发生，不做逐帧实时 GI、体积云、大气物理级联或自动曝光；QUICK / FULL 的分辨率与 mip 档固定，宿主不能指定自定义烘焙尺寸或外部 HDR 环境；`last_bake_ms` 是墙钟耗时、不进入确定性口径；`mr_sky_status.pending` 只表示环境代差，`ibl = 0` 时恒为 0；重烘切片按 pass 数固定，单帧 GPU 耗时随分辨率与驱动而异。
 
+### 5.73 水体：河流 / 湖泊 / 海岸（M27，2026-12-26，已实现）
+
+**公开面与结构体**：末尾追加 5 个符号（134 → **139**）：`mr_water_create` / `mr_water_destroy` / `mr_water_set_params` / `mr_water_get_params` / `mr_water_sample`；新增 `MrWaterDesc` 100 B、`MrWaterParams` 36 B（档 A）、`MrWaterSample` 28 B（只读输出），`_V0_SIZE` 均覆全字段。常量 `MR_WATER_MAX_BODIES = 8`、`MR_WATER_MAX_WAVE_HEIGHT = 4.0f`、`MR_WATER_MAX_FLOW = 50.0f`、`MR_WATER_MAX_ABSORPTION = 20.0f`，6 个 `MR_WATER_FLAG_*`（`WAVES` / `FLOW` / `FOAM` / `REFRACTION` / `REFLECTION` / `RECEIVE_SHADOWS`）；未知 flags、非有限浮点、reserved 非 0、clamp 后 XZ 边界反转、`wave_length <= 0`、第 9 个 create 均整组拒绝 `MR_ERR_INVALID_ARGUMENT` 并点名写 `mr_get_last_error`。`create` 需 `sceneReady && !pendingLoad()`，否则 `MR_ERR_UNAVAILABLE`；id 从 1 单调、永不复用；成功 adopt 清空全部水体并回收水面拷贝与管线引用。
+
+**CPU / GPU 共享解析波场**：`src/render/water.cpp` 的 `makeWavePhase()` / `waveHeightAt()` / `waveNormalAt()` / `sampleAt()` 与 `shaders/water.slang` 的 `waterLongWave()` / `waterWaveNormal()` 共用同一公式与相位；时间基取与 M23 粒子同源的固定步长 tick 累计时钟 `particleClock_`（`fixed_dt == 0` 用钳制帧 dt）。`wave_speed = 0` 时 `advect = 0`（不叠加 flow / wind 平流速度），冻结 CPU 采样与 GPU 顶点 / 片元长波；`WAVES` 关或振幅 0 时表面高度等于 `level`、法线为 `(0,1,0)`。`mr_water_sample` 的 `inside` 判据为 `visible != 0`、XZ 在矩形内且 `surface_y > bed`；查询不要求渲染管线就绪，非有限 x/z 或未知 id 拒绝且不写输出。
+
+**几何与资源**：水面复用 M22 环形 clipmap 网格 `terrain::buildGeometry()`，`WaterFrameVS`（128 B）按 `bounds` 将单位环带缩放到各水体 XZ 矩形并做 XZ 裁剪，按环带 LOD fade 衰减长波位移；`WaterFramePS`（800 B）与 `WaterBodyPS`（144 B）在 `shader_types.h` 静态断言。片元采样器预算 **7 / 16**：`colorCopy(0)`、`depthCopy(1)`、`shadow(2)`、`height(3)`、`irradiance(4)`、`prefiltered(5)`、`brdfLut(6)`；Forward+ 变体 `water_fp.slang` 的 cluster storage 从槽 7 起占 4 个 storage buffer，不改 scene / OIT / transmission 片元族。D3D12 DXIL 反射中 `water.frag` / `water_fp.frag` 各有 3 个 CBV（`framePS`、`bodyPS`、`lightsPS`，`space3`），`SDL_GPUShaderCreateInfo::num_uniform_buffers` 必须为 3；`SDL_PushGPUFragmentUniformData` 必须排在 `SDL_BindGPUGraphicsPipeline` 之后才能正确落到根签名槽。无地形时高度槽绑 1×1 R32F 回退；`ibl = 0` 时沿用既有回退绑定。
+
+**M27-00 深度拷贝探针结论与单样本路径**：在 SDL_GPU 3.4.14 / D3D12 与 Vulkan 上实测，多重采样深度纹理既不允许带 `SDL_GPU_TEXTUREUSAGE_SAMPLER`，也没有 depth/stencil multisample resolve 路径；因此不走「直接深拷」，冻结为**全屏复制管线** `shaders/water_depth_copy.slang`（D32_FLOAT 场景深度 → R32F `waterDepthCopy`，透视 ZO 深度用 `far * near / max(far - raw * (far - near), 1e-4)`，正交用 `near + raw * (far - near)`，与 `particle.slang` 一致）。为使该 pass 能采样场景深度，`setWaterSingleSample(true)` 在存在可见水体时把离屏 MSAA 从配置值（如 4）切到 1；最后一块可见水体隐藏或销毁后恢复 `configuredMsaa_`。这使冻结的「1080p 4× 主档预算」严格来说只适用于无可见水体的帧：**有可见水体时以单样本深度路径运行**，性能按该路径实测验收。此约束源自后端能力而非资产或参数，若未来 SDL_GPU 支持可采样 MSAA 深度或深度 resolve，可直接替换拷贝来源而不动公开 ABI。
+
+**帧次序与软岸线**：无可见水体时 0 额外拷贝 / 0 额外 RT / 0 水面管线 / 0 额外 pass；有可见水体时冻结次序为 **不透明 → 水面拷贝 → 水面 → 透射 → OIT → 精灵 / 粒子 → 后处理**。`recordWaterCopies()` 先 `SDL_BlitGPUTexture` 把 HDR 颜色拷进 `waterColorCopy`，再用全屏三角形把线性视空间深度写进 `waterDepthCopy`；它自身调用 `ensureWaterResources()`，保证 `--screenshot` 首帧（无前置 `renderFrame()`）也先建好拷贝管线。水面 PS 用 `softEdge = saturate((sceneDepth - waterViewDepth) / 0.25)` 做固定 0.25 m 软交接，`< 0.01` 时 discard；如此建筑入水与岸线不露硬边，且 PS 只读拷贝、不采样正在写入的深度附件。水面写场景深度但不写运动矢量。`--debug-view water` 编码为 5；`scene_shade.slang` / `terrain.slang` / `sky.slang` / `transmission.slang` 的雾调试条件统一限定在 `(3.5, 4.5)`，避免把水体视图吞成雾灰度。透射颜色拷贝在水面之后重拍，因此包含水面。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流

@@ -156,7 +156,7 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 
 ## 5. 样例资产逐项记录
 
-`assets/`（55 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 175 份、23,043,327 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（58 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 178 份、23,416,951 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -194,6 +194,9 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 | `assets/models/skinning_showcase.glb` | 53756 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/terrain_village.glb` | 56532 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/models/transparency_showcase.glb` | 121120 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/water_coast.glb` | 117080 | `tools/generate_water_assets.py` | 本项目 |
+| `assets/models/water_lake.glb` | 124684 | `tools/generate_water_assets.py` | 本项目 |
+| `assets/models/water_river.glb` | 131860 | `tools/generate_water_assets.py` | 本项目 |
 | `assets/models/外部 资产/外部场景.gltf` | 2508 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/外部 资产/纹理 图像.png` | 5993 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/外部 资产/网格 数据.bin` | 6836 | `tools/generate_test_assets.py` | 本项目 |
