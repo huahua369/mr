@@ -313,6 +313,10 @@ mr_add_shader_variant(terrain_fp_ao fragment PSMain)
 mr_add_shader_variant(terrain_prepass fragment PSMain)
 mr_add_shader_variant(terrain_shadow vertex VSMain)
 mr_add_shader_variant(terrain_shadow fragment PSMain)
+# M23 particles: instanced billboard / velocity-stretch vertex stage and the
+# atlas / soft-depth / procedural precipitation fragment stage.
+mr_add_shader_variant(particle vertex VSMain)
+mr_add_shader_variant(particle fragment PSMain)
 
 # CI (M4-05) reads the registered product list and the dxil.dll the build
 # validated with instead of globbing the shader dir or guessing vcpkg's layout;
@@ -377,9 +381,11 @@ set(MR_CORE_SOURCES
   src/render/cull.cpp
   src/render/mip.cpp
   src/render/pass_environment.cpp
+  src/render/pass_particle.cpp
   src/render/pass_post.cpp
   src/render/pass_shadow.cpp
   src/render/pass_terrain.cpp
+  src/render/particle.cpp
   src/render/terrain.cpp
   src/render/renderer.cpp
   src/render/shadow.cpp
@@ -709,7 +715,16 @@ set(MR_CAPI_SYMBOLS
   mr_terrain_set_params
   mr_terrain_get_params
   mr_terrain_sample_height
-  mr_terrain_raycast)
+  mr_terrain_raycast
+  mr_set_fog_params
+  mr_get_fog_params
+  mr_set_weather_params
+  mr_get_weather_params
+  mr_particle_emitter_create
+  mr_particle_emitter_set_params
+  mr_particle_emitter_destroy
+  mr_particle_emit
+  mr_particle_stats)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

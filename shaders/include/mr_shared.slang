@@ -3,6 +3,8 @@
 // Keep these layouts in sync with src/render/shader_types.h.
 // All members are 16-byte aligned so std140/D3D cbuffer packing matches.
 
+#include "fog.slang"
+
 struct SceneFrameVS
 {
     float4x4 viewProjection;
@@ -37,6 +39,9 @@ struct SceneFramePS
     float4 cascadeShadowParams[4];  // x bias, y normal offset world, z PCF radius, w valid
     float4 cascadeTexel[4];         // x 1/map size, y world/texel, z split far, w split near
     float4 cascadeParams;           // x count, y blend, z camera near, w camera far
+    // M23 fog and weather block, appended after every frozen field. Zero
+    // values keep mrApplyFog / mrApplyWeatherSurface exact no-ops.
+    FogWeatherBlock fogWeather;
 };
 
 // Keep in sync with mr::shader::kMaterialTextureSlots. Slots follow the
@@ -99,6 +104,9 @@ struct SceneLightsPS
 struct SkyPSUniforms
 {
     float4x4 inverseViewProjection;
+    float4 cameraPosition;          // M23: xyz camera position
+    FogWeatherBlock fogWeather;     // M23: same block the surface stages read
+    float4 debugParams;             // x: 0 off, 4 fog coverage view
 };
 
 struct TonemapPSUniforms
@@ -109,7 +117,8 @@ struct TonemapPSUniforms
     uint bloomEnabled;
     float bloomIntensity;
     uint debugView;         // 0 off, otherwise skip exposure/bloom/ACES
-    float2 padding;
+    uint particleEnabled;   // M23: composite the premultiplied particle layer
+    float padding;
 };
 
 // Shared by the three bloom passes. thresholdKnee.z carries the exposure so

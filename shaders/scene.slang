@@ -190,5 +190,13 @@ VSOutput VSMain(VSInput input)
 [shader("fragment")]
 float4 PSMain(PSInput input) : SV_Target
 {
-    return shadeScene(input);
+    float4 shaded = shadeScene(input);
+    // M23 unified fog evaluation (mode 0 returns shaded.rgb bit for bit; the
+    // fog debug view already returned its grayscale coverage).
+    if (framePS.debugParams.x < 3.5)
+    {
+        shaded.rgb = mrApplyFog(shaded.rgb, framePS.cameraPosition.xyz,
+            input.worldPosition, framePS.fogWeather);
+    }
+    return shaded;
 }

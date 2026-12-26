@@ -32,6 +32,13 @@ struct PSOutput
 PSOutput PSMain(PSInput input)
 {
     float4 shaded = shadeScene(input);
+    // M23 unified fog evaluation before the weighted accumulation (mode 0 is
+    // an exact no-op, leaving every historical OIT pixel unchanged).
+    if (framePS.debugParams.x < 3.5)
+    {
+        shaded.rgb = mrApplyFog(shaded.rgb, framePS.cameraPosition.xyz,
+            input.worldPosition, framePS.fogWeather);
+    }
     float alpha = saturate(shaded.a);
     float viewDistance = distance(framePS.cameraPosition.xyz, input.worldPosition);
     float weight = oitWeight(alpha, viewDistance, framePS.oitParams.x);

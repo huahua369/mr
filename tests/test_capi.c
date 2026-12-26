@@ -374,6 +374,63 @@ _Static_assert(
         MR_TERRAIN_PARAMS_V0_SIZE == 16u,
     "MrTerrainParams is the 16-byte v0 layout");
 
+_Static_assert(
+    sizeof(MrFogParams) == 44u &&
+        offsetof(MrFogParams, mode) == 4u &&
+        offsetof(MrFogParams, density) == 8u &&
+        offsetof(MrFogParams, height_falloff) == 12u &&
+        offsetof(MrFogParams, base_height) == 16u &&
+        offsetof(MrFogParams, start_distance) == 20u &&
+        offsetof(MrFogParams, max_opacity) == 24u &&
+        offsetof(MrFogParams, color) == 28u &&
+        offsetof(MrFogParams, sun_scatter) == 40u &&
+        MR_FOG_PARAMS_V0_SIZE == 44u,
+    "MrFogParams is the frozen 44-byte v0 layout");
+_Static_assert(
+    sizeof(MrWeatherParams) == 28u &&
+        offsetof(MrWeatherParams, wind_x) == 4u &&
+        offsetof(MrWeatherParams, wind_z) == 8u &&
+        offsetof(MrWeatherParams, wetness) == 12u &&
+        offsetof(MrWeatherParams, snow_cover) == 16u &&
+        offsetof(MrWeatherParams, rain) == 20u &&
+        offsetof(MrWeatherParams, snow) == 24u &&
+        MR_WEATHER_PARAMS_V0_SIZE == 28u,
+    "MrWeatherParams is the frozen 28-byte v0 layout");
+_Static_assert(
+    sizeof(MrParticleEmitterDesc) == 144u &&
+        offsetof(MrParticleEmitterDesc, flags) == 4u &&
+        offsetof(MrParticleEmitterDesc, max_particles) == 8u &&
+        offsetof(MrParticleEmitterDesc, atlas_columns) == 12u &&
+        offsetof(MrParticleEmitterDesc, atlas_rows) == 16u &&
+        offsetof(MrParticleEmitterDesc, position) == 20u &&
+        offsetof(MrParticleEmitterDesc, direction) == 32u &&
+        offsetof(MrParticleEmitterDesc, spread) == 44u &&
+        offsetof(MrParticleEmitterDesc, rate) == 48u &&
+        offsetof(MrParticleEmitterDesc, lifetime_min) == 52u &&
+        offsetof(MrParticleEmitterDesc, lifetime_max) == 56u &&
+        offsetof(MrParticleEmitterDesc, size_start) == 60u &&
+        offsetof(MrParticleEmitterDesc, size_end) == 64u &&
+        offsetof(MrParticleEmitterDesc, velocity_min) == 68u &&
+        offsetof(MrParticleEmitterDesc, velocity_max) == 72u &&
+        offsetof(MrParticleEmitterDesc, gravity) == 76u &&
+        offsetof(MrParticleEmitterDesc, drag) == 88u &&
+        offsetof(MrParticleEmitterDesc, rotation_min) == 92u &&
+        offsetof(MrParticleEmitterDesc, rotation_max) == 96u &&
+        offsetof(MrParticleEmitterDesc, color_start) == 100u &&
+        offsetof(MrParticleEmitterDesc, color_end) == 116u &&
+        offsetof(MrParticleEmitterDesc, reserved) == 132u &&
+        offsetof(MrParticleEmitterDesc, texture_path) == 136u &&
+        MR_PARTICLE_EMITTER_DESC_V0_SIZE == 144u,
+    "MrParticleEmitterDesc is the frozen 144-byte v0 layout");
+_Static_assert(
+    sizeof(MrParticleStats) == 24u &&
+        offsetof(MrParticleStats, emitters) == 4u &&
+        offsetof(MrParticleStats, active_particles) == 8u &&
+        offsetof(MrParticleStats, max_particles) == 12u &&
+        offsetof(MrParticleStats, dropped_spawns) == 16u &&
+        MR_PARTICLE_STATS_V0_SIZE == 24u,
+    "MrParticleStats is the frozen 24-byte v0 layout");
+
 static void testVersionIsDerived(void)
 {
     CHECK(MR_ABI_VERSION == 0);
@@ -991,6 +1048,41 @@ static void testErrorBufferContract(void)
     CHECK(storage[length] == '@');
 }
 
+static void testFogWeatherParticleInitialisers(void)
+{
+    MrFogParams fog = MR_FOG_PARAMS_INIT;
+    MrWeatherParams weather = MR_WEATHER_PARAMS_INIT;
+    MrParticleEmitterDesc desc = MR_PARTICLE_EMITTER_DESC_INIT;
+    MrParticleStats stats = MR_PARTICLE_STATS_INIT;
+    char text[128];
+    uint32_t id = 0;
+
+    CHECK(fog.size == sizeof(MrFogParams) && fog.mode == 0u);
+    CHECK(fog.color[0] == 0.0f && fog.color[1] == 0.0f && fog.color[2] == 0.0f);
+    CHECK(weather.size == sizeof(MrWeatherParams) && weather.rain == 0.0f);
+    CHECK(weather.snow == 0.0f && weather.wetness == 0.0f);
+    CHECK(desc.size == sizeof(MrParticleEmitterDesc));
+    CHECK(desc.atlas_columns == 1u && desc.atlas_rows == 1u);
+    CHECK(desc.reserved == 0u && desc.texture_path == 0);
+    CHECK(desc.color_start[0] == 1.0f && desc.color_end[3] == 1.0f);
+    CHECK(stats.size == sizeof(MrParticleStats) && stats.dropped_spawns == 0ull);
+    CHECK(MR_PARTICLE_MAX_PER_EMITTER == 16384u);
+    CHECK(MR_PARTICLE_MAX_TOTAL == 65536u);
+    CHECK(MR_PARTICLE_MAX_EMITTERS == 64u);
+
+    CHECK(mr_set_fog_params(0, &fog) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_set_fog_params: renderer is null.") == 0);
+    CHECK(mr_get_fog_params(0, &fog) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_set_weather_params(0, &weather) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_weather_params(0, &weather) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_particle_emitter_create(0, &desc, &id) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_particle_emitter_set_params(0, 1u, &desc) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_particle_emitter_destroy(0, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_particle_emit(0, 1u, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_particle_stats(0, &stats) == MR_ERR_INVALID_ARGUMENT);
+}
+
 int main(void)
 {
     testVersionIsDerived();
@@ -1018,6 +1110,7 @@ int main(void)
     testLightEntryGuards();
     testCaptureGuards();
     testErrorBufferContract();
+    testFogWeatherParticleInitialisers();
 
     if (failures != 0) {
         (void)printf("%d check(s) failed\n", failures);

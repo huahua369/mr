@@ -498,6 +498,124 @@ _GROUP_TYPES = (
     _GROUP_TYPES_TIER_A + _GROUP_TYPES_TIER_B + _GROUP_TYPES_TIER_C + _GROUP_TYPES_TICKS
 )
 
+# M23: four new PODs appended to the published ABI. Every offset is restated as a
+# number because an FFI host cannot read C's offsetof; --arm fog-particles checks
+# all of them before the first renderer exists.
+MR_FOG_PARAMS_V0_SIZE = 44
+MR_WEATHER_PARAMS_V0_SIZE = 28
+MR_PARTICLE_EMITTER_DESC_V0_SIZE = 144
+MR_PARTICLE_STATS_V0_SIZE = 24
+MR_PARTICLE_MAX_PER_EMITTER = 16384
+MR_PARTICLE_MAX_TOTAL = 65536
+MR_PARTICLE_MAX_EMITTERS = 64
+MR_FOG_MODE_OFF = 0
+MR_FOG_MODE_EXP = 1
+MR_FOG_MODE_EXP2 = 2
+MR_FOG_MODE_HEIGHT = 3
+MR_PARTICLE_FLAG_ADDITIVE = 1 << 0
+MR_PARTICLE_FLAG_LIT = 1 << 1
+MR_PARTICLE_FLAG_STRETCH = 1 << 2
+MR_PARTICLE_FLAG_SOFT = 1 << 3
+MR_PARTICLE_FLAG_DISABLED = 1 << 4
+
+
+class MrFogParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("mode", ctypes.c_uint32),
+        ("density", ctypes.c_float),
+        ("height_falloff", ctypes.c_float),
+        ("base_height", ctypes.c_float),
+        ("start_distance", ctypes.c_float),
+        ("max_opacity", ctypes.c_float),
+        ("color", ctypes.c_float * 3),
+        ("sun_scatter", ctypes.c_float),
+    ]
+
+
+class MrWeatherParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("wind_x", ctypes.c_float),
+        ("wind_z", ctypes.c_float),
+        ("wetness", ctypes.c_float),
+        ("snow_cover", ctypes.c_float),
+        ("rain", ctypes.c_float),
+        ("snow", ctypes.c_float),
+    ]
+
+
+class MrParticleEmitterDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("max_particles", ctypes.c_uint32),
+        ("atlas_columns", ctypes.c_uint32),
+        ("atlas_rows", ctypes.c_uint32),
+        ("position", ctypes.c_float * 3),
+        ("direction", ctypes.c_float * 3),
+        ("spread", ctypes.c_float),
+        ("rate", ctypes.c_float),
+        ("lifetime_min", ctypes.c_float),
+        ("lifetime_max", ctypes.c_float),
+        ("size_start", ctypes.c_float),
+        ("size_end", ctypes.c_float),
+        ("velocity_min", ctypes.c_float),
+        ("velocity_max", ctypes.c_float),
+        ("gravity", ctypes.c_float * 3),
+        ("drag", ctypes.c_float),
+        ("rotation_min", ctypes.c_float),
+        ("rotation_max", ctypes.c_float),
+        ("color_start", ctypes.c_float * 4),
+        ("color_end", ctypes.c_float * 4),
+        ("reserved", ctypes.c_uint32),
+        ("texture_path", ctypes.c_char_p),
+    ]
+
+
+class MrParticleStats(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("emitters", ctypes.c_uint32),
+        ("active_particles", ctypes.c_uint32),
+        ("max_particles", ctypes.c_uint32),
+        ("dropped_spawns", ctypes.c_uint64),
+    ]
+
+
+def m23_fog_params() -> MrFogParams:
+    value = MrFogParams()
+    value.size = MR_FOG_PARAMS_V0_SIZE
+    return value
+
+
+def m23_weather_params() -> MrWeatherParams:
+    value = MrWeatherParams()
+    value.size = MR_WEATHER_PARAMS_V0_SIZE
+    return value
+
+
+def m23_emitter_desc(texture_path: bytes) -> MrParticleEmitterDesc:
+    value = MrParticleEmitterDesc()
+    value.size = MR_PARTICLE_EMITTER_DESC_V0_SIZE
+    value.max_particles = 64
+    value.atlas_columns = 1
+    value.atlas_rows = 1
+    value.direction[1] = 1.0
+    value.lifetime_min = 1.0
+    value.lifetime_max = 2.0
+    value.color_start[0] = 1.0
+    value.color_start[1] = 1.0
+    value.color_start[2] = 1.0
+    value.color_start[3] = 1.0
+    value.color_end[0] = 1.0
+    value.color_end[1] = 1.0
+    value.color_end[2] = 1.0
+    value.color_end[3] = 1.0
+    value.texture_path = texture_path
+    return value
+
+
 # The span gate's own sentence, pinned the way the create arm pins its v0 text.
 GROUP_REFUSAL = "{entry}: struct size is below the v0 layout size."
 
@@ -1200,6 +1318,27 @@ _PLAIN_FUNCTIONS = {
     "mr_terrain_raycast": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                              ctypes.POINTER(MrRay),
                                              ctypes.POINTER(MrRayHit)]),
+    # M23: two global tier-A knobs and the five-entry CPU particle face. Every
+    # pointer is typed with its own POD so a wrong width cannot pass the census.
+    "mr_set_fog_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrFogParams)]),
+    "mr_get_fog_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrFogParams)]),
+    "mr_set_weather_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                 ctypes.POINTER(MrWeatherParams)]),
+    "mr_get_weather_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                 ctypes.POINTER(MrWeatherParams)]),
+    "mr_particle_emitter_create": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                      ctypes.POINTER(MrParticleEmitterDesc),
+                                                      ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_particle_emitter_set_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                          ctypes.c_uint32,
+                                                          ctypes.POINTER(MrParticleEmitterDesc)]),
+    "mr_particle_emitter_destroy": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_particle_emit": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                           ctypes.c_uint32]),
+    "mr_particle_stats": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrParticleStats)]),
 }
 
 
@@ -6749,6 +6888,449 @@ def run_terrain_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_fog_particles_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M23 fog / weather / CPU particle face.
+
+    Layout assertions come first because a struct mirror that disagrees with the
+    header reads the wrong bytes before any call can be blamed. The renderer half
+    checks the two global tier-A knobs, G5/G4 across an adopt, the five named
+    fixtures, the descriptor guards, the 16k-vs-0 first-frame accounting, a
+    fixed-seed capture pair, and the rain / snow / emitters / off captures.
+    """
+    failures = 0
+    for label, got, want in (
+        ("MrFogParams sizeof", ctypes.sizeof(MrFogParams), 44),
+        ("MrFogParams.mode offset", MrFogParams.mode.offset, 4),
+        ("MrFogParams.density offset", MrFogParams.density.offset, 8),
+        ("MrFogParams.color offset", MrFogParams.color.offset, 28),
+        ("MrFogParams.sun_scatter offset", MrFogParams.sun_scatter.offset, 40),
+        ("MR_FOG_PARAMS_V0_SIZE", MR_FOG_PARAMS_V0_SIZE, 44),
+        ("MrWeatherParams sizeof", ctypes.sizeof(MrWeatherParams), 28),
+        ("MrWeatherParams.wind_x offset", MrWeatherParams.wind_x.offset, 4),
+        ("MrWeatherParams.wetness offset", MrWeatherParams.wetness.offset, 12),
+        ("MrWeatherParams.rain offset", MrWeatherParams.rain.offset, 20),
+        ("MrWeatherParams.snow offset", MrWeatherParams.snow.offset, 24),
+        ("MR_WEATHER_PARAMS_V0_SIZE", MR_WEATHER_PARAMS_V0_SIZE, 28),
+        ("MrParticleEmitterDesc sizeof", ctypes.sizeof(MrParticleEmitterDesc), 144),
+        ("MrParticleEmitterDesc.max_particles offset", MrParticleEmitterDesc.max_particles.offset, 8),
+        ("MrParticleEmitterDesc.direction offset", MrParticleEmitterDesc.direction.offset, 32),
+        ("MrParticleEmitterDesc.gravity offset", MrParticleEmitterDesc.gravity.offset, 76),
+        ("MrParticleEmitterDesc.color_start offset", MrParticleEmitterDesc.color_start.offset, 100),
+        ("MrParticleEmitterDesc.reserved offset", MrParticleEmitterDesc.reserved.offset, 132),
+        ("MrParticleEmitterDesc.texture_path offset", MrParticleEmitterDesc.texture_path.offset, 136),
+        ("MR_PARTICLE_EMITTER_DESC_V0_SIZE", MR_PARTICLE_EMITTER_DESC_V0_SIZE, 144),
+        ("MrParticleStats sizeof", ctypes.sizeof(MrParticleStats), 24),
+        ("MrParticleStats.active_particles offset", MrParticleStats.active_particles.offset, 8),
+        ("MrParticleStats.max_particles offset", MrParticleStats.max_particles.offset, 12),
+        ("MrParticleStats.dropped_spawns offset", MrParticleStats.dropped_spawns.offset, 16),
+        ("MR_PARTICLE_STATS_V0_SIZE", MR_PARTICLE_STATS_V0_SIZE, 24),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    refusals = 0
+
+    def refuse(entry: str, call, want: int = MR_INVALID_ARGUMENT) -> None:
+        nonlocal refusals
+        got = call()
+        message = last_error(lib)
+        if got != want or not message:
+            print(f"abi_ctypes: FAIL fog-particles: {entry} answered {got} {message!r}, "
+                  f"wanted {want} with a reason")
+            failures += 1
+        else:
+            refusals += 1
+
+    def expect(condition: bool, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL fog-particles: {text}")
+            failures += 1
+
+    def f32(value: float) -> float:
+        # ctypes returns Python floats widened from float32; compare like C does.
+        return ctypes.c_float(value).value
+
+    def make_handle(model: bytes):
+        desc = MrDescRetain()
+        fill(desc, args, asset_root, shader_dir, model)
+        handle = lib.mr_create(ctypes.byref(desc))
+        if not handle:
+            print(f"abi_ctypes: FAIL fog-particles mr_create: {last_error(lib)}")
+        return handle
+
+    def frames(handle, count: int) -> None:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL fog-particles mr_begin_frame {index}: "
+                      f"{last_error(lib)}")
+                failures += 1
+                return
+
+    def wait_ready(handle) -> None:
+        for _ in range(40):
+            value = ctypes.c_uint32(0)
+            pending = ctypes.c_uint32(0)
+            if lib.mr_is_scene_ready(handle, ctypes.byref(value)) != MR_OK or \
+                    lib.mr_is_pending_load(handle, ctypes.byref(pending)) != MR_OK:
+                failures += 1
+                return
+            if value.value and not pending.value:
+                return
+            frames(handle, 1)
+        print("abi_ctypes: FAIL fog-particles: the scene never arrived")
+        failures += 1
+
+    def shoot(handle, base: Path, suffix: str) -> Path | None:
+        target = base.with_name(f"{base.stem}-fog-particles-{suffix}{base.suffix}")
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL fog-particles mr_capture {target}: {last_error(lib)}")
+            failures += 1
+            return None
+        return target
+
+    def stats(handle) -> MrParticleStats:
+        value = MrParticleStats()
+        value.size = MR_PARTICLE_STATS_V0_SIZE
+        expect(lib.mr_particle_stats(handle, ctypes.byref(value)) == MR_OK,
+               "mr_particle_stats failed")
+        return value
+
+    # Device-free guards: every new entry must reject a null handle with a reason.
+    refuse("mr_set_fog_params?null", lambda: lib.mr_set_fog_params(None, None))
+    refuse("mr_get_fog_params?null", lambda: lib.mr_get_fog_params(None, None))
+    refuse("mr_set_weather_params?null", lambda: lib.mr_set_weather_params(None, None))
+    refuse("mr_get_weather_params?null", lambda: lib.mr_get_weather_params(None, None))
+    refuse("mr_particle_emitter_create?null",
+           lambda: lib.mr_particle_emitter_create(None, None, None))
+    refuse("mr_particle_emitter_set_params?null",
+           lambda: lib.mr_particle_emitter_set_params(None, 1, None))
+    refuse("mr_particle_emitter_destroy?null",
+           lambda: lib.mr_particle_emitter_destroy(None, 1))
+    refuse("mr_particle_emit?null", lambda: lib.mr_particle_emit(None, 1, 1))
+    refuse("mr_particle_stats?null", lambda: lib.mr_particle_stats(None, None))
+
+    model = asset_root + b"/assets/models/csm_street.glb"
+    handle = make_handle(model)
+    if not handle:
+        return failures + 1
+    try:
+        wait_ready(handle)
+        noise = asset_root + b"/assets/particles/smoke.png"
+        atlas = (asset_root + b"/assets/particles/smoke.png",
+                 asset_root + b"/assets/particles/fire.png",
+                 asset_root + b"/assets/particles/dust.png",
+                 asset_root + b"/assets/particles/rain.png",
+                 asset_root + b"/assets/particles/snow.png")
+        flags = (0, MR_PARTICLE_FLAG_LIT | MR_PARTICLE_FLAG_STRETCH,
+                 MR_PARTICLE_FLAG_SOFT, MR_PARTICLE_FLAG_ADDITIVE,
+                 MR_PARTICLE_FLAG_DISABLED)
+
+        fog = m23_fog_params()
+        weather = m23_weather_params()
+        expect(lib.mr_get_fog_params(handle, ctypes.byref(fog)) == MR_OK and
+               fog.mode == MR_FOG_MODE_OFF and fog.density == 0.0 and
+               fog.max_opacity == 0.0, "the default fog is not the zero identity")
+        expect(lib.mr_get_weather_params(handle, ctypes.byref(weather)) == MR_OK and
+               weather.rain == 0.0 and weather.snow == 0.0 and
+               weather.wetness == 0.0, "the default weather is not the zero identity")
+
+        bad_fog = m23_fog_params()
+        bad_fog.size = 4
+        refuse("mr_set_fog_params?short", lambda: lib.mr_set_fog_params(
+            handle, ctypes.byref(bad_fog)))
+        bad_fog = m23_fog_params()
+        bad_fog.mode = 4
+        refuse("mr_set_fog_params?mode", lambda: lib.mr_set_fog_params(
+            handle, ctypes.byref(bad_fog)))
+        bad_fog = m23_fog_params()
+        bad_fog.density = float("inf")
+        refuse("mr_set_fog_params?nonfinite", lambda: lib.mr_set_fog_params(
+            handle, ctypes.byref(bad_fog)))
+        bad_weather = m23_weather_params()
+        bad_weather.size = 4
+        refuse("mr_set_weather_params?short", lambda: lib.mr_set_weather_params(
+            handle, ctypes.byref(bad_weather)))
+        bad_weather = m23_weather_params()
+        bad_weather.wind_x = float("nan")
+        refuse("mr_set_weather_params?nonfinite", lambda: lib.mr_set_weather_params(
+            handle, ctypes.byref(bad_weather)))
+
+        fog.mode = MR_FOG_MODE_HEIGHT
+        fog.density = 0.02
+        fog.height_falloff = 0.05
+        fog.base_height = -1.5
+        fog.start_distance = -5.0
+        fog.max_opacity = 1.4
+        fog.color[0] = -0.3
+        fog.color[1] = 0.6
+        fog.color[2] = 0.7
+        fog.sun_scatter = 2.0
+        expect(lib.mr_set_fog_params(handle, ctypes.byref(fog)) == MR_OK,
+               "the fog write failed")
+        fog_read = m23_fog_params()
+        expect(lib.mr_get_fog_params(handle, ctypes.byref(fog_read)) == MR_OK and
+               fog_read.mode == MR_FOG_MODE_HEIGHT and
+               fog_read.density == f32(0.02) and
+               fog_read.height_falloff == f32(0.05) and
+               fog_read.base_height == f32(-1.5) and
+               fog_read.start_distance == 0.0 and fog_read.max_opacity == f32(1.0) and
+               fog_read.color[0] == 0.0 and fog_read.color[1] == f32(0.6) and
+               fog_read.sun_scatter == f32(1.0), "the fog clamps did not read back")
+
+        weather.wind_x = 1.5
+        weather.wind_z = -0.7
+        weather.wetness = 1.4
+        weather.snow_cover = -0.2
+        expect(lib.mr_set_weather_params(handle, ctypes.byref(weather)) == MR_OK,
+               "the weather write failed")
+        weather_read = m23_weather_params()
+        expect(lib.mr_get_weather_params(handle, ctypes.byref(weather_read)) == MR_OK and
+               weather_read.wind_x == f32(1.5) and weather_read.wind_z == f32(-0.7) and
+               weather_read.wetness == f32(1.0) and weather_read.snow_cover == 0.0,
+               "the weather clamps did not read back")
+
+        # G5: creation refused while the adopt is pending; G4: both global knobs
+        # survive it while the emitter table and dropped counter come back empty.
+        expect(lib.mr_load_model(handle, model, -1) == MR_OK, "mr_load_model failed")
+        pending = m23_emitter_desc(noise)
+        out_id = ctypes.c_uint32(0)
+        refuse("mr_particle_emitter_create?pending",
+               lambda: lib.mr_particle_emitter_create(
+                   handle, ctypes.byref(pending), ctypes.byref(out_id)),
+               MR_UNAVAILABLE)
+        wait_ready(handle)
+        expect(lib.mr_get_fog_params(handle, ctypes.byref(fog_read)) == MR_OK and
+               fog_read.mode == MR_FOG_MODE_HEIGHT and fog_read.density == f32(0.02),
+               "fog did not survive the adopt")
+        expect(lib.mr_get_weather_params(handle, ctypes.byref(weather_read)) == MR_OK and
+               weather_read.wind_x == f32(1.5) and weather_read.wetness == f32(1.0),
+               "weather did not survive the adopt")
+        adopted = stats(handle)
+        expect(adopted.emitters == 0 and adopted.active_particles == 0 and
+               adopted.max_particles == 0 and adopted.dropped_spawns == 0,
+               "the adopt left particle state behind")
+
+        for index in range(5):
+            desc = m23_emitter_desc(atlas[index])
+            desc.flags = flags[index]
+            desc.max_particles = 64
+            desc.atlas_columns = 4
+            desc.atlas_rows = 4
+            desc.position[0] = float(index) * 0.7 - 1.4
+            desc.position[1] = 1.0
+            desc.lifetime_min = 1.0
+            desc.lifetime_max = 2.0
+            desc.size_start = 0.6
+            desc.size_end = 0.2
+            desc.velocity_min = 0.5
+            desc.velocity_max = 1.5
+            desc.rate = 12.0
+            desc.gravity[1] = 0.0 if index == 4 else -0.5
+            out_id = ctypes.c_uint32(0)
+            expect(lib.mr_particle_emitter_create(
+                handle, ctypes.byref(desc), ctypes.byref(out_id)) == MR_OK and
+                out_id.value == index + 1, "an emitter could not be created")
+        live = stats(handle)
+        expect(live.emitters == 5 and live.max_particles == 320,
+               "the emitter readout did not match")
+        expect(lib.mr_particle_emit(handle, 1, 16) == MR_OK,
+               "the immediate burst was refused")
+
+        changed = m23_emitter_desc(noise)
+        changed.max_particles = 128
+        refuse("mr_particle_emitter_set_params?max_particles",
+               lambda: lib.mr_particle_emitter_set_params(handle, 1, ctypes.byref(changed)))
+        changed = m23_emitter_desc(noise)
+        changed.flags = 1 << 9
+        refuse("mr_particle_emitter_set_params?flag",
+               lambda: lib.mr_particle_emitter_set_params(handle, 1, ctypes.byref(changed)))
+        changed = m23_emitter_desc(noise)
+        changed.reserved = 1
+        refuse("mr_particle_emitter_set_params?reserved",
+               lambda: lib.mr_particle_emitter_set_params(handle, 1, ctypes.byref(changed)))
+        changed = m23_emitter_desc(None)
+        refuse("mr_particle_emitter_set_params?no-texture",
+               lambda: lib.mr_particle_emitter_set_params(handle, 1, ctypes.byref(changed)))
+        changed = m23_emitter_desc(noise)
+        changed.direction[0] = changed.direction[1] = changed.direction[2] = 0.0
+        refuse("mr_particle_emitter_set_params?zero-direction",
+               lambda: lib.mr_particle_emitter_set_params(handle, 1, ctypes.byref(changed)))
+        changed = m23_emitter_desc(noise)
+        changed.lifetime_min = 2.0
+        changed.lifetime_max = 1.0
+        refuse("mr_particle_emitter_set_params?lifetime-order",
+               lambda: lib.mr_particle_emitter_set_params(handle, 1, ctypes.byref(changed)))
+        changed = m23_emitter_desc(noise)
+        expect(lib.mr_particle_emitter_set_params(
+            handle, 1, ctypes.byref(changed)) == MR_OK, "a valid update was refused")
+        refuse("mr_particle_emitter_set_params?unknown-id",
+               lambda: lib.mr_particle_emitter_set_params(handle, 9999, ctypes.byref(changed)))
+        refuse("mr_particle_emitter_destroy?unknown-id",
+               lambda: lib.mr_particle_emitter_destroy(handle, 9999))
+        refuse("mr_particle_emit?unknown-id", lambda: lib.mr_particle_emit(handle, 9999, 1))
+        refuse("mr_particle_emit?zero-count", lambda: lib.mr_particle_emit(handle, 1, 0))
+        refuse("mr_particle_emitter_create?null-desc",
+               lambda: lib.mr_particle_emitter_create(handle, None, ctypes.byref(out_id)))
+        short_stats = MrParticleStats()
+        short_stats.size = 4
+        refuse("mr_particle_stats?short",
+               lambda: lib.mr_particle_stats(handle, ctypes.byref(short_stats)))
+
+        tiny = m23_emitter_desc(noise)
+        tiny.max_particles = 4
+        tiny.lifetime_min = 5.0
+        tiny.lifetime_max = 5.0
+        out_id = ctypes.c_uint32(0)
+        expect(lib.mr_particle_emitter_create(
+            handle, ctypes.byref(tiny), ctypes.byref(out_id)) == MR_OK and
+            out_id.value == 6, "the tiny emitter did not get the next id")
+        expect(lib.mr_particle_emit(handle, out_id.value, 20) == MR_OK,
+               "the tiny burst was refused")
+        frames(handle, 4)
+        live = stats(handle)
+        expect(live.emitters == 6 and live.dropped_spawns == 16,
+               "dropped_spawns was not counted")
+
+        base = Path(args.capture) if args.capture else None
+        if base is not None:
+            # Same emitter advance with precipitation off and on must produce the
+            # identical emitter readout: rain / snow are stateless GPU instances.
+            frames(handle, 2)
+            dry_active = stats(handle).active_particles
+            weather.rain = 0.6
+            weather.wetness = 0.8
+            expect(lib.mr_set_weather_params(handle, ctypes.byref(weather)) == MR_OK,
+                   "the rain write failed")
+            frames(handle, 2)
+            rainy = stats(handle)
+            expect(rainy.active_particles == dry_active and rainy.emitters == 6 and
+                   rainy.dropped_spawns == 16, "rain changed the emitter readout")
+            rain_file = shoot(handle, base, "rain")
+            weather.rain = 0.0
+            weather.snow = 0.6
+            weather.snow_cover = 0.5
+            expect(lib.mr_set_weather_params(handle, ctypes.byref(weather)) == MR_OK,
+                   "the snow write failed")
+            frames(handle, 2)
+            snow_file = shoot(handle, base, "snow")
+            weather.rain = 0.0
+            weather.snow = 0.0
+            expect(lib.mr_set_weather_params(handle, ctypes.byref(weather)) == MR_OK,
+                   "the weather clear failed")
+            frames(handle, 2)
+            emitters_file = shoot(handle, base, "emitters")
+            fog.mode = MR_FOG_MODE_OFF
+            fog.density = 0.0
+            fog.max_opacity = 0.0
+            weather.wind_x = weather.wind_z = weather.wetness = weather.snow_cover = 0.0
+            expect(lib.mr_set_fog_params(handle, ctypes.byref(fog)) == MR_OK and
+                   lib.mr_set_weather_params(handle, ctypes.byref(weather)) == MR_OK,
+                   "the off write failed")
+            frames(handle, 2)
+            off_file = shoot(handle, base, "off")
+            captures = [rain_file, snow_file, emitters_file, off_file]
+            if all(path is not None for path in captures):
+                blobs = [path.read_bytes() for path in captures]
+                expect(len(set(blobs)) == 4, "the four weather/particle captures are not distinct")
+        for emitter_id in range(1, 7):
+            expect(lib.mr_particle_emitter_destroy(handle, emitter_id) == MR_OK,
+                   "an emitter destroy failed")
+        cleared = stats(handle)
+        expect(cleared.emitters == 0 and cleared.active_particles == 0 and
+               cleared.max_particles == 0, "destroy did not release the emitters")
+
+        # 16k first-frame accounting and same-seed determinism across two runs.
+        def heavy_case(seed: int, tag: str):
+            second = make_handle(model)
+            if not second:
+                return None, None, None
+            try:
+                params = _tick_params(1.0 / 60.0, 4)
+                params.seed = seed
+                expect(lib.mr_set_tick_params(
+                    second, ctypes.byref(params)) == MR_OK, "mr_set_tick_params failed")
+                step_total = 0
+                for _ in range(20):
+                    value = ctypes.c_uint32(0)
+                    if lib.mr_is_scene_ready(second, ctypes.byref(value)) != MR_OK:
+                        failures += 1
+                        return None, None, None
+                    if value.value:
+                        break
+                    frames(second, 1)
+                    step_total += 1
+                if step_total < 12:
+                    frames(second, 12 - step_total)
+                big = m23_emitter_desc(noise)
+                big.flags = MR_PARTICLE_FLAG_ADDITIVE
+                big.max_particles = MR_PARTICLE_MAX_PER_EMITTER
+                big.position[1] = 2.0
+                big.lifetime_min = big.lifetime_max = 10.0
+                big.size_start = big.size_end = 2.0
+                big.color_start[0] = 1.0
+                big.color_start[1] = 0.35
+                big.color_start[2] = 0.15
+                big.color_start[3] = 0.9
+                out = ctypes.c_uint32(0)
+                expect(lib.mr_particle_emitter_create(
+                    second, ctypes.byref(big), ctypes.byref(out)) == MR_OK,
+                    f"{tag}: the 16k emitter could not be created")
+                expect(lib.mr_particle_emit(
+                    second, out.value, MR_PARTICLE_MAX_PER_EMITTER) == MR_OK,
+                    f"{tag}: the 16k burst was refused")
+                frames(second, 1)
+                before = stats(second)
+                expect(before.emitters == 1 and before.max_particles ==
+                       MR_PARTICLE_MAX_PER_EMITTER and
+                       before.active_particles == MR_PARTICLE_MAX_PER_EMITTER and
+                       before.dropped_spawns == 0,
+                       f"{tag}: the 16k first-frame accounting failed")
+                shot = shoot(second, base, tag) if base is not None else None
+                return second, before, shot
+            except Exception:
+                lib.mr_destroy(second)
+                raise
+
+        first, first_stats, first_shot = heavy_case(0x2A3B4C5D6E7F8091, "seed-a")
+        second, second_stats, second_shot = heavy_case(0x2A3B4C5D6E7F8091, "seed-b")
+        if first and second and first_shot and second_shot:
+            expect(first_shot.read_bytes() == second_shot.read_bytes(),
+                   "the same seed produced different captured frames")
+            expect(lib.mr_particle_emit(second, 1, 16) == MR_OK, "the overflow burst was refused")
+            frames(second, 1)
+            overflow = stats(second)
+            expect(overflow.active_particles == MR_PARTICLE_MAX_PER_EMITTER and
+                   overflow.dropped_spawns == 16,
+                   "the 16k overflow was not counted in dropped_spawns")
+            expect(lib.mr_particle_emitter_destroy(second, 1) == MR_OK,
+                   "destroying the 16k emitter failed")
+            off_shot = shoot(second, base, "zero")
+            expect(off_shot is not None and off_shot.read_bytes() != first_shot.read_bytes(),
+                   "the 16k / 0 particle frames did not differ")
+            zero = stats(second)
+            expect(zero.emitters == 0 and zero.active_particles == 0 and
+                   zero.max_particles == 0, "the 0-particle readout was not zero")
+        if first:
+            lib.mr_destroy(first)
+        if second:
+            lib.mr_destroy(second)
+    finally:
+        lib.mr_destroy(handle)
+
+    print(f"abi_ctypes: fog-particles: clamps, G4/G5, 16k/0 accounting, "
+          f"{refusals} refusal(s)")
+    if base is not None:
+        print("abi_ctypes: fog-particles: rain / snow / emitters / off / "
+              "seed-a / seed-b / zero captured")
+    if failures:
+        print(f"abi_ctypes: fog-particles: FAIL ({failures} problem(s))")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -6773,7 +7355,7 @@ def main() -> int:
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
-                 "world-sources", "ticks", "structure", "csm", "terrain"),
+                 "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles"),
         default="both")
     args = parser.parse_args()
 
@@ -6856,6 +7438,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "terrain":
         failures += run_terrain_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "fog-particles":
+        failures += run_fog_particles_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

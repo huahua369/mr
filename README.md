@@ -306,6 +306,19 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--cascade-lambda V` | 级联分割混合系数 0–1，0 = 均匀切分、1 = 对数切分，默认 0.5；仅级联数 > 1 生效 |
 | `--cascade-distance V` | 最远级联终点，世界单位 ≥ 0，默认 0 = 相机远平面 |
 | `--cascade-blend V` | 相邻级联过渡带宽，0–0.5（占该级距比例），默认 0 |
+| `--fog` | 启用指数雾（mode 1），默认关闭；与后续 `--fog-*` 一起写入全局雾旋钮，跨场景 adopt 保留 |
+| `--fog-density V` | 雾消光密度 ≥ 0，默认 0；仅 `--fog` 启用时生效 |
+| `--fog-height-falloff V` | 高度雾衰减系数（1/m）≥ 0，默认 0；配合 `--fog-density` 使用 |
+| `--fog-base-height V` | 高度雾基准世界 Y，默认 0 |
+| `--fog-start V` | 起雾距离 ≥ 0，默认 0 |
+| `--fog-max-opacity V` | 雾不透明度上限 0–1，默认 0（`--fog` 且未显式给该值时自动设 1） |
+| `--fog-sun-scatter V` | 前向太阳散射强度 0–1，默认 0 |
+| `--weather-wind-x V` | 天气风场 X（m/s，有限），默认 0；同时作为粒子拖曳参考风速 |
+| `--weather-wind-z V` | 天气风场 Z（m/s，有限），默认 0 |
+| `--weather-wetness V` | 表面湿润度 0–1，默认 0；降低粗糙度并压暗 albedo |
+| `--weather-snow-cover V` | 朝上表面积雪覆盖 0–1，默认 0 |
+| `--weather-rain V` | 雨强 0–1，默认 0；驱动无状态相机空间 GPU 降水，不占发射器池 |
+| `--weather-snow V` | 雪强 0–1，默认 0；驱动无状态相机空间 GPU 降水，不占发射器池 |
 | `--no-ibl` | 关闭图像化环境光，回退到半球环境光近似 |
 | `--no-instancing` | 关闭实例化合批，逐 primitive 发一次 draw（用于对比与回归） |
 | `--no-oit` | 关闭逐像素半透明合成，退回 M1 的物体级远到近排序（用于对比与回归） |
@@ -351,7 +364,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 | `--no-ssao` | 显式关闭 SSAO：预分配、两条 compute dispatch 与 AO 片元孪生全部不存在，与不带 `--ssao` 的运行逐字节相同（对照臂用） |
 | `--ssao-intensity V` | 模糊后 AO 因子的插值权重，0–1，默认 1；写法是 `lerp(1.0, ao, V)` 且折在 blur 里，所以 `--ssao --ssao-intensity 0` 与 `--no-ssao` 逐字节相同 |
 | `--ssao-radius V` | AO 遮蔽半径，视空间单位，0.01–10，默认 0.5；半径与投影/视口一起走 compute 阶段的 uniform，不新增片元 UBO 槽 |
-| `--debug-view MODE` | 启动期调试可视化：`none`（默认）/`aabb`（逐可见图元世界 AABB 线框，按 LOD 级着色，上限 4,096 框）/`frustum`（冻结的自动取景视锥 + 场景 AABB）/`normals`/`material`（无光照法线/基色，绕过 OIT/Bloom/FXAA）/`ao`（直接输出本帧 AO 因子本身，只在 `--ssao` 下有意义，否则 warning 并复位为 `none`）；非法值退出码 1，`--shadow-map-debug` 优先 |
+| `--debug-view MODE` | 启动期调试可视化：`none`（默认）/`aabb`（逐可见图元世界 AABB 线框，按 LOD 级着色，上限 4,096 框）/`frustum`（冻结的自动取景视锥 + 场景 AABB）/`normals`/`material`（无光照法线/基色，绕过 OIT/Bloom/FXAA）/`ao`（直接输出本帧 AO 因子本身，只在 `--ssao` 下有意义，否则 warning 并复位为 `none`）/`fog`（CLI-only 雾覆盖度灰度，不越过 C ABI 的 `MR_DEBUG_VIEW_AO`）；非法值退出码 1，`--shadow-map-debug` 优先 |
 | `--no-gltf-lights` | 忽略 `KHR_lights_punctual`，完全退回内置太阳与无 punctual 灯（用于对比与回归） |
 | `--light-scale K` | 缩放导入灯强度，0–1000，默认 1；不影响内置太阳 |
 | `--width/--height N` | 初始像素尺寸，默认 1280×720 |
@@ -725,6 +738,7 @@ out\build\x64-debug\bin\mr.exe --model "assets\models\外部 资产\外部场景
 
 - 阴影为关键方向光阴影（默认内置太阳，导入 directional 时由第一个接管）：默认单张 shadow map，`--shadow-cascades 2–4`（或 `MrSceneResourceParams.shadow_cascades`）切到 1–4 级 CSM（`D32_FLOAT` 纹理数组，每级同为 `shadow_map_size`，4 级 2048² 占 64.00 MiB 记入常驻账本；逐级视锥剔除、空级跳过、`cascade_lambda` / `cascade_max_distance` 控制分割、`cascade_blend` 为级间过渡带双采样）；`shadow_cascades == 1` 仍走原单图路径且像素逐字节不变（见 `docs/m21-m27-freeze.md`）。点光/聚光仍不投影；只在透视相机下级联生效（正交/离屏视图回落单图）；PCF 固定 3×3 逐级采样；低角度光下仍可能出现轻微 acne，需要按场景调 bias/normal offset。
 - 阴影调试视图只覆盖当前关键光源与整张 shadow map；frustum 线框关闭深度测试（可透过几何看到），仅用于诊断，不属于最终画面。
+- 雾 / 天气 / 粒子（M23，2026-12-26）：全局雾（`mode 0=off / 1=exp / 2=exp2 / 3=height`）由 `shaders/include/fog.slang` 在 scene / OIT / transmission / terrain / sky / particle 统一求值，`wetness` / `snow_cover` 只改表面粗糙度与基色；雨 / 雪降水是无状态相机空间 GPU 实例，wind 与固定步长时钟驱动，不占发射器池、不计 `MrParticleStats`。CPU 确定性粒子模拟上限 `16384 / emitter`、`65536 total`、`64 emitters`，id 从 1 单调不复用，成功 adopt 清空发射器但保留雾 / 天气旋钮；`--debug-view fog` 仅 CLI 可用，C ABI 的 `MR_DEBUG_VIEW_*` 仍止于 `MR_DEBUG_VIEW_AO`。粒子层在 OIT 之后、Bloom 之前合成，不写运动矢量、不入 TAA 历史；零发射器 / 零降水时不做粒子目标分配与绘制，默认画面与历史门禁逐字节一致（`docs/m21-m27-freeze.md` §4）。
 - 天空为启动时生成的程序化立方图（512²×6 面×8 mip，常驻 16 MiB），不支持外部 HDR 全景/立方图资产，也不支持运行期改变光照。
 - IBL 环境来自上述天空立方图而非外部 HDR 贴图；辐照度/预过滤只在启动时算一次，不支持运行期切换环境；样本数与贴图尺寸为编译期常量。
 - MSAA：只有几何覆盖抗锯齿，无 alpha-to-coverage、sample shading、深度 resolve；后处理 AA 只有 M3-08 的单档 FXAA，无 TAA/SMAA/CMAA；MASK `discard` 轮廓与阴影贴图不额外平滑（后者仍靠 PCF）；OIT 的 MSAA 合成是近似；采样数启动时固定，运行期不能切换；显存随采样数线性增长（8× 4K 约 3.3 GiB）。

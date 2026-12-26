@@ -14,6 +14,7 @@
 #include "render/instance_batch.h"
 #include "render/lod.h"
 #include "render/mip.h"
+#include "render/particle.h"
 #include "render/picking.h"
 #include "render/post.h"
 #include "render/shader_types.h"
@@ -615,6 +616,48 @@ public:
         float& outHeight) const;
     bool terrainRaycast(std::uint32_t id, const glm::vec3& origin,
         const glm::vec3& direction, terrain::Result& out) const;
+
+    // M23 fog and weather tunables. Defaults are the all-zero identity state:
+    // fog mode 0 leaves every shade formula untouched and weather zero draws no
+    // precipitation and changes no surface response. Both survive a scene
+    // adopt (G4) and are reset only by shutdown.
+    struct FogParams
+    {
+        std::uint32_t mode = 0;
+        float density = 0.0f;
+        float heightFalloff = 0.0f;
+        float baseHeight = 0.0f;
+        float startDistance = 0.0f;
+        float maxOpacity = 0.0f;
+        glm::vec3 color{ 0.0f };
+        float sunScatter = 0.0f;
+    };
+    struct WeatherParams
+    {
+        float windX = 0.0f;
+        float windZ = 0.0f;
+        float wetness = 0.0f;
+        float snowCover = 0.0f;
+        float rain = 0.0f;
+        float snow = 0.0f;
+    };
+
+    void setFogParams(const FogParams& params) { fog_ = params; }
+    FogParams fogParams() const { return fog_; }
+    void setWeatherParams(const WeatherParams& params) { weather_ = params; }
+    WeatherParams weatherParams() const { return weather_; }
+    // G5: creation only inside the scene-ready, no-pending-load window.
+    bool createParticleEmitter(const particle::EmitterDesc& desc,
+        std::uint32_t& outId, std::string& error);
+    bool setParticleEmitterParams(std::uint32_t id, const particle::EmitterDesc& desc,
+        std::string& error);
+    bool destroyParticleEmitter(std::uint32_t id, std::string& error);
+    bool emitParticles(std::uint32_t id, std::uint32_t count, std::string& error);
+    particle::Stats particleStats() const { return particleSim_.stats(); }
+    // Advances the CPU simulation and the deterministic precipitation clock.
+    // The C facade calls this once per fixed tick after the registered systems
+    // and before advanceAnimation, and once per legacy begin_frame.
+    void advanceParticles(float dt, std::uint64_t seed, std::uint64_t tickIndex);
 
     void setExposure(float exposure) { exposure_ = exposure; }
     float exposure() const { return exposure_; }
@@ -1301,6 +1344,15 @@ private:
         // one. The slot's fence is waited before recording, which is what makes
         // reusing this slot's own history safe with two frames in flight.
         gpu::Texture taaColor[2];
+        // M23 particle layer. particleColor is the single-sample premultiplied
+        // layer composited after the OIT resolve; particleDepth is the
+        // single-sample main-view depth the soft-particle shader samples when
+        // the scene target is multisampled (otherwise frame.depth is sampled).
+        gpu::Texture particleColor;
+        gpu::Texture particleDepth;
+        gpu::Buffer particleInstanceBuffer;
+        gpu::TransferBuffer particleInstanceTransfer;
+        bool particleLayerValid = false;
         // The jittered view-projection this slot rendered the current frame
         // with, and the one its history was resolved against. Both include the
         // sub-pixel jitter so the reprojection matches the depth it samples.
@@ -1477,6 +1529,62 @@ private:
         FrameResources& frame,
         const glm::vec3& cameraPosition);
     void releaseSpriteInstanceBuffers();
+
+    // M23 particle rendering. The CPU simulation lives in renderer.h state;
+    // shaders, pipelines, samplers and per-emitter atlases are created lazily
+    // on the first frame that has an emitter or nonzero precipitation.
+    struct ParticleBatch
+    {
+        std::uint32_t firstInstance = 0;
+        std::uint32_t instanceCount = 0;
+        std::uint32_t emitterId = 0;
+        std::uint32_t flags = 0;
+        std::uint32_t weatherMode = 0;
+    };
+    struct ParticleEmitterTexture
+    {
+        std::string path;
+        gpu::Texture texture;
+        std::size_t bytes = 0;
+        bool attempted = false;
+        bool failed = false;
+    };
+    struct RetiredParticleTexture
+    {
+        gpu::Texture texture;
+        std::size_t bytes = 0;
+        std::uint64_t releaseAfterSubmit = 0;
+    };
+    shader::FogWeatherBlock makeFogWeatherBlock() const;
+    bool particleLayerActive() const;
+    std::uint32_t weatherRainCount() const;
+    std::uint32_t weatherSnowCount() const;
+    bool ensureParticleResources(std::string& error);
+    void applyPendingParticleTextures();
+    void releaseRetiredParticleTextures();
+    void retireParticleEmitterTexture(std::uint32_t emitterId);
+    void retireAllParticleTextures();
+    bool ensureParticleInstanceBuffers(FrameResources& frame, std::uint32_t bytes, std::string& error);
+    void releaseParticleInstanceBuffers();
+    bool uploadParticleInstances(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const glm::mat4& view,
+        const glm::mat4& viewProjection,
+        const glm::vec3& cameraPosition);
+    void renderParticleDepthPass(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const glm::mat4& viewProjection);
+    void renderParticlePass(
+        SDL_GPUCommandBuffer* command,
+        FrameResources& frame,
+        const glm::mat4& view,
+        const glm::mat4& viewProjection,
+        const glm::vec3& cameraPosition,
+        float nearZ,
+        float farZ,
+        bool perspective);
 
     bool createShadowResources(std::string& error);
     // M22 terrain resource and pass helpers (pass_terrain.cpp).
@@ -1865,7 +1973,8 @@ private:
     void renderSky(
         SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass,
-        const glm::mat4& viewProjection);
+        const glm::mat4& viewProjection,
+        const glm::vec3& cameraPosition);
     void renderTonemap(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* sourceColor,
@@ -2035,6 +2144,8 @@ private:
     gpu::Shader overlayLineFragmentShader_;
     gpu::Shader spriteVertexShader_;
     gpu::Shader spriteFragmentShader_;
+    gpu::Shader particleVertexShader_;
+    gpu::Shader particleFragmentShader_;
     gpu::Shader skyCubeVertexShader_;
     gpu::Shader skyCubeFragmentShader_;
     gpu::Shader iblFilterVertexShader_;
@@ -2065,6 +2176,8 @@ private:
     gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline spritePipeline_;
+    gpu::GraphicsPipeline particleAdditivePipeline_;
+    gpu::GraphicsPipeline particleAlphaPipeline_;
     gpu::GraphicsPipeline skyPipeline_;
     gpu::GraphicsPipeline tonemapSwapchainPipeline_;
     gpu::GraphicsPipeline tonemapScreenshotPipeline_;
@@ -2126,6 +2239,8 @@ private:
     // linear depth filtering would blend across silhouette depths.
     gpu::Sampler taaDepthSampler_;
     gpu::Sampler spriteSampler_;
+    gpu::Sampler particleSampler_;
+    gpu::Sampler particleDepthSampler_;
     glm::mat4 shadowViewProjection_{ 1.0f };
     float shadowWorldTexelSize_ = 1.0f;
     int shadowMapSize_ = 2048;
@@ -2480,6 +2595,19 @@ private:
     std::size_t spriteTextureBytes_ = 0;
     std::uint32_t spriteInstanceBytes_ = 0;
     std::vector<RetiredSpriteTexture> retiredSpriteTextures_;
+
+    // M23 fog/weather/particles. These knobs survive a scene adopt (G4); the
+    // emitter table and its atlases are cleared by the adopt path instead.
+    FogParams fog_;
+    WeatherParams weather_;
+    particle::System particleSim_;
+    float particleClock_ = 0.0f;
+    std::unordered_map<std::uint32_t, ParticleEmitterTexture> particleTextures_;
+    std::vector<RetiredParticleTexture> retiredParticleTextures_;
+    std::vector<shader::ParticleInstance> particleInstanceScratch_;
+    std::vector<ParticleBatch> particleBatches_;
+    std::uint32_t particleInstanceBytes_ = 0;
+    bool particleTargetsNeeded_ = false;
 
     // M22 terrain GPU objects handed back by a destroy stay alive until the
     // submissions that could still reference them have retired. Textures and

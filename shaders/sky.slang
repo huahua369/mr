@@ -50,5 +50,17 @@ float4 PSMain(VSOutput input) : SV_Target
     float4 farPoint = mul(skyUniforms.inverseViewProjection, float4(ndc, 1.0, 1.0));
     float3 direction = normalize(farPoint.xyz / farPoint.w - nearPoint.xyz / nearPoint.w);
 
-    return float4(MR_SAMPLE_LEVEL(skyCube, skySampler, direction, 0.0).rgb, 1.0);
+    const float3 skyColor =
+        MR_SAMPLE_LEVEL(skyCube, skySampler, direction, 0.0).rgb;
+    // M23: the sky shares the fog block; a representative far distance of
+    // 1000 m keeps mode 0 bit-identical and lets dense fog close the horizon.
+    const float3 fogPoint = skyUniforms.cameraPosition.xyz + direction * 1000.0;
+    if (skyUniforms.debugParams.x > 3.5)
+    {
+        const float fogAmount = mrFogAmount(
+            skyUniforms.cameraPosition.xyz, fogPoint, skyUniforms.fogWeather);
+        return float4(fogAmount, fogAmount, fogAmount, 1.0);
+    }
+    return float4(mrApplyFog(skyColor, skyUniforms.cameraPosition.xyz,
+        fogPoint, skyUniforms.fogWeather), 1.0);
 }

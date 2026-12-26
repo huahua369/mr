@@ -16,6 +16,11 @@ Sampler2D<float4> oitWeightsTexture;
 
 [[vk::binding(3, 2)]]
 Sampler2D<float4> bloomTexture;
+
+// M23 premultiplied particle layer, composited after the OIT resolve so
+// particles sit above transparents and below bloom / the tone curve.
+[[vk::binding(4, 2)]]
+Sampler2D<float4> particleTexture;
 #else
 [[vk::binding(0, 2)]]
 Texture2D<float4> hdrTexture : register(t0, space2);
@@ -40,6 +45,12 @@ Texture2D<float4> bloomTexture : register(t3, space2);
 
 [[vk::binding(7, 2)]]
 SamplerState bloomSampler : register(s3, space2);
+
+[[vk::binding(8, 2)]]
+Texture2D<float4> particleTexture : register(t4, space2);
+
+[[vk::binding(9, 2)]]
+SamplerState particleSampler : register(s4, space2);
 #endif
 
 struct VSOutput
@@ -92,6 +103,14 @@ float4 PSMain(VSOutput input) : SV_Target
         float4 accum = MR_SAMPLE(oitAccumTexture, oitAccumSampler, input.uv);
         float2 sums = MR_SAMPLE(oitWeightsTexture, oitWeightsSampler, input.uv).xy;
         hdr = resolveOitAccum(accum, sums, hdr);
+    }
+
+    if (tonemapUniforms.particleEnabled != 0)
+    {
+        // The particle target holds premultiplied over-composited layers, so
+        // the union is particle.rgb + background * (1 - particle.a).
+        float4 particles = MR_SAMPLE(particleTexture, particleSampler, input.uv);
+        hdr = particles.rgb + hdr * (1.0 - particles.a);
     }
 
     // Normals/material are already display values: bypass exposure, bloom and

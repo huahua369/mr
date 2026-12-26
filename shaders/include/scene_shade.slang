@@ -904,6 +904,9 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
+    // M23 weather surface response: wetness darkens albedo / lowers roughness,
+    // snow_cover blends upward-facing surfaces. All-zero block is a no-op.
+    mrApplyWeatherSurface(baseColor.rgb, roughness, shadingNormal, framePS.fogWeather);
 
 #if defined(MR_SCREEN_AO)
     // Fetched once per layer: --debug-view ao and the ambient multiply below
@@ -918,6 +921,12 @@ float4 shadeSceneLayered(PSInput input, float4 baseColor, uint extensionFlags)
         if (framePS.debugParams.x < 1.5)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
+        }
+        if (framePS.debugParams.x > 3.5)
+        {
+            const float fogAmount = mrFogAmount(
+                framePS.cameraPosition.xyz, input.worldPosition, framePS.fogWeather);
+            return float4(fogAmount, fogAmount, fogAmount, 1.0);
         }
 #if defined(MR_SCREEN_AO)
         if (framePS.debugParams.x > 2.5)
@@ -1540,6 +1549,9 @@ float4 shadeScene(PSInput input)
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
+    // M23 weather surface response: wetness darkens albedo / lowers roughness,
+    // snow_cover blends upward-facing surfaces. All-zero block is a no-op.
+    mrApplyWeatherSurface(baseColor.rgb, roughness, shadingNormal, framePS.fogWeather);
 
 #if defined(MR_SCREEN_AO)
     // Fetched once per layer: --debug-view ao and the ambient multiply below
@@ -1554,6 +1566,12 @@ float4 shadeScene(PSInput input)
         if (framePS.debugParams.x < 1.5)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
+        }
+        if (framePS.debugParams.x > 3.5)
+        {
+            const float fogAmount = mrFogAmount(
+                framePS.cameraPosition.xyz, input.worldPosition, framePS.fogWeather);
+            return float4(fogAmount, fogAmount, fogAmount, 1.0);
         }
 #if defined(MR_SCREEN_AO)
         if (framePS.debugParams.x > 2.5)

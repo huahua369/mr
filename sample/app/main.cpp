@@ -87,6 +87,22 @@ struct Options
     int lodMaxLevel = 3;
     bool lodDebug = false;
     mr::DebugView debugView = mr::DebugView::None;
+    // M23 fog, weather and precipitation knobs. All zero by default so the
+    // historical frames stay byte-identical.
+    bool fog = false;
+    uint32_t fogMode = 0;
+    float fogDensity = 0.0f;
+    float fogHeightFalloff = 0.0f;
+    float fogBaseHeight = 0.0f;
+    float fogStart = 0.0f;
+    float fogMaxOpacity = 0.0f;
+    float fogSunScatter = 0.0f;
+    float weatherWindX = 0.0f;
+    float weatherWindZ = 0.0f;
+    float weatherWetness = 0.0f;
+    float weatherSnowCover = 0.0f;
+    float weatherRain = 0.0f;
+    float weatherSnow = 0.0f;
     bool cullProbe = false;
     bool clusterProbe = false;
     mr::cluster::ForwardPlusMode forwardPlus = mr::cluster::ForwardPlusMode::Auto;
@@ -186,7 +202,20 @@ void printUsage()
         "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
         "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
-        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material, ao\n"
+        "  --debug-view MODE    startup debug view: none, aabb, frustum, normals, material, ao, fog\n"
+        "  --fog               enable exponential fog\n"
+        "  --fog-density F     fog extinction density (clamped >= 0)\n"
+        "  --fog-height-falloff F  height fog falloff (clamped >= 0)\n"
+        "  --fog-base-height F     height fog base height\n"
+        "  --fog-start F       fog start distance (clamped >= 0)\n"
+        "  --fog-max-opacity F fog maximum opacity (0..1)\n"
+        "  --fog-sun-scatter F fog sun scatter strength (0..1)\n"
+        "  --weather-wind-x F  wind X in m/s\n"
+        "  --weather-wind-z F  wind Z in m/s\n"
+        "  --weather-wetness F surface wetness (0..1)\n"
+        "  --weather-snow-cover F  surface snow cover (0..1)\n"
+        "  --weather-rain F    rain intensity (0..1)\n"
+        "  --weather-snow F    snow intensity (0..1)\n"
         "  --cull-probe         check the GPU cull evaluator against the CPU draw list, then exit\n"
         "  --cluster-probe      build the Forward+ tile lists on the GPU and check them, then exit\n"
         "  --forward-plus       force Forward+ 2D light clustering on\n"
@@ -536,8 +565,72 @@ bool parseOptions(int argc, char** argv, Options& options)
             }
             if (!mr::parseDebugView(argv[++index], options.debugView)) {
                 mr::logError(
-                    "Debug view must be one of none, aabb, frustum, normals, material.");
+                    "Debug view must be one of none, aabb, frustum, normals, material, ao, fog.");
                 return false;
+            }
+        } else if (argument == "--fog") {
+            options.fog = true;
+        } else if (argument == "--fog-density" ||
+            argument == "--fog-height-falloff" || argument == "--fog-base-height" ||
+            argument == "--fog-start" || argument == "--fog-max-opacity" ||
+            argument == "--fog-sun-scatter" || argument == "--weather-wind-x" ||
+            argument == "--weather-wind-z" || argument == "--weather-wetness" ||
+            argument == "--weather-snow-cover" || argument == "--weather-rain" ||
+            argument == "--weather-snow") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for %s", argument);
+                return false;
+            }
+            float value = 0.0f;
+            float low = 0.0f;
+            float high = 1000.0f;
+            if (argument == "--fog-base-height") {
+                low = -10000.0f;
+            } else if (argument == "--fog-start") {
+                high = 100000.0f;
+            } else if (argument == "--fog-max-opacity" ||
+                argument == "--fog-sun-scatter" || argument == "--weather-wetness" ||
+                argument == "--weather-snow-cover" || argument == "--weather-rain" ||
+                argument == "--weather-snow") {
+                high = 1.0f;
+            } else if (argument == "--weather-wind-x" || argument == "--weather-wind-z") {
+                low = -1000.0f;
+                high = 1000.0f;
+            }
+            if (!parseFloat(argv[++index], value, low, high)) {
+                mr::logError("Value for %s is outside %.3f..%.3f.", argument, low, high);
+                return false;
+            }
+            if (argument == "--fog-density") {
+                options.fogDensity = value;
+                options.fog = true;
+            } else if (argument == "--fog-height-falloff") {
+                options.fogHeightFalloff = value;
+                options.fog = true;
+            } else if (argument == "--fog-base-height") {
+                options.fogBaseHeight = value;
+                options.fog = true;
+            } else if (argument == "--fog-start") {
+                options.fogStart = value;
+                options.fog = true;
+            } else if (argument == "--fog-max-opacity") {
+                options.fogMaxOpacity = value;
+                options.fog = true;
+            } else if (argument == "--fog-sun-scatter") {
+                options.fogSunScatter = value;
+                options.fog = true;
+            } else if (argument == "--weather-wind-x") {
+                options.weatherWindX = value;
+            } else if (argument == "--weather-wind-z") {
+                options.weatherWindZ = value;
+            } else if (argument == "--weather-wetness") {
+                options.weatherWetness = value;
+            } else if (argument == "--weather-snow-cover") {
+                options.weatherSnowCover = value;
+            } else if (argument == "--weather-rain") {
+                options.weatherRain = value;
+            } else {
+                options.weatherSnow = value;
             }
         } else if (argument == "--cull-probe") {
             options.cullProbe = true;
@@ -747,6 +840,16 @@ bool parseOptions(int argc, char** argv, Options& options)
         }
     }
 
+    if (options.fog) {
+        // --fog is the exponential mode switch; any --fog-* parameter enables
+        // fog with a visible default cap unless one was given explicitly.
+        if (options.fogMode == 0u) {
+            options.fogMode = 1u;
+        }
+        if (options.fogMaxOpacity == 0.0f && options.fogDensity > 0.0f) {
+            options.fogMaxOpacity = 1.0f;
+        }
+    }
     if (!options.animation && !options.animationSelection.empty()) {
         mr::logError("--animation cannot be combined with --no-animation.");
         return false;
@@ -1180,6 +1283,33 @@ int main(int argc, char** argv)
             mr::closeLogFile(1);
             SDL_Quit();
             return 1;
+        }
+
+        // M23: the two global knobs are applied after initialization and
+        // survive every scene adopt; zero values leave the default identity.
+        if (options.fogMode != 0u) {
+            mr::Renderer::FogParams value;
+            value.mode = options.fogMode;
+            value.density = options.fogDensity;
+            value.heightFalloff = options.fogHeightFalloff;
+            value.baseHeight = options.fogBaseHeight;
+            value.startDistance = options.fogStart;
+            value.maxOpacity = options.fogMaxOpacity;
+            value.color = glm::vec3(0.55f, 0.62f, 0.72f);
+            value.sunScatter = options.fogSunScatter;
+            renderer.setFogParams(value);
+        }
+        if (options.weatherWindX != 0.0f || options.weatherWindZ != 0.0f ||
+            options.weatherWetness != 0.0f || options.weatherSnowCover != 0.0f ||
+            options.weatherRain != 0.0f || options.weatherSnow != 0.0f) {
+            mr::Renderer::WeatherParams value;
+            value.windX = options.weatherWindX;
+            value.windZ = options.weatherWindZ;
+            value.wetness = options.weatherWetness;
+            value.snowCover = options.weatherSnowCover;
+            value.rain = options.weatherRain;
+            value.snow = options.weatherSnow;
+            renderer.setWeatherParams(value);
         }
 
         // Automatic framing needs the real bounds, so an explicit --camera-*

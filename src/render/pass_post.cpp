@@ -27,7 +27,7 @@ void Renderer::renderTonemap(
     SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
 
     const bool resolveOit = oitComposited(frame);
-    SDL_GPUTextureSamplerBinding textureBindings[4]{};
+    SDL_GPUTextureSamplerBinding textureBindings[5]{};
     textureBindings[0].texture = sourceColor;
     textureBindings[0].sampler = samplerEntries_[defaultSamplerIndex_].sampler.get();
     textureBindings[1].texture =
@@ -40,7 +40,11 @@ void Renderer::renderTonemap(
     textureBindings[3].texture =
         bloomComposite ? frame.bloomMips[0].get() : bloomPlaceholder_.get();
     textureBindings[3].sampler = postSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 4);
+    const bool particleComposite = frame.particleLayerValid && frame.particleColor;
+    textureBindings[4].texture =
+        particleComposite ? frame.particleColor.get() : bloomPlaceholder_.get();
+    textureBindings[4].sampler = postSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 5);
 
     shader::TonemapPSUniforms uniforms{};
     uniforms.exposure = exposure_;
@@ -49,6 +53,7 @@ void Renderer::renderTonemap(
     uniforms.bloomEnabled = bloomComposite ? 1u : 0u;
     uniforms.bloomIntensity = bloomIntensity_;
     uniforms.debugView = debugShadingCode(config_.debugView);
+    uniforms.particleEnabled = particleComposite ? 1u : 0u;
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
 
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
@@ -85,7 +90,7 @@ void Renderer::runBloomPass(
         // OIT still needs live descriptors; the uniform's .w then tells the
         // shader to skip the resolve and keep the raw HDR colour.
         const bool resolveOit = oitComposited(frame);
-        SDL_GPUTextureSamplerBinding bindings[3]{};
+        SDL_GPUTextureSamplerBinding bindings[4]{};
         bindings[0].texture = source;
         bindings[0].sampler = postSampler_.get();
         bindings[1].texture = resolveOit ? frame.oitAccum.get() : oitPlaceholderAccum_.get();
@@ -93,7 +98,11 @@ void Renderer::runBloomPass(
         bindings[2].texture =
             resolveOit ? frame.oitWeights.get() : oitPlaceholderWeights_.get();
         bindings[2].sampler = postSampler_.get();
-        SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 3);
+        bindings[3].texture = frame.particleLayerValid && frame.particleColor
+            ? frame.particleColor.get()
+            : bloomPlaceholder_.get();
+        bindings[3].sampler = postSampler_.get();
+        SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 4);
     } else {
         SDL_GPUTextureSamplerBinding binding{};
         binding.texture = source;
@@ -127,7 +136,7 @@ void Renderer::renderBloom(
     uniforms.texelSize = glm::vec4(
         1.0f / static_cast<float>(targetWidth_),
         1.0f / static_cast<float>(targetHeight_),
-        0.0f,
+        frame.particleLayerValid && frame.particleColor ? 1.0f : 0.0f,
         0.0f);
     runBloomPass(
         command,

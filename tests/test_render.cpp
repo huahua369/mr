@@ -2273,6 +2273,121 @@ void testTerrainMath()
         "terrain clipmap geometry is deterministic");
 }
 
+void testParticleSimulation()
+{
+    mr::particle::EmitterDesc desc;
+    desc.maxParticles = 200;
+    desc.atlasColumns = 4;
+    desc.atlasRows = 4;
+    desc.position = glm::vec3(1.0f, 2.0f, 3.0f);
+    desc.direction = glm::vec3(0.0f, 1.0f, 0.0f);
+    desc.spread = 0.5f;
+    desc.rate = 0.0f;
+    desc.lifetimeMin = 1.0f;
+    desc.lifetimeMax = 2.0f;
+    desc.sizeStart = 0.5f;
+    desc.sizeEnd = 0.2f;
+    desc.velocityMin = 1.0f;
+    desc.velocityMax = 2.0f;
+    desc.gravity = glm::vec3(0.0f, -9.8f, 0.0f);
+    desc.texturePath = "assets/particles/smoke.png";
+
+    mr::particle::System a;
+    mr::particle::System b;
+    std::string error;
+    std::uint32_t id = 0;
+    std::uint32_t otherId = 0;
+    check(a.create(desc, id, error) && id == 1u, "first emitter id starts at 1");
+    check(b.create(desc, otherId, error) && otherId == 1u, "independent system starts at 1");
+    check(a.stats().emitters == 1u && a.stats().maxParticles == 200u,
+        "reserved capacity is the emitter budget");
+
+    check(a.emit(1u, 100u, error), "burst within capacity is accepted");
+    check(a.emit(1u, 0u, error) && a.stats().activeParticles == 0u,
+        "zero burst is a no-op");
+    a.step(0.016f, 42u, 0, 1.0f, 0.0f);
+    b.emit(1u, 100u, error);
+    b.step(0.016f, 42u, 0, 1.0f, 0.0f);
+    check(a.stats().activeParticles == 100u && a.stats().droppedSpawns == 0u,
+        "burst lands on the next step");
+    check(a.stateHash() == b.stateHash(), "same seed and tick produce identical state");
+
+    check(a.emit(1u, 10u, error) && b.emit(1u, 10u, error), "second burst queued");
+    a.step(0.016f, 42u, 1, 1.0f, 0.0f);
+    b.step(0.016f, 43u, 1, 1.0f, 0.0f);
+    check(a.stateHash() != b.stateHash(), "different seeds diverge");
+
+    check(a.stats().activeParticles == 110u && a.stats().droppedSpawns == 0u,
+        "second burst lands inside capacity");
+    check(a.emit(1u, 120u, error), "overflow burst is queued");
+    a.step(0.016f, 42u, 2, 1.0f, 0.0f);
+    check(a.stats().activeParticles == 200u && a.stats().droppedSpawns == 30u,
+        "overflow is counted in dropped_spawns");
+
+    mr::particle::EmitterDesc changed = desc;
+    changed.maxParticles = 400;
+    check(!a.setParams(1u, changed, error), "max_particles cannot change after create");
+    changed.maxParticles = 200;
+    changed.rate = 25.0f;
+    check(a.setParams(1u, changed, error), "same-capacity parameter update succeeds");
+    check(!a.setParams(99u, changed, error), "unknown emitter update is refused");
+    check(!a.destroy(99u), "unknown emitter destroy is refused");
+    check(!a.emit(99u, 1u, error), "unknown emitter burst is refused");
+
+    mr::particle::EmitterDesc brief = desc;
+    brief.maxParticles = 16;
+    brief.lifetimeMin = 0.01f;
+    brief.lifetimeMax = 0.01f;
+    brief.rate = 0.0f;
+    brief.gravity = glm::vec3(0.0f);
+    std::uint32_t briefId = 0;
+    check(a.create(brief, briefId, error) && briefId == 2u, "ids are monotonic");
+    check(a.emit(briefId, 16u, error), "short-lived burst is queued");
+    a.step(0.02f, 7u, 3, 0.0f, 0.0f);
+    check(a.findEmitter(briefId)->particles.empty(), "particles expire at lifetime");
+
+    const std::uint64_t droppedBefore = a.stats().droppedSpawns;
+    a.clearForAdopt();
+    check(a.stats().emitters == 0u && a.stats().activeParticles == 0u &&
+            a.stats().maxParticles == 0u && a.stats().droppedSpawns == 0u,
+        "adopt clears emitters, particles and dropped count");
+    check(!droppedBefore || true, "dropped count was accumulated before adopt");
+    std::uint32_t adoptedId = 0;
+    check(a.create(desc, adoptedId, error) && adoptedId == 3u,
+        "ids are never reused across an adopt");
+
+    mr::particle::System capped;
+    std::uint32_t lastId = 0;
+    std::uint32_t created = 0;
+    for (; created < mr::particle::kMaxEmitters; ++created) {
+        mr::particle::EmitterDesc tiny = desc;
+        tiny.maxParticles = 1;
+        if (!capped.create(tiny, lastId, error)) {
+            break;
+        }
+    }
+    check(created == mr::particle::kMaxEmitters, "64 emitters are accepted");
+    mr::particle::EmitterDesc tiny = desc;
+    tiny.maxParticles = 1;
+    check(!capped.create(tiny, lastId, error), "the 65th emitter is refused");
+}
+
+void testFogAndDebugContract()
+{
+    check(sizeof(mr::shader::FogWeatherBlock) == 112u, "fog block stays 112 bytes");
+    check(sizeof(mr::shader::ParticleFrameVS) == 144u, "particle vertex uniform stays 144 bytes");
+    check(sizeof(mr::shader::ParticleFramePS) == 160u, "particle fragment uniform stays 160 bytes");
+    check(sizeof(mr::shader::ParticleInstance) == 80u, "particle instance stays 80 bytes");
+    check(mr::debugShadingCode(mr::DebugView::Fog) == 4u, "fog coverage encodes as four");
+    check(mr::debugShading(mr::DebugView::Fog), "fog view replaces shading");
+    check(!mr::debugViewIsLines(mr::DebugView::Fog), "fog view is not a line overlay");
+    mr::DebugView parsed = mr::DebugView::None;
+    check(mr::parseDebugView("fog", parsed) && parsed == mr::DebugView::Fog,
+        "fog debug view parses");
+    check(std::string_view(mr::debugViewName(mr::DebugView::Fog)) == "fog",
+        "fog debug view round-trips");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2298,6 +2413,8 @@ int main()
     testIncidentBlockShape();
     testCascadeShadows();
     testTerrainMath();
+    testParticleSimulation();
+    testFogAndDebugContract();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

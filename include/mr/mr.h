@@ -2360,6 +2360,190 @@ extern "C"
         const MrRay* ray,
         MrRayHit* out_hit);
 
+    /* ---------------------------------------------------------------------
+     * M23 fog, weather, particles and precipitation. All switches default to
+     * off (zero) and leave every earlier frame byte-for-byte unchanged. Fog
+     * and weather are global knobs that survive a scene adopt; particle
+     * emitters are scene-scoped objects with monotonically increasing ids.
+     * ------------------------------------------------------------------- */
+
+#define MR_FOG_MODE_OFF 0u
+#define MR_FOG_MODE_EXP 1u
+#define MR_FOG_MODE_EXP2 2u
+#define MR_FOG_MODE_HEIGHT 3u
+
+    /* Analytic fog shared by scene, OIT, transmission, terrain, sky and
+     * particle fragment stages. mode 0 leaves colour untouched; density,
+     * height_falloff and start_distance are clamped >= 0; max_opacity and
+     * sun_scatter are clamped to [0, 1]; negative colour components clamp to
+     * 0. Unknown modes and non-finite values are refused as a whole. */
+    typedef struct MrFogParams
+    {
+        uint32_t size;
+        uint32_t mode;
+        float density;
+        float height_falloff;
+        float base_height;
+        float start_distance;
+        float max_opacity;
+        float color[3];
+        float sun_scatter;
+    } MrFogParams;
+
+/* Span of the layout first published: every field through sun_scatter. */
+#define MR_FOG_PARAMS_V0_SIZE MR_FIELD_SPAN(MrFogParams, sun_scatter)
+
+#define MR_FOG_PARAMS_INIT                                                     \
+    { (uint32_t)sizeof(MrFogParams), 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,        \
+      { 0.0f, 0.0f, 0.0f }, 0.0f }
+
+    /* Weather surface response and precipitation inputs. Wind components are
+     * finite metres per second; wetness, snow_cover, rain and snow clamp to
+     * [0, 1] and default to 0. */
+    typedef struct MrWeatherParams
+    {
+        uint32_t size;
+        float wind_x;
+        float wind_z;
+        float wetness;
+        float snow_cover;
+        float rain;
+        float snow;
+    } MrWeatherParams;
+
+/* Span of the layout first published: every field through snow. */
+#define MR_WEATHER_PARAMS_V0_SIZE MR_FIELD_SPAN(MrWeatherParams, snow)
+
+#define MR_WEATHER_PARAMS_INIT                                                 \
+    { (uint32_t)sizeof(MrWeatherParams), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }
+
+#define MR_PARTICLE_FLAG_ADDITIVE (1u << 0)
+#define MR_PARTICLE_FLAG_LIT (1u << 1)
+#define MR_PARTICLE_FLAG_STRETCH (1u << 2)
+#define MR_PARTICLE_FLAG_SOFT (1u << 3)
+#define MR_PARTICLE_FLAG_DISABLED (1u << 4)
+
+#define MR_PARTICLE_MAX_PER_EMITTER 16384u
+#define MR_PARTICLE_MAX_TOTAL 65536u
+#define MR_PARTICLE_MAX_EMITTERS 64u
+
+    /* One emitter. flags accepts only the five bits above; max_particles is
+     * 1..16384 and cannot change after creation; atlas_columns/rows are each
+     * 1..16; direction must be finite with a non-zero length; lifetimes are
+     * positive with min <= max; velocities are >= 0 with min <= max;
+     * rotation min <= max; texture_path is required and non-empty. */
+    typedef struct MrParticleEmitterDesc
+    {
+        uint32_t size;
+        uint32_t flags;
+        uint32_t max_particles;
+        uint32_t atlas_columns;
+        uint32_t atlas_rows;
+        float position[3];
+        float direction[3];
+        float spread;
+        float rate;
+        float lifetime_min;
+        float lifetime_max;
+        float size_start;
+        float size_end;
+        float velocity_min;
+        float velocity_max;
+        float gravity[3];
+        float drag;
+        float rotation_min;
+        float rotation_max;
+        float color_start[4];
+        float color_end[4];
+        uint32_t reserved;
+        const char* texture_path;
+    } MrParticleEmitterDesc;
+
+/* Span of the layout first published: every field through texture_path. */
+#define MR_PARTICLE_EMITTER_DESC_V0_SIZE                                       \
+    MR_FIELD_SPAN(MrParticleEmitterDesc, texture_path)
+
+#define MR_PARTICLE_EMITTER_DESC_INIT                                          \
+    { (uint32_t)sizeof(MrParticleEmitterDesc), 0u, 0u, 1u, 1u,                 \
+      { 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, 0.0f, 0.0f, 0.0f, 0.0f,      \
+      0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f,         \
+      { 1.0f, 1.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, 0u, NULL }
+
+    /* Read-only particle readout. max_particles is the sum of every live
+     * emitter's reserved capacity; dropped_spawns counts spawns rejected by
+     * capacity since the last adopt. */
+    typedef struct MrParticleStats
+    {
+        uint32_t size;
+        uint32_t emitters;
+        uint32_t active_particles;
+        uint32_t max_particles;
+        uint64_t dropped_spawns;
+    } MrParticleStats;
+
+/* Span of the layout first published: every field through dropped_spawns. */
+#define MR_PARTICLE_STATS_V0_SIZE MR_FIELD_SPAN(MrParticleStats, dropped_spawns)
+
+#define MR_PARTICLE_STATS_INIT                                                 \
+    { (uint32_t)sizeof(MrParticleStats), 0u, 0u, 0u, 0ull }
+
+    /* Writes the global fog parameters (tier A, next frame). Non-finite
+     * values or a mode outside 0..3 are refused without changing any field. */
+    MR_API MrResult mr_set_fog_params(
+        MrRenderer* renderer,
+        const MrFogParams* params);
+
+    /* Reads the global fog parameters. */
+    MR_API MrResult mr_get_fog_params(
+        MrRenderer* renderer,
+        MrFogParams* params);
+
+    /* Writes the global weather parameters (tier A, next frame). Non-finite
+     * values are refused without changing any field. */
+    MR_API MrResult mr_set_weather_params(
+        MrRenderer* renderer,
+        const MrWeatherParams* params);
+
+    /* Reads the global weather parameters. */
+    MR_API MrResult mr_get_weather_params(
+        MrRenderer* renderer,
+        MrWeatherParams* params);
+
+    /* Creates a particle emitter. Accepted only while a scene is ready and no
+     * load is pending, otherwise refused with MR_ERR_UNAVAILABLE. The emitter
+     * id is written to out_emitter. Creating past 64 emitters or past 65536
+     * reserved particles is refused with MR_ERR_INVALID_ARGUMENT. */
+    MR_API MrResult mr_particle_emitter_create(
+        MrRenderer* renderer,
+        const MrParticleEmitterDesc* desc,
+        uint32_t* out_emitter);
+
+    /* Replaces one emitter's parameters. max_particles cannot change; a
+     * different value refuses the whole update. */
+    MR_API MrResult mr_particle_emitter_set_params(
+        MrRenderer* renderer,
+        uint32_t emitter,
+        const MrParticleEmitterDesc* desc);
+
+    /* Destroys one emitter and the particles it owns. Unknown or destroyed
+     * ids are refused with MR_ERR_INVALID_ARGUMENT. */
+    MR_API MrResult mr_particle_emitter_destroy(
+        MrRenderer* renderer,
+        uint32_t emitter);
+
+    /* Queues an immediate burst of count particles on one emitter. Capacity
+     * is enforced at the next simulation step and counted in dropped_spawns;
+     * count must be 1..65536. */
+    MR_API MrResult mr_particle_emit(
+        MrRenderer* renderer,
+        uint32_t emitter,
+        uint32_t count);
+
+    /* Reads the read-only particle statistics. */
+    MR_API MrResult mr_particle_stats(
+        MrRenderer* renderer,
+        MrParticleStats* stats);
+
 #if defined(__cplusplus)
 }
 #endif

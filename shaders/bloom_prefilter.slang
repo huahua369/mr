@@ -18,6 +18,10 @@ Sampler2D<float4> oitAccumTexture;
 
 [[vk::binding(2, 2)]]
 Sampler2D<float4> oitWeightsTexture;
+
+// M23 premultiplied particle layer (bloom thresholds the composited frame).
+[[vk::binding(3, 2)]]
+Sampler2D<float4> particleTexture;
 #else
 [[vk::binding(0, 2)]]
 Texture2D<float4> hdrTexture : register(t0, space2);
@@ -36,6 +40,12 @@ Texture2D<float4> oitWeightsTexture : register(t2, space2);
 
 [[vk::binding(5, 2)]]
 SamplerState oitWeightsSampler : register(s2, space2);
+
+[[vk::binding(6, 2)]]
+Texture2D<float4> particleTexture : register(t3, space2);
+
+[[vk::binding(7, 2)]]
+SamplerState particleSampler : register(s3, space2);
 #endif
 
 struct VSOutput
@@ -66,6 +76,11 @@ float3 sampleComposited(float2 uv)
         float4 accum = MR_SAMPLE(oitAccumTexture, oitAccumSampler, uv);
         float2 sums = MR_SAMPLE(oitWeightsTexture, oitWeightsSampler, uv).xy;
         color = resolveOitAccum(accum, sums, color);
+    }
+    if (bloomUniforms.texelSize.z > 0.5)
+    {
+        float4 particles = MR_SAMPLE(particleTexture, particleSampler, uv);
+        color = particles.rgb + color * (1.0 - particles.a);
     }
     return color;
 }

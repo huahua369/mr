@@ -27,7 +27,8 @@ static void usage(void)
         "                   [--visibility-gaps]\n"
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
-        "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n",
+        "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n"
+        "                   [--fog-particles]\n",
         stderr);
 }
 
@@ -5958,6 +5959,326 @@ static int terrain_arm(MrRenderer* renderer, const char* model, int32_t scene_in
     return 0;
 }
 
+/* M23 fog / weather / particle acceptance arm (C host). */
+#define M23_EXPECT(condition, text) ARM_EXPECT("fog-particles", condition, text)
+#define M23_REFUSE(entry, call) ARM_REFUSE("fog-particles", entry, call, refusals)
+#define M23_UNAVAILABLE(entry, call)                                          \
+    do {                                                                      \
+        char text_[256];                                                      \
+        if ((call) != MR_ERR_UNAVAILABLE) {                                   \
+            fprintf(stderr, "mr_api_host: fog-particles: %s did not refuse "  \
+                "what it must refuse\n", (entry));                            \
+            ++failures;                                                       \
+        } else if (mr_get_last_error(text_, (uint32_t)sizeof(text_)) != MR_OK || \
+            text_[0] == '\0') {                                               \
+            fprintf(stderr, "mr_api_host: fog-particles: %s refused without " \
+                "leaving a reason\n", (entry));                               \
+            ++failures;                                                       \
+        } else {                                                              \
+            ++refusals;                                                       \
+        }                                                                     \
+    } while (0)
+
+static int m23_shoot(MrRenderer* renderer, const char* capture, const char* suffix)
+{
+    char path[600];
+    const int written = snprintf(path, sizeof(path), "%s-fog-particles-%s.bmp", capture, suffix);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return 0;
+    }
+    return mr_capture(renderer, path) == MR_OK;
+}
+
+static int fog_particles_arm(
+    MrRenderer* renderer,
+    const char* model,
+    int32_t scene_index,
+    const char* capture)
+{
+    static const char* const atlases[5] = {
+        "assets/particles/smoke.png",
+        "assets/particles/fire.png",
+        "assets/particles/dust.png",
+        "assets/particles/rain.png",
+        "assets/particles/snow.png"
+    };
+    static const uint32_t flags[5] = {
+        0u, MR_PARTICLE_FLAG_LIT | MR_PARTICLE_FLAG_STRETCH,
+        MR_PARTICLE_FLAG_SOFT, MR_PARTICLE_FLAG_ADDITIVE,
+        MR_PARTICLE_FLAG_DISABLED
+    };
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int index;
+    int captured = 0;
+    uint32_t emitter = 0u;
+    uint32_t last_id = 0u;
+    MrFogParams fog = MR_FOG_PARAMS_INIT;
+    MrFogParams fog_read = MR_FOG_PARAMS_INIT;
+    MrFogParams fog_bad = (MrFogParams)MR_FOG_PARAMS_INIT;
+    MrWeatherParams weather = MR_WEATHER_PARAMS_INIT;
+    MrWeatherParams weather_read = MR_WEATHER_PARAMS_INIT;
+    MrWeatherParams weather_bad = (MrWeatherParams)MR_WEATHER_PARAMS_INIT;
+    MrParticleEmitterDesc desc = (MrParticleEmitterDesc)MR_PARTICLE_EMITTER_DESC_INIT;
+    MrParticleEmitterDesc changed = MR_PARTICLE_EMITTER_DESC_INIT;
+    MrParticleStats stats = MR_PARTICLE_STATS_INIT;
+    uint64_t active_before_rain = 0ull;
+
+    if (!wait_for_scene(renderer, "fog-particles", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: fog-particles: the scene arrived after %d frame(s)\n", waited);
+
+    /* Default identity: zero fog and zero weather. */
+    M23_EXPECT(mr_get_fog_params(renderer, &fog_read) == MR_OK &&
+            fog_read.mode == 0u && fog_read.density == 0.0f &&
+            fog_read.max_opacity == 0.0f && fog_read.color[0] == 0.0f,
+        "the default fog is the zero identity");
+    M23_EXPECT(mr_get_weather_params(renderer, &weather_read) == MR_OK &&
+            weather_read.wind_x == 0.0f && weather_read.rain == 0.0f &&
+            weather_read.snow == 0.0f && weather_read.wetness == 0.0f,
+        "the default weather is the zero identity");
+
+    /* Guards: short span, unknown mode, non-finite float. */
+    fog_bad.size = 4u;
+    M23_REFUSE("mr_set_fog_params (short span)", mr_set_fog_params(renderer, &fog_bad));
+    fog_bad = fog;
+    fog_bad.mode = 4u;
+    M23_REFUSE("mr_set_fog_params (mode)", mr_set_fog_params(renderer, &fog_bad));
+    fog_bad = fog;
+    fog_bad.density = (float)INFINITY;
+    M23_REFUSE("mr_set_fog_params (non-finite)", mr_set_fog_params(renderer, &fog_bad));
+    weather_bad.size = 4u;
+    M23_REFUSE("mr_set_weather_params (short span)", mr_set_weather_params(renderer, &weather_bad));
+    weather_bad = weather;
+    weather_bad.wind_x = (float)NAN;
+    M23_REFUSE("mr_set_weather_params (non-finite)", mr_set_weather_params(renderer, &weather_bad));
+
+    /* Clamping and full round-trip of both global knobs. */
+    fog.mode = MR_FOG_MODE_HEIGHT;
+    fog.density = 0.02f;
+    fog.height_falloff = 0.05f;
+    fog.base_height = -1.5f;
+    fog.start_distance = -5.0f;
+    fog.max_opacity = 1.4f;
+    fog.color[0] = -0.3f;
+    fog.color[1] = 0.6f;
+    fog.color[2] = 0.7f;
+    fog.sun_scatter = 2.0f;
+    M23_EXPECT(mr_set_fog_params(renderer, &fog) == MR_OK, "the fog write failed");
+    M23_EXPECT(mr_get_fog_params(renderer, &fog_read) == MR_OK &&
+            fog_read.mode == MR_FOG_MODE_HEIGHT &&
+            fog_read.density == 0.02f && fog_read.height_falloff == 0.05f &&
+            fog_read.base_height == -1.5f && fog_read.start_distance == 0.0f &&
+            fog_read.max_opacity == 1.0f && fog_read.color[0] == 0.0f &&
+            fog_read.color[1] == 0.6f && fog_read.color[2] == 0.7f &&
+            fog_read.sun_scatter == 1.0f,
+        "the fog clamps did not read back");
+
+    weather.wind_x = 1.5f;
+    weather.wind_z = -0.7f;
+    weather.wetness = 1.4f;
+    weather.snow_cover = -0.2f;
+    weather.rain = 0.0f;
+    weather.snow = 0.0f;
+    M23_EXPECT(mr_set_weather_params(renderer, &weather) == MR_OK, "the weather write failed");
+    M23_EXPECT(mr_get_weather_params(renderer, &weather_read) == MR_OK &&
+            weather_read.wind_x == 1.5f && weather_read.wind_z == -0.7f &&
+            weather_read.wetness == 1.0f && weather_read.snow_cover == 0.0f,
+        "the weather clamps did not read back");
+
+    /* G5: emitter creation is refused while a load is pending, then G4: both
+     * global knobs survive the adopt while the emitter table stays empty. */
+    if (mr_load_model(renderer, model, scene_index) != MR_OK) {
+        report("mr_load_model for the fog-particles adopt");
+        return 1;
+    }
+    desc = (MrParticleEmitterDesc)MR_PARTICLE_EMITTER_DESC_INIT;
+    desc.max_particles = 64u;
+    desc.lifetime_min = 1.0f;
+    desc.lifetime_max = 2.0f;
+    desc.texture_path = atlases[0];
+    M23_UNAVAILABLE("mr_particle_emitter_create (pending load)",
+        mr_particle_emitter_create(renderer, &desc, &emitter));
+    if (!wait_for_scene(renderer, "fog-particles", &waited)) {
+        return 1;
+    }
+    M23_EXPECT(mr_get_fog_params(renderer, &fog_read) == MR_OK &&
+            fog_read.mode == MR_FOG_MODE_HEIGHT && fog_read.density == 0.02f,
+        "fog did not survive the adopt");
+    M23_EXPECT(mr_get_weather_params(renderer, &weather_read) == MR_OK &&
+            weather_read.wind_x == 1.5f && weather_read.wetness == 1.0f,
+        "weather did not survive the adopt");
+    M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+            stats.emitters == 0u && stats.active_particles == 0u &&
+            stats.max_particles == 0u && stats.dropped_spawns == 0ull,
+        "the adopt left emitters behind");
+
+    /* Five named fixtures with five distinct shading modes. */
+    for (index = 0; index < 5; ++index) {
+        desc = (MrParticleEmitterDesc)MR_PARTICLE_EMITTER_DESC_INIT;
+        desc.flags = flags[index];
+        desc.max_particles = 64u;
+        desc.atlas_columns = 4u;
+        desc.atlas_rows = 4u;
+        desc.position[0] = (float)index * 0.7f - 1.4f;
+        desc.position[1] = 1.0f;
+        desc.lifetime_min = 1.0f;
+        desc.lifetime_max = 2.0f;
+        desc.size_start = 0.6f;
+        desc.size_end = 0.2f;
+        desc.velocity_min = 0.5f;
+        desc.velocity_max = 1.5f;
+        desc.rate = 12.0f;
+        desc.gravity[1] = index == 4 ? 0.0f : -0.5f;
+        desc.texture_path = atlases[index];
+        M23_EXPECT(mr_particle_emitter_create(renderer, &desc, &emitter) == MR_OK &&
+                emitter == (uint32_t)(index + 1),
+            "an emitter could not be created");
+        last_id = emitter;
+    }
+    M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+            stats.emitters == 5u && stats.max_particles == 320u,
+        "the emitter stats did not read back");
+    M23_EXPECT(mr_particle_emit(renderer, 1u, 16u) == MR_OK,
+        "the immediate burst was refused");
+
+    /* Device-free descriptor guards. */
+    changed = desc;
+    changed.max_particles = 128u;
+    M23_REFUSE("mr_particle_emitter_set_params (max_particles)",
+        mr_particle_emitter_set_params(renderer, 1u, &changed));
+    changed = desc;
+    changed.flags = 1u << 9;
+    M23_REFUSE("mr_particle_emitter_set_params (unknown flag)",
+        mr_particle_emitter_set_params(renderer, 1u, &changed));
+    changed = desc;
+    changed.reserved = 1u;
+    M23_REFUSE("mr_particle_emitter_set_params (reserved)",
+        mr_particle_emitter_set_params(renderer, 1u, &changed));
+    changed = desc;
+    changed.texture_path = NULL;
+    M23_REFUSE("mr_particle_emitter_set_params (no texture)",
+        mr_particle_emitter_set_params(renderer, 1u, &changed));
+    changed = desc;
+    changed.direction[0] = 0.0f;
+    changed.direction[1] = 0.0f;
+    changed.direction[2] = 0.0f;
+    M23_REFUSE("mr_particle_emitter_set_params (zero direction)",
+        mr_particle_emitter_set_params(renderer, 1u, &changed));
+    changed = desc;
+    changed.lifetime_min = 2.0f;
+    changed.lifetime_max = 1.0f;
+    M23_REFUSE("mr_particle_emitter_set_params (lifetime order)",
+        mr_particle_emitter_set_params(renderer, 1u, &changed));
+    changed = desc;
+    M23_EXPECT(mr_particle_emitter_set_params(renderer, 1u, &changed) == MR_OK,
+        "a valid parameter update was refused");
+    M23_REFUSE("mr_particle_emitter_set_params (unknown id)",
+        mr_particle_emitter_set_params(renderer, 9999u, &changed));
+    M23_REFUSE("mr_particle_emitter_destroy (unknown id)",
+        mr_particle_emitter_destroy(renderer, 9999u));
+    M23_REFUSE("mr_particle_emit (unknown id)", mr_particle_emit(renderer, 9999u, 1u));
+    M23_REFUSE("mr_particle_emit (zero count)", mr_particle_emit(renderer, 1u, 0u));
+    M23_REFUSE("mr_particle_emitter_create (null desc)",
+        mr_particle_emitter_create(renderer, NULL, &emitter));
+    M23_REFUSE("mr_particle_stats (null out)", mr_particle_stats(renderer, NULL));
+
+    /* A tiny emitter demonstrates dropped_spawns, then runs four frames. */
+    desc = (MrParticleEmitterDesc)MR_PARTICLE_EMITTER_DESC_INIT;
+    desc.max_particles = 4u;
+    desc.lifetime_min = 5.0f;
+    desc.lifetime_max = 5.0f;
+    desc.texture_path = atlases[0];
+    M23_EXPECT(mr_particle_emitter_create(renderer, &desc, &emitter) == MR_OK &&
+            emitter == last_id + 1u,
+        "the tiny emitter did not get the next monotonic id");
+    M23_EXPECT(mr_particle_emit(renderer, emitter, 20u) == MR_OK, "the tiny burst was refused");
+    if (!run_frames(renderer, 4, "fog-particles")) {
+        return 1;
+    }
+    M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+            stats.emitters == 6u && stats.dropped_spawns == 16ull,
+        "the dropped spawns were not counted");
+
+    if (capture) {
+        /* Rain and snow are stateless GPU precipitation: with the same number
+         * of emitter steps, the emitter readout must not depend on them. */
+        if (!run_frames(renderer, 2, "fog-particles")) {
+            return 1;
+        }
+        M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK,
+            "the dry baseline stats failed");
+        active_before_rain = stats.active_particles;
+        weather.rain = 0.6f;
+        weather.snow = 0.0f;
+        weather.wetness = 0.8f;
+        M23_EXPECT(mr_set_weather_params(renderer, &weather) == MR_OK &&
+                run_frames(renderer, 2, "fog-particles"),
+            "the rain leg failed");
+        M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+                stats.active_particles == active_before_rain &&
+                stats.emitters == 6u && stats.dropped_spawns == 16ull,
+            "rain changed the emitter particle count");
+        M23_EXPECT(m23_shoot(renderer, capture, "rain"), "the rain capture failed");
+        ++captured;
+
+        weather.rain = 0.0f;
+        weather.snow = 0.6f;
+        weather.snow_cover = 0.5f;
+        M23_EXPECT(mr_set_weather_params(renderer, &weather) == MR_OK &&
+                run_frames(renderer, 2, "fog-particles"),
+            "the snow leg failed");
+        M23_EXPECT(m23_shoot(renderer, capture, "snow"), "the snow capture failed");
+        ++captured;
+
+        weather.rain = 0.0f;
+        weather.snow = 0.0f;
+        M23_EXPECT(mr_set_weather_params(renderer, &weather) == MR_OK &&
+                run_frames(renderer, 2, "fog-particles"),
+            "the emitters leg failed");
+        M23_EXPECT(m23_shoot(renderer, capture, "emitters"), "the emitters capture failed");
+        ++captured;
+
+        fog.mode = MR_FOG_MODE_OFF;
+        fog.density = 0.0f;
+        fog.max_opacity = 0.0f;
+        weather.wind_x = 0.0f;
+        weather.wind_z = 0.0f;
+        weather.wetness = 0.0f;
+        weather.snow_cover = 0.0f;
+        M23_EXPECT(mr_set_fog_params(renderer, &fog) == MR_OK &&
+                mr_set_weather_params(renderer, &weather) == MR_OK &&
+                run_frames(renderer, 2, "fog-particles"),
+            "the off leg failed");
+        M23_EXPECT(m23_shoot(renderer, capture, "off"), "the off capture failed");
+        ++captured;
+    }
+
+    /* Destroy every emitter: the readout goes back to zero. */
+    for (index = 0; index < 6; ++index) {
+        M23_EXPECT(mr_particle_emitter_destroy(renderer, (uint32_t)(index + 1)) == MR_OK,
+            "an emitter destroy failed");
+    }
+    M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+            stats.emitters == 0u && stats.active_particles == 0u &&
+            stats.max_particles == 0u,
+        "destroy did not release the emitters");
+
+    if (failures != 0 || refusals < 18) {
+        fprintf(stderr, "mr_api_host: fog-particles: FAIL (%d check(s), %d refusal(s))\n",
+            failures, refusals);
+        return 1;
+    }
+    printf("mr_api_host: fog-particles: API round trips held, clamped 0/0/0.5, "
+        "%d refusal(s)\n", refusals);
+    printf("mr_api_host: fog-particles: rain / snow / emitters / off captured\n");
+    printf("mr_api_host: fog-particles: PASS\n");
+    (void)captured;
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -5989,6 +6310,7 @@ int main(int argc, char** argv)
     int want_structure = 0;
     int want_csm = 0;
     int want_terrain = 0;
+    int want_fog_particles = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -6109,6 +6431,10 @@ int main(int argc, char** argv)
             want_terrain = 1;
             continue;
         }
+        if (strcmp(argument, "--fog-particles") == 0) {
+            want_fog_particles = 1;
+            continue;
+        }
         if (strcmp(argument, "--retain") == 0) {
             desc.retain_geometry = 1u;
             retained = 1;
@@ -6208,6 +6534,10 @@ int main(int argc, char** argv)
      * so it takes the village path by name like the cascade arm. */
     if (want_terrain && !model) {
         fputs("mr_api_host: --terrain needs --model PATH\n", stderr);
+        return 1;
+    }
+    if (want_fog_particles && !model) {
+        fputs("mr_api_host: --fog-particles needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -6399,6 +6729,12 @@ int main(int argc, char** argv)
     }
 
     if (want_terrain && terrain_arm(renderer, model, desc.scene_index, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_fog_particles &&
+        fog_particles_arm(renderer, model, desc.scene_index, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

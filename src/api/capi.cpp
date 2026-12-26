@@ -359,6 +359,8 @@ void runFixedTicks(Session& session, float delta)
         for (const Session::SystemEntry& entry : session.systems) {
             entry.desc.step(entry.desc.user, &context);
         }
+        session.renderer.advanceParticles(
+            session.tickParams.fixed_dt_seconds, context.seed, context.tick_index);
         session.renderer.advanceAnimation(session.tickParams.fixed_dt_seconds);
         session.renderer.camera().update(session.tickParams.fixed_dt_seconds);
         session.renderer.flushRuntimeWrites();
@@ -422,6 +424,31 @@ static_assert(
 // -- once for the host to size its array against, once for the renderer to
 // refuse against -- and only means something while the two agree.
 static_assert(sizeof(MrLineVertex) == 32, "MrLineVertex drifted from 32 B");
+static_assert(
+    sizeof(MrFogParams) == 44 &&
+        offsetof(MrFogParams, mode) == 4 &&
+        offsetof(MrFogParams, color) == 28 &&
+        offsetof(MrFogParams, sun_scatter) == 40,
+    "MrFogParams drifted from its published layout");
+static_assert(
+    sizeof(MrWeatherParams) == 28 &&
+        offsetof(MrWeatherParams, wind_x) == 4 &&
+        offsetof(MrWeatherParams, snow) == 24,
+    "MrWeatherParams drifted from its published layout");
+static_assert(
+    sizeof(MrParticleEmitterDesc) == 144 &&
+        offsetof(MrParticleEmitterDesc, max_particles) == 8 &&
+        offsetof(MrParticleEmitterDesc, position) == 20 &&
+        offsetof(MrParticleEmitterDesc, direction) == 32 &&
+        offsetof(MrParticleEmitterDesc, color_start) == 100 &&
+        offsetof(MrParticleEmitterDesc, reserved) == 132 &&
+        offsetof(MrParticleEmitterDesc, texture_path) == 136,
+    "MrParticleEmitterDesc drifted from its published layout");
+static_assert(
+    sizeof(MrParticleStats) == 24 &&
+        offsetof(MrParticleStats, emitters) == 4 &&
+        offsetof(MrParticleStats, dropped_spawns) == 16,
+    "MrParticleStats drifted from its published layout");
 static_assert(
     sizeof(mr::LineVertex) == sizeof(MrLineVertex),
     "mr::LineVertex drifted from the published MrLineVertex layout");
@@ -704,6 +731,9 @@ MR_API MrResult mr_begin_frame(MrRenderer* handle, float dt_seconds)
             runFixedTicks(*session, delta);
         } else {
             session->renderer.camera().update(delta);
+            session->renderer.advanceParticles(
+                delta, session->tickParams.seed, session->tickCount);
+            ++session->tickCount;
             session->renderer.advanceAnimation(delta);
         }
 
@@ -1448,7 +1478,9 @@ MR_API MrResult mr_get_overlay_params(MrRenderer* renderer, MrOverlayParams* par
     return applyKnob("mr_get_overlay_params", [&] {
         const mr::Renderer& value = session->renderer;
         params->lod_debug = value.lodDebugRequested() ? 1u : 0u;
-        params->debug_view = static_cast<uint32_t>(value.debugView());
+        params->debug_view = std::min(
+            static_cast<uint32_t>(value.debugView()),
+            static_cast<uint32_t>(MR_DEBUG_VIEW_AO));
         params->shadow_frustum_debug = value.shadowFrustumDebugRequested() ? 1u : 0u;
     });
 }
@@ -4456,6 +4488,338 @@ MR_API MrResult mr_terrain_raycast(
         out_hit->normal[2] = found ? hit.normal.z : 0.0f;
         out_hit->uv[0] = found ? hit.uv.x : 0.0f;
         out_hit->uv[1] = found ? hit.uv.y : 0.0f;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// M23 fog, weather, particles and precipitation (9 entries). Every struct is
+// read through its published v0 span, all fields are validated atomically, and
+// the two global knobs stay across a scene adopt while emitters are cleared.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+MrResult m23Reject(const char* entry, const std::string& message)
+{
+    remember(std::string(entry) + ": " + message);
+    mr::logError("%s", g_lastError.c_str());
+    return MR_ERR_INVALID_ARGUMENT;
+}
+
+bool finiteVec3(const float values[3])
+{
+    return std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]);
+}
+
+bool finiteVec4(const float values[4])
+{
+    return std::isfinite(values[0]) && std::isfinite(values[1]) &&
+        std::isfinite(values[2]) && std::isfinite(values[3]);
+}
+
+float clampNonNegative(float value)
+{
+    return value < 0.0f ? 0.0f : value;
+}
+
+float clampUnit(float value)
+{
+    return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+}
+
+bool parseEmitterDesc(
+    const char* entry,
+    const MrParticleEmitterDesc* desc,
+    mr::particle::EmitterDesc& out,
+    std::string& reason)
+{
+    constexpr uint32_t kKnownFlags = MR_PARTICLE_FLAG_ADDITIVE |
+        MR_PARTICLE_FLAG_LIT | MR_PARTICLE_FLAG_STRETCH | MR_PARTICLE_FLAG_SOFT |
+        MR_PARTICLE_FLAG_DISABLED;
+    if ((desc->flags & ~kKnownFlags) != 0u) {
+        reason = "flags contains an unknown bit.";
+        return false;
+    }
+    if (desc->max_particles < 1u || desc->max_particles > MR_PARTICLE_MAX_PER_EMITTER) {
+        reason = "max_particles is outside 1..16384.";
+        return false;
+    }
+    if (desc->atlas_columns < 1u || desc->atlas_columns > 16u ||
+        desc->atlas_rows < 1u || desc->atlas_rows > 16u) {
+        reason = "atlas_columns and atlas_rows must each be in 1..16.";
+        return false;
+    }
+    if (!finiteVec3(desc->position) || !finiteVec3(desc->direction) ||
+        !finiteVec3(desc->gravity) || !finiteVec4(desc->color_start) ||
+        !finiteVec4(desc->color_end)) {
+        reason = "vector fields must be finite.";
+        return false;
+    }
+    const glm::vec3 direction(desc->direction[0], desc->direction[1], desc->direction[2]);
+    if (glm::dot(direction, direction) <= 1.0e-8f) {
+        reason = "direction needs a length greater than 1e-4.";
+        return false;
+    }
+    const float scalars[] = {
+        desc->spread, desc->rate, desc->lifetime_min, desc->lifetime_max,
+        desc->size_start, desc->size_end, desc->velocity_min, desc->velocity_max,
+        desc->drag, desc->rotation_min, desc->rotation_max,
+    };
+    for (float value : scalars) {
+        if (!std::isfinite(value)) {
+            reason = "scalar fields must be finite.";
+            return false;
+        }
+    }
+    if (desc->lifetime_min <= 0.0f || desc->lifetime_max <= 0.0f ||
+        desc->lifetime_min > desc->lifetime_max) {
+        reason = "lifetime_min and lifetime_max must be positive with min <= max.";
+        return false;
+    }
+    if (desc->velocity_min > desc->velocity_max || desc->rotation_min > desc->rotation_max) {
+        reason = "min must not exceed max for velocity and rotation.";
+        return false;
+    }
+    if (desc->reserved != 0u) {
+        reason = "reserved must be zero.";
+        return false;
+    }
+    if (!desc->texture_path || desc->texture_path[0] == '\0') {
+        reason = "texture_path is required.";
+        return false;
+    }
+
+    out = mr::particle::EmitterDesc{};
+    out.flags = desc->flags;
+    out.maxParticles = desc->max_particles;
+    out.atlasColumns = desc->atlas_columns;
+    out.atlasRows = desc->atlas_rows;
+    out.position = glm::vec3(desc->position[0], desc->position[1], desc->position[2]);
+    out.direction = glm::normalize(direction);
+    out.spread = std::clamp(desc->spread, 0.0f, glm::pi<float>());
+    out.rate = clampNonNegative(desc->rate);
+    out.lifetimeMin = desc->lifetime_min;
+    out.lifetimeMax = desc->lifetime_max;
+    out.sizeStart = clampNonNegative(desc->size_start);
+    out.sizeEnd = clampNonNegative(desc->size_end);
+    out.velocityMin = clampNonNegative(desc->velocity_min);
+    out.velocityMax = clampNonNegative(desc->velocity_max);
+    out.gravity = glm::vec3(desc->gravity[0], desc->gravity[1], desc->gravity[2]);
+    out.drag = clampNonNegative(desc->drag);
+    out.rotationMin = desc->rotation_min;
+    out.rotationMax = desc->rotation_max;
+    for (int index = 0; index < 4; ++index) {
+        out.colorStart[index] = clampNonNegative(desc->color_start[index]);
+        out.colorEnd[index] = clampNonNegative(desc->color_end[index]);
+    }
+    out.texturePath = desc->texture_path;
+    (void)entry;
+    return true;
+}
+
+} // namespace
+
+MR_API MrResult mr_set_fog_params(MrRenderer* renderer, const MrFogParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_fog_params", renderer, params, MR_FOG_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->mode > MR_FOG_MODE_HEIGHT ||
+        !std::isfinite(params->density) ||
+        !std::isfinite(params->height_falloff) ||
+        !std::isfinite(params->base_height) ||
+        !std::isfinite(params->start_distance) ||
+        !std::isfinite(params->max_opacity) ||
+        !std::isfinite(params->color[0]) ||
+        !std::isfinite(params->color[1]) ||
+        !std::isfinite(params->color[2]) ||
+        !std::isfinite(params->sun_scatter)) {
+        return m23Reject("mr_set_fog_params", "mode or a float component is invalid.");
+    }
+    return applyKnob("mr_set_fog_params", [&] {
+        mr::Renderer::FogParams value;
+        value.mode = params->mode;
+        value.density = clampNonNegative(params->density);
+        value.heightFalloff = clampNonNegative(params->height_falloff);
+        value.baseHeight = params->base_height;
+        value.startDistance = clampNonNegative(params->start_distance);
+        value.maxOpacity = clampUnit(params->max_opacity);
+        value.color = glm::vec3(
+            clampNonNegative(params->color[0]),
+            clampNonNegative(params->color[1]),
+            clampNonNegative(params->color[2]));
+        value.sunScatter = clampUnit(params->sun_scatter);
+        session->renderer.setFogParams(value);
+    });
+}
+
+MR_API MrResult mr_get_fog_params(MrRenderer* renderer, MrFogParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_fog_params", renderer, params, MR_FOG_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_fog_params", [&] {
+        const mr::Renderer::FogParams& value = session->renderer.fogParams();
+        params->mode = value.mode;
+        params->density = value.density;
+        params->height_falloff = value.heightFalloff;
+        params->base_height = value.baseHeight;
+        params->start_distance = value.startDistance;
+        params->max_opacity = value.maxOpacity;
+        params->color[0] = value.color.x;
+        params->color[1] = value.color.y;
+        params->color[2] = value.color.z;
+        params->sun_scatter = value.sunScatter;
+    });
+}
+
+MR_API MrResult mr_set_weather_params(MrRenderer* renderer, const MrWeatherParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_weather_params", renderer, params, MR_WEATHER_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(params->wind_x) || !std::isfinite(params->wind_z) ||
+        !std::isfinite(params->wetness) || !std::isfinite(params->snow_cover) ||
+        !std::isfinite(params->rain) || !std::isfinite(params->snow)) {
+        return m23Reject("mr_set_weather_params", "a float component is not finite.");
+    }
+    return applyKnob("mr_set_weather_params", [&] {
+        mr::Renderer::WeatherParams value;
+        value.windX = params->wind_x;
+        value.windZ = params->wind_z;
+        value.wetness = clampUnit(params->wetness);
+        value.snowCover = clampUnit(params->snow_cover);
+        value.rain = clampUnit(params->rain);
+        value.snow = clampUnit(params->snow);
+        session->renderer.setWeatherParams(value);
+    });
+}
+
+MR_API MrResult mr_get_weather_params(MrRenderer* renderer, MrWeatherParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_weather_params", renderer, params, MR_WEATHER_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_weather_params", [&] {
+        const mr::Renderer::WeatherParams& value = session->renderer.weatherParams();
+        params->wind_x = value.windX;
+        params->wind_z = value.windZ;
+        params->wetness = value.wetness;
+        params->snow_cover = value.snowCover;
+        params->rain = value.rain;
+        params->snow = value.snow;
+    });
+}
+
+MR_API MrResult mr_particle_emitter_create(
+    MrRenderer* renderer,
+    const MrParticleEmitterDesc* desc,
+    uint32_t* out_emitter)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_particle_emitter_create",
+            renderer,
+            desc,
+            MR_PARTICLE_EMITTER_DESC_V0_SIZE,
+            session) ||
+        !beginQuery("mr_particle_emitter_create", renderer, out_emitter, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.sceneReady() || session->renderer.pendingLoad()) {
+        remember("mr_particle_emitter_create: no ready scene without a pending load.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    mr::particle::EmitterDesc parsed;
+    std::string reason;
+    if (!parseEmitterDesc("mr_particle_emitter_create", desc, parsed, reason)) {
+        return m23Reject("mr_particle_emitter_create", reason);
+    }
+    uint32_t id = 0;
+    std::string error;
+    const bool created = session->renderer.createParticleEmitter(parsed, id, error);
+    if (!created) {
+        return m23Reject("mr_particle_emitter_create", error);
+    }
+    *out_emitter = id;
+    return MR_OK;
+}
+
+MR_API MrResult mr_particle_emitter_set_params(
+    MrRenderer* renderer,
+    uint32_t emitter,
+    const MrParticleEmitterDesc* desc)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_particle_emitter_set_params",
+            renderer,
+            desc,
+            MR_PARTICLE_EMITTER_DESC_V0_SIZE,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::particle::EmitterDesc parsed;
+    std::string reason;
+    if (!parseEmitterDesc("mr_particle_emitter_set_params", desc, parsed, reason)) {
+        return m23Reject("mr_particle_emitter_set_params", reason);
+    }
+    std::string error;
+    if (!session->renderer.setParticleEmitterParams(emitter, parsed, error)) {
+        return m23Reject("mr_particle_emitter_set_params", error);
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_particle_emitter_destroy(MrRenderer* renderer, uint32_t emitter)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_particle_emitter_destroy", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.destroyParticleEmitter(emitter, error)) {
+        return m23Reject("mr_particle_emitter_destroy", error);
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_particle_emit(MrRenderer* renderer, uint32_t emitter, uint32_t count)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_particle_emit", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (count < 1u || count > MR_PARTICLE_MAX_TOTAL) {
+        return m23Reject("mr_particle_emit", "count must be in 1..65536.");
+    }
+    std::string error;
+    if (!session->renderer.emitParticles(emitter, count, error)) {
+        return m23Reject("mr_particle_emit", error);
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_particle_stats(MrRenderer* renderer, MrParticleStats* stats)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_particle_stats", renderer, stats, MR_PARTICLE_STATS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_particle_stats", [&] {
+        const mr::particle::Stats value = session->renderer.particleStats();
+        stats->emitters = value.emitters;
+        stats->active_particles = value.activeParticles;
+        stats->max_particles = value.maxParticles;
+        stats->dropped_spawns = value.droppedSpawns;
     });
 }
 

@@ -782,6 +782,7 @@ void Renderer::computeTerrainFrameUniforms(
     outPS.shadowTexel = scenePS.shadowTexel;
     outPS.iblParams = scenePS.iblParams;
     outPS.debugParams = scenePS.debugParams;
+    outPS.fogWeather = scenePS.fogWeather;
     for (std::uint32_t index = 0; index < 4u; ++index) {
         outPS.cascadeLightViewProjection[index] = scenePS.cascadeLightViewProjection[index];
         outPS.cascadeShadowParams[index] = scenePS.cascadeShadowParams[index];

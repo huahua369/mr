@@ -53,6 +53,30 @@ struct SceneDrawVS
     std::uint32_t padding[2]{};
 };
 
+// M23 fog and weather block shared by scene, OIT, transmission, terrain, sky
+// and particle fragment stages. Mirrors FogWeatherBlock in shaders/include/
+// fog.slang field for field and byte for byte. The defaults (all zero) make
+// mrApplyFog return its input unchanged and mrApplyWeatherSurface do nothing.
+struct FogWeatherBlock
+{
+    // x: mode (0 off, 1 exp, 2 exp2, 3 height), y: density,
+    // z: height_falloff, w: base_height.
+    glm::vec4 modeDensity{ 0.0f };
+    // x: start_distance, y: max_opacity, z: sun_scatter, w: unused.
+    glm::vec4 startOpacity{ 0.0f };
+    // rgb: fog colour, a: unused.
+    glm::vec4 color{ 0.0f };
+    // xyz: direction the key light travels, w: 1 when the sun is active.
+    glm::vec4 sunDirection{ 0.0f };
+    // rgb: key light colour, a: unused.
+    glm::vec4 sunColor{ 0.0f };
+    // x: wind_x, y: wind_z, z: wetness, w: snow_cover.
+    glm::vec4 windWetness{ 0.0f };
+    // x: rain, y: snow, z/w: unused.
+    glm::vec4 rainSnow{ 0.0f };
+};
+static_assert(sizeof(FogWeatherBlock) == 112, "FogWeatherBlock drifted from 112 B");
+
 struct SceneFramePS
 {
     glm::vec4 cameraPosition;
@@ -81,8 +105,12 @@ struct SceneFramePS
     glm::vec4 cascadeTexel[4];
     // x active cascade count, y blend band ratio, z camera near, w camera far.
     glm::vec4 cascadeParams;
+    // M23: fog and weather block appended after every frozen cascade field.
+    FogWeatherBlock fogWeather;
 };
-static_assert(sizeof(SceneFramePS) == 688, "SceneFramePS drifted from 688 B");
+static_assert(sizeof(SceneFramePS) == 800, "SceneFramePS drifted from 800 B");
+static_assert(offsetof(SceneFramePS, fogWeather) == 688,
+    "SceneFramePS.fogWeather drifted from offset 688");
 static_assert(offsetof(SceneFramePS, cascadeLightViewProjection) == 224,
     "SceneFramePS.cascadeLightViewProjection drifted from offset 224");
 static_assert(offsetof(SceneFramePS, cascadeCameraView) == 480,
@@ -134,6 +162,8 @@ struct TerrainFramePS
     glm::vec4 layerInfo[4];
     // (heightWidth, heightHeight, 1 / spacing, spacing)
     glm::vec4 heightGrid;
+    // M23: fog and weather block appended after every frozen terrain field.
+    FogWeatherBlock fogWeather;
 };
 
 struct TerrainPrepassPS
@@ -141,7 +171,9 @@ struct TerrainPrepassPS
     glm::mat4 view;
 };
 static_assert(sizeof(TerrainFrameVS) == 112, "TerrainFrameVS drifted from 112 B");
-static_assert(sizeof(TerrainFramePS) == 848, "TerrainFramePS drifted from 848 B");
+static_assert(sizeof(TerrainFramePS) == 960, "TerrainFramePS drifted from 960 B");
+static_assert(offsetof(TerrainFramePS, fogWeather) == 848,
+    "TerrainFramePS.fogWeather drifted from offset 848");
 static_assert(offsetof(TerrainFramePS, terrainWorld) == 672);
 static_assert(offsetof(TerrainFramePS, splatParams) == 688);
 static_assert(offsetof(TerrainFramePS, layerTiling) == 704);
@@ -151,6 +183,55 @@ static_assert(sizeof(TerrainPrepassPS) == 64);
 static_assert(std::is_trivially_copyable_v<TerrainFrameVS>);
 static_assert(std::is_trivially_copyable_v<TerrainFramePS>);
 static_assert(std::is_trivially_copyable_v<TerrainPrepassPS>);
+
+// M23 particle renderer. The instance stream mirrors particle::RenderInstance
+// and the five float4 attributes of shaders/particle.slang.
+struct ParticleInstance
+{
+    glm::vec4 positionSize;
+    glm::vec4 color;
+    glm::vec4 misc;
+    glm::vec4 uvRect;
+    glm::vec4 velocity;
+};
+static_assert(sizeof(ParticleInstance) == 80, "ParticleInstance drifted from 80 B");
+static_assert(offsetof(ParticleInstance, uvRect) == 48,
+    "ParticleInstance.uvRect drifted from offset 48");
+
+// Vertex uniform (per particle draw): the camera basis, the simulation clock
+// and the weather selector. timing is (time, weatherMode, unused, unused).
+struct ParticleFrameVS
+{
+    glm::mat4 viewProjection;
+    glm::vec4 cameraPosition;
+    glm::vec4 cameraRight;
+    glm::vec4 cameraUp;
+    glm::vec4 timing;
+    glm::vec4 wind;
+};
+static_assert(sizeof(ParticleFrameVS) == 144, "ParticleFrameVS drifted from 144 B");
+
+// Fragment uniform: the shared fog block plus (weatherMode, near, far,
+// softRange), the reciprocal target size in screen.xy and the camera position
+// (.w = 1 for a perspective camera, 0 for orthographic).
+struct ParticleFramePS
+{
+    FogWeatherBlock fogWeather;
+    glm::vec4 params;
+    glm::vec4 screen;
+    glm::vec4 cameraPosition;
+};
+static_assert(sizeof(ParticleFramePS) == 160, "ParticleFramePS drifted from 160 B");
+static_assert(offsetof(ParticleFramePS, params) == 112,
+    "ParticleFramePS.params drifted from offset 112");
+static_assert(offsetof(ParticleFramePS, cameraPosition) == 144,
+    "ParticleFramePS.cameraPosition drifted from offset 144");
+static_assert(std::is_trivially_copyable_v<ParticleFrameVS>);
+static_assert(std::is_trivially_copyable_v<ParticleFramePS>);
+
+// The particle pipeline declares five instance-rate float4 attributes; the
+// weather draws reuse the same shader with a dummy instance buffer bound.
+inline constexpr std::uint32_t kParticleInstanceAttributes = 5;
 
 // Texture slots follow the bind order in scene_shade.slang: baseColor,
 // metallicRoughness, normal, occlusion, emissive, specular, specularColor,
@@ -347,6 +428,11 @@ struct SceneLightsPS
 struct SkyPSUniforms
 {
     glm::mat4 inverseViewProjection;
+    // M23: sky fog evaluation needs the camera position and the same block the
+    // surface stages carry, plus the debug selector for the fog coverage view.
+    glm::vec4 cameraPosition{ 0.0f };
+    FogWeatherBlock fogWeather;
+    glm::vec4 debugParams{ 0.0f };
 };
 
 struct TonemapPSUniforms
@@ -357,7 +443,10 @@ struct TonemapPSUniforms
     std::uint32_t bloomEnabled;
     float bloomIntensity;
     std::uint32_t debugView;
-    float padding[2];
+    // M23: 1 when the premultiplied particle layer is composited after the OIT
+    // resolve. Keeps the historical 32 B layout by using the old padding word.
+    std::uint32_t particleEnabled;
+    float padding;
 };
 
 // Shared by the three bloom passes; z of thresholdKnee carries the exposure so
@@ -432,7 +521,7 @@ static_assert(offsetof(SceneDrawVS, model) == 0);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
 static_assert(offsetof(SceneDrawVS, skinOffset) == 128);
 static_assert(offsetof(SceneDrawVS, morphOffset) == 132);
-static_assert(sizeof(SceneFramePS) == 688);
+static_assert(sizeof(SceneFramePS) == 800);
 static_assert(offsetof(SceneFramePS, lightViewProjection) == 80);
 static_assert(offsetof(SceneFramePS, shadowParams) == 144);
 static_assert(offsetof(SceneFramePS, shadowTexel) == 160);
@@ -476,11 +565,15 @@ static_assert(offsetof(TransmissionPS, diffuseColorUvB) == 256);
 static_assert(sizeof(SceneLightPS) == 64);
 static_assert(sizeof(SceneLightsPS) == 16 + 64 * light::kMaxPunctualLights);
 static_assert(offsetof(SceneLightsPS, lights) == 16);
-static_assert(sizeof(SkyPSUniforms) == 64);
+static_assert(sizeof(SkyPSUniforms) == 208);
+static_assert(offsetof(SkyPSUniforms, cameraPosition) == 64);
+static_assert(offsetof(SkyPSUniforms, fogWeather) == 80);
+static_assert(offsetof(SkyPSUniforms, debugParams) == 192);
 static_assert(sizeof(TonemapPSUniforms) == 32);
 static_assert(offsetof(TonemapPSUniforms, bloomEnabled) == 12);
 static_assert(offsetof(TonemapPSUniforms, bloomIntensity) == 16);
 static_assert(offsetof(TonemapPSUniforms, debugView) == 20);
+static_assert(offsetof(TonemapPSUniforms, particleEnabled) == 24);
 static_assert(sizeof(BloomPSUniforms) == 32);
 static_assert(sizeof(FxaaPSUniforms) == 16);
 static_assert(sizeof(ShadowDebugPSUniforms) == 16);

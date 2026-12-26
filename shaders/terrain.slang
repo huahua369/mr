@@ -187,6 +187,8 @@ struct TerrainFramePS
     float4 layerTiling[4];
     float4 layerInfo[4];
     float4 heightGrid;
+    // M23 fog and weather block, appended after every frozen terrain field.
+    FogWeatherBlock fogWeather;
 };
 
 [[vk::binding(0, 3)]]
@@ -530,12 +532,20 @@ float4 PSMain(TerrainPSInput input) : SV_Target
     const float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y +
         geometricNormal * max(tangentNormal.z, 1.0e-4));
+    // M23 weather surface response (wetness / snow_cover); zero is a no-op.
+    mrApplyWeatherSurface(baseColor, roughness, shadingNormal, framePS.fogWeather);
 
     if (framePS.debugParams.x > 0.5)
     {
         if (framePS.debugParams.x < 1.5)
         {
             return float4(shadingNormal * 0.5 + 0.5, 1.0);
+        }
+        if (framePS.debugParams.x > 3.5)
+        {
+            const float fogAmount = mrFogAmount(
+                framePS.cameraPosition.xyz, worldPos, framePS.fogWeather);
+            return float4(fogAmount, fogAmount, fogAmount, 1.0);
         }
         return float4(baseColor, 1.0);
     }
@@ -637,5 +647,13 @@ float4 PSMain(TerrainPSInput input) : SV_Target
     ambient *= terrainScreenAo(input.position.xy);
 #endif
 
-    return float4(direct + ambient, 1.0);
+    // M23 unified fog evaluation on the terrain result (mode 0 is exact no-op;
+    // the fog debug view already returned its grayscale coverage).
+    const float3 terrainLit = direct + ambient;
+    if (framePS.debugParams.x > 3.5)
+    {
+        return float4(terrainLit, 1.0);
+    }
+    return float4(mrApplyFog(terrainLit, framePS.cameraPosition.xyz,
+        worldPos, framePS.fogWeather), 1.0);
 }

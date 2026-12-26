@@ -1205,6 +1205,8 @@ bool Renderer::initialize(
     sceneReady_ = true;
     // A different scene has no relationship to the retained history.
     invalidateTerrainForSceneAdopt();
+    particleSim_.clearForAdopt();
+    retireAllParticleTextures();
     resetTaaHistory();
     ++worldGeneration_;
     logSceneSummary(loadMs);
@@ -1432,6 +1434,12 @@ void Renderer::logResidentMemory() const
     if (spriteTexture_) {
         overlays += spriteTextureBytes_;
     }
+    if (frames_[0].particleInstanceBuffer) {
+        overlays += static_cast<std::size_t>(particleInstanceBytes_) * kFramesInFlight;
+    }
+    for (const auto& entry : particleTextures_) {
+        overlays += entry.second.bytes;
+    }
     const std::size_t shadowMap = shadowMap_
         ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ *
             shadowCascadeCount_ * kDepthBytes
@@ -1483,6 +1491,12 @@ void Renderer::logResidentMemory() const
         // M16-01: two ping-pong RGBA16F resolves per slot, both resident.
         if (frames_[0].taaColor[0]) {
             slotBytes += pixels * kHdrBytes * 2u;
+        }
+        if (frames_[0].particleColor) {
+            slotBytes += pixels * kHdrBytes;
+        }
+        if (frames_[0].particleDepth) {
+            slotBytes += pixels * kDepthBytes;
         }
         targets += slotBytes * kFramesInFlight;
     }
@@ -1609,6 +1623,9 @@ void Renderer::shutdown()
         // with the rest of its targets, or the device ledger exits non-zero.
         frame.taaColor[0].reset();
         frame.taaColor[1].reset();
+        frame.particleColor.reset();
+        frame.particleDepth.reset();
+        frame.particleLayerValid = false;
         frame.fence.reset();
         frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
@@ -1679,6 +1696,22 @@ void Renderer::shutdown()
     overlayLinePipeline_.reset();
     spritePipeline_.reset();
     spriteSampler_.reset();
+    particleAlphaPipeline_.reset();
+    particleAdditivePipeline_.reset();
+    particleDepthSampler_.reset();
+    particleSampler_.reset();
+    particleFragmentShader_.reset();
+    particleVertexShader_.reset();
+    releaseParticleInstanceBuffers();
+    retireAllParticleTextures();
+    retiredParticleTextures_.clear();
+    particleInstanceScratch_.clear();
+    particleBatches_.clear();
+    particleTargetsNeeded_ = false;
+    particleClock_ = 0.0;
+    particleSim_ = particle::System{};
+    fog_ = FogParams{};
+    weather_ = WeatherParams{};
     skyPipeline_.reset();
     pipelineCache_.clear();
     scenePipelines_.fill(nullptr);
@@ -1759,6 +1792,7 @@ void Renderer::shutdown()
     spriteTextureAppliedGeneration_ = 1;
     spriteTextureBytes_ = 0;
     releaseSpriteInstanceBuffers();
+    releaseParticleInstanceBuffers();
     frameSubmits_ = 0;
     opaqueDraws_.clear();
     transparentDraws_.clear();
@@ -4927,7 +4961,7 @@ bool Renderer::loadShaders(std::string& error)
             tonemapFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            4,
+            5,
             1,
             tonemapFragmentShader_,
             error)
@@ -5039,7 +5073,7 @@ bool Renderer::loadShaders(std::string& error)
             bloomPrefilterFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            3,
+            4,
             1,
             bloomPrefilterFragmentShader_,
             error)
@@ -8584,6 +8618,8 @@ void Renderer::finishSceneInstall(SwapReport& report)
     loadFailed_ = false;
     // A different scene has no relationship to the retained history or terrain.
     invalidateTerrainForSceneAdopt();
+    particleSim_.clearForAdopt();
+    retireAllParticleTextures();
     resetTaaHistory();
     ++worldGeneration_;
     logSceneSummary(report.decodeMs);
@@ -10602,9 +10638,17 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         return false;
     }
 
+    // M23: the particle layer is created only once a host actually enables an
+    // emitter with live particles or nonzero precipitation. Default runs keep
+    // the historical target set and pay zero particle memory or passes.
+    const bool wantParticleTargets = particleLayerActive();
+    particleTargetsNeeded_ = wantParticleTargets;
     bool targetsReady = true;
     for (const FrameResources& frame : frames_) {
         targetsReady = targetsReady && frame.hdrColor && frame.depth;
+        if (wantParticleTargets) {
+            targetsReady = targetsReady && frame.particleColor && frame.particleDepth;
+        }
         if (transmissionEnabled_) {
             targetsReady = targetsReady && frame.sceneColorCopy;
         }
@@ -10656,6 +10700,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         oldTargets.push_back(std::move(frame.ldrColor));
         oldTargets.push_back(std::move(frame.taaColor[0]));
         oldTargets.push_back(std::move(frame.taaColor[1]));
+        oldTargets.push_back(std::move(frame.particleColor));
+        oldTargets.push_back(std::move(frame.particleDepth));
     }
     oldTargets.push_back(std::move(screenshotTarget_));
     screenshotWidth_ = 0;
@@ -10726,7 +10772,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             // added only in that mode so the default targets keep the exact
             // usage set the historical gates measured.
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                (taaEnabled_ ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0u),
+                ((taaEnabled_ || (wantParticleTargets && !msaaEnabled()))
+                    ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0u),
             targetWidth,
             targetHeight,
             1,
@@ -10890,6 +10937,38 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 aoDepthName.c_str(),
                 error);
             if (!frame.aoDepth) {
+                return false;
+            }
+        }
+
+        if (wantParticleTargets) {
+            frame.particleColor = createTexture(
+                *device_,
+                kHdrFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                ("particle-color-" + std::to_string(slot)).c_str(),
+                error);
+            if (!frame.particleColor) {
+                return false;
+            }
+            // Under MSAA the main depth is multisampled; a single-sample copy of
+            // the opaque view's depth is drawn so the fragment shader can sample
+            // it for occlusion and soft fade on both backends.
+            frame.particleDepth = createTexture(
+                *device_,
+                kDepthFormat,
+                SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                ("particle-depth-" + std::to_string(slot)).c_str(),
+                error);
+            if (!frame.particleDepth) {
                 return false;
             }
         }
@@ -12636,6 +12715,8 @@ void Renderer::renderContent(
     applyPendingSpriteTexture();
     releaseRetiredTerrainResources();
     pollTerrainDecode();
+    releaseRetiredParticleTextures();
+    applyPendingParticleTextures();
 
     lastDrawCalls_ = 0;
     lastInstances_ = 0;
@@ -12739,6 +12820,7 @@ void Renderer::renderContent(
             0.0f,
             0.0f,
             0.0f);
+        framePS.fogWeather = makeFogWeatherBlock();
         framePS.cascadeParams = glm::vec4(
             shadowCascadeMode_ ? static_cast<float>(shadowCascadeCount_) : 1.0f,
             shadowCascadeBlend_,
@@ -12935,7 +13017,7 @@ void Renderer::renderContent(
     // The sky is a full-screen background drawn before any geometry: both the
     // opaque and the blended batches then composite on top of it. The pipeline
     // keeps depth writes disabled, so it cannot occlude anything either way.
-    renderSky(command, renderPass, viewProjection);
+    renderSky(command, renderPass, viewProjection, cameraPosition);
 
     if (hasScene) {
         bindSceneResources(command, renderPass, frame, frameVS, framePS);
@@ -13059,6 +13141,24 @@ void Renderer::renderContent(
         recordPassTiming(PassTimingOit, elapsedMilliseconds(oitStart));
     }
 
+    // M23 particles and precipitation draw into their own 1x premultiplied
+    // layer after the OIT/transmission passes and are composited into the HDR
+    // image by the tonemap and bloom-prefilter shaders, before the tone curve.
+    // With no emitter and no precipitation this records zero draws/uploads.
+    frame.particleLayerValid = false;
+    if (particleLayerActive() && frame.particleColor) {
+        std::string particleError;
+        if (!ensureParticleResources(particleError)) {
+            logError("Particle resources failed: %s", particleError.c_str());
+            return;
+        }
+        if (!uploadParticleInstances(
+                command, frame, view, viewProjection, cameraPosition)) {
+            return;
+        }
+        frame.particleLayerValid = !particleBatches_.empty();
+    }
+
     if (drawSprites) {
         // The camera basis is the row pair of this view, so the library frame
         // and every viewport face their own camera. The pass is recorded last:
@@ -13072,6 +13172,18 @@ void Renderer::renderContent(
             glm::normalize(glm::vec3(view[0][1], view[1][1], view[2][1])),
             0.0f);
         renderSpritePass(command, frame, spriteVS, sceneDepth);
+    }
+
+    if (frame.particleLayerValid) {
+        renderParticlePass(
+            command,
+            frame,
+            view,
+            viewProjection,
+            cameraPosition,
+            cameraNear,
+            cameraFar,
+            perspectiveCamera);
     }
 }
 
@@ -13532,7 +13644,8 @@ void Renderer::drawTransmissionBatches(
 void Renderer::renderSky(
     SDL_GPUCommandBuffer* command,
     SDL_GPURenderPass* renderPass,
-    const glm::mat4& viewProjection)
+    const glm::mat4& viewProjection,
+    const glm::vec3& cameraPosition)
 {
     if (!skyCubeEnabled_ || !skyPipeline_) {
         return;
@@ -13540,6 +13653,13 @@ void Renderer::renderSky(
 
     shader::SkyPSUniforms uniforms{};
     uniforms.inverseViewProjection = glm::inverse(viewProjection);
+    uniforms.cameraPosition = glm::vec4(cameraPosition, 0.0f);
+    uniforms.fogWeather = makeFogWeatherBlock();
+    uniforms.debugParams = glm::vec4(
+        static_cast<float>(debugShadingCode(config_.debugView)),
+        0.0f,
+        0.0f,
+        0.0f);
 
     SDL_GPUTextureSamplerBinding binding{};
     binding.texture = skyCube_.get();

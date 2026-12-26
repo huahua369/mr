@@ -686,6 +686,8 @@ float4 PSMain(PSInput input) : SV_Target
     tangentNormal.xy *= materialPS.textureParams.x;
     float3 shadingNormal = normalize(
         tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
+    // M23 weather surface response, shared with the opaque and OIT stages.
+    mrApplyWeatherSurface(baseColor.rgb, roughness, shadingNormal, framePS.fogWeather);
 
     float3 toView = normalize(framePS.cameraPosition.xyz - input.worldPosition);
     float3 toLight = normalize(-framePS.lightDirectionIntensity.xyz);
@@ -952,5 +954,14 @@ float4 PSMain(PSInput input) : SV_Target
     float3 emissive = MR_SAMPLE(emissiveTexture, emissiveSampler, emissiveUv).rgb *
         materialPS.emissiveFactor.rgb;
 
-    return float4(direct + ambient + transmitted + emissive, 1.0);
+    // M23 unified fog evaluation on the shaded result (mode 0 is exact no-op).
+    if (framePS.debugParams.x > 3.5)
+    {
+        const float fogAmount = mrFogAmount(
+            framePS.cameraPosition.xyz, input.worldPosition, framePS.fogWeather);
+        return float4(fogAmount, fogAmount, fogAmount, 1.0);
+    }
+    const float3 lit = direct + ambient + transmitted + emissive;
+    return float4(mrApplyFog(lit, framePS.cameraPosition.xyz,
+        input.worldPosition, framePS.fogWeather), 1.0);
 }
