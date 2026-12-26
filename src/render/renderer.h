@@ -18,6 +18,7 @@
 #include "render/post.h"
 #include "render/shader_types.h"
 #include "render/shadow.h"
+#include "render/terrain_runtime.h"
 
 #include <SDL3/SDL_gpu.h>
 
@@ -595,6 +596,25 @@ public:
     // Successful installs since construction; 0 while no scene is installed.
     std::uint64_t worldGeneration() const { return worldGeneration_; }
     const std::string& modelName() const { return modelName_; }
+
+    // M22 terrain. At most one terrain exists per renderer (MR_TERRAIN_MAX_COUNT).
+    // createTerrain validates and copies the descriptor synchronously, uploads
+    // the height and splat maps and starts the async layer decode; layer
+    // textures draw with neutral fallbacks until the worker completes. All
+    // five queries below take the terrain id and refuse an unknown or destroyed
+    // id by returning false without touching the output.
+    bool createTerrain(const terrain::Desc& desc, std::uint32_t& outId,
+        std::string& error);
+    bool destroyTerrain(std::uint32_t id);
+    bool terrainExists(std::uint32_t id) const;
+    bool terrainSetParams(std::uint32_t id, std::uint32_t visible,
+        std::uint32_t castShadows, float lodBias, std::string& error);
+    bool terrainGetParams(std::uint32_t id, std::uint32_t& visible,
+        std::uint32_t& castShadows, float& lodBias) const;
+    bool terrainSampleHeight(std::uint32_t id, float x, float z,
+        float& outHeight) const;
+    bool terrainRaycast(std::uint32_t id, const glm::vec3& origin,
+        const glm::vec3& direction, terrain::Result& out) const;
 
     void setExposure(float exposure) { exposure_ = exposure; }
     float exposure() const { return exposure_; }
@@ -1459,6 +1479,27 @@ private:
     void releaseSpriteInstanceBuffers();
 
     bool createShadowResources(std::string& error);
+    // M22 terrain resource and pass helpers (pass_terrain.cpp).
+    bool ensureTerrainResources(std::string& error);
+    void pollTerrainDecode();
+    void releaseRetiredTerrainResources();
+    void invalidateTerrainForSceneAdopt();
+    void releaseTerrain();
+    void prepareTerrainFrame(const glm::vec3& cameraPosition);
+    void computeTerrainFrameUniforms(const glm::mat4& viewProjection,
+        const shader::SceneFramePS& scenePS,
+        shader::TerrainFrameVS& outVS,
+        shader::TerrainFramePS& outPS) const;
+    void drawTerrainMain(SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass, const FrameResources& frame,
+        const shader::TerrainFrameVS& terrainVS,
+        const shader::TerrainFramePS& terrainPS);
+    void drawTerrainPrepass(SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass,
+        const shader::TerrainFrameVS& terrainVS, const glm::mat4& view);
+    void drawTerrainShadow(SDL_GPUCommandBuffer* command,
+        SDL_GPURenderPass* renderPass, const glm::mat4& lightViewProjection);
+    std::string resolveTerrainAssetPath(const std::string& path);
     // M21-01: per-frame cascade matrices from the active camera. `perspective`
     // is false for an orthographic viewport, which stays on the legacy single map.
     void updateShadowCascadeData(
@@ -2052,6 +2093,31 @@ private:
 
     gpu::Texture shadowMap_;
     gpu::Sampler shadowSampler_;
+    // M22 terrain state and GPU objects. Everything stays null until the host
+    // creates a terrain, so the no-terrain path owns no shader, pipeline,
+    // sampler or texture beyond the historical set.
+    std::unique_ptr<TerrainRuntime> terrain_;
+    std::uint32_t nextTerrainId_ = 1;
+    gpu::Shader terrainVertexShader_;
+    gpu::Shader terrainFragmentShader_;
+    gpu::Shader terrainFpFragmentShader_;
+    gpu::Shader terrainAoFragmentShader_;
+    gpu::Shader terrainFpAoFragmentShader_;
+    gpu::Shader terrainPrepassFragmentShader_;
+    gpu::Shader terrainShadowVertexShader_;
+    gpu::Shader terrainShadowFragmentShader_;
+    gpu::GraphicsPipeline terrainPipeline_;
+    gpu::GraphicsPipeline terrainFpPipeline_;
+    gpu::GraphicsPipeline terrainAoPipeline_;
+    gpu::GraphicsPipeline terrainFpAoPipeline_;
+    gpu::GraphicsPipeline terrainPrepassPipeline_;
+    gpu::GraphicsPipeline terrainShadowPipeline_;
+    gpu::Sampler terrainRepeatSampler_;
+    gpu::Sampler terrainClampSampler_;
+    gpu::Sampler terrainNearestSampler_;
+    // Per-frame terrain clipmap centre (xy, snapped to the base cell) and
+    // base-cell scale from lod_bias; shared by main, prepass and shadow draws.
+    glm::vec4 terrainClusterCenter_{ 0.0f, 0.0f, 0.0f, 1.0f };
     // Linear clamp-to-edge sampler for the post chain: the FXAA taps step past
     // the border at the frame edges, where repeat wrapping would sample the
     // opposite edge instead of the edge texel.
@@ -2414,6 +2480,32 @@ private:
     std::size_t spriteTextureBytes_ = 0;
     std::uint32_t spriteInstanceBytes_ = 0;
     std::vector<RetiredSpriteTexture> retiredSpriteTextures_;
+
+    // M22 terrain GPU objects handed back by a destroy stay alive until the
+    // submissions that could still reference them have retired. Textures and
+    // buffers go through retireTargets_; the small wrappers below queue here.
+    struct RetiredTerrainResources
+    {
+        gpu::Shader vertexShader;
+        gpu::Shader fragmentShader;
+        gpu::Shader fpFragmentShader;
+        gpu::Shader aoFragmentShader;
+        gpu::Shader fpAoFragmentShader;
+        gpu::Shader prepassFragmentShader;
+        gpu::Shader shadowVertexShader;
+        gpu::Shader shadowFragmentShader;
+        gpu::GraphicsPipeline mainPipeline;
+        gpu::GraphicsPipeline fpPipeline;
+        gpu::GraphicsPipeline aoPipeline;
+        gpu::GraphicsPipeline fpAoPipeline;
+        gpu::GraphicsPipeline prepassPipeline;
+        gpu::GraphicsPipeline shadowPipeline;
+        gpu::Sampler repeatSampler;
+        gpu::Sampler clampSampler;
+        gpu::Sampler nearestSampler;
+        std::uint64_t releaseAfterSubmit = 0;
+    };
+    std::vector<RetiredTerrainResources> retiredTerrainResources_;
     std::uint64_t frameSubmits_ = 0;
     std::uint32_t lastLodCulledPrimitives_ = 0;
     std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels_{};

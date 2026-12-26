@@ -15,6 +15,7 @@
 #include "render/punctual_light.h"
 #include "render/renderer.h"
 #include "render/shadow.h"
+#include "render/terrain.h"
 
 #include <SDL3/SDL_log.h>
 
@@ -2143,6 +2144,135 @@ void testCascadeShadows()
         "legacy fit snaps the centre to whole texels");
 }
 
+void testTerrainMath()
+{
+    mr::terrain::Desc desc;
+    desc.heightWidth = 3;
+    desc.heightHeight = 3;
+    desc.splatWidth = 2;
+    desc.splatHeight = 2;
+    desc.layerCount = 1;
+    desc.spacing = 2.0f;
+    desc.originX = 10.0f;
+    desc.originZ = 20.0f;
+    desc.heights = { 0.0f, 1.0f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 3.0f, 0.0f };
+    desc.splat.assign(16u, 0u);
+
+    mr::terrain::Data data;
+    data.desc = desc;
+    data.minHeight = 0.0f;
+    data.maxHeight = 3.0f;
+    check(data.extentX() == 4.0f, "terrain extent X is (width-1)*spacing");
+    check(data.extentZ() == 4.0f, "terrain extent Z is (height-1)*spacing");
+
+    float height = -1.0f;
+    check(data.sampleHeight(10.0f, 20.0f, height) && height == 0.0f,
+        "terrain samples the origin texel");
+    check(data.sampleHeight(12.0f, 20.0f, height) && height == 1.0f,
+        "terrain samples an exact grid point");
+    check(data.sampleHeight(14.0f, 24.0f, height) && height == 0.0f,
+        "terrain samples the far corner");
+    check(data.sampleHeight(12.0f, 22.0f, height) && height == 1.0f,
+        "terrain bilinear at the centre texel");
+    check(data.sampleHeight(11.0f, 22.0f, height) &&
+            std::abs(height - 1.5f) < 1.0e-5f,
+        "terrain bilinear midway along X");
+    height = 9.0f;
+    check(!data.sampleHeight(9.9f, 20.0f, height) && height == 9.0f,
+        "terrain refuses a sample left of the origin without writing");
+    check(!data.sampleHeight(14.1f, 24.0f, height),
+        "terrain refuses a sample past the far edge");
+
+    mr::terrain::Desc flat;
+    flat.heightWidth = 4;
+    flat.heightHeight = 4;
+    flat.splatWidth = 1;
+    flat.splatHeight = 1;
+    flat.layerCount = 1;
+    flat.spacing = 1.0f;
+    flat.originX = 0.0f;
+    flat.originZ = 0.0f;
+    flat.heights.assign(16u, 5.0f);
+    flat.splat.assign(4u, 0u);
+    mr::terrain::Data flatData;
+    flatData.desc = flat;
+    flatData.minHeight = 5.0f;
+    flatData.maxHeight = 5.0f;
+
+    const glm::vec3 flatNormal = flatData.normalAt(1.5f, 1.5f);
+    check(std::abs(flatNormal.x) < 1.0e-5f && flatNormal.y > 0.999f &&
+            std::abs(flatNormal.z) < 1.0e-5f,
+        "a flat height field has an up normal");
+
+    mr::terrain::Result hit;
+    check(flatData.raycast(glm::vec3(1.5f, 10.0f, 1.5f), glm::vec3(0.0f, -1.0f, 0.0f), hit),
+        "a straight-down terrain ray hits the flat field");
+    check(std::abs(hit.t - 5.0f) < 1.0e-4f && std::abs(hit.position.y - 5.0f) < 1.0e-4f,
+        "the flat ray hit lands on the surface");
+    check(hit.normal.y > 0.999f, "the flat ray hit carries the terrain normal");
+    check(hit.uv.x > 0.0f && hit.uv.x < 1.0f && hit.uv.y > 0.0f && hit.uv.y < 1.0f,
+        "the terrain ray hit carries normalised splat UV");
+    check(!flatData.raycast(glm::vec3(1.5f, 10.0f, 1.5f), glm::vec3(0.0f, 1.0f, 0.0f), hit),
+        "a ray pointing away from the terrain misses");
+    check(!flatData.raycast(glm::vec3(10.0f, 10.0f, 10.0f), glm::vec3(0.0f, -1.0f, 0.0f), hit),
+        "a ray outside the terrain footprint misses");
+
+    // Slope rising along +X: surface y = x on a 8x8 grid spaced 1 m.
+    mr::terrain::Desc slope = flat;
+    slope.heightWidth = 8;
+    slope.heightHeight = 8;
+    slope.heights.resize(64u);
+    for (std::uint32_t z = 0; z < 8u; ++z) {
+        for (std::uint32_t x = 0; x < 8u; ++x) {
+            slope.heights[z * 8u + x] = static_cast<float>(x);
+        }
+    }
+    mr::terrain::Data slopeData;
+    slopeData.desc = slope;
+    slopeData.minHeight = 0.0f;
+    slopeData.maxHeight = 7.0f;
+    const glm::vec3 slopeNormal = slopeData.normalAt(3.5f, 3.5f);
+    check(slopeNormal.x < -0.5f && slopeNormal.y > 0.5f,
+        "a +X rising slope leans the normal toward -X");
+    check(slopeData.raycast(glm::vec3(0.5f, 5.0f, 3.5f), glm::vec3(0.0f, -1.0f, 0.0f), hit),
+        "a straight-down ray hits the slope");
+    check(std::abs(hit.position.y - hit.position.x) < 1.0e-2f,
+        "the slope hit lies on y = x");
+
+    mr::terrain::Geometry geometry;
+    mr::terrain::buildGeometry(desc, geometry);
+    check(!geometry.vertices.empty() && !geometry.indices.empty(), "terrain clipmap builds geometry");
+    check(geometry.blocks.size() > 5u, "terrain clipmap has multiple cull blocks");
+    std::uint32_t indexSum = 0;
+    for (const mr::terrain::Block& block : geometry.blocks) {
+        check(block.indexCount > 0u && block.indexCount % 6u == 0u,
+            "every terrain block is a whole-quad index run");
+        check(block.firstIndex + block.indexCount <= geometry.indices.size(),
+            "terrain block index range stays inside the index list");
+        check(block.x1 > block.x0 && block.z1 > block.z0, "terrain block has a positive footprint");
+        indexSum += block.indexCount;
+    }
+    check(indexSum == geometry.indices.size(), "terrain blocks cover every index");
+    bool indicesInRange = true;
+    for (std::uint32_t index : geometry.indices) {
+        indicesInRange = indicesInRange && index < geometry.vertices.size();
+    }
+    check(indicesInRange, "terrain indices address existing vertices");
+    bool verticesFinite = true;
+    for (const mr::terrain::Vertex& vertex : geometry.vertices) {
+        verticesFinite = verticesFinite && std::isfinite(vertex.cellX) &&
+            std::isfinite(vertex.cellZ) && vertex.cellSize > 0.0f &&
+            std::isfinite(vertex.outerCells);
+    }
+    check(verticesFinite, "terrain clipmap vertices are finite");
+    mr::terrain::Geometry again;
+    mr::terrain::buildGeometry(desc, again);
+    check(again.vertices.size() == geometry.vertices.size() &&
+            again.indices.size() == geometry.indices.size() &&
+            again.blocks.size() == geometry.blocks.size(),
+        "terrain clipmap geometry is deterministic");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2167,6 +2297,7 @@ int main()
     testInjectedFailureShapes();
     testIncidentBlockShape();
     testCascadeShadows();
+    testTerrainMath();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

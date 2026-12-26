@@ -342,6 +342,38 @@ _Static_assert(
 
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
+/* M22 terrain. MrTerrainDesc is 152 bytes through layer_roughness, with four
+ * pointers behind the scalar head and three float arrays after them; the params
+ * record is the 16-byte size/visible/cast_shadows/lod_bias layout. */
+_Static_assert(
+    sizeof(MrTerrainDesc) == 152u &&
+        offsetof(MrTerrainDesc, size) == 0u &&
+        offsetof(MrTerrainDesc, height_width) == 4u &&
+        offsetof(MrTerrainDesc, height_height) == 8u &&
+        offsetof(MrTerrainDesc, splat_width) == 12u &&
+        offsetof(MrTerrainDesc, splat_height) == 16u &&
+        offsetof(MrTerrainDesc, layer_count) == 20u &&
+        offsetof(MrTerrainDesc, reserved) == 24u &&
+        offsetof(MrTerrainDesc, spacing) == 28u &&
+        offsetof(MrTerrainDesc, origin_x) == 32u &&
+        offsetof(MrTerrainDesc, origin_z) == 36u &&
+        offsetof(MrTerrainDesc, heights) == 40u &&
+        offsetof(MrTerrainDesc, splat_rgba) == 48u &&
+        offsetof(MrTerrainDesc, layer_albedo) == 56u &&
+        offsetof(MrTerrainDesc, layer_normal) == 88u &&
+        offsetof(MrTerrainDesc, layer_tiling) == 120u &&
+        offsetof(MrTerrainDesc, layer_roughness) == 136u &&
+        MR_TERRAIN_DESC_V0_SIZE == 152u,
+    "MrTerrainDesc is the frozen 152-byte v0 layout");
+_Static_assert(
+    sizeof(MrTerrainParams) == 16u &&
+        offsetof(MrTerrainParams, size) == 0u &&
+        offsetof(MrTerrainParams, visible) == 4u &&
+        offsetof(MrTerrainParams, cast_shadows) == 8u &&
+        offsetof(MrTerrainParams, lod_bias) == 12u &&
+        MR_TERRAIN_PARAMS_V0_SIZE == 16u,
+    "MrTerrainParams is the 16-byte v0 layout");
+
 static void testVersionIsDerived(void)
 {
     CHECK(MR_ABI_VERSION == 0);
@@ -449,6 +481,58 @@ static void testEventEnumValues(void)
     CHECK(MR_MOUSE_LEFT == 1);
     CHECK(MR_MOUSE_MIDDLE == 2);
     CHECK(MR_MOUSE_RIGHT == 3);
+}
+
+static void testTerrainInitialisers(void)
+{
+    MrTerrainDesc desc = MR_TERRAIN_DESC_INIT;
+    MrTerrainParams params = MR_TERRAIN_PARAMS_INIT;
+    CHECK(desc.size == (uint32_t)sizeof(MrTerrainDesc));
+    CHECK(desc.size == MR_TERRAIN_DESC_V0_SIZE);
+    CHECK(desc.height_width == 0u);
+    CHECK(desc.height_height == 0u);
+    CHECK(desc.splat_width == 0u);
+    CHECK(desc.splat_height == 0u);
+    CHECK(desc.layer_count == 0u);
+    CHECK(desc.reserved == 0u);
+    CHECK(desc.spacing == 0.0f);
+    CHECK(desc.origin_x == 0.0f);
+    CHECK(desc.origin_z == 0.0f);
+    CHECK(desc.heights == 0);
+    CHECK(desc.splat_rgba == 0);
+    CHECK(desc.layer_albedo[0] == 0 && desc.layer_albedo[3] == 0);
+    CHECK(desc.layer_normal[0] == 0 && desc.layer_normal[3] == 0);
+    CHECK(desc.layer_tiling[0] == 0.0f && desc.layer_tiling[3] == 0.0f);
+    CHECK(desc.layer_roughness[0] == 0.0f && desc.layer_roughness[3] == 0.0f);
+    CHECK(params.size == (uint32_t)sizeof(MrTerrainParams));
+    CHECK(params.size == MR_TERRAIN_PARAMS_V0_SIZE);
+    CHECK(params.visible == 0u);
+    CHECK(params.cast_shadows == 0u);
+    CHECK(params.lod_bias == 0.0f);
+    CHECK(MR_TERRAIN_MAX_HEIGHT == 2048u);
+    CHECK(MR_TERRAIN_MAX_SPLAT == 1024u);
+    CHECK(MR_TERRAIN_MAX_LAYERS == 4u);
+    CHECK(MR_TERRAIN_MAX_COUNT == 1u);
+}
+
+static void testTerrainGuards(void)
+{
+    MrTerrainDesc desc = MR_TERRAIN_DESC_INIT;
+    MrTerrainParams params = MR_TERRAIN_PARAMS_INIT;
+    MrRay ray = MR_RAY_INIT;
+    MrRayHit hit = MR_RAY_HIT_INIT;
+    uint32_t terrain = 7u;
+    float height = 3.0f;
+    CHECK(mr_terrain_create(0, &desc, &terrain) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_terrain_create(0, 0, &terrain) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_terrain_destroy(0, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_terrain_set_params(0, 1u, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_terrain_get_params(0, 1u, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_terrain_sample_height(0, 1u, 0.0f, 0.0f, &height) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(height == 3.0f);
+    CHECK(mr_terrain_raycast(0, 1u, &ray, &hit) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_terrain_raycast(0, 1u, 0, &hit) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(terrain == 7u);
 }
 
 /* MR_ENTITY_TRANSFORM_INIT is the identity transform, not the zero-filled
@@ -914,9 +998,11 @@ int main(void)
     testDescriptorInitialiser();
     testPassToggleInitialiser();
     testShadowCascadeInitialisers();
+    testTerrainInitialisers();
     testEventEnumValues();
     testEntityTransformInitialiser();
     testEmptyErrorIsAValidCopy();
+    testTerrainGuards();
     testCreateGuards();
     testInteropGuards();
     testNullHandleIsRejected();

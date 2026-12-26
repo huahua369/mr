@@ -94,6 +94,64 @@ static_assert(offsetof(SceneFramePS, cascadeTexel) == 608,
 static_assert(offsetof(SceneFramePS, cascadeParams) == 672,
     "SceneFramePS.cascadeParams drifted from offset 672");
 
+// M22 terrain. Kept out of mr_shared.slang so the pre-M22 shader products
+// preprocess byte for byte as before; terrain.slang repeats these definitions.
+// center.xy is the camera-snapped world XZ shared by every clipmap level;
+// heightInfo is (width, height, 1/width, 1/height); heightWorld is
+// (originX, originZ, 1/spacing, spacing).
+struct TerrainFrameVS
+{
+    glm::mat4 viewProjection;
+    glm::vec4 center;
+    glm::vec4 heightInfo;
+    glm::vec4 heightWorld;
+};
+
+// Mirrors TerrainFramePS in shaders/terrain.slang. The first block is the
+// SceneFramePS field order, extended with the terrain bindings the fragment
+// stage needs: world extent, splat dimensions, per-layer tiling and the
+// (roughness, hasNormal) pair per layer.
+struct TerrainFramePS
+{
+    glm::vec4 cameraPosition;
+    glm::vec4 lightDirectionIntensity;
+    glm::vec4 lightColor;
+    glm::vec4 skyAmbient;
+    glm::vec4 groundAmbient;
+    glm::mat4 lightViewProjection;
+    glm::vec4 shadowParams;
+    glm::vec4 shadowTexel;
+    glm::vec4 iblParams;
+    glm::vec4 debugParams;
+    glm::mat4 cascadeLightViewProjection[4];
+    glm::mat4 cascadeCameraView;
+    glm::vec4 cascadeShadowParams[4];
+    glm::vec4 cascadeTexel[4];
+    glm::vec4 cascadeParams;
+    glm::vec4 terrainWorld;
+    glm::vec4 splatParams;
+    glm::vec4 layerTiling[4];
+    glm::vec4 layerInfo[4];
+    // (heightWidth, heightHeight, 1 / spacing, spacing)
+    glm::vec4 heightGrid;
+};
+
+struct TerrainPrepassPS
+{
+    glm::mat4 view;
+};
+static_assert(sizeof(TerrainFrameVS) == 112, "TerrainFrameVS drifted from 112 B");
+static_assert(sizeof(TerrainFramePS) == 848, "TerrainFramePS drifted from 848 B");
+static_assert(offsetof(TerrainFramePS, terrainWorld) == 672);
+static_assert(offsetof(TerrainFramePS, splatParams) == 688);
+static_assert(offsetof(TerrainFramePS, layerTiling) == 704);
+static_assert(offsetof(TerrainFramePS, layerInfo) == 768);
+static_assert(offsetof(TerrainFramePS, heightGrid) == 832);
+static_assert(sizeof(TerrainPrepassPS) == 64);
+static_assert(std::is_trivially_copyable_v<TerrainFrameVS>);
+static_assert(std::is_trivially_copyable_v<TerrainFramePS>);
+static_assert(std::is_trivially_copyable_v<TerrainPrepassPS>);
+
 // Texture slots follow the bind order in scene_shade.slang: baseColor,
 // metallicRoughness, normal, occlusion, emissive, specular, specularColor,
 // clearcoat, clearcoatNormal, sheenColor, anisotropy, iridescenceThickness.

@@ -125,6 +125,7 @@ Run from the repository root:  python tools/abi_ctypes.py --capture out/m7-00/pi
 import argparse
 import ctypes
 import math
+import struct
 import sys
 from pathlib import Path
 
@@ -912,6 +913,49 @@ class MrSpriteInstance(ctypes.Structure):
     ]
 
 
+# M22-00: the terrain descriptor and per-frame parameters. Every field through
+# layer_roughness is inside the 152-byte v0 span; the layer arrays are fixed
+# four-wide C arrays, matching the header.
+MR_TERRAIN_DESC_V0_SIZE = 152
+MR_TERRAIN_PARAMS_V0_SIZE = 16
+MR_TERRAIN_MAX_HEIGHT = 2048
+MR_TERRAIN_MAX_SPLAT = 1024
+MR_TERRAIN_MAX_LAYERS = 4
+MR_TERRAIN_MAX_COUNT = 1
+MR_TERRAIN_DESC_INIT = 152
+MR_TERRAIN_PARAMS_INIT = 16
+
+
+class MrTerrainDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("height_width", ctypes.c_uint32),
+        ("height_height", ctypes.c_uint32),
+        ("splat_width", ctypes.c_uint32),
+        ("splat_height", ctypes.c_uint32),
+        ("layer_count", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("spacing", ctypes.c_float),
+        ("origin_x", ctypes.c_float),
+        ("origin_z", ctypes.c_float),
+        ("heights", ctypes.POINTER(ctypes.c_float)),
+        ("splat_rgba", ctypes.POINTER(ctypes.c_uint8)),
+        ("layer_albedo", ctypes.c_char_p * 4),
+        ("layer_normal", ctypes.c_char_p * 4),
+        ("layer_tiling", ctypes.c_float * 4),
+        ("layer_roughness", ctypes.c_float * 4),
+    ]
+
+
+class MrTerrainParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("visible", ctypes.c_uint32),
+        ("cast_shadows", ctypes.c_uint32),
+        ("lod_bias", ctypes.c_float),
+    ]
+
+
 # The counter fields, without the size slot the library never owns.
 STATS_COUNTERS = tuple(field for field, _type in _SCENE_STATS_FIELDS[1:])
 
@@ -1139,6 +1183,23 @@ _PLAIN_FUNCTIONS = {
     "mr_system_unregister": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
     "mr_tick_count": (ctypes.c_uint32, [ctypes.c_void_p,
                                         ctypes.POINTER(ctypes.c_uint64)]),
+    # M22: the terrain face. Six entries appended last; the descriptor is an
+    # input POD, the params pair read/write one POD, and the raycast reuses the
+    # MrRay / MrRayHit mirrors above.
+    "mr_terrain_create": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrTerrainDesc),
+                                             ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_terrain_destroy": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_terrain_set_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                 ctypes.POINTER(MrTerrainParams)]),
+    "mr_terrain_get_params": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                 ctypes.POINTER(MrTerrainParams)]),
+    "mr_terrain_sample_height": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                                   ctypes.c_float, ctypes.c_float,
+                                                   ctypes.POINTER(ctypes.c_float)]),
+    "mr_terrain_raycast": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
+                                             ctypes.POINTER(MrRay),
+                                             ctypes.POINTER(MrRayHit)]),
 }
 
 
@@ -6026,6 +6087,668 @@ def run_csm_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_terrain_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M22 terrain face: descriptor/params mirrors, the six entries, the
+    layer fallback and the four terrain fixture captures."""
+    failures = 0
+    refused = 0
+    for label, got, want in (
+        ("MrTerrainDesc sizeof", ctypes.sizeof(MrTerrainDesc), MR_TERRAIN_DESC_V0_SIZE),
+        ("MrTerrainDesc.size offset", MrTerrainDesc.size.offset, 0),
+        ("MrTerrainDesc.height_width offset", MrTerrainDesc.height_width.offset, 4),
+        ("MrTerrainDesc.height_height offset", MrTerrainDesc.height_height.offset, 8),
+        ("MrTerrainDesc.splat_width offset", MrTerrainDesc.splat_width.offset, 12),
+        ("MrTerrainDesc.splat_height offset", MrTerrainDesc.splat_height.offset, 16),
+        ("MrTerrainDesc.layer_count offset", MrTerrainDesc.layer_count.offset, 20),
+        ("MrTerrainDesc.reserved offset", MrTerrainDesc.reserved.offset, 24),
+        ("MrTerrainDesc.spacing offset", MrTerrainDesc.spacing.offset, 28),
+        ("MrTerrainDesc.origin_x offset", MrTerrainDesc.origin_x.offset, 32),
+        ("MrTerrainDesc.origin_z offset", MrTerrainDesc.origin_z.offset, 36),
+        ("MrTerrainDesc.heights offset", MrTerrainDesc.heights.offset, 40),
+        ("MrTerrainDesc.splat_rgba offset", MrTerrainDesc.splat_rgba.offset, 48),
+        ("MrTerrainDesc.layer_albedo offset", MrTerrainDesc.layer_albedo.offset, 56),
+        ("MrTerrainDesc.layer_normal offset", MrTerrainDesc.layer_normal.offset, 88),
+        ("MrTerrainDesc.layer_tiling offset", MrTerrainDesc.layer_tiling.offset, 120),
+        ("MrTerrainDesc.layer_roughness offset",
+         MrTerrainDesc.layer_roughness.offset, 136),
+        ("MrTerrainParams sizeof", ctypes.sizeof(MrTerrainParams), MR_TERRAIN_PARAMS_V0_SIZE),
+        ("MrTerrainParams.size offset", MrTerrainParams.size.offset, 0),
+        ("MrTerrainParams.visible offset", MrTerrainParams.visible.offset, 4),
+        ("MrTerrainParams.cast_shadows offset", MrTerrainParams.cast_shadows.offset, 8),
+        ("MrTerrainParams.lod_bias offset", MrTerrainParams.lod_bias.offset, 12),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL terrain {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def refuse(entry: str, call, text_want: str) -> int:
+        got = call()
+        message = last_error(lib)
+        if got != MR_INVALID_ARGUMENT or message != text_want:
+            print(f"abi_ctypes: FAIL terrain {entry} answered {got} {message!r}, "
+                  f"wanted {MR_INVALID_ARGUMENT} {text_want!r}")
+            return 1
+        return 0
+
+    root = Path(asset_root.decode("utf-8"))
+    model = str(root / "assets/models/terrain_village.glb").encode("utf-8")
+    desc = MrDescFull()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL terrain mr_create: {last_error(lib)}")
+        return 1
+    try:
+        ok, waited = wait_for_scene(lib, handle, "terrain")
+        if not ok:
+            return 1
+        print(f"abi_ctypes: terrain: the village arrived after {waited} frame(s)")
+
+        # Four cascades so terrain receives and casts the M21 CSM.
+        resource_type = next(entry[2] for entry in _GROUP_TYPES_TIER_B
+                             if entry[0] == "MrSceneResourceParams")
+        resource = resource_type()
+        resource.size = ctypes.sizeof(resource)
+        if lib.mr_get_scene_resource_params(handle, ctypes.byref(resource)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain scene resource get: {last_error(lib)}")
+            return 1
+        resource.shadow_cascades = 4
+        if lib.mr_set_scene_resource_params(handle, ctypes.byref(resource)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain four-cascade request: {last_error(lib)}")
+            return 1
+        if lib.mr_load_model(handle, model, -1) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain reload: {last_error(lib)}")
+            return 1
+        ok, waited = wait_for_scene(lib, handle, "terrain reload")
+        if not ok:
+            return 1
+
+        shadow_type = next(entry[2] for entry in _GROUP_TYPES_TIER_A
+                           if entry[0] == "MrShadowParams")
+        shadow = shadow_type()
+        shadow.size = ctypes.sizeof(shadow)
+        if lib.mr_get_shadow_params(handle, ctypes.byref(shadow)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain shadow get: {last_error(lib)}")
+            return 1
+        shadow.cascade_max_distance = 120.0
+        shadow.cascade_blend = 0.25
+        if lib.mr_set_shadow_params(handle, ctypes.byref(shadow)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain cascade range: {last_error(lib)}")
+            return 1
+
+        def read_fixture(name: str):
+            path = root / "assets" / "terrain" / f"terrain_{name}.tbin"
+            raw = path.read_bytes()
+            magic, hw, hh, sw, sh, layers, reserved, spacing, ox, oz = struct.unpack_from(
+                "<4sIIIIIIfff", raw, 0)
+            if magic != b"MTR1" or reserved != 0 or layers != 4:
+                raise SystemExit(f"abi_ctypes: terrain: bad fixture header {path}")
+            tiling = struct.unpack_from("<4f", raw, 40)
+            roughness = struct.unpack_from("<4f", raw, 56)
+            heights = list(struct.unpack_from(f"<{hw * hh}f", raw, 72))
+            splat_start = 72 + hw * hh * 4
+            splat = bytearray(raw[splat_start:splat_start + sw * sh * 4])
+            return {
+                "width": hw,
+                "height": hh,
+                "splat_width": sw,
+                "splat_height": sh,
+                "spacing": spacing,
+                "origin_x": ox,
+                "origin_z": oz,
+                "tiling": tiling,
+                "roughness": roughness,
+                "heights": heights,
+                "splat": splat,
+            }
+
+        layer_names = ("grass", "rock", "sand", "snow")
+        albedo_paths = (ctypes.c_char_p * 4)(
+            *[f"assets/textures/terrain_{n}_albedo.png".encode() for n in layer_names])
+        normal_paths = (ctypes.c_char_p * 4)(
+            *[f"assets/textures/terrain_{n}_normal.png".encode() for n in layer_names])
+
+        def make_desc(fixture: dict, *, albedo_override=None):
+            hw = fixture["width"]
+            hh = fixture["height"]
+            sw = fixture["splat_width"]
+            sh = fixture["splat_height"]
+            heights = (ctypes.c_float * (hw * hh))(*fixture["heights"])
+            splat = (ctypes.c_uint8 * (sw * sh * 4))(*fixture["splat"])
+            tile = (ctypes.c_float * 4)(*fixture["tiling"])
+            rough = (ctypes.c_float * 4)(*fixture["roughness"])
+            albedo = (ctypes.c_char_p * 4)(*albedo_paths)
+            normal = (ctypes.c_char_p * 4)(*normal_paths)
+            if albedo_override is not None:
+                albedo = (ctypes.c_char_p * 4)(*albedo_override)
+            value = MrTerrainDesc()
+            value.size = ctypes.sizeof(MrTerrainDesc)
+            value.height_width = hw
+            value.height_height = hh
+            value.splat_width = sw
+            value.splat_height = sh
+            value.layer_count = 4
+            value.reserved = 0
+            value.spacing = fixture["spacing"]
+            value.origin_x = fixture["origin_x"]
+            value.origin_z = fixture["origin_z"]
+            value.heights = ctypes.cast(heights, ctypes.POINTER(ctypes.c_float))
+            value.splat_rgba = ctypes.cast(splat, ctypes.POINTER(ctypes.c_uint8))
+            value.layer_albedo = albedo
+            value.layer_normal = normal
+            value.layer_tiling = tile
+            value.layer_roughness = rough
+            keep = (heights, splat, tile, rough, albedo, normal)
+            return value, keep
+
+        def create_terrain(fixture: dict, **kwargs):
+            value, keep = make_desc(fixture, **kwargs)
+            out_id = ctypes.c_uint32(0)
+            result = lib.mr_terrain_create(handle, ctypes.byref(value), ctypes.byref(out_id))
+            if result != MR_OK:
+                print(f"abi_ctypes: FAIL terrain mr_terrain_create: {result} {last_error(lib)}")
+                return None, value, keep
+            return int(out_id.value), value, keep
+
+        def read_params(terrain_id: int):
+            params = MrTerrainParams()
+            params.size = ctypes.sizeof(MrTerrainParams)
+            if lib.mr_terrain_get_params(handle, terrain_id, ctypes.byref(params)) != MR_OK:
+                raise SystemExit(f"abi_ctypes: terrain: mr_terrain_get_params: {last_error(lib)}")
+            return params
+
+        def frames(count: int) -> bool:
+            for index in range(count):
+                if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                    print(f"abi_ctypes: FAIL terrain mr_begin_frame at {index}: "
+                          f"{last_error(lib)}")
+                    return False
+            return True
+
+        def set_view(position, target) -> bool:
+            view = MrCameraView()
+            view.size = MR_CAMERA_VIEW_V0_SIZE
+            view.position = position
+            view.target = target
+            view.up = (0.0, 1.0, 0.0)
+            if lib.mr_set_camera_view(handle, ctypes.byref(view)) != MR_OK:
+                print(f"abi_ctypes: FAIL terrain camera override: {last_error(lib)}")
+                return False
+            return True
+
+        def same(got, want, eps=1e-4) -> bool:
+            return abs(float(got) - float(want)) <= eps
+
+        blended = read_fixture("blended")
+
+        # Device-free descriptor refusals happen before any terrain exists.
+        bad, _keep_bad = make_desc(blended)
+        out_id = ctypes.c_uint32(0)
+        short_desc, _keep_short = make_desc(blended)
+        short_desc.size = MR_TERRAIN_DESC_V0_SIZE - 1
+        reserved_desc, _keep_reserved = make_desc(blended)
+        reserved_desc.reserved = 1
+        dims_desc, _keep_dims = make_desc(blended)
+        dims_desc.height_width = 1
+        layers_desc, _keep_layers = make_desc(blended)
+        layers_desc.layer_count = 5
+        spacing_desc, _keep_spacing = make_desc(blended)
+        spacing_desc.spacing = 0.0
+        null_heights, _keep_null_h = make_desc(blended)
+        null_heights.heights = None
+        null_splat, _keep_null_s = make_desc(blended)
+        null_splat.splat_rgba = None
+        empty_layer, _keep_empty = make_desc(blended)
+        empty_albedo = (ctypes.c_char_p * 4)(b"assets/textures/terrain_grass_albedo.png", b"",
+                                             b"assets/textures/terrain_sand_albedo.png",
+                                             b"assets/textures/terrain_snow_albedo.png")
+        empty_layer.layer_albedo = empty_albedo
+        for entry, call, text_want in (
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(None, ctypes.byref(bad), ctypes.byref(out_id)),
+             "mr_terrain_create: renderer is null."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, None, ctypes.byref(out_id)),
+             "mr_terrain_create: params is null."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(short_desc), ctypes.byref(out_id)),
+             "mr_terrain_create: struct size is below the v0 layout size."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(bad), None),
+             "mr_terrain_create: out_terrain is null."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(reserved_desc), ctypes.byref(out_id)),
+             "mr_terrain_create: reserved must be zero."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(dims_desc), ctypes.byref(out_id)),
+             "mr_terrain_create: height dimensions must be 2..2048 with at most 2048*2048 samples."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(layers_desc), ctypes.byref(out_id)),
+             "mr_terrain_create: layer_count must be 1..4."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(spacing_desc), ctypes.byref(out_id)),
+             "mr_terrain_create: spacing must be finite and positive."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(null_heights), ctypes.byref(out_id)),
+             "mr_terrain_create: heights is null."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(null_splat), ctypes.byref(out_id)),
+             "mr_terrain_create: splat_rgba is null."),
+            ("mr_terrain_create",
+             lambda: lib.mr_terrain_create(handle, ctypes.byref(empty_layer), ctypes.byref(out_id)),
+             "mr_terrain_create: layer_albedo entries for active layers must be non-empty."),
+        ):
+            failures += refuse(entry, call, text_want)
+            refused += 1
+        if out_id.value != 0:
+            print("abi_ctypes: FAIL terrain a refused create wrote out_terrain")
+            failures += 1
+
+        terrain_id, desc_blended, keep_blended = create_terrain(blended)
+        if terrain_id is None:
+            return 1
+        params = read_params(terrain_id)
+        if not (params.visible == 1 and params.cast_shadows == 1
+                and same(params.lod_bias, 0.0)):
+            print(f"abi_ctypes: FAIL terrain defaults are {params.visible}/"
+                  f"{params.cast_shadows}/{params.lod_bias}, wanted 1/1/0")
+            failures += 1
+        params.visible = 0
+        params.cast_shadows = 0
+        params.lod_bias = 99.0
+        if lib.mr_terrain_set_params(handle, terrain_id, ctypes.byref(params)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain set params: {last_error(lib)}")
+            failures += 1
+        params = read_params(terrain_id)
+        if not (params.visible == 0 and params.cast_shadows == 0
+                and same(params.lod_bias, 4.0)):
+            print(f"abi_ctypes: FAIL terrain params did not clamp: {params.visible}/"
+                  f"{params.cast_shadows}/{params.lod_bias}")
+            failures += 1
+        params.lod_bias = -99.0
+        if lib.mr_terrain_set_params(handle, terrain_id, ctypes.byref(params)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain set params low: {last_error(lib)}")
+            failures += 1
+        if not same(read_params(terrain_id).lod_bias, -4.0):
+            print("abi_ctypes: FAIL terrain lod_bias did not clamp to -4")
+            failures += 1
+        nan_params = MrTerrainParams()
+        nan_params.size = ctypes.sizeof(MrTerrainParams)
+        nan_params.visible = 1
+        nan_params.cast_shadows = 1
+        nan_params.lod_bias = float("nan")
+        failures += refuse("mr_terrain_set_params",
+                           lambda: lib.mr_terrain_set_params(handle, terrain_id,
+                                                             ctypes.byref(nan_params)),
+                           "mr_terrain_set_params: lod_bias must be finite.")
+        refused += 1
+        if not same(read_params(terrain_id).lod_bias, -4.0):
+            print("abi_ctypes: FAIL terrain nan write moved lod_bias")
+            failures += 1
+        restore = MrTerrainParams()
+        restore.size = ctypes.sizeof(MrTerrainParams)
+        restore.visible = 1
+        restore.cast_shadows = 1
+        restore.lod_bias = 0.0
+        if lib.mr_terrain_set_params(handle, terrain_id, ctypes.byref(restore)) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain restore params: {last_error(lib)}")
+            failures += 1
+
+        # Height sampling and the raycast on the copied CPU field.
+        sample = ctypes.c_float(-999.0)
+        hw, hh = blended["width"], blended["height"]
+        expected_origin = blended["heights"][0]
+        if lib.mr_terrain_sample_height(handle, terrain_id, blended["origin_x"],
+                                        blended["origin_z"],
+                                        ctypes.byref(sample)) != MR_OK or not same(
+                sample.value, expected_origin, 1e-3):
+            print(f"abi_ctypes: FAIL terrain grid sample {sample.value} != {expected_origin}")
+            failures += 1
+        h00 = blended["heights"][0]
+        h10 = blended["heights"][1]
+        h01 = blended["heights"][hw]
+        h11 = blended["heights"][hw + 1]
+        expected_mid = (h00 + h10 + h01 + h11) * 0.25
+        sample = ctypes.c_float(-999.0)
+        if lib.mr_terrain_sample_height(
+                handle, terrain_id, blended["origin_x"] + 0.5 * blended["spacing"],
+                blended["origin_z"] + 0.5 * blended["spacing"],
+                ctypes.byref(sample)) != MR_OK or not same(sample.value, expected_mid, 1e-3):
+            print(f"abi_ctypes: FAIL terrain midpoint sample {sample.value} != {expected_mid}")
+            failures += 1
+        sample = ctypes.c_float(-777.0)
+        failures += refuse("mr_terrain_sample_height",
+                           lambda: lib.mr_terrain_sample_height(handle, terrain_id, 150.0, 0.0,
+                                                                ctypes.byref(sample)),
+                           "mr_terrain_sample_height: unknown terrain id or the sample is "
+                           "outside the terrain extent.")
+        refused += 1
+        if sample.value != -777.0:
+            print("abi_ctypes: FAIL terrain out-of-range sample wrote out_height")
+            failures += 1
+        failures += refuse("mr_terrain_sample_height",
+                           lambda: lib.mr_terrain_sample_height(handle, terrain_id, 0.0, 0.0,
+                                                                None),
+                           "mr_terrain_sample_height: out_height is null.")
+        refused += 1
+
+        # sample (0,0) bilinear height for raycast expectations.
+        center_h = blended["heights"][100 * hw + 100]
+        ray = MrRay()
+        ray.size = ctypes.sizeof(MrRay)
+        ray.origin = (0.0, center_h + 40.0, 0.0)
+        ray.direction = (0.0, -2.0, 0.0)
+        hit = MrRayHit()
+        hit.size = ctypes.sizeof(MrRayHit)
+        result = lib.mr_terrain_raycast(handle, terrain_id, ctypes.byref(ray),
+                                        ctypes.byref(hit))
+        if result != MR_OK or hit.hit != 1:
+            print(f"abi_ctypes: FAIL terrain raycast hit result={result} hit={hit.hit} "
+                  f"{last_error(lib)}")
+            failures += 1
+        else:
+            if not same(hit.position[1], center_h, 1e-2) or not same(hit.position[0], 0.0, 2e-2) \
+                    or not same(hit.position[2], 0.0, 2e-2):
+                print(f"abi_ctypes: FAIL terrain raycast position {list(hit.position)}")
+                failures += 1
+            if not same(hit.uv[0], 0.5, 2e-2) or not same(hit.uv[1], 0.5, 2e-2):
+                print(f"abi_ctypes: FAIL terrain raycast uv {list(hit.uv)}")
+                failures += 1
+            if not same(hit.t, 40.0, 1e-2):
+                print(f"abi_ctypes: FAIL terrain raycast t {hit.t}")
+                failures += 1
+            if (hit.entity_id != MR_ENTITY_ID_NONE or hit.entity_index != MR_ENTITY_INDEX_NONE
+                    or hit.primitive != 0xFFFFFFFF or hit.triangle != 0xFFFFFFFF
+                    or hit.barycentric[0] != 0.0 or hit.barycentric[1] != 0.0):
+                print("abi_ctypes: FAIL terrain raycast sentinels/barycentric wrong")
+                failures += 1
+            if hit.normal[1] <= 0.5:
+                print(f"abi_ctypes: FAIL terrain raycast normal {list(hit.normal)}")
+                failures += 1
+        ray.origin = (0.0, center_h + 5.0, 0.0)
+        ray.direction = (0.0, 1.0, 0.0)
+        miss = MrRayHit()
+        miss.size = ctypes.sizeof(MrRayHit)
+        miss.hit = 7
+        miss.t = 9.0
+        if lib.mr_terrain_raycast(handle, terrain_id, ctypes.byref(ray),
+                                  ctypes.byref(miss)) != MR_OK:
+            print("abi_ctypes: FAIL terrain miss ray cast errored")
+            failures += 1
+        elif (miss.hit != 0 or miss.t != 0.0 or miss.position[1] != 0.0
+              or miss.entity_id != MR_ENTITY_ID_NONE
+              or miss.entity_index != MR_ENTITY_INDEX_NONE
+              or miss.primitive != 0 or miss.triangle != 0):
+            print(f"abi_ctypes: FAIL terrain miss cleared wrong hit={miss.hit}")
+            failures += 1
+        bad_ray = MrRay()
+        bad_ray.size = ctypes.sizeof(MrRay)
+        bad_ray.origin = (0.0, 0.0, 0.0)
+        bad_ray.direction = (0.0, 0.0, 0.0)
+        failures += refuse("mr_terrain_raycast",
+                           lambda: lib.mr_terrain_raycast(handle, terrain_id,
+                                                          ctypes.byref(bad_ray),
+                                                          ctypes.byref(hit)),
+                           "mr_terrain_raycast: the ray needs finite components and a "
+                           "non-zero direction.")
+        refused += 1
+        failures += refuse("mr_terrain_raycast",
+                           lambda: lib.mr_terrain_raycast(handle, terrain_id, None,
+                                                          ctypes.byref(hit)),
+                           "mr_terrain_raycast: params is null.")
+        refused += 1
+
+        # Copy proof: mutate the host's input buffers after create.
+        expected_copy_height = blended["heights"][50 * hw + 50]
+        blended["heights"][50 * hw + 50] += 1000.0
+        blended["splat"][0:4] = b"\x00\x00\x00\x00"
+        sample = ctypes.c_float(-999.0)
+        sx = blended["origin_x"] + 50 * blended["spacing"]
+        sz = blended["origin_z"] + 50 * blended["spacing"]
+        if lib.mr_terrain_sample_height(handle, terrain_id, sx, sz,
+                                        ctypes.byref(sample)) != MR_OK \
+                or not same(sample.value, expected_copy_height, 1e-3):
+            print(f"abi_ctypes: FAIL terrain TOCTOU sample moved to {sample.value}")
+            failures += 1
+        blended = read_fixture("blended")
+
+        # Unknown id and null guards.
+        failures += refuse("mr_terrain_get_params",
+                           lambda: lib.mr_terrain_get_params(handle, 9999,
+                                                             ctypes.byref(restore)),
+                           "mr_terrain_get_params: unknown terrain id.")
+        refused += 1
+        failures += refuse("mr_terrain_set_params",
+                           lambda: lib.mr_terrain_set_params(handle, 9999,
+                                                             ctypes.byref(restore)),
+                           "mr_terrain_set_params: unknown terrain id")
+        refused += 1
+        failures += refuse("mr_terrain_destroy",
+                           lambda: lib.mr_terrain_destroy(handle, 9999),
+                           "mr_terrain_destroy: unknown terrain id.")
+        refused += 1
+        failures += refuse("mr_terrain_destroy",
+                           lambda: lib.mr_terrain_destroy(None, terrain_id),
+                           "mr_terrain_destroy: renderer is null.")
+        refused += 1
+        failures += refuse("mr_terrain_get_params",
+                           lambda: lib.mr_terrain_get_params(None, terrain_id,
+                                                             ctypes.byref(restore)),
+                           "mr_terrain_get_params: renderer is null.")
+        refused += 1
+
+        # Second terrain refused while the first exists.
+        second_value, _keep_second = make_desc(blended)
+        second_id = ctypes.c_uint32(0)
+        failures += refuse("mr_terrain_create",
+                           lambda: lib.mr_terrain_create(handle, ctypes.byref(second_value),
+                                                         ctypes.byref(second_id)),
+                           "mr_terrain_create: Only one terrain may exist per renderer "
+                           "(MR_TERRAIN_MAX_COUNT).")
+        refused += 1
+
+        if lib.mr_terrain_destroy(handle, terrain_id) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain destroy: {last_error(lib)}")
+            failures += 1
+        failures += refuse("mr_terrain_get_params",
+                           lambda: lib.mr_terrain_get_params(handle, terrain_id,
+                                                             ctypes.byref(restore)),
+                           "mr_terrain_get_params: unknown terrain id.")
+        refused += 1
+
+        # Ids are not reused, and a successful adopt clears the terrain.
+        terrain_again, _desc_again, _keep_again = create_terrain(blended)
+        if terrain_again is None:
+            return 1
+        if terrain_again == terrain_id:
+            print("abi_ctypes: FAIL terrain reused a destroyed id")
+            failures += 1
+        if lib.mr_load_model(handle, model, -1) != MR_OK:
+            print(f"abi_ctypes: FAIL terrain adopt reload: {last_error(lib)}")
+            failures += 1
+        ok, _waited = wait_for_scene(lib, handle, "terrain adopt")
+        failures += 0 if ok else 1
+        failures += refuse("mr_terrain_get_params",
+                           lambda: lib.mr_terrain_get_params(handle, terrain_again,
+                                                             ctypes.byref(restore)),
+                           "mr_terrain_get_params: unknown terrain id.")
+        refused += 1
+
+        print(f"abi_ctypes: terrain: API round trips held, clamped lod [-4, 4], "
+              f"{refused} refusal(s)")
+
+        if args.capture:
+            base = Path(args.capture)
+            base.parent.mkdir(parents=True, exist_ok=True)
+
+            def shoot(suffix: str) -> bool:
+                target = base.with_name(f"{base.stem}-terrain-{suffix}{base.suffix}")
+                if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+                    print(f"abi_ctypes: FAIL terrain mr_capture {target}: {last_error(lib)}")
+                    return False
+                return True
+
+            poses = {
+                "flat": ((0.0, 8.0, 74.0), (0.0, 0.0, 0.0)),
+                "steep": ((-38.0, 52.0, 86.0), (6.0, 24.0, 16.0)),
+                "blended": ((38.0, 16.0, 78.0), (0.0, 3.0, -8.0)),
+                "mountain": ((-12.0, 48.0, 98.0), (-8.0, 10.0, -5.0)),
+            }
+            fixtures = {}
+            for name in ("flat", "steep", "blended", "mountain"):
+                fixture = read_fixture(name)
+                fixtures[name] = fixture
+                tid, _desc, _keep = create_terrain(fixture)
+                if tid is None:
+                    failures += 1
+                    continue
+                live_id = tid
+                if not (set_view(*poses[name]) and frames(16)):
+                    failures += 1
+                elif not shoot(name):
+                    failures += 1
+                if name in ("blended", "mountain"):
+                    shadow = ctypes.c_uint32(0)
+                    shadow_type = next(entry[2] for entry in _GROUP_TYPES_TIER_A
+                                       if entry[0] == "MrShadowParams")
+                    value = shadow_type()
+                    value.size = ctypes.sizeof(value)
+                    if lib.mr_get_shadow_params(handle, ctypes.byref(value)) != MR_OK:
+                        print(f"abi_ctypes: FAIL terrain shadow get: {last_error(lib)}")
+                        failures += 1
+                    else:
+                        value.shadows = 0
+                        if lib.mr_set_shadow_params(handle, ctypes.byref(value)) != MR_OK \
+                                or not frames(2) or not shoot(f"{name}-noshadow"):
+                            failures += 1
+                        value.shadows = 1
+                        if lib.mr_set_shadow_params(handle, ctypes.byref(value)) != MR_OK:
+                            failures += 1
+                if lib.mr_terrain_destroy(handle, live_id) != MR_OK:
+                    print(f"abi_ctypes: FAIL terrain fixture destroy: {last_error(lib)}")
+                    failures += 1
+
+            # All-zero weights fall back to layer 0; explicit layer 0 matches.
+            zero_fixture = read_fixture("blended")
+            zero_fixture["splat"] = bytearray(len(zero_fixture["splat"]))
+            tid, _desc, _keep = create_terrain(zero_fixture)
+            if tid is not None:
+                if not (set_view(*poses["blended"]) and frames(12) and shoot("zero")):
+                    failures += 1
+                if lib.mr_terrain_destroy(handle, tid) != MR_OK:
+                    failures += 1
+            else:
+                failures += 1
+            layer0_fixture = read_fixture("blended")
+            for offset in range(0, len(layer0_fixture["splat"]), 4):
+                layer0_fixture["splat"][offset:offset + 4] = bytes((255, 0, 0, 0))
+            tid, _desc, _keep = create_terrain(layer0_fixture)
+            if tid is not None:
+                if not (set_view(*poses["blended"]) and frames(12) and shoot("layer0")):
+                    failures += 1
+                if lib.mr_terrain_destroy(handle, tid) != MR_OK:
+                    failures += 1
+            else:
+                failures += 1
+
+            # Missing layer texture: create stays MR_OK and the neutral fallback
+            # keeps drawing.
+            missing = read_fixture("blended")
+            tid, _desc, _keep = create_terrain(
+                missing,
+                albedo_override=(b"assets/textures/terrain_grass_albedo.png",
+                                 b"assets/textures/terrain_missing_layer.png",
+                                 b"assets/textures/terrain_sand_albedo.png",
+                                 b"assets/textures/terrain_snow_albedo.png"))
+            if tid is not None:
+                if not (set_view(*poses["blended"]) and frames(12) and shoot("fallback")):
+                    failures += 1
+                if lib.mr_terrain_destroy(handle, tid) != MR_OK:
+                    failures += 1
+                print("abi_ctypes: terrain: missing layer fell back and create stayed MR_OK")
+            else:
+                failures += 1
+
+            # 120-frame seam sweep in the material debug view: cracks would show
+            # the sky through the terrain sheet at the ring boundaries.
+            # Hide the scene nodes for the sweep so the only non-terrain pixels
+            # in the ground band are sky showing through a ring gap.
+            entity_total = ctypes.c_uint32(0)
+            if lib.mr_entity_count(handle, ctypes.byref(entity_total)) != MR_OK \
+                    or entity_total.value == 0:
+                print("abi_ctypes: FAIL terrain seam entity count")
+                failures += 1
+            entity_total_value = int(entity_total.value)
+            for entity_index in range(entity_total_value):
+                if lib.mr_entity_set_visible(handle, entity_index, 0) != MR_OK:
+                    print("abi_ctypes: FAIL terrain seam hide")
+                    failures += 1
+                    break
+            overlay = next(entry[2] for entry in _GROUP_TYPES_TIER_B
+                           if entry[0] == "MrOverlayParams")
+            overlay_value = overlay()
+            overlay_value.size = ctypes.sizeof(overlay_value)
+            if lib.mr_get_overlay_params(handle, ctypes.byref(overlay_value)) != MR_OK:
+                print(f"abi_ctypes: FAIL terrain overlay get: {last_error(lib)}")
+                failures += 1
+            else:
+                overlay_value.debug_view = 4
+                if lib.mr_set_overlay_params(handle, ctypes.byref(overlay_value)) != MR_OK:
+                    print(f"abi_ctypes: FAIL terrain overlay set: {last_error(lib)}")
+                    failures += 1
+            seam_fixture = read_fixture("blended")
+            tid, _desc, _keep = create_terrain(seam_fixture)
+            if tid is not None:
+                if not frames(8):
+                    failures += 1
+                for frame in range(120):
+                    t = frame / 119.0
+                    x = -24.0 + 48.0 * t
+                    z = 78.0 - 56.0 * t
+                    sample = ctypes.c_float(0.0)
+                    ahead = ctypes.c_float(0.0)
+                    if lib.mr_terrain_sample_height(handle, tid, x, z,
+                                                    ctypes.byref(sample)) != MR_OK \
+                            or lib.mr_terrain_sample_height(handle, tid, x, z - 30.0,
+                                                            ctypes.byref(ahead)) != MR_OK:
+                        print("abi_ctypes: FAIL terrain seam sample")
+                        failures += 1
+                        break
+                    if not set_view((x, sample.value + 3.2, z),
+                                    (x, ahead.value + 0.6, z - 30.0)):
+                        failures += 1
+                        break
+                    if not frames(1):
+                        failures += 1
+                        break
+                    if not shoot(f"seam-{frame:03d}"):
+                        failures += 1
+                        break
+                if lib.mr_terrain_destroy(handle, tid) != MR_OK:
+                    failures += 1
+                overlay_value.debug_view = 0
+                lib.mr_set_overlay_params(handle, ctypes.byref(overlay_value))
+                for entity_index in range(entity_total_value):
+                    if lib.mr_entity_set_visible(handle, entity_index, 1) != MR_OK:
+                        print("abi_ctypes: FAIL terrain seam restore")
+                        failures += 1
+                        break
+                print("abi_ctypes: terrain: seam sweep captured 120 frame(s)")
+
+            print("abi_ctypes: terrain: flat / steep / blended / mountain / "
+                  "zero / layer0 / fallback / seam captured")
+        else:
+            print("abi_ctypes: terrain: no --capture, the draw legs were skipped")
+    finally:
+        lib.mr_destroy(handle)
+
+    if failures:
+        print(f"abi_ctypes: terrain: FAIL ({failures} problem(s))")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -6050,7 +6773,7 @@ def main() -> int:
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
-                 "world-sources", "ticks", "structure", "csm"),
+                 "world-sources", "ticks", "structure", "csm", "terrain"),
         default="both")
     args = parser.parse_args()
 
@@ -6130,6 +6853,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "csm":
         failures += run_csm_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "terrain":
+        failures += run_terrain_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

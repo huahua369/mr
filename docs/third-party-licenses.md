@@ -156,7 +156,7 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 
 ## 5. 样例资产逐项记录
 
-`assets/`（37 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 157 份、21,190,800 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（50 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 170 份、22,986,980 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -192,11 +192,24 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 | `assets/models/scale_block_small.glb` | 868164 | `tools/generate_scale_assets.py` | 本项目 |
 | `assets/models/scale_block_small_lod0.glb` | 854576 | `tools/generate_scale_assets.py` | 本项目 |
 | `assets/models/skinning_showcase.glb` | 53756 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/models/terrain_village.glb` | 56532 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/models/transparency_showcase.glb` | 121120 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/外部 资产/外部场景.gltf` | 2508 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/外部 资产/纹理 图像.png` | 5993 | `tools/generate_test_assets.py` | 本项目 |
 | `assets/models/外部 资产/网格 数据.bin` | 6836 | `tools/generate_test_assets.py` | 本项目 |
+| `assets/terrain/terrain_blended.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/terrain/terrain_flat.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/terrain/terrain_mountain.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/terrain/terrain_steep.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/textures/checker.bmp` | 196662 | 仓库初始提交 `e40db72` 即存在，仓库内无生成脚本、无外部下载记录 | 本项目 |
+| `assets/textures/terrain_grass_albedo.png` | 7236 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_grass_normal.png` | 6419 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_rock_albedo.png` | 7200 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_rock_normal.png` | 1089 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_sand_albedo.png` | 7247 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_sand_normal.png` | 2482 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_snow_albedo.png` | 9178 | `tools/generate_terrain_assets.py` | 本项目 |
+| `assets/textures/terrain_snow_normal.png` | 3517 | `tools/generate_terrain_assets.py` | 本项目 |
 | `tests/fixtures/animation_sampling.glb` | 6948 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/bad_accessor.gltf` | 1029 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/case_key.gltf` | 1686 | `tools/generate_test_assets.py` | 本项目 |
@@ -286,8 +299,8 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 | `tests/fixtures/material_shading_extensions.glb` | 16444 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_texcoord_override.glb` | 2492 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_transmission_extensions.glb` | 16948 | `tools/generate_test_assets.py` | 本项目 |
-| `tests/fixtures/material_variants_duplicate.glb` | 2504 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/material_variants.glb` | 8236 | `tools/generate_test_assets.py` | 本项目 |
+| `tests/fixtures/material_variants_duplicate.glb` | 2504 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/minimal_cube.glb` | 1944 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/missing_image.gltf` | 1692 | `tools/generate_test_assets.py` | 本项目 |
 | `tests/fixtures/missing_normals.gltf` | 1199 | `tools/generate_test_assets.py` | 本项目 |
@@ -319,7 +332,6 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 | `tests/outside.png` | 190 | `tools/generate_test_assets.py` | 本项目 |
 
 将来往 `assets/` 或 `tests/fixtures/` 放任何第三方资产，必须先在表里登记来源与许可，否则门禁的集合相等检查直接失败。
-
 ## 6. 发布包交付要求
 
 发布包（M4-04）必须同时交付：`LICENSES/` 全部 30 份文本、本文档、以及 `mr.exe` 与其旁的 `assets/`/`shaders/`。理由：Zlib 与 MIT 要求声明不得移除、BSD-3-Clause 要求在随制品分发的文档中重现、Apache-2.0 要求附许可证副本。若将来改用 `x64-windows` 动态三元组，第三方 DLL 本身也是分发物，声明覆盖范围要连同本文重跑门禁重定。

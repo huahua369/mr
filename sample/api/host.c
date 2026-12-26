@@ -27,7 +27,7 @@ static void usage(void)
         "                   [--visibility-gaps]\n"
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
-        "                   [--sprites] [--ticks] [--structure] [--csm]\n",
+        "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n",
         stderr);
 }
 
@@ -5317,6 +5317,647 @@ static int csm_arm(MrRenderer* renderer, const char* model, int32_t scene_index,
     return 0;
 }
 
+/* The terrain arm (M22-03). It copies a fixture grid through the public
+ * descriptor, proves the CPU height copy is independent of the host buffer,
+ * round-trips the visible / cast_shadows / lod_bias switches with their clamp
+ * and refusal rules, samples and ray-casts the height field, and (with
+ * --capture) renders the four fixture terrains, the zero-weight and explicit
+ * layer-0 fallback, a missing layer texture, and the 120-frame seam sweep. */
+#define TERRAIN_EXPECT(condition, text) ARM_EXPECT("terrain", condition, text)
+#define TERRAIN_REFUSE(entry, call) ARM_REFUSE("terrain", entry, call, refusals)
+
+typedef struct TerrainFixture
+{
+    uint32_t height_width;
+    uint32_t height_height;
+    uint32_t splat_width;
+    uint32_t splat_height;
+    uint32_t layer_count;
+    float spacing;
+    float origin_x;
+    float origin_z;
+    float tiling[4];
+    float roughness[4];
+    float* heights;
+    unsigned char* splat_rgba;
+} TerrainFixture;
+
+static int terrain_near(float a, float b, float tolerance)
+{
+    return fabsf(a - b) <= tolerance;
+}
+
+static uint32_t terrain_le32(const unsigned char* bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) |
+        ((uint32_t)bytes[3] << 24);
+}
+
+static float terrain_lef32(const unsigned char* bytes)
+{
+    const uint32_t bits = terrain_le32(bytes);
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void terrain_release_fixture(TerrainFixture* fixture)
+{
+    free(fixture->heights);
+    free(fixture->splat_rgba);
+    fixture->heights = NULL;
+    fixture->splat_rgba = NULL;
+}
+
+static int terrain_read_fixture(const char* name, TerrainFixture* fixture)
+{
+    unsigned char header[72];
+    char path[600];
+    FILE* file;
+    size_t height_bytes;
+    size_t splat_bytes;
+    int written;
+    int layer;
+
+#ifdef MR_HOST_ASSET_ROOT
+    written = snprintf(path, sizeof(path), "%s/assets/terrain/terrain_%s.tbin",
+        MR_HOST_ASSET_ROOT, name);
+#else
+    written = snprintf(path, sizeof(path), "assets/terrain/terrain_%s.tbin", name);
+#endif
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        fprintf(stderr, "mr_api_host: terrain: fixture path too long for %s\n", name);
+        return 0;
+    }
+    file = fopen(path, "rb");
+    if (!file) {
+        fprintf(stderr, "mr_api_host: terrain: could not open %s\n", path);
+        return 0;
+    }
+    memset(fixture, 0, sizeof(*fixture));
+    if (fread(header, 1, sizeof(header), file) != sizeof(header) ||
+        memcmp(header, "MTR1", 4) != 0) {
+        fprintf(stderr, "mr_api_host: terrain: bad fixture header in %s\n", path);
+        fclose(file);
+        return 0;
+    }
+    fixture->height_width = terrain_le32(header + 4);
+    fixture->height_height = terrain_le32(header + 8);
+    fixture->splat_width = terrain_le32(header + 12);
+    fixture->splat_height = terrain_le32(header + 16);
+    fixture->layer_count = terrain_le32(header + 20);
+    fixture->spacing = terrain_lef32(header + 28);
+    fixture->origin_x = terrain_lef32(header + 32);
+    fixture->origin_z = terrain_lef32(header + 36);
+    for (layer = 0; layer < 4; ++layer) {
+        fixture->tiling[layer] = terrain_lef32(header + 40 + 4 * layer);
+        fixture->roughness[layer] = terrain_lef32(header + 56 + 4 * layer);
+    }
+    if (fixture->height_width < 2u || fixture->height_width > MR_TERRAIN_MAX_HEIGHT ||
+        fixture->height_height < 2u || fixture->height_height > MR_TERRAIN_MAX_HEIGHT ||
+        (uint64_t)fixture->height_width * fixture->height_height >
+            (uint64_t)MR_TERRAIN_MAX_HEIGHT * MR_TERRAIN_MAX_HEIGHT ||
+        fixture->splat_width < 1u || fixture->splat_width > MR_TERRAIN_MAX_SPLAT ||
+        fixture->splat_height < 1u || fixture->splat_height > MR_TERRAIN_MAX_SPLAT ||
+        fixture->layer_count < 1u || fixture->layer_count > MR_TERRAIN_MAX_LAYERS) {
+        fprintf(stderr, "mr_api_host: terrain: fixture dimensions out of range in %s\n", path);
+        fclose(file);
+        return 0;
+    }
+    height_bytes = (size_t)fixture->height_width * fixture->height_height * sizeof(float);
+    splat_bytes = (size_t)fixture->splat_width * fixture->splat_height * 4u;
+    fixture->heights = (float*)malloc(height_bytes);
+    fixture->splat_rgba = (unsigned char*)malloc(splat_bytes);
+    if (!fixture->heights || !fixture->splat_rgba ||
+        fread(fixture->heights, 1, height_bytes, file) != height_bytes ||
+        fread(fixture->splat_rgba, 1, splat_bytes, file) != splat_bytes) {
+        fprintf(stderr, "mr_api_host: terrain: truncated fixture %s\n", path);
+        fclose(file);
+        terrain_release_fixture(fixture);
+        return 0;
+    }
+    fclose(file);
+    return 1;
+}
+
+static void terrain_fill_desc(const TerrainFixture* fixture, MrTerrainDesc* desc)
+{
+    static const char* const albedo[4] = {
+        "assets/textures/terrain_grass_albedo.png",
+        "assets/textures/terrain_rock_albedo.png",
+        "assets/textures/terrain_sand_albedo.png",
+        "assets/textures/terrain_snow_albedo.png"
+    };
+    static const char* const normal[4] = {
+        "assets/textures/terrain_grass_normal.png",
+        "assets/textures/terrain_rock_normal.png",
+        "assets/textures/terrain_sand_normal.png",
+        "assets/textures/terrain_snow_normal.png"
+    };
+    MrTerrainDesc value = MR_TERRAIN_DESC_INIT;
+    int layer;
+
+    value.size = (uint32_t)sizeof(MrTerrainDesc);
+    value.height_width = fixture->height_width;
+    value.height_height = fixture->height_height;
+    value.splat_width = fixture->splat_width;
+    value.splat_height = fixture->splat_height;
+    value.layer_count = fixture->layer_count;
+    value.spacing = fixture->spacing;
+    value.origin_x = fixture->origin_x;
+    value.origin_z = fixture->origin_z;
+    value.heights = fixture->heights;
+    value.splat_rgba = fixture->splat_rgba;
+    for (layer = 0; layer < 4; ++layer) {
+        if ((uint32_t)layer < fixture->layer_count) {
+            value.layer_albedo[layer] = albedo[layer];
+            value.layer_normal[layer] = normal[layer];
+        }
+        value.layer_tiling[layer] = fixture->tiling[layer];
+        value.layer_roughness[layer] = fixture->roughness[layer];
+    }
+    *desc = value;
+}
+
+static int terrain_shoot(MrRenderer* renderer, const char* capture, const char* suffix)
+{
+    char path[600];
+    const int written = snprintf(path, sizeof(path), "%s-terrain-%s.bmp", capture, suffix);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return 0;
+    }
+    return mr_capture(renderer, path) == MR_OK;
+}
+
+static int terrain_arm(MrRenderer* renderer, const char* model, int32_t scene_index, const char* capture)
+{
+    static const char* const fixture_names[4] = { "flat", "steep", "blended", "mountain" };
+    static const float pose_eye[4][3] = {
+        { 0.0f, 8.0f, 74.0f }, { -38.0f, 52.0f, 86.0f },
+        { 38.0f, 16.0f, 78.0f }, { -12.0f, 48.0f, 98.0f }
+    };
+    static const float pose_target[4][3] = {
+        { 0.0f, 0.0f, 0.0f }, { 6.0f, 24.0f, 16.0f },
+        { 0.0f, 3.0f, -8.0f }, { -8.0f, 10.0f, -5.0f }
+    };
+    TerrainFixture blended;
+    TerrainFixture fixture;
+    MrTerrainDesc desc = MR_TERRAIN_DESC_INIT;
+    MrTerrainDesc bad = MR_TERRAIN_DESC_INIT;
+    MrTerrainParams params = MR_TERRAIN_PARAMS_INIT;
+    MrTerrainParams readback = MR_TERRAIN_PARAMS_INIT;
+    MrSceneResourceParams resource = MR_SCENE_RESOURCE_PARAMS_INIT;
+    MrOverlayParams overlay = MR_OVERLAY_PARAMS_INIT;
+    MrShadowParams shadow = MR_SHADOW_PARAMS_INIT;
+    uint32_t terrain_id = 0u;
+    uint32_t again = 0u;
+    uint32_t entity_total = 0u;
+    uint32_t entity_index = 0u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int index;
+    int frame;
+    int captured = 0;
+
+    if (!wait_for_scene(renderer, "terrain", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: terrain: the village arrived after %d frame(s)\n", waited);
+    memset(&blended, 0, sizeof(blended));
+    if (!terrain_read_fixture("blended", &blended)) {
+        return 1;
+    }
+
+    /* Four cascades first: the terrain draws into the shadow pass and casts
+     * against the same cascade set as the village buildings. */
+    resource.size = (uint32_t)sizeof(resource);
+    TERRAIN_EXPECT(mr_get_scene_resource_params(renderer, &resource) == MR_OK,
+        "the scene resource get failed");
+    resource.shadow_cascades = 4u;
+    TERRAIN_EXPECT(mr_set_scene_resource_params(renderer, &resource) == MR_OK,
+        "the four-cascade request failed");
+    if (!swap_and_wait(renderer, model, scene_index, "terrain", &waited)) {
+        terrain_release_fixture(&blended);
+        return 1;
+    }
+    /* The cascade endpoint stops at the 120 m the village occupies; left at 0
+     * the four cascades stretch to the camera far plane (tens of km) and no
+     * building shadow resolves on the terrain. */
+    shadow.size = (uint32_t)sizeof(shadow);
+    TERRAIN_EXPECT(mr_get_shadow_params(renderer, &shadow) == MR_OK,
+        "the terrain shadow get failed");
+    shadow.cascade_max_distance = 120.0f;
+    shadow.cascade_blend = 0.25f;
+    TERRAIN_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK,
+        "the terrain cascade range failed");
+    shadow.size = (uint32_t)sizeof(shadow);
+    TERRAIN_EXPECT(mr_get_shadow_params(renderer, &shadow) == MR_OK &&
+            terrain_near(shadow.cascade_max_distance, 120.0f, 1e-3f) &&
+            terrain_near(shadow.cascade_blend, 0.25f, 1e-3f),
+        "the cascade range did not read back");
+
+    /* Device-free guards: every malformed descriptor is refused before it can
+     * touch the GPU or leave an id behind. */
+    terrain_fill_desc(&blended, &desc);
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(NULL, &desc, &terrain_id));
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, NULL, &terrain_id));
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &desc, NULL));
+    bad = desc;
+    bad.size = (uint32_t)(MR_TERRAIN_DESC_V0_SIZE - 1u);
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.reserved = 1u;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.height_width = 1u;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.layer_count = 5u;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.spacing = 0.0f;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.heights = NULL;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.splat_rgba = NULL;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.layer_albedo[1] = NULL;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &bad, &terrain_id));
+    TERRAIN_EXPECT(terrain_id == 0u, "a refused create wrote out_terrain");
+
+    if (mr_terrain_create(renderer, &desc, &terrain_id) != MR_OK) {
+        report("mr_terrain_create");
+        terrain_release_fixture(&blended);
+        return 1;
+    }
+
+    readback.size = (uint32_t)sizeof(readback);
+    TERRAIN_EXPECT(mr_terrain_get_params(renderer, terrain_id, &readback) == MR_OK &&
+            readback.visible == 1u && readback.cast_shadows == 1u &&
+            same_float(readback.lod_bias, 0.0f),
+        "the terrain defaults are not 1 / 1 / 0");
+    params.size = (uint32_t)sizeof(params);
+    params.visible = 0u;
+    params.cast_shadows = 0u;
+    params.lod_bias = 99.0f;
+    TERRAIN_EXPECT(mr_terrain_set_params(renderer, terrain_id, &params) == MR_OK,
+        "the terrain params write failed");
+    readback.size = (uint32_t)sizeof(readback);
+    TERRAIN_EXPECT(mr_terrain_get_params(renderer, terrain_id, &readback) == MR_OK &&
+            readback.visible == 0u && readback.cast_shadows == 0u &&
+            same_float(readback.lod_bias, 4.0f),
+        "lod_bias did not clamp to 4");
+    params.lod_bias = -99.0f;
+    TERRAIN_EXPECT(mr_terrain_set_params(renderer, terrain_id, &params) == MR_OK,
+        "the low lod_bias write failed");
+    readback.size = (uint32_t)sizeof(readback);
+    TERRAIN_EXPECT(mr_terrain_get_params(renderer, terrain_id, &readback) == MR_OK &&
+            same_float(readback.lod_bias, -4.0f),
+        "lod_bias did not clamp to -4");
+    params.visible = 1u;
+    params.cast_shadows = 1u;
+    params.lod_bias = NAN;
+    TERRAIN_REFUSE("mr_terrain_set_params",
+        mr_terrain_set_params(renderer, terrain_id, &params));
+    readback.size = (uint32_t)sizeof(readback);
+    TERRAIN_EXPECT(mr_terrain_get_params(renderer, terrain_id, &readback) == MR_OK &&
+            readback.visible == 0u && readback.cast_shadows == 0u &&
+            same_float(readback.lod_bias, -4.0f),
+        "a refused NaN write moved the terrain params");
+    params.visible = 1u;
+    params.cast_shadows = 1u;
+    params.lod_bias = 0.0f;
+    TERRAIN_EXPECT(mr_terrain_set_params(renderer, terrain_id, &params) == MR_OK,
+        "restoring the terrain params failed");
+
+    /* Sampling: the origin and the half-cell bilinear midpoint, then the two
+     * refusals. */
+    {
+        const uint32_t width = blended.height_width;
+        const float expected_origin = blended.heights[0];
+        const float expected_mid = (blended.heights[0] + blended.heights[1] +
+            blended.heights[width] + blended.heights[width + 1u]) * 0.25f;
+        float sample = -999.0f;
+        TERRAIN_EXPECT(mr_terrain_sample_height(renderer, terrain_id,
+                blended.origin_x, blended.origin_z, &sample) == MR_OK &&
+                terrain_near(sample, expected_origin, 1e-3f),
+            "the origin sample is not the first height");
+        sample = -999.0f;
+        TERRAIN_EXPECT(mr_terrain_sample_height(renderer, terrain_id,
+                blended.origin_x + 0.5f * blended.spacing,
+                blended.origin_z + 0.5f * blended.spacing, &sample) == MR_OK &&
+                terrain_near(sample, expected_mid, 1e-3f),
+            "the half-cell sample is not the bilinear midpoint");
+        sample = -777.0f;
+        TERRAIN_REFUSE("mr_terrain_sample_height",
+            mr_terrain_sample_height(renderer, terrain_id, 150.0f, 0.0f, &sample));
+        TERRAIN_EXPECT(sample == -777.0f, "an out-of-range sample wrote out_height");
+        TERRAIN_REFUSE("mr_terrain_sample_height",
+            mr_terrain_sample_height(renderer, terrain_id, 0.0f, 0.0f, NULL));
+    }
+
+    /* Ray casts against the center of the blended grid. */
+    {
+        const uint32_t width = blended.height_width;
+        const float center_h = blended.heights[100u * width + 100u];
+        MrRay ray = MR_RAY_INIT;
+        MrRayHit hit = MR_RAY_HIT_INIT;
+        ray.size = (uint32_t)sizeof(ray);
+        ray.origin[0] = 0.0f;
+        ray.origin[1] = center_h + 40.0f;
+        ray.origin[2] = 0.0f;
+        ray.direction[0] = 0.0f;
+        ray.direction[1] = -2.0f;
+        ray.direction[2] = 0.0f;
+        hit.size = (uint32_t)sizeof(hit);
+        TERRAIN_EXPECT(mr_terrain_raycast(renderer, terrain_id, &ray, &hit) == MR_OK &&
+                hit.hit == 1u,
+            "the downward terrain raycast missed");
+        TERRAIN_EXPECT(terrain_near(hit.position[1], center_h, 1e-2f) &&
+                terrain_near(hit.position[0], 0.0f, 2e-2f) &&
+                terrain_near(hit.position[2], 0.0f, 2e-2f),
+            "the terrain raycast position is off");
+        TERRAIN_EXPECT(terrain_near(hit.uv[0], 0.5f, 2e-2f) &&
+                terrain_near(hit.uv[1], 0.5f, 2e-2f),
+            "the terrain raycast uv is not the splat centre");
+        TERRAIN_EXPECT(terrain_near(hit.t, 40.0f, 1e-2f), "the terrain raycast t is not 40");
+        TERRAIN_EXPECT(hit.entity_id == MR_ENTITY_ID_NONE &&
+                hit.entity_index == MR_ENTITY_INDEX_NONE &&
+                hit.primitive == UINT32_MAX && hit.triangle == UINT32_MAX &&
+                hit.barycentric[0] == 0.0f && hit.barycentric[1] == 0.0f,
+            "the terrain raycast sentinels or barycentric are wrong");
+        TERRAIN_EXPECT(hit.normal[1] > 0.5f, "the terrain raycast normal does not face up");
+        ray.origin[1] = center_h + 5.0f;
+        ray.direction[1] = 1.0f;
+        hit.hit = 7u;
+        hit.t = 9.0f;
+        TERRAIN_EXPECT(mr_terrain_raycast(renderer, terrain_id, &ray, &hit) == MR_OK &&
+                hit.hit == 0u && hit.t == 0.0f && hit.position[1] == 0.0f &&
+                hit.entity_id == MR_ENTITY_ID_NONE &&
+                hit.entity_index == MR_ENTITY_INDEX_NONE &&
+                hit.primitive == 0u && hit.triangle == 0u,
+            "the upward terrain raycast did not clear the hit record");
+        ray.direction[0] = 0.0f;
+        ray.direction[1] = 0.0f;
+        ray.direction[2] = 0.0f;
+        TERRAIN_REFUSE("mr_terrain_raycast",
+            mr_terrain_raycast(renderer, terrain_id, &ray, &hit));
+        TERRAIN_REFUSE("mr_terrain_raycast",
+            mr_terrain_raycast(renderer, terrain_id, NULL, &hit));
+    }
+
+    /* Copy proof: mutating the host's input buffers after create must not move
+     * the CPU field the renderer kept. */
+    {
+        const uint32_t width = blended.height_width;
+        const float expected = blended.heights[50u * width + 50u];
+        const float sx = blended.origin_x + 50.0f * blended.spacing;
+        const float sz = blended.origin_z + 50.0f * blended.spacing;
+        float sample = -999.0f;
+        blended.heights[50u * width + 50u] += 1000.0f;
+        blended.splat_rgba[0] = 0u;
+        TERRAIN_EXPECT(mr_terrain_sample_height(renderer, terrain_id, sx, sz, &sample) == MR_OK &&
+                terrain_near(sample, expected, 1e-3f),
+            "the terrain did not copy the host height buffer");
+    }
+
+    readback.size = (uint32_t)sizeof(readback);
+    TERRAIN_REFUSE("mr_terrain_get_params", mr_terrain_get_params(renderer, 9999u, &readback));
+    TERRAIN_REFUSE("mr_terrain_set_params", mr_terrain_set_params(renderer, 9999u, &params));
+    TERRAIN_REFUSE("mr_terrain_destroy", mr_terrain_destroy(renderer, 9999u));
+    TERRAIN_REFUSE("mr_terrain_destroy", mr_terrain_destroy(NULL, terrain_id));
+    TERRAIN_REFUSE("mr_terrain_get_params", mr_terrain_get_params(NULL, terrain_id, &readback));
+    again = 0u;
+    TERRAIN_REFUSE("mr_terrain_create", mr_terrain_create(renderer, &desc, &again));
+    TERRAIN_EXPECT(again == 0u, "a refused second terrain wrote out_terrain");
+
+    TERRAIN_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+        "the terrain destroy failed");
+    readback.size = (uint32_t)sizeof(readback);
+    TERRAIN_REFUSE("mr_terrain_get_params", mr_terrain_get_params(renderer, terrain_id, &readback));
+
+    /* Ids are not reused, and a successful scene adopt clears the terrain. */
+    again = 0u;
+    TERRAIN_EXPECT(mr_terrain_create(renderer, &desc, &again) == MR_OK && again != terrain_id,
+        "a destroyed terrain id was reused");
+    if (again != 0u) {
+        TERRAIN_EXPECT(mr_load_model(renderer, model, scene_index) == MR_OK &&
+                wait_for_scene(renderer, "terrain", &waited),
+            "the terrain adopt reload failed");
+        readback.size = (uint32_t)sizeof(readback);
+        TERRAIN_REFUSE("mr_terrain_get_params", mr_terrain_get_params(renderer, again, &readback));
+    } else {
+        ++failures;
+    }
+
+    printf("mr_api_host: terrain: API round trips held, clamped lod [-4, 4], %d refusal(s)\n",
+        refusals);
+
+    if (capture) {
+        for (index = 0; index < 4; ++index) {
+            memset(&fixture, 0, sizeof(fixture));
+            if (!terrain_read_fixture(fixture_names[index], &fixture)) {
+                ++failures;
+                continue;
+            }
+            terrain_fill_desc(&fixture, &bad);
+            terrain_id = 0u;
+            if (mr_terrain_create(renderer, &bad, &terrain_id) != MR_OK) {
+                report("mr_terrain_create fixture");
+                ++failures;
+                terrain_release_fixture(&fixture);
+                continue;
+            }
+            TERRAIN_EXPECT(csm_set_view(renderer,
+                    pose_eye[index][0], pose_eye[index][1], pose_eye[index][2],
+                    pose_target[index][0], pose_target[index][1], pose_target[index][2]) &&
+                    run_frames(renderer, 16, "terrain") &&
+                    terrain_shoot(renderer, capture, fixture_names[index]),
+                "a fixture pose or capture failed");
+            if (index == 2 || index == 3) {
+                shadow.size = (uint32_t)sizeof(shadow);
+                TERRAIN_EXPECT(mr_get_shadow_params(renderer, &shadow) == MR_OK,
+                    "the terrain shadow get failed");
+                shadow.shadows = 0u;
+                TERRAIN_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK &&
+                        run_frames(renderer, 2, "terrain"),
+                    "the no-shadow switch failed");
+                {
+                    char suffix[32];
+                    snprintf(suffix, sizeof(suffix), "%s-noshadow", fixture_names[index]);
+                    TERRAIN_EXPECT(terrain_shoot(renderer, capture, suffix),
+                        "the no-shadow terrain capture failed");
+                }
+                shadow.shadows = 1u;
+                TERRAIN_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK,
+                    "restoring shadows failed");
+            }
+            TERRAIN_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+                "a fixture terrain destroy failed");
+            terrain_release_fixture(&fixture);
+        }
+
+        /* All-zero splat weights fall back to layer 0; explicit layer 0 matches. */
+        memset(&fixture, 0, sizeof(fixture));
+        if (terrain_read_fixture("blended", &fixture)) {
+            memset(fixture.splat_rgba, 0,
+                (size_t)fixture.splat_width * fixture.splat_height * 4u);
+            terrain_fill_desc(&fixture, &bad);
+            terrain_id = 0u;
+            if (mr_terrain_create(renderer, &bad, &terrain_id) == MR_OK) {
+                TERRAIN_EXPECT(csm_set_view(renderer, 38.0f, 16.0f, 78.0f, 0.0f, 3.0f, -8.0f) &&
+                        run_frames(renderer, 12, "terrain") &&
+                        terrain_shoot(renderer, capture, "zero"),
+                    "the zero-weight capture failed");
+                TERRAIN_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+                    "the zero-weight terrain destroy failed");
+            } else {
+                report("mr_terrain_create zero");
+                ++failures;
+            }
+        } else {
+            ++failures;
+        }
+        terrain_release_fixture(&fixture);
+
+        memset(&fixture, 0, sizeof(fixture));
+        if (terrain_read_fixture("blended", &fixture)) {
+            size_t offset;
+            for (offset = 0; offset < (size_t)fixture.splat_width * fixture.splat_height * 4u;
+                 offset += 4u) {
+                fixture.splat_rgba[offset] = 255u;
+                fixture.splat_rgba[offset + 1u] = 0u;
+                fixture.splat_rgba[offset + 2u] = 0u;
+                fixture.splat_rgba[offset + 3u] = 0u;
+            }
+            terrain_fill_desc(&fixture, &bad);
+            terrain_id = 0u;
+            if (mr_terrain_create(renderer, &bad, &terrain_id) == MR_OK) {
+                TERRAIN_EXPECT(csm_set_view(renderer, 38.0f, 16.0f, 78.0f, 0.0f, 3.0f, -8.0f) &&
+                        run_frames(renderer, 12, "terrain") &&
+                        terrain_shoot(renderer, capture, "layer0"),
+                    "the layer-0 capture failed");
+                TERRAIN_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+                    "the layer-0 terrain destroy failed");
+            } else {
+                report("mr_terrain_create layer0");
+                ++failures;
+            }
+        } else {
+            ++failures;
+        }
+        terrain_release_fixture(&fixture);
+
+        /* A missing layer texture must not fail the create: the fallback draws. */
+        memset(&fixture, 0, sizeof(fixture));
+        if (terrain_read_fixture("blended", &fixture)) {
+            terrain_fill_desc(&fixture, &bad);
+            bad.layer_albedo[1] = "assets/textures/terrain_missing_layer.png";
+            terrain_id = 0u;
+            if (mr_terrain_create(renderer, &bad, &terrain_id) == MR_OK) {
+                TERRAIN_EXPECT(csm_set_view(renderer, 38.0f, 16.0f, 78.0f, 0.0f, 3.0f, -8.0f) &&
+                        run_frames(renderer, 12, "terrain") &&
+                        terrain_shoot(renderer, capture, "fallback"),
+                    "the fallback terrain capture failed");
+                TERRAIN_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+                    "the fallback terrain destroy failed");
+                printf("mr_api_host: terrain: missing layer fell back and create stayed MR_OK\n");
+            } else {
+                report("mr_terrain_create fallback");
+                ++failures;
+            }
+        } else {
+            ++failures;
+        }
+        terrain_release_fixture(&fixture);
+
+        /* 120-frame seam sweep in the material debug view: cracks would show
+         * the sky through the terrain sheet at the ring boundaries. The scene
+         * nodes are hidden for the sweep so the only non-terrain pixels in the
+         * ground band are sky showing through a gap. */
+        TERRAIN_EXPECT(mr_entity_count(renderer, &entity_total) == MR_OK && entity_total > 0u,
+            "the seam entity count failed");
+        for (entity_index = 0u; entity_index < entity_total; ++entity_index) {
+            TERRAIN_EXPECT(mr_entity_set_visible(renderer, entity_index, 0u) == MR_OK,
+                "hiding a scene node for the seam sweep failed");
+        }
+        overlay.size = (uint32_t)sizeof(overlay);
+        TERRAIN_EXPECT(mr_get_overlay_params(renderer, &overlay) == MR_OK,
+            "the terrain overlay get failed");
+        overlay.debug_view = 4u;
+        TERRAIN_EXPECT(mr_set_overlay_params(renderer, &overlay) == MR_OK,
+            "the material debug view write failed");
+        memset(&fixture, 0, sizeof(fixture));
+        if (terrain_read_fixture("blended", &fixture)) {
+            terrain_fill_desc(&fixture, &bad);
+            terrain_id = 0u;
+            if (mr_terrain_create(renderer, &bad, &terrain_id) == MR_OK) {
+                if (!run_frames(renderer, 8, "terrain")) {
+                    ++failures;
+                }
+                for (frame = 0; frame < 120; ++frame) {
+                    const float t = (float)frame / 119.0f;
+                    const float x = -24.0f + 48.0f * t;
+                    const float z = 78.0f - 56.0f * t;
+                    float sample = 0.0f;
+                    float ahead = 0.0f;
+                    char suffix[32];
+                    if (mr_terrain_sample_height(renderer, terrain_id, x, z, &sample) != MR_OK ||
+                        mr_terrain_sample_height(renderer, terrain_id, x, z - 30.0f, &ahead) != MR_OK) {
+                        TERRAIN_EXPECT(0, "the seam sample failed");
+                        break;
+                    }
+                    if (!csm_set_view(renderer, x, sample + 3.2f, z, x, ahead + 0.6f, z - 30.0f) ||
+                        !run_frames(renderer, 1, "terrain")) {
+                        ++failures;
+                        break;
+                    }
+                    snprintf(suffix, sizeof(suffix), "seam-%03d", frame);
+                    if (!terrain_shoot(renderer, capture, suffix)) {
+                        TERRAIN_EXPECT(0, "a seam capture failed");
+                        break;
+                    }
+                    ++captured;
+                }
+                TERRAIN_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+                    "the seam terrain destroy failed");
+            } else {
+                report("mr_terrain_create seam");
+                ++failures;
+            }
+        } else {
+            ++failures;
+        }
+        terrain_release_fixture(&fixture);
+        overlay.debug_view = 0u;
+        TERRAIN_EXPECT(mr_set_overlay_params(renderer, &overlay) == MR_OK,
+            "restoring the overlay view failed");
+        for (entity_index = 0u; entity_index < entity_total; ++entity_index) {
+            TERRAIN_EXPECT(mr_entity_set_visible(renderer, entity_index, 1u) == MR_OK,
+                "restoring a scene node after the seam sweep failed");
+        }
+        TERRAIN_EXPECT(captured == 120, "the seam sweep stopped early");
+        printf("mr_api_host: terrain: seam sweep captured %d frame(s)\n", captured);
+        printf("mr_api_host: terrain: flat / steep / blended / mountain / zero / layer0 / "
+            "fallback / seam captured\n");
+    } else {
+        printf("mr_api_host: terrain: no --capture, the draw legs were skipped\n");
+    }
+
+    terrain_release_fixture(&blended);
+
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: terrain: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: terrain: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -5347,6 +5988,7 @@ int main(int argc, char** argv)
     int want_ticks = 0;
     int want_structure = 0;
     int want_csm = 0;
+    int want_terrain = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -5463,6 +6105,10 @@ int main(int argc, char** argv)
             want_csm = 1;
             continue;
         }
+        if (strcmp(argument, "--terrain") == 0) {
+            want_terrain = 1;
+            continue;
+        }
         if (strcmp(argument, "--retain") == 0) {
             desc.retain_geometry = 1u;
             retained = 1;
@@ -5556,6 +6202,12 @@ int main(int argc, char** argv)
      * rebuilds the shadow texture array, so it needs the path by name. */
     if (want_csm && !model) {
         fputs("mr_api_host: --csm needs --model PATH\n", stderr);
+        return 1;
+    }
+    /* The terrain arm copies a height grid and renders four fixture terrains,
+     * so it takes the village path by name like the cascade arm. */
+    if (want_terrain && !model) {
+        fputs("mr_api_host: --terrain needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -5742,6 +6394,11 @@ int main(int argc, char** argv)
     }
 
     if (want_csm && csm_arm(renderer, model, desc.scene_index, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_terrain && terrain_arm(renderer, model, desc.scene_index, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

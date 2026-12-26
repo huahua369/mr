@@ -1204,6 +1204,7 @@ bool Renderer::initialize(
 
     sceneReady_ = true;
     // A different scene has no relationship to the retained history.
+    invalidateTerrainForSceneAdopt();
     resetTaaHistory();
     ++worldGeneration_;
     logSceneSummary(loadMs);
@@ -1511,28 +1512,52 @@ void Renderer::logResidentMemory() const
 
     const std::size_t total = geometry + index + images + instances + palette + morph +
         overlays + shadowMap + sky + ibl + post + targets + clusters;
+    const std::size_t terrain = terrain_ ? terrain_->residentBytes : 0;
     const auto mib = [](std::size_t bytes) {
         return static_cast<double>(bytes) / (1024.0 * 1024.0);
     };
-    logInfo(
-        "Resident GPU memory: %.2f MiB (geometry %.2f, index %.2f, images+mips %.2f, "
-        "instances %.2f, palette %.2f, morph %.2f, overlays %.2f, shadow map %.2f, "
-        "sky %.2f, IBL %.2f, post %.2f, targets x%zu %.2f, clusters %.2f)",
-        mib(total),
-        mib(geometry),
-        mib(index),
-        mib(images),
-        mib(instances),
-        mib(palette),
-        mib(morph),
-        mib(overlays),
-        mib(shadowMap),
-        mib(sky),
-        mib(ibl),
-        mib(post),
-        kFramesInFlight,
-        mib(targets),
-        mib(clusters));
+    if (terrain) {
+        logInfo(
+            "Resident GPU memory: %.2f MiB (geometry %.2f, index %.2f, images+mips %.2f, "
+            "instances %.2f, palette %.2f, morph %.2f, overlays %.2f, shadow map %.2f, "
+            "sky %.2f, IBL %.2f, post %.2f, targets x%zu %.2f, clusters %.2f, terrain %.2f)",
+            mib(total + terrain),
+            mib(geometry),
+            mib(index),
+            mib(images),
+            mib(instances),
+            mib(palette),
+            mib(morph),
+            mib(overlays),
+            mib(shadowMap),
+            mib(sky),
+            mib(ibl),
+            mib(post),
+            kFramesInFlight,
+            mib(targets),
+            mib(clusters),
+            mib(terrain));
+    } else {
+        logInfo(
+            "Resident GPU memory: %.2f MiB (geometry %.2f, index %.2f, images+mips %.2f, "
+            "instances %.2f, palette %.2f, morph %.2f, overlays %.2f, shadow map %.2f, "
+            "sky %.2f, IBL %.2f, post %.2f, targets x%zu %.2f, clusters %.2f)",
+            mib(total),
+            mib(geometry),
+            mib(index),
+            mib(images),
+            mib(instances),
+            mib(palette),
+            mib(morph),
+            mib(overlays),
+            mib(shadowMap),
+            mib(sky),
+            mib(ibl),
+            mib(post),
+            kFramesInFlight,
+            mib(targets),
+            mib(clusters));
+    }
 }
 
 void Renderer::shutdown()
@@ -1562,6 +1587,7 @@ void Renderer::shutdown()
         pending_.reset();
     }
 
+    releaseTerrain();
     retiredTargets_.clear();
     // The viewports' colour/depth pairs are released here, after the idle wait
     // above, so the device ledger reaches zero with the frame targets.
@@ -1782,6 +1808,7 @@ void Renderer::shutdown()
     worldSources_.clear();
     loadRequest_.reset();
     nextWorldSourceId_ = 0;
+    nextTerrainId_ = 1;
     modelName_.clear();
     config_ = {};
     exposure_ = 1.0f;
@@ -8555,7 +8582,8 @@ void Renderer::finishSceneInstall(SwapReport& report)
     commitWorldSources();
     sceneReady_ = true;
     loadFailed_ = false;
-    // A different scene has no relationship to the retained history.
+    // A different scene has no relationship to the retained history or terrain.
+    invalidateTerrainForSceneAdopt();
     resetTaaHistory();
     ++worldGeneration_;
     logSceneSummary(report.decodeMs);
@@ -11416,6 +11444,14 @@ bool Renderer::renderPrepassPass(
             batch.firstInstance);
     }
 
+    if (terrain_) {
+        shader::TerrainFrameVS terrainVS{};
+        shader::TerrainFramePS terrainPS{};
+        shader::SceneFramePS unused{};
+        computeTerrainFrameUniforms(frameVS.viewProjection, unused, terrainVS, terrainPS);
+        drawTerrainPrepass(command, renderPass, terrainVS, view);
+    }
+
     SDL_EndGPURenderPass(renderPass);
     return true;
 }
@@ -12598,6 +12634,8 @@ void Renderer::renderContent(
     // decoded on this frame thread before anything is recorded.
     releaseRetiredSpriteTextures();
     applyPendingSpriteTexture();
+    releaseRetiredTerrainResources();
+    pollTerrainDecode();
 
     lastDrawCalls_ = 0;
     lastInstances_ = 0;
@@ -12658,6 +12696,9 @@ void Renderer::renderContent(
     const float cameraFar = viewOverride ? viewOverride->farZ : camera_.farPlane();
     const bool perspectiveCamera = viewOverride ? viewOverride->perspective : true;
     updateShadowCascadeData(view, projection, cameraNear, cameraFar, perspectiveCamera);
+    if (terrain_) {
+        prepareTerrainFrame(cameraPosition);
+    }
 
     // Sprite batches sort against the view that records this pass, so a viewport
     // gets its own order. The upload precedes the HDR pass because that pass
@@ -12672,6 +12713,67 @@ void Renderer::renderContent(
 
     shader::SceneFrameVS frameVS{};
     shader::SceneFramePS framePS{};
+    const bool terrainCasts = terrain_ && terrain_->visible && terrain_->castShadows &&
+        terrain_->vertexBuffer && terrain_->indexBuffer && terrain_->indexCount > 0u;
+    const auto fillShadowFramePS = [&]() {
+        framePS.lightViewProjection = shadowViewProjection_;
+        framePS.shadowParams = glm::vec4(
+            shadowBias_,
+            shadowNormalOffsetTexels_ * shadowWorldTexelSize_,
+            shadowPcfRadius_,
+            shadowsEnabled_
+                ? (config_.shadowDebug ? 2.0f : 1.0f)
+                : 0.0f);
+        framePS.shadowTexel = glm::vec4(
+            1.0f / static_cast<float>(shadowMapSize_),
+            shadowWorldTexelSize_,
+            0.0f,
+            0.0f);
+        framePS.iblParams = glm::vec4(
+            iblEnabled_ ? 1.0f : 0.0f,
+            iblPrefilterMaxMip_,
+            0.0f,
+            0.0f);
+        framePS.debugParams = glm::vec4(
+            static_cast<float>(debugShadingCode(config_.debugView)),
+            0.0f,
+            0.0f,
+            0.0f);
+        framePS.cascadeParams = glm::vec4(
+            shadowCascadeMode_ ? static_cast<float>(shadowCascadeCount_) : 1.0f,
+            shadowCascadeBlend_,
+            cameraNear,
+            cameraFar);
+        framePS.cascadeCameraView = view;
+        if (shadowCascadeMode_) {
+            const float baseTexel = shadowCascades_[0].fit.worldTexelSize;
+            for (std::uint32_t index = 0; index < shadow::kMaxCascades; ++index) {
+                const shadow::Cascade& cascade = shadowCascades_[index];
+                framePS.cascadeLightViewProjection[index] = cascade.fit.viewProjection;
+                float bias = shadowBias_;
+                if (index < shadowCascadeCount_ && baseTexel > 1.0e-6f) {
+                    bias *= std::clamp(cascade.fit.worldTexelSize / baseTexel, 1.0f, 4.0f);
+                }
+                framePS.cascadeShadowParams[index] = glm::vec4(
+                    bias,
+                    shadowNormalOffsetTexels_ * cascade.fit.worldTexelSize,
+                    shadowPcfRadius_,
+                    (index < shadowCascadeCount_ &&
+                        (!shadowCascadeEmpty_[index] || terrainCasts)) ? 1.0f : 0.0f);
+                framePS.cascadeTexel[index] = glm::vec4(
+                    1.0f / static_cast<float>(shadowMapSize_),
+                    cascade.fit.worldTexelSize,
+                    cascade.splitFar,
+                    cascade.splitNear);
+            }
+        } else {
+            for (std::uint32_t index = 0; index < shadow::kMaxCascades; ++index) {
+                framePS.cascadeLightViewProjection[index] = glm::mat4(1.0f);
+                framePS.cascadeShadowParams[index] = glm::vec4(0.0f);
+                framePS.cascadeTexel[index] = glm::vec4(0.0f);
+            }
+        }
+    };
     if (hasScene) {
         const auto drawListStart = std::chrono::steady_clock::now();
         buildDrawList(viewProjection, viewOverride ? &cameraPosition : nullptr);
@@ -12732,24 +12834,7 @@ void Renderer::renderContent(
         framePS.lightColor = glm::vec4(keyLightColor_, 0.0f);
         framePS.skyAmbient = glm::vec4(kSkyAmbient, 0.0f);
         framePS.groundAmbient = glm::vec4(kGroundAmbient, 0.0f);
-        framePS.lightViewProjection = shadowViewProjection_;
-        framePS.shadowParams = glm::vec4(
-            shadowBias_,
-            shadowNormalOffsetTexels_ * shadowWorldTexelSize_,
-            shadowPcfRadius_,
-            shadowsEnabled_
-                ? (config_.shadowDebug ? 2.0f : 1.0f)
-                : 0.0f);
-        framePS.shadowTexel = glm::vec4(
-            1.0f / static_cast<float>(shadowMapSize_),
-            shadowWorldTexelSize_,
-            0.0f,
-            0.0f);
-        framePS.iblParams = glm::vec4(
-            iblEnabled_ ? 1.0f : 0.0f,
-            iblPrefilterMaxMip_,
-            0.0f,
-            0.0f);
+        fillShadowFramePS();
         // The accumulation weights only discriminate relative to the depth span the
         // camera actually frames, so the scale is rebuilt from the scene bounds.
         const glm::vec3 sceneCenter = (scene_.boundsMin + scene_.boundsMax) * 0.5f;
@@ -12760,43 +12845,34 @@ void Renderer::renderContent(
             0.0f,
             0.0f,
             0.0f);
-        framePS.debugParams = glm::vec4(
-            static_cast<float>(debugShadingCode(config_.debugView)),
-            0.0f,
-            0.0f,
-            0.0f);
-        framePS.cascadeParams = glm::vec4(
-            shadowCascadeMode_ ? static_cast<float>(shadowCascadeCount_) : 1.0f,
-            shadowCascadeBlend_,
-            cameraNear,
-            cameraFar);
-        framePS.cascadeCameraView = view;
-        if (shadowCascadeMode_) {
-            const float baseTexel = shadowCascades_[0].fit.worldTexelSize;
-            for (std::uint32_t index = 0; index < shadow::kMaxCascades; ++index) {
-                const shadow::Cascade& cascade = shadowCascades_[index];
-                framePS.cascadeLightViewProjection[index] = cascade.fit.viewProjection;
-                float bias = shadowBias_;
-                if (index < shadowCascadeCount_ && baseTexel > 1.0e-6f) {
-                    bias *= std::clamp(cascade.fit.worldTexelSize / baseTexel, 1.0f, 4.0f);
-                }
-                framePS.cascadeShadowParams[index] = glm::vec4(
-                    bias,
-                    shadowNormalOffsetTexels_ * cascade.fit.worldTexelSize,
-                    shadowPcfRadius_,
-                    (index < shadowCascadeCount_ && !shadowCascadeEmpty_[index]) ? 1.0f : 0.0f);
-                framePS.cascadeTexel[index] = glm::vec4(
-                    1.0f / static_cast<float>(shadowMapSize_),
-                    cascade.fit.worldTexelSize,
-                    cascade.splitFar,
-                    cascade.splitNear);
-            }
-        } else {
-            for (std::uint32_t index = 0; index < shadow::kMaxCascades; ++index) {
-                framePS.cascadeLightViewProjection[index] = glm::mat4(1.0f);
-                framePS.cascadeShadowParams[index] = glm::vec4(0.0f);
-                framePS.cascadeTexel[index] = glm::vec4(0.0f);
-            }
+    }
+
+    if (!hasScene && terrainCasts) {
+        const auto shadowStart = std::chrono::steady_clock::now();
+        renderShadowPass(command, frame);
+        recordPassTiming(PassTimingShadow, elapsedMilliseconds(shadowStart));
+    }
+
+    shader::TerrainFrameVS terrainVS{};
+    shader::TerrainFramePS terrainPS{};
+    bool terrainVisible = false;
+    if (terrain_) {
+        if (!hasScene) {
+            // A terrain may draw before any scene is ready; feed the fragment
+            // stage the key light and ambient defaults it would otherwise get
+            // from the scene frame block.
+            framePS.cameraPosition = glm::vec4(cameraPosition, 0.0f);
+            framePS.lightDirectionIntensity =
+                glm::vec4(keyLightDirection_, keyLightIntensity_);
+            framePS.lightColor = glm::vec4(keyLightColor_, 0.0f);
+            framePS.skyAmbient = glm::vec4(kSkyAmbient, 0.0f);
+            framePS.groundAmbient = glm::vec4(kGroundAmbient, 0.0f);
+            fillShadowFramePS();
+        }
+        if (terrain_->visible && terrain_->vertexBuffer && terrain_->indexBuffer &&
+            terrain_->indexCount > 0u) {
+            computeTerrainFrameUniforms(viewProjection, framePS, terrainVS, terrainPS);
+            terrainVisible = true;
         }
     }
 
@@ -12869,6 +12945,9 @@ void Renderer::renderContent(
             transmissionBatches_.size());
 
         drawBatches(command, renderPass, frame, opaqueBatches_, BatchPipeline::Opaque);
+        if (terrainVisible) {
+            drawTerrainMain(command, renderPass, frame, terrainVS, terrainPS);
+        }
 
         if (!oitEnabled_) {
             drawBatches(command, renderPass, frame, transparentBatches_, BatchPipeline::Blend);
@@ -12915,6 +12994,8 @@ void Renderer::renderContent(
             SDL_DrawGPUPrimitives(renderPass, debugOverlayVertexCount_, 1, 0, 0);
             ++lastDrawCalls_;
         }
+    } else if (terrainVisible) {
+        drawTerrainMain(command, renderPass, frame, terrainVS, terrainPS);
     }
 
     // Host lines draw last and outside the scene guard: the overlay pipeline

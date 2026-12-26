@@ -4182,4 +4182,281 @@ catch (...) {
     return packException("mr_pack_source_add");
 }
 
+
+// M22 terrain entries. The descriptor is copied into renderer-owned storage
+// before this call returns; the renderer keeps the CPU height copy and hands
+// the GPU upload to its frame path, so every entry below stays on the caller's
+// thread.
+MR_API MrResult mr_terrain_create(
+    MrRenderer* renderer,
+    const MrTerrainDesc* desc,
+    uint32_t* out_terrain)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_terrain_create", renderer, desc, MR_TERRAIN_DESC_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_terrain) {
+        remember("mr_terrain_create: out_terrain is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const auto reject = [](const char* message) {
+        remember(std::string("mr_terrain_create: ") + message);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    };
+    if (desc->reserved != 0u) {
+        return reject("reserved must be zero.");
+    }
+    if (desc->height_width < 2u || desc->height_width > MR_TERRAIN_MAX_HEIGHT ||
+        desc->height_height < 2u || desc->height_height > MR_TERRAIN_MAX_HEIGHT ||
+        static_cast<uint64_t>(desc->height_width) * desc->height_height >
+            static_cast<uint64_t>(MR_TERRAIN_MAX_HEIGHT) * MR_TERRAIN_MAX_HEIGHT) {
+        return reject("height dimensions must be 2..2048 with at most 2048*2048 samples.");
+    }
+    if (desc->splat_width < 1u || desc->splat_width > MR_TERRAIN_MAX_SPLAT ||
+        desc->splat_height < 1u || desc->splat_height > MR_TERRAIN_MAX_SPLAT) {
+        return reject("splat dimensions must be 1..1024.");
+    }
+    if (desc->layer_count < 1u || desc->layer_count > MR_TERRAIN_MAX_LAYERS) {
+        return reject("layer_count must be 1..4.");
+    }
+    if (!std::isfinite(desc->spacing) || desc->spacing <= 0.0f) {
+        return reject("spacing must be finite and positive.");
+    }
+    if (!std::isfinite(desc->origin_x) || !std::isfinite(desc->origin_z)) {
+        return reject("origin_x/origin_z must be finite.");
+    }
+    if (!desc->heights) {
+        return reject("heights is null.");
+    }
+    if (!desc->splat_rgba) {
+        return reject("splat_rgba is null.");
+    }
+    for (uint32_t layer = 0; layer < desc->layer_count; ++layer) {
+        if (!desc->layer_albedo[layer] || desc->layer_albedo[layer][0] == '\0') {
+            return reject("layer_albedo entries for active layers must be non-empty.");
+        }
+    }
+    for (uint32_t layer = 0; layer < MR_TERRAIN_MAX_LAYERS; ++layer) {
+        if (!std::isfinite(desc->layer_tiling[layer]) || desc->layer_tiling[layer] <= 0.0f) {
+            return reject("layer_tiling must be finite and positive.");
+        }
+        if (!std::isfinite(desc->layer_roughness[layer])) {
+            return reject("layer_roughness must be finite.");
+        }
+    }
+
+    try {
+        mr::terrain::Desc terrain;
+        terrain.heightWidth = desc->height_width;
+        terrain.heightHeight = desc->height_height;
+        terrain.splatWidth = desc->splat_width;
+        terrain.splatHeight = desc->splat_height;
+        terrain.layerCount = desc->layer_count;
+        terrain.spacing = desc->spacing;
+        terrain.originX = desc->origin_x;
+        terrain.originZ = desc->origin_z;
+        const std::size_t heightSamples =
+            static_cast<std::size_t>(desc->height_width) * desc->height_height;
+        terrain.heights.assign(desc->heights, desc->heights + heightSamples);
+        const std::size_t splatBytes =
+            static_cast<std::size_t>(desc->splat_width) * desc->splat_height * 4u;
+        terrain.splat.assign(desc->splat_rgba, desc->splat_rgba + splatBytes);
+        for (uint32_t layer = 0; layer < MR_TERRAIN_MAX_LAYERS; ++layer) {
+            terrain.tiling[layer] = desc->layer_tiling[layer];
+            terrain.roughness[layer] = desc->layer_roughness[layer];
+            if (layer < desc->layer_count) {
+                if (desc->layer_albedo[layer]) {
+                    terrain.albedoPaths[layer] = desc->layer_albedo[layer];
+                }
+                if (desc->layer_normal[layer]) {
+                    terrain.normalPaths[layer] = desc->layer_normal[layer];
+                }
+            }
+        }
+        uint32_t created = 0;
+        std::string error;
+        if (!session->renderer.createTerrain(terrain, created, error)) {
+            remember("mr_terrain_create: " + error);
+            mr::logError("%s", g_lastError.c_str());
+            return error.rfind("SDL_", 0) == 0
+                ? resultForFailure(error)
+                : MR_ERR_INVALID_ARGUMENT;
+        }
+        *out_terrain = created;
+        return MR_OK;
+    } catch (const std::bad_alloc&) {
+        remember("mr_terrain_create: out of memory.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& exception) {
+        remember(std::string("mr_terrain_create: ") + exception.what());
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    } catch (...) {
+        remember("mr_terrain_create: unknown exception at the ABI boundary.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INTERNAL;
+    }
+}
+
+MR_API MrResult mr_terrain_destroy(MrRenderer* renderer, uint32_t terrain)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_terrain_destroy", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    bool destroyed = false;
+    const MrResult result = applyKnob("mr_terrain_destroy", [&] {
+        destroyed = session->renderer.destroyTerrain(terrain);
+    });
+    if (result != MR_OK) {
+        return result;
+    }
+    if (!destroyed) {
+        remember("mr_terrain_destroy: unknown terrain id.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_terrain_set_params(
+    MrRenderer* renderer,
+    uint32_t terrain,
+    const MrTerrainParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_terrain_set_params", renderer, params, MR_TERRAIN_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(params->lod_bias)) {
+        remember("mr_terrain_set_params: lod_bias must be finite.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    bool applied = false;
+    std::string error;
+    const MrResult result = applyKnob("mr_terrain_set_params", [&] {
+        applied = session->renderer.terrainSetParams(
+            terrain, params->visible, params->cast_shadows, params->lod_bias, error);
+    });
+    if (result != MR_OK) {
+        return result;
+    }
+    if (!applied) {
+        remember("mr_terrain_set_params: " + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_terrain_get_params(
+    MrRenderer* renderer,
+    uint32_t terrain,
+    MrTerrainParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_terrain_get_params", renderer, params, MR_TERRAIN_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t visible = 0;
+    uint32_t castShadows = 0;
+    float lodBias = 0.0f;
+    if (!session->renderer.terrainGetParams(terrain, visible, castShadows, lodBias)) {
+        remember("mr_terrain_get_params: unknown terrain id.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    params->visible = visible;
+    params->cast_shadows = castShadows;
+    params->lod_bias = lodBias;
+    return MR_OK;
+}
+
+MR_API MrResult mr_terrain_sample_height(
+    MrRenderer* renderer,
+    uint32_t terrain,
+    float x,
+    float z,
+    float* out_height)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_terrain_sample_height", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_height) {
+        remember("mr_terrain_sample_height: out_height is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    float height = 0.0f;
+    if (!session->renderer.terrainSampleHeight(terrain, x, z, height)) {
+        remember("mr_terrain_sample_height: unknown terrain id or the sample is outside the terrain extent.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_height = height;
+    return MR_OK;
+}
+
+MR_API MrResult mr_terrain_raycast(
+    MrRenderer* renderer,
+    uint32_t terrain,
+    const MrRay* ray,
+    MrRayHit* out_hit)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_terrain_raycast", renderer, ray, MR_RAY_V0_SIZE, session) ||
+        !beginGroup("mr_terrain_raycast", renderer, out_hit, MR_RAY_HIT_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const glm::vec3 origin(ray->origin[0], ray->origin[1], ray->origin[2]);
+    const glm::vec3 direction(ray->direction[0], ray->direction[1], ray->direction[2]);
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+        !std::isfinite(direction.x) || !std::isfinite(direction.y) ||
+        !std::isfinite(direction.z) || glm::dot(direction, direction) <= 0.0f) {
+        remember("mr_terrain_raycast: the ray needs finite components and a non-zero direction.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!session->renderer.terrainExists(terrain)) {
+        remember("mr_terrain_raycast: unknown terrain id.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    mr::terrain::Result hit;
+    bool found = false;
+    const MrResult result = applyKnob("mr_terrain_raycast", [&] {
+        found = session->renderer.terrainRaycast(terrain, origin, direction, hit);
+    });
+    if (result != MR_OK) {
+        return result;
+    }
+    return applyKnob("mr_terrain_raycast", [&] {
+        out_hit->hit = found ? 1u : 0u;
+        out_hit->entity_id = MR_ENTITY_ID_NONE;
+        out_hit->entity_index = UINT32_MAX;
+        out_hit->primitive = found ? UINT32_MAX : 0u;
+        out_hit->triangle = found ? UINT32_MAX : 0u;
+        out_hit->t = found ? hit.t : 0.0f;
+        out_hit->barycentric[0] = 0.0f;
+        out_hit->barycentric[1] = 0.0f;
+        out_hit->position[0] = found ? hit.position.x : 0.0f;
+        out_hit->position[1] = found ? hit.position.y : 0.0f;
+        out_hit->position[2] = found ? hit.position.z : 0.0f;
+        out_hit->normal[0] = found ? hit.normal.x : 0.0f;
+        out_hit->normal[1] = found ? hit.normal.y : 0.0f;
+        out_hit->normal[2] = found ? hit.normal.z : 0.0f;
+        out_hit->uv[0] = found ? hit.uv.x : 0.0f;
+        out_hit->uv[1] = found ? hit.uv.y : 0.0f;
+    });
+}
+
 }

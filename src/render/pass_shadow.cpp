@@ -11,7 +11,12 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
         !shadowPipelines_[static_cast<std::size_t>(VertexVariant::Static)]) {
         return;
     }
-    if (!shadowCascadeMode_ && shadowBatches_.empty()) {
+    // M22: a terrain with cast_shadows still owns layers the scene batches leave
+    // empty, so the pass may not return early on an empty caster list.
+    const bool terrainCasts = terrain_ && terrain_->visible && terrain_->castShadows &&
+        terrain_->vertexBuffer && terrain_->indexBuffer &&
+        terrain_->indexCount > 0u && terrainShadowPipeline_;
+    if (!shadowCascadeMode_ && shadowBatches_.empty() && !terrainCasts) {
         return;
     }
 
@@ -19,6 +24,7 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
         std::uint32_t layer,
         const glm::mat4& lightViewProjection,
         const std::vector<InstanceBatch>& batches) -> bool {
+        const bool drawScene = !batches.empty();
         SDL_GPUDepthStencilTargetInfo depthTarget{};
         depthTarget.texture = shadowMap_.get();
         depthTarget.layer = static_cast<Uint8>(layer);
@@ -34,51 +40,56 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
             return false;
         }
 
-        SDL_GPUBufferBinding vertexBindings[2]{};
-        vertexBindings[0].buffer = vertexBuffer_;
-        vertexBindings[1].buffer = frame.instanceBuffer.get();
-        SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
+        if (drawScene) {
+            SDL_GPUBufferBinding vertexBindings[2]{};
+            vertexBindings[0].buffer = vertexBuffer_;
+            vertexBindings[1].buffer = frame.instanceBuffer.get();
+            SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
-        SDL_GPUBufferBinding indexBinding{};
-        indexBinding.buffer = indexBuffer_;
-        indexBinding.offset = 0;
-        SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_GPUBufferBinding indexBinding{};
+            indexBinding.buffer = indexBuffer_;
+            indexBinding.offset = 0;
+            SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
 
-        shader::SceneFrameVS frameVS{};
-        frameVS.viewProjection = lightViewProjection;
-        SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
+            shader::SceneFrameVS frameVS{};
+            frameVS.viewProjection = lightViewProjection;
+            SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
 
-        SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
-        std::uint8_t boundVariant = kNoVariantBound;
-        for (const InstanceBatch& batch : batches) {
-            const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
-            SDL_GPUGraphicsPipeline* pipeline =
-                shadowPipelines_[static_cast<std::size_t>(variant)];
-            if (pipeline != currentPipeline) {
-                SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
-                currentPipeline = pipeline;
+            SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
+            std::uint8_t boundVariant = kNoVariantBound;
+            for (const InstanceBatch& batch : batches) {
+                const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
+                SDL_GPUGraphicsPipeline* pipeline =
+                    shadowPipelines_[static_cast<std::size_t>(variant)];
+                if (pipeline != currentPipeline) {
+                    SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
+                    currentPipeline = pipeline;
+                }
+                bindVariantStorage(renderPass, frame, variant, boundVariant);
+
+                const shader::SceneMaterialPS materialPS =
+                    makeMaterialUniform(scene_.materials[batch.key.material]);
+                SDL_PushGPUFragmentUniformData(command, 0, &materialPS, sizeof(materialPS));
+
+                const MaterialBinding& binding = materialBindings_[batch.key.material];
+                SDL_GPUTextureSamplerBinding textureBinding{};
+                textureBinding.texture = binding.slots[0].texture;
+                textureBinding.sampler = binding.slots[0].sampler;
+                SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+
+                SDL_DrawGPUIndexedPrimitives(
+                    renderPass,
+                    batch.key.indexCount,
+                    batch.instanceCount,
+                    batch.key.firstIndex,
+                    0,
+                    batch.firstInstance);
+                ++lastShadowDrawCalls_;
+                lastShadowInstances_ += batch.instanceCount;
             }
-            bindVariantStorage(renderPass, frame, variant, boundVariant);
-
-            const shader::SceneMaterialPS materialPS =
-                makeMaterialUniform(scene_.materials[batch.key.material]);
-            SDL_PushGPUFragmentUniformData(command, 0, &materialPS, sizeof(materialPS));
-
-            const MaterialBinding& binding = materialBindings_[batch.key.material];
-            SDL_GPUTextureSamplerBinding textureBinding{};
-            textureBinding.texture = binding.slots[0].texture;
-            textureBinding.sampler = binding.slots[0].sampler;
-            SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
-
-            SDL_DrawGPUIndexedPrimitives(
-                renderPass,
-                batch.key.indexCount,
-                batch.instanceCount,
-                batch.key.firstIndex,
-                0,
-                batch.firstInstance);
-            ++lastShadowDrawCalls_;
-            lastShadowInstances_ += batch.instanceCount;
+        }
+        if (terrainCasts) {
+            drawTerrainShadow(command, renderPass, lightViewProjection);
         }
 
         SDL_EndGPURenderPass(renderPass);
@@ -90,11 +101,13 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
         return;
     }
 
-    bool anyLayer = false;
-    for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
-        if (!shadowCascadeEmpty_[cascade] && !shadowCascadeBatches_[cascade].empty()) {
-            anyLayer = true;
-            break;
+    bool anyLayer = terrainCasts;
+    if (!anyLayer) {
+        for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+            if (!shadowCascadeEmpty_[cascade] && !shadowCascadeBatches_[cascade].empty()) {
+                anyLayer = true;
+                break;
+            }
         }
     }
     if (!anyLayer) {
@@ -102,8 +115,11 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
     }
     for (std::uint32_t cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
         // An empty cascade skips its render pass entirely; the fragment shader
-        // sees its layer marked invalid and returns full visibility.
-        if (shadowCascadeEmpty_[cascade] || shadowCascadeBatches_[cascade].empty()) {
+        // sees its layer marked invalid and returns full visibility. A terrain
+        // caster keeps every cascade layer alive even with no scene batches.
+        const bool emptyScene = shadowCascadeEmpty_[cascade] ||
+            shadowCascadeBatches_[cascade].empty();
+        if (emptyScene && !terrainCasts) {
             continue;
         }
         if (!recordLayer(

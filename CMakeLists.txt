@@ -302,6 +302,17 @@ mr_add_shader_variant(fxaa fragment PSMain)
 # M16-01 temporal anti-aliasing resolve (opt-in, default off; requires MSAA 1).
 mr_add_shader_variant(taa vertex VSMain)
 mr_add_shader_variant(taa fragment PSMain)
+# M22 terrain: the main stage with legacy, Forward+, AO and Forward+AO
+# fragment variants (14 samplers each), the shared depth-normal prepass stage
+# and the depth-only shadow stage.
+mr_add_shader_variant(terrain vertex VSMain)
+mr_add_shader_variant(terrain fragment PSMain)
+mr_add_shader_variant(terrain_fp fragment PSMain)
+mr_add_shader_variant(terrain_ao fragment PSMain)
+mr_add_shader_variant(terrain_fp_ao fragment PSMain)
+mr_add_shader_variant(terrain_prepass fragment PSMain)
+mr_add_shader_variant(terrain_shadow vertex VSMain)
+mr_add_shader_variant(terrain_shadow fragment PSMain)
 
 # CI (M4-05) reads the registered product list and the dxil.dll the build
 # validated with instead of globbing the shader dir or guessing vcpkg's layout;
@@ -368,6 +379,8 @@ set(MR_CORE_SOURCES
   src/render/pass_environment.cpp
   src/render/pass_post.cpp
   src/render/pass_shadow.cpp
+  src/render/pass_terrain.cpp
+  src/render/terrain.cpp
   src/render/renderer.cpp
   src/render/shadow.cpp
   src/asset/gltf_write.cpp
@@ -690,7 +703,13 @@ set(MR_CAPI_SYMBOLS
   mr_pack_unmount
   mr_pack_entry_count
   mr_pack_entry_info
-  mr_pack_source_add)
+  mr_pack_source_add
+  mr_terrain_create
+  mr_terrain_destroy
+  mr_terrain_set_params
+  mr_terrain_get_params
+  mr_terrain_sample_height
+  mr_terrain_raycast)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

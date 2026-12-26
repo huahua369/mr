@@ -2235,6 +2235,131 @@ extern "C"
         const char* entry_name,
         uint32_t* out_source_id);
 
+    /* ---------------------------------------------------------------------
+     * M22 terrain and splat material (batch M22). A height field plus a splat
+     * weight map selects up to four PBR layers. The CPU keeps the height copy
+     * for sampling and ray casts; the layer textures decode asynchronously and
+     * draw with a neutral fallback until they are ready.
+     * ------------------------------------------------------------------- */
+
+    /* Height grid, splat weight map and layer paths passed to
+     * mr_terrain_create. Every field through layer_roughness is covered by the
+     * v0 span (152 bytes on the 64-bit ABI). */
+    typedef struct MrTerrainDesc
+    {
+        uint32_t size;
+        /* Height samples, row-major with X fastest. Each is 2..2048 and the
+         * product is at most 2048*2048. */
+        uint32_t height_width;
+        uint32_t height_height;
+        /* Splat weight texels, row-major RGBA8 with X fastest. Each is
+         * 1..1024. A zero sum falls back to layer 0. */
+        uint32_t splat_width;
+        uint32_t splat_height;
+        /* Active layers, 1..4. */
+        uint32_t layer_count;
+        /* Must be zero; a non-zero value is refused. */
+        uint32_t reserved;
+        /* World metres per height sample, finite and > 0. The world extent is
+         * (height_width - 1) * spacing by (height_height - 1) * spacing. */
+        float spacing;
+        /* World XZ of sample (0, 0); finite. */
+        float origin_x;
+        float origin_z;
+        /* height_width * height_height finite values in world metres (+Y).
+         * Copied during the call. */
+        const float* heights;
+        /* splat_width * splat_height * 4 bytes. Copied during the call. */
+        const uint8_t* splat_rgba;
+        /* Layer maps. The first layer_count albedo paths are required and
+         * non-empty; a normal path may be null (geometric normal is used). */
+        const char* layer_albedo[4];
+        const char* layer_normal[4];
+        /* World XZ repeats per unit texture, finite and > 0. */
+        float layer_tiling[4];
+        /* Scalar layer roughness when no roughness map exists, clamped to
+         * [0, 1]. */
+        float layer_roughness[4];
+    } MrTerrainDesc;
+
+/* Span of the layout first published: every field through layer_roughness. */
+#define MR_TERRAIN_DESC_V0_SIZE MR_FIELD_SPAN(MrTerrainDesc, layer_roughness)
+
+#define MR_TERRAIN_DESC_INIT                                                   \
+    { (uint32_t)sizeof(MrTerrainDesc), 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f,     \
+      NULL, NULL, { NULL, NULL, NULL, NULL }, { NULL, NULL, NULL, NULL },      \
+      { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } }
+
+    /* Per-frame terrain switches. visible and cast_shadows default to 1 at
+     * creation; lod_bias is finite and clamped to [-4, 4], positive finer. */
+    typedef struct MrTerrainParams
+    {
+        uint32_t size;
+        uint32_t visible;
+        uint32_t cast_shadows;
+        float lod_bias;
+    } MrTerrainParams;
+
+/* Span of the layout first published: every field through lod_bias. */
+#define MR_TERRAIN_PARAMS_V0_SIZE MR_FIELD_SPAN(MrTerrainParams, lod_bias)
+
+#define MR_TERRAIN_PARAMS_INIT \
+    { (uint32_t)sizeof(MrTerrainParams), 0, 0, 0.0f }
+
+#define MR_TERRAIN_MAX_HEIGHT 2048u
+#define MR_TERRAIN_MAX_SPLAT 1024u
+#define MR_TERRAIN_MAX_LAYERS 4u
+#define MR_TERRAIN_MAX_COUNT 1u
+
+    /* Creates the renderer's terrain. Validates the descriptor synchronously,
+     * copies the heights and splat weights, uploads the GPU height (R32F) and
+     * splat (RGBA8) maps and starts decoding the layer textures on a worker;
+     * until they arrive the terrain draws with neutral fallbacks. Returns the
+     * terrain id in out_terrain. Refused with MR_ERR_INVALID_ARGUMENT for a
+     * null or malformed descriptor, an unsupported count (second terrain) or
+     * an invalid out pointer. */
+    MR_API MrResult mr_terrain_create(
+        MrRenderer* renderer,
+        const MrTerrainDesc* desc,
+        uint32_t* out_terrain);
+
+    /* Destroys one terrain. Ids are not reused; an unknown id is refused with
+     * MR_ERR_INVALID_ARGUMENT. The call does not wait for frames in flight. */
+    MR_API MrResult mr_terrain_destroy(
+        MrRenderer* renderer,
+        uint32_t terrain);
+
+    /* Writes the terrain's per-frame parameters (tier A, next frame). */
+    MR_API MrResult mr_terrain_set_params(
+        MrRenderer* renderer,
+        uint32_t terrain,
+        const MrTerrainParams* params);
+
+    /* Reads the terrain's per-frame parameters according to params->size. */
+    MR_API MrResult mr_terrain_get_params(
+        MrRenderer* renderer,
+        uint32_t terrain,
+        MrTerrainParams* params);
+
+    /* Bilinear height at world XZ. An out-of-range XZ is refused with
+     * MR_ERR_INVALID_ARGUMENT and out_height is left untouched. */
+    MR_API MrResult mr_terrain_sample_height(
+        MrRenderer* renderer,
+        uint32_t terrain,
+        float x,
+        float z,
+        float* out_height);
+
+    /* Ray-casts the terrain height field using the mr_query_ray ray and hit
+     * conventions. A hit writes terrain normal, t, position and splat UV, with
+     * barycentric {0, 0} and the no-entity sentinels; a miss clears the record
+     * with the same sentinels as mr_query_ray. */
+    MR_API MrResult mr_terrain_raycast(
+        MrRenderer* renderer,
+        uint32_t terrain,
+        const MrRay* ray,
+        MrRayHit* out_hit);
+
 #if defined(__cplusplus)
 }
 #endif

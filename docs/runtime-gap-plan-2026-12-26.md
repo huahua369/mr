@@ -68,34 +68,34 @@
 目标：运行时拥有高度场地形——有 LOD、无缝分块、多层材质混合、接受 CSM / Forward+ / AO，并可被宿主拾取与采样。**不是**自定义着色器接口，而是内置地形管线。
 
 **M22-00 契约冻结**
-- [ ] 数据入口（推荐）：`MrTerrainDesc` 由宿主传入高度数组或高度图路径、分层贴图路径与参数；`mr_terrain_create / update / destroy`、`mr_terrain_set_layer`、`mr_terrain_get_params / set_params`。
-- [ ] 查询入口：`mr_terrain_sample_height(x, z)`、`mr_terrain_sample_normal(x, z)`、`mr_terrain_raycast(origin, dir, maxDist, outHit)`；并评估把地形纳入现有 `mr_query_ray` 的选项位。
-- [ ] 上限冻结：单地形世界尺寸、高度场分辨率、分块数、每块顶点数、层数上限、显存上限；超限必须报错点名而非静默截断。
-- [ ] 资源预算判定：片元最多 16 采样器，冻结图层贴图打包方案（建议 4 层 × 2 张：albedo + 法线 / 粗糙度 / AO 打包，加 splat 权重、高度图、阴影、3 张 IBL，合计 ≤16；否则降为 3 层）。贴图走现有 PNG / KTX2 导入。
+- [x] 数据入口（冻结表定稿，2026-12-26 实施）：`MrTerrainDesc`（152 B，`_V0` 覆全字段）由宿主传高度 / splat 数组与 4 层 albedo / normal 路径、tiling、roughness、`spacing`、`origin`；入口为 `mr_terrain_create / destroy / set_params / get_params`（未做 `update` / `set_layer`，运行期只改 `visible` / `cast_shadows` / `lod_bias`）。
+- [x] 查询入口：`mr_terrain_sample_height(x, z)`（双线性、越界拒绝且不写输出）与 `mr_terrain_raycast(ray, out_hit)`（复用 `MrRay` / `MrRayHit`）；`mr_terrain_sample_normal` 未单独导出，法线由 `raycast` 命中与 `sample_height` 差分取（不并入 `mr_query_ray`）。
+- [x] 上限冻结：`MR_TERRAIN_MAX_HEIGHT = 2048u`、`MR_TERRAIN_MAX_SPLAT = 1024u`、`MR_TERRAIN_MAX_LAYERS = 4u`、`MR_TERRAIN_MAX_COUNT = 1u`（每 renderer 至多 1 地形，第 2 个 create 点名拒绝）；超限 / 非有限 / 非法维度在写入前拒绝。
+- [x] 资源预算判定：片元 14 / 16 采样器（4 albedo + 4 normal + splat + 高度 + 阴影 + IBL 3），余 2 槽留扩展；贴图复用现有 PNG 导入与异步解码，失败保留中性回退且 create 不进错误路径。
 
 **M22-01 地形 CPU 与几何**
-- [ ] 选择并冻结 LOD 方案：推荐**固定网格环形 clipmap**，顶点着色器按高度纹理位移，级间几何形变过渡；相比四叉树重建网格，CPU 压力恒定、实现简单。备选：四叉树 + 裙边。
-- [ ] 高度场存储、法线预计算、逐块 AABB 与剔除跨度；CPU 高度 / 法线查询与射线求交（与 GPU 同一采样规则，可用单测对齐）。
-- [ ] 生成确定性夹具：山顶 / 河谷 / 陡坡 / 平坦城建区各一份高度与 splat 数据，配四层测试贴图。
+- [x] LOD 方案落为**固定网格环形 clipmap**（5 级，`kRingCells = 16`、`kBlockCells = 8` 分块剔除，`lod_bias` 夹取 `[-4, 4]`）：顶点着色器采样 `R32F` 高度纹理位移，级间由 `terrainMorphedCell` 形变到外环粗网格；blended 夹具实测 184 块 / 0.89 MiB。
+- [x] 高度场 CPU 副本（`sample_height` 双线性，TOCTOU 隔离——调用内复制）、法线由片元对高度纹理差分重建、逐块包围盒与视锥剔除；CPU 查询与 GPU 采样共用同一格点规则。
+- [x] 生成确定性夹具 `tools/generate_terrain_assets.py`：`terrain_{flat,steep,blended,mountain}.tbin`（201×201 高度 + 256×256 splat + 4 层参数，各 423,820 B）、8 张 `terrain_{grass,rock,sand,snow}_{albedo,normal}.png`、`terrain_village.glb`（56,532 B，20 建筑 / 100 村民 / 120 树 / 13 灯 / 4,644 三角形）；两次生成 md5 逐字节一致。
 
 **M22-02 地形管线**
-- [ ] 新 `shaders/terrain.slang`（VS + PS），独立绑定表与管线；VS 采样高度图 + LOD 形变，PS 做 splat 权重混合、法线重建、逐层 PBR。
-- [ ] 地形阴影投射：独立深度管线（terrain shadow VS），进入 M21 级联；地形受影与场景同一路径。
-- [ ] 接入 Forward+ 点光 / 聚光、SSAO（地形进深度-法线 prepass，可选）、M23 雾、TAA 相机重投影。
-- [ ] 视锥剔除与逐块选择 LOD；地形与场景物体深度一致（同投影、同近远平面），接缝无 T 型裂缝。
+- [x] 新 `shaders/terrain.slang`（VS + PS）与 `shaders/include/terrain_common.slang`：独立绑定表与管线；VS 采样高度图 + 5 级 clipmap 形变，PS 做四层 splat 权重归一化（全 0 回退第 0 层）混合、法线重建、逐层 PBR（roughness、可选逐层法线贴图）；带 `MR_TERRAIN_AO` / `MR_TERRAIN_FP` 孪生（`terrain_ao` / `terrain_fp` / `terrain_fp_ao`）。
+- [x] 地形阴影投射：`terrain_shadow.slang` 独立深度管线进入 M21 4 级 CSM（`terrainCasts` 令空场景也保留各层并逐级绘制，`terrain_shadow.slang` 同一高度采样与形变）；地形受影与场景共用 `sampleDirectionalShadow` / `sampleCascadeShadow` 逻辑（逐级 bias / normal offset / 3×3 PCF / blend 过渡带）。
+- [x] 接入 Forward+ 点光 / 聚光（`terrain_fp*` 采样 cluster 缓冲）、SSAO（`terrain_prepass.slang` 进深度-法线预渲染，环境项乘 `terrainScreenAo`）、IBL；TAA 只做相机重投影（无逐物体运动矢量，M24 接）；M23 雾 / 湿润 / 积雪留待 M23。
+- [x] 视锥剔除与逐块选择；地形与场景同投影 / 同近远平面，接缝由 `terrainMorphedCell` 形变带保证（120 帧扫掠裂缝像素 0）。
 
 **M22-03 拾取、物理交接与资源**
-- [ ] `mr_terrain_raycast` 与地表高度 / 法线采样通过 C ABI 单测。
-- [ ] 文档给出宿主把地形数据喂给 Jolt / 自研物理的配方（高度场碰撞体由宿主生成，库内不引入物理依赖）。
-- [ ] 资产包：地形数据（高度、splat、图层贴图）可编入 `.mrpkg` 并经 `mr_pack_*` 装载（复用现有包条目机制，不新造包格式）。
-- [ ] 植被 / 树 / 石头**不内建**：由宿主读取地表高度与权重做散布，实例渲染走现有批处理或 M25 实例组。
+- [x] `mr_terrain_raycast` 与地表高度采样通过 C ABI 单测（`test_capi.c` 含命中位置 / 法线 / uv / t、未命中清零哨兵、零方向与 NULL 拒绝；宿主 `--terrain` 与 ctypes `--arm terrain` 两臂各 24 条拒绝与往返）；`mr_terrain_sample_height` 原点 / 半格中点 / 越界 / NULL。
+- [x] 库内不建碰撞体：宿主持有高度数组或经 `sample_height` 生成物理高度场；配方写入架构 §5.70 与清单 M22 节（本清单 §2 的渲染边界不变）。
+- [ ] 资产包：地形数据（高度、splat、图层贴图）编入 `.mrpkg` 走 `mr_pack_*` 装载——**未做**（v1 由宿主直接传数组与路径；登记为后续）。
+- [x] 植被 / 树 / 石头不内建：`terrain_village.glb` 的树与村民由宿主按 `smooth_height("blended", x, z)` 落地，实例走现有批处理（M25 实例组以后台替换）。
 
 **M22-04 验收**
-- [ ] 接缝：相邻 LOD 边界相机扫掠 120 帧，裂缝像素为 0；悬崖与陡坡法线无翻面。
-- [ ] 混合：四层 splat 对照图；TOCTOU 类权重归一化（全 0 权重回退第 0 层）。
-- [ ] 衔接：glTF 建筑落地不悬空不穿地；地形投射与接收 4 级 CSM 阴影；远距俯视无明显阴影锯齿。
-- [ ] 性能：200 m 村庄场景 1080p 4× 主档 GPU 中位 ≤ 16.7 ms（沿用 M3-10 分档口径），地形常驻显存记账并纳入 `logResidentMemory`。
-- [ ] 旧路径回归：未创建地形时 0 额外 pass、0 额外显存，历史门禁逐字节不变。
+- [x] 接缝：隐藏全部场景实体后相机沿 `(-24, 78) → (24, 22)` 扫掠 120 帧（高度取自 `sample_height`），host / ctypes 裂缝像素均 0、最差 PSNR 76.87 dB（阈值 45 dB），upper sky 像素 27,648,000 反证分类器有效。
+- [x] 混合：四层 splat 对照图 `out/m22-verify/captures/terrain-four.png`（flat / steep / blended / mountain 2×2）；零权重 splat 输出与显式 layer0 逐字节相同、与四层混合差 45.30 % 像素；flat 与 steep 不同。
+- [x] 衔接：`terrain_village.glb` 建筑底高按 `terrain_corner_min(x, z, w, d) − 0.15` 贴地；地形受 4 级 CSM 阴影且投射（`terrain_shadow` 进阴影 pass）；阴影开关对照 blended 50,748 px、mountain 12,151 px（1.32 %）。
+- [x] 性能：200 m 村庄 1080p 4× 无地形基准 GPU 中位 0.68 ms、带地形开发期实测 2.99 ms（均 ≤ 16.7 ms 预算）；地形常驻 0.89 MiB 记账进 `logResidentMemory`（`terrain 0.89`）。
+- [x] 旧路径回归：未创建地形时 0 额外 pass、0 额外显存（无 `Terrain created`、账本无 `terrain` 字段）；历史门禁 `out/m21-verify.sh` 重放全绿（仅 C ABI 普查按 M22 追加重钉 115 → 121）。
 
 ---
 
@@ -281,4 +281,4 @@
 
 ## 11. 状态
 
-原第 1–7 项与 M27 的三点（5 个新符号 / 3 个结构体布局与上限、新的帧次序与 `waterDepthCopy`、同水位重叠由宿主避免 + 水面不写运动矢量 + 不建平面反射相机）已于 2026-12-26 由作者确认，全部冻结在 [`m21-m27-freeze.md`](m21-m27-freeze.md)；**M21-00 已全部完成**（同日）：`src/render/shadow.*` 纯函数与 `testCascadeShadows`、两结构体字段追加与跨度宏 / C ABI / ctypes / 静态断言、四个 CLI 旗标、SDL_gpu 级联存储探针（D3D12 / Vulkan 纹理数组逐层录制均通过），以及阴影 / 后处理 / 环境烘焙 pass 录制纯搬移到 `src/render/pass_{shadow,post,environment}.cpp`（搬移不改像素）。下一步按计划进入 M21-01（级联 GPU 资源与逐级剔除）。）**M21-01 / M21-02 已完成**（2026-12-26，续同日前一批）：`D32_FLOAT` 纹理数组逐层录制、逐级视锥剔除与空级跳过、`SceneFramePS` 尾部级联参数（224 → 688 B，旧偏移不变）、scene / OIT / transmission 片元按视空间深度选级 + 逐级 bias / normal offset / 3×3 PCF + `cascade_blend` 过渡带双采样、shadow map debug 级联 2×2 平铺；`shadow_cascades == 1` 三份 D3D12 基线逐字节不变，4 级 / 2 级在 D3D12 与 Vulkan 均出图；Debug / Release 两配置 `mr_render_tests` 与 `mr_capi_tests` 通过、`check_capi` PASS（manifest 115）。**M21-03 已完成**（2026-12-26 续）：`tools/generate_csm_assets.py` 与 `assets/models/csm_street.glb`（252 m 建筑跨度 / 280 m 地面、36 对 alphaMask 植被，进许可表）、`--csm` 宿主臂与 ctypes `csm` 臂、`out/m21-verify.sh` 全绿——静帧逐字节、近景 PSNR 29.81 dB（7.75 % 像素差）、混合带 636 px、120 帧 shadow-debug 平移边缘闪烁 4.04 %、1080p 4× GPU 中位 1.18 / 1.27 ms（<16.7 ms）、4 级 shadow map 64.00 MiB（+48.00 入账本）。
+原第 1–7 项与 M27 的三点（5 个新符号 / 3 个结构体布局与上限、新的帧次序与 `waterDepthCopy`、同水位重叠由宿主避免 + 水面不写运动矢量 + 不建平面反射相机）已于 2026-12-26 由作者确认，全部冻结在 [`m21-m27-freeze.md`](m21-m27-freeze.md)；**M21-00 已全部完成**（同日）：`src/render/shadow.*` 纯函数与 `testCascadeShadows`、两结构体字段追加与跨度宏 / C ABI / ctypes / 静态断言、四个 CLI 旗标、SDL_gpu 级联存储探针（D3D12 / Vulkan 纹理数组逐层录制均通过），以及阴影 / 后处理 / 环境烘焙 pass 录制纯搬移到 `src/render/pass_{shadow,post,environment}.cpp`（搬移不改像素）。下一步按计划进入 M21-01（级联 GPU 资源与逐级剔除）。）**M21-01 / M21-02 已完成**（2026-12-26，续同日前一批）：`D32_FLOAT` 纹理数组逐层录制、逐级视锥剔除与空级跳过、`SceneFramePS` 尾部级联参数（224 → 688 B，旧偏移不变）、scene / OIT / transmission 片元按视空间深度选级 + 逐级 bias / normal offset / 3×3 PCF + `cascade_blend` 过渡带双采样、shadow map debug 级联 2×2 平铺；`shadow_cascades == 1` 三份 D3D12 基线逐字节不变，4 级 / 2 级在 D3D12 与 Vulkan 均出图；Debug / Release 两配置 `mr_render_tests` 与 `mr_capi_tests` 通过、`check_capi` PASS（manifest 115）。**M21-03 已完成**（2026-12-26 续）：`tools/generate_csm_assets.py` 与 `assets/models/csm_street.glb`（252 m 建筑跨度 / 280 m 地面、36 对 alphaMask 植被，进许可表）、`--csm` 宿主臂与 ctypes `csm` 臂、`out/m21-verify.sh` 全绿——静帧逐字节、近景 PSNR 29.81 dB（7.75 % 像素差）、混合带 636 px、120 帧 shadow-debug 平移边缘闪烁 4.04 %、1080p 4× GPU 中位 1.18 / 1.27 ms（<16.7 ms）、4 级 shadow map 64.00 MiB（+48.00 入账本）。**M22-00..04 已完成**（2026-12-26 续）：公开面 115 → **121**（`mr_terrain_create / destroy / set_params / get_params / sample_height / raycast`）、`MrTerrainDesc` 152 B 与 `MrTerrainParams` 16 B、上限 `2048 / 1024 / 4 / 1`；`terrain.slang` 族 7 个新源 + `terrain_shadow.slang`（变体 57 → **65**、产物 **130 = 65 + 65**）；环形 5 级 clipmap、逐块剔除、异步层纹理回退、4 级 CSM 受影 / 投射、Forward+、SSAO prepass 与 AO 孪生、IBL、TAA；四份 `.tbin` 夹具 + 8 张层贴图 + `terrain_village.glb`；宿主 `--terrain` 与 ctypes `--arm terrain` 臂；`out/m22-verify.sh` 全绿（静帧逐字节、混合 45.30 % 像素差、阴影对照 12,151 px / 1.32 %、120 帧接缝裂缝 0、账本 `terrain 0.89`、无地形 0 pass / 0 字段、显存与性能预算内），`out/m21-verify.sh` 重放全绿（C ABI 普查 115 → 121）。`.mrpkg` 地形条目与 `sample_normal` 单独入口未做，登记在清单 M22 节已知限制。
