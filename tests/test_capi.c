@@ -430,6 +430,28 @@ _Static_assert(
         offsetof(MrParticleStats, dropped_spawns) == 16u &&
         MR_PARTICLE_STATS_V0_SIZE == 24u,
     "MrParticleStats is the frozen 24-byte v0 layout");
+_Static_assert(
+    sizeof(MrSkyParams) == 68u &&
+        offsetof(MrSkyParams, mode) == 4u &&
+        offsetof(MrSkyParams, sun_direction) == 8u &&
+        offsetof(MrSkyParams, sun_color) == 20u &&
+        offsetof(MrSkyParams, zenith_color) == 32u &&
+        offsetof(MrSkyParams, horizon_color) == 44u &&
+        offsetof(MrSkyParams, ground_color) == 56u &&
+        MR_SKY_PARAMS_V0_SIZE == 68u,
+    "MrSkyParams is the frozen 68-byte v0 layout");
+_Static_assert(
+    sizeof(MrSkyStatus) == 20u &&
+        offsetof(MrSkyStatus, pending) == 4u &&
+        offsetof(MrSkyStatus, generation) == 8u &&
+        offsetof(MrSkyStatus, baked_generation) == 12u &&
+        offsetof(MrSkyStatus, last_bake_ms) == 16u &&
+        MR_SKY_STATUS_V0_SIZE == 20u,
+    "MrSkyStatus is the frozen 20-byte v0 layout");
+_Static_assert(
+    MR_SKY_MODE_LEGACY == 0u && MR_SKY_MODE_RUNTIME == 1u &&
+        MR_SKY_BAKE_QUICK == 0u && MR_SKY_BAKE_FULL == 1u,
+    "MrSky mode constants drifted");
 
 static void testVersionIsDerived(void)
 {
@@ -1083,6 +1105,28 @@ static void testFogWeatherParticleInitialisers(void)
     CHECK(mr_particle_stats(0, &stats) == MR_ERR_INVALID_ARGUMENT);
 }
 
+static void testSkyInitialisers(void)
+{
+    MrSkyParams params = MR_SKY_PARAMS_INIT;
+    MrSkyStatus status = MR_SKY_STATUS_INIT;
+    char text[128];
+
+    CHECK(params.size == sizeof(MrSkyParams) && params.mode == MR_SKY_MODE_LEGACY);
+    CHECK(params.sun_direction[0] == 0.0f && params.sun_direction[1] == 1.0f);
+    CHECK(params.sun_color[0] == 1.0f && params.zenith_color[2] == 0.35f);
+    CHECK(params.horizon_color[0] == 0.55f && params.ground_color[0] == 0.10f);
+    CHECK(status.size == sizeof(MrSkyStatus) && status.pending == 0u);
+    CHECK(status.generation == 0u && status.baked_generation == 0u);
+    CHECK(status.last_bake_ms == 0.0f);
+
+    CHECK(mr_set_sky_params(0, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+    CHECK(strcmp(text, "mr_set_sky_params: renderer is null.") == 0);
+    CHECK(mr_get_sky_params(0, &params) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_sky_bake(0, MR_SKY_BAKE_FULL) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_sky_status(0, &status) == MR_ERR_INVALID_ARGUMENT);
+}
+
 int main(void)
 {
     testVersionIsDerived();
@@ -1111,6 +1155,7 @@ int main(void)
     testCaptureGuards();
     testErrorBufferContract();
     testFogWeatherParticleInitialisers();
+    testSkyInitialisers();
 
     if (failures != 0) {
         (void)printf("%d check(s) failed\n", failures);

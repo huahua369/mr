@@ -284,7 +284,6 @@ double elapsedMilliseconds(std::chrono::steady_clock::time_point start)
         std::chrono::steady_clock::now() - start).count();
 }
 
-constexpr SDL_GPUTextureFormat kHdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 constexpr SDL_GPUTextureFormat kDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 constexpr SDL_GPUTextureFormat kScreenshotFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 constexpr SDL_GPUTextureFormat kBrdfLutFormat = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
@@ -1444,15 +1443,26 @@ void Renderer::logResidentMemory() const
         ? static_cast<std::size_t>(shadowMapSize_) * shadowMapSize_ *
             shadowCascadeCount_ * kDepthBytes
         : 0;
+    if (skyBakeJob_) {
+        overlays += skyBakeJob_->target.residentBytes(kHdrBytes);
+    }
+    const bool runtimeEnv = sky_.mode == SkyMode::Runtime;
+    const std::uint32_t envSkySize = runtimeEnv ? activeEnv_.skyCubeSize : kSkyCubeSize;
+    const std::uint32_t envSkyMips = runtimeEnv ? activeEnv_.skyCubeMips : kSkyCubeMipLevels;
+    const std::uint32_t envIrradianceSize =
+        runtimeEnv ? activeEnv_.irradianceSize : kIrradianceCubeSize;
+    const std::uint32_t envPrefilterSize = runtimeEnv ? activeEnv_.prefilterSize : kPrefilterSize;
+    const std::uint32_t envPrefilterMips =
+        runtimeEnv ? activeEnv_.prefilterMips : kPrefilterMipLevels;
     const std::size_t sky = skyCubeEnabled_
-        ? mipChainTexels(kSkyCubeSize, kSkyCubeSize, kSkyCubeMipLevels) *
+        ? mipChainTexels(envSkySize, envSkySize, envSkyMips) *
             kCubeFaceCount * kHdrBytes
         : 0;
     // The 1x1 fallbacks are what actually sits on the device when IBL is off.
     const std::size_t ibl = iblEnabled_
-        ? static_cast<std::size_t>(kIrradianceCubeSize) * kIrradianceCubeSize *
+        ? static_cast<std::size_t>(envIrradianceSize) * envIrradianceSize *
                 kCubeFaceCount * kHdrBytes
-            + mipChainTexels(kPrefilterSize, kPrefilterSize, kPrefilterMipLevels) *
+            + mipChainTexels(envPrefilterSize, envPrefilterSize, envPrefilterMips) *
                 kCubeFaceCount * kHdrBytes
             + static_cast<std::size_t>(kBrdfLutSize) * kBrdfLutSize * 4
         : kCubeFaceCount * kHdrBytes * 2 + 4;
@@ -2996,7 +3006,10 @@ void Renderer::refreshSelectedLights(bool refitShadow)
         const float lengthSquared = glm::dot(direction, direction);
         if (std::isfinite(lengthSquared) && lengthSquared > 1.0e-12f) {
             const glm::vec3 normalized = direction / std::sqrt(lengthSquared);
-            if (glm::dot(normalized, keyLightDirection_) < 1.0f - 1.0e-6f) {
+            // M26: the runtime sun owns the key direction; glTF pose writes stay
+            // stored and take effect again when mode 0 restores the key light.
+            if (sky_.mode == SkyMode::Legacy &&
+                glm::dot(normalized, keyLightDirection_) < 1.0f - 1.0e-6f) {
                 keyLightDirection_ = normalized;
                 if (refitShadow && shadowsEnabled_) {
                     updateShadowMatrix(false);
@@ -4620,6 +4633,9 @@ bool Renderer::rebuildStaleResources(std::string& error)
         if (!createIblResources(error)) {
             error = "IBL rebuild: " + error;
             return false;
+        }
+        if (sky_.mode == SkyMode::Runtime) {
+            legacyIblEnabled_ = iblEnabled_;
         }
         logInfo("Knob: image-based lighting rebuilt for request %s",
             config_.ibl ? "on" : "off");
@@ -8561,24 +8577,31 @@ bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entr
     instanceScratch_.reserve(instanceCapacity_);
     buildPickGeometry();
 
-    const bool newSky = skyCubeEnabled_ && (keyLightDirection_ != environmentLightDirection_ ||
-        keyLightColor_ != environmentLightColor_ || keyLightIntensity_ != environmentLightIntensity_);
+    const bool newSky = skyCubeEnabled_ && sky_.mode == SkyMode::Legacy &&
+        (keyLightDirection_ != environmentLightDirection_ ||
+         keyLightColor_ != environmentLightColor_ ||
+         keyLightIntensity_ != environmentLightIntensity_);
     const bool rebuildIbl = config_.ibl != iblResourcesRequested_;
     const bool refilterIbl = newSky && iblEnabled_ && !rebuildIbl;
     const bool rebuildShadow = std::clamp(config_.shadowMapSize, 256, 4096) != shadowMapSize_ ||
         shadow::sanitizeCascadeCount(config_.shadowCascades) != shadowCascadeCount_;
     // Never refilter the old sky in place while the candidate can still fail.
     // Allocate replacements only for resources this swap actually changes.
-    auto sky = checkpointIf(newSky, skyCube_, environmentLightDirection_,
+    auto sky = checkpointIf(newSky, activeEnv_.skyCube, activeEnv_.skyCubeSize,
+        activeEnv_.skyCubeMips, environmentLightDirection_,
         environmentLightColor_, environmentLightIntensity_);
-    auto ibl = checkpointIf(rebuildIbl || refilterIbl, irradianceCube_, prefilteredCube_, brdfLut_);
+    auto ibl = checkpointIf(rebuildIbl || refilterIbl, activeEnv_.irradianceCube,
+        activeEnv_.irradianceSize, activeEnv_.prefilteredCube,
+        activeEnv_.prefilterSize, activeEnv_.prefilterMips, brdfLut_);
     auto iblState = checkpointIf(rebuildIbl, iblFilterPipeline_, brdfLutPipeline_,
         iblEnabled_, iblResourcesRequested_, iblPrefilterMaxMip_);
     auto shadow = checkpointIf(
         rebuildShadow, shadowMap_, shadowSampler_, shadowMapSize_, shadowCascadeCount_);
     if (newSky) {
-        skyCube_ = createSkyCubeTexture(error);
-        if (!skyCube_ || !generateSkyCube(error)) {
+        activeEnv_.skyCube = createSkyCubeTexture(error);
+        activeEnv_.skyCubeSize = kSkyCubeSize;
+        activeEnv_.skyCubeMips = kSkyCubeMipLevels;
+        if (!activeEnv_.skyCube || !generateSkyCube(error)) {
             error = "Sky refilter: " + error;
             return false;
         }
@@ -9044,15 +9067,17 @@ gpu::Texture Renderer::createSkyCubeTexture(std::string& error)
 bool Renderer::createSkyCubeResources(std::string& error)
 {
     skyCubeEnabled_ = false;
-    skyCube_ = createSkyCubeTexture(error);
+    activeEnv_.skyCube = createSkyCubeTexture(error);
+    activeEnv_.skyCubeSize = kSkyCubeSize;
+    activeEnv_.skyCubeMips = kSkyCubeMipLevels;
 
-    if (skyCube_) {
+    if (activeEnv_.skyCube) {
         error.clear();
         cubeSampler_ = createCubeSampler(*device_, error);
     }
 
     bool ready = false;
-    if (skyCube_ && cubeSampler_) {
+    if (activeEnv_.skyCube && cubeSampler_) {
         ready = createFullscreenPipeline(
             skyCubeVertexShader_.get(),
             skyCubeFragmentShader_.get(),
@@ -9068,7 +9093,7 @@ bool Renderer::createSkyCubeResources(std::string& error)
         error.clear();
         logWarn("Sky cubemap unavailable (%s); the background falls back to the clear color",
             reason.c_str());
-        skyCube_.reset();
+        activeEnv_.skyCube.reset();
         skyCubePipeline_.reset();
         return true;
     }
@@ -9080,7 +9105,10 @@ bool Renderer::createSkyCubeResources(std::string& error)
 void Renderer::releaseSkyCube()
 {
     skyCubePipeline_.reset();
-    skyCube_.reset();
+    abandonSkyBake();
+    activeEnv_ = EnvironmentSet{};
+    legacyEnv_ = EnvironmentSet{};
+    legacyEnvIsActive_ = false;
     cubeSampler_.reset();
     skyCubeEnabled_ = false;
 }
@@ -9092,7 +9120,7 @@ bool Renderer::createIblTextures(std::string& error)
 
     bool created = true;
 
-    irradianceCube_ = createTexture(
+    activeEnv_.irradianceCube = createTexture(
         *device_,
         SDL_GPU_TEXTURETYPE_CUBE,
         kHdrFormat,
@@ -9104,9 +9132,10 @@ bool Renderer::createIblTextures(std::string& error)
         SDL_GPU_SAMPLECOUNT_1,
         "ibl-irradiance-cube",
         error);
-    created = created && static_cast<bool>(irradianceCube_);
+    activeEnv_.irradianceSize = kIrradianceCubeSize;
+    created = created && static_cast<bool>(activeEnv_.irradianceCube);
 
-    prefilteredCube_ = createTexture(
+    activeEnv_.prefilteredCube = createTexture(
         *device_,
         SDL_GPU_TEXTURETYPE_CUBE,
         kHdrFormat,
@@ -9118,7 +9147,9 @@ bool Renderer::createIblTextures(std::string& error)
         SDL_GPU_SAMPLECOUNT_1,
         "ibl-prefilter-cube",
         error);
-    created = created && static_cast<bool>(prefilteredCube_);
+    activeEnv_.prefilterSize = kPrefilterSize;
+    activeEnv_.prefilterMips = kPrefilterMipLevels;
+    created = created && static_cast<bool>(activeEnv_.prefilteredCube);
 
     brdfLut_ = createTexture(
         *device_,
@@ -9207,9 +9238,9 @@ bool Renderer::createIblPlaceholders(std::string& error)
         }
     }
 
-    if (!irradianceCube_) {
+    if (!activeEnv_.irradianceCube) {
         error.clear();
-        irradianceCube_ = createTexture(
+        activeEnv_.irradianceCube = createTexture(
             *device_,
             SDL_GPU_TEXTURETYPE_CUBE,
             kHdrFormat,
@@ -9221,14 +9252,15 @@ bool Renderer::createIblPlaceholders(std::string& error)
             SDL_GPU_SAMPLECOUNT_1,
             "ibl-irradiance-fallback",
             error);
-        if (!irradianceCube_) {
+        activeEnv_.irradianceSize = 1;
+        if (!activeEnv_.irradianceCube) {
             return false;
         }
     }
 
-    if (!prefilteredCube_) {
+    if (!activeEnv_.prefilteredCube) {
         error.clear();
-        prefilteredCube_ = createTexture(
+        activeEnv_.prefilteredCube = createTexture(
             *device_,
             SDL_GPU_TEXTURETYPE_CUBE,
             kHdrFormat,
@@ -9240,7 +9272,9 @@ bool Renderer::createIblPlaceholders(std::string& error)
             SDL_GPU_SAMPLECOUNT_1,
             "ibl-prefilter-fallback",
             error);
-        if (!prefilteredCube_) {
+        activeEnv_.prefilterSize = 1;
+        activeEnv_.prefilterMips = 1;
+        if (!activeEnv_.prefilteredCube) {
             return false;
         }
     }
@@ -9456,8 +9490,22 @@ void Renderer::releaseIblResources()
     brdfLutPipeline_.reset();
     iblFilterPipeline_.reset();
     brdfLut_.reset();
-    prefilteredCube_.reset();
-    irradianceCube_.reset();
+    abandonSkyBake();
+    // The sky cube shares the EnvironmentSet with the IBL maps but outlives an
+    // IBL rebuild, so only the filtered half is released here. A pending first
+    // runtime bake keeps legacyEnvIsActive_ set so the live legacy set is parked
+    // in legacyEnv_ when that bake eventually commits.
+    activeEnv_.irradianceCube.reset();
+    activeEnv_.irradianceSize = 0;
+    activeEnv_.prefilteredCube.reset();
+    activeEnv_.prefilterSize = 0;
+    activeEnv_.prefilterMips = 0;
+    legacyEnv_.irradianceCube.reset();
+    legacyEnv_.irradianceSize = 0;
+    legacyEnv_.prefilteredCube.reset();
+    legacyEnv_.prefilterSize = 0;
+    legacyEnv_.prefilterMips = 0;
+    drainRetiredSkyBakes();
     iblEnabled_ = false;
     // No request is satisfied any more, so the next build always runs -- the
     // shutdown path reaches here with a config_ that describes the next window.
@@ -9693,6 +9741,9 @@ void Renderer::flushLightWrites()
         }
     }
     logForwardPlus();
+    // Light-table mutations re-resolve the glTF key; in runtime sky mode the
+    // sun overrides it again without inheriting lightScale_.
+    applyRuntimeSun();
 }
 
 void Renderer::flushRuntimeWrites()
@@ -11672,6 +11723,10 @@ bool Renderer::renderFrame(std::string& error)
     // Collects finished decodes, spends the frame's upload budget and adopts a
     // slot once it is complete. A minimized window still makes progress.
     pumpAsyncLoad();
+    applyRuntimeSun();
+    if (!stepSkyBake(error)) {
+        return false;
+    }
 
     if (windowMinimized_) {
         lastFrameSkipped_ = true;
@@ -12010,7 +12065,6 @@ void Renderer::windowPixelSize(int& width, int& height) const
 
 bool Renderer::beginHostFrame(std::string& error)
 {
-    (void)error;
     lastDrawCalls_ = 0;
     lastShadowDrawCalls_ = 0;
     lastInstances_ = 0;
@@ -12029,7 +12083,8 @@ bool Renderer::beginHostFrame(std::string& error)
     // collected and the upload budget is spent. Everything swapchain-shaped
     // belongs to renderViewport, which acquires neither.
     pumpAsyncLoad();
-    return true;
+    applyRuntimeSun();
+    return stepSkyBake(error);
 }
 
 Viewport* Renderer::createViewport(int width, int height, std::string& error)
@@ -13198,8 +13253,8 @@ Renderer::sceneEnvironmentBindings() const
     std::array<SDL_GPUTextureSamplerBinding, shader::kEnvironmentSamplers> bindings{};
     bindings[0].texture = shadowMap_.get();
     bindings[0].sampler = shadowSampler_.get();
-    bindings[1].texture = irradianceCube_.get();
-    bindings[2].texture = prefilteredCube_.get();
+    bindings[1].texture = activeEnv_.irradianceCube.get();
+    bindings[2].texture = activeEnv_.prefilteredCube.get();
     bindings[3].texture = brdfLut_.get();
     for (std::size_t index = 1; index < bindings.size(); ++index) {
         bindings[index].sampler = cubeSampler_.get();
@@ -13551,8 +13606,8 @@ void Renderer::bindTransmissionResources(
     tailBindings[0].sampler = postSampler_.get();
     tailBindings[1].texture = shadowMap_.get();
     tailBindings[1].sampler = shadowSampler_.get();
-    tailBindings[2].texture = irradianceCube_.get();
-    tailBindings[3].texture = prefilteredCube_.get();
+    tailBindings[2].texture = activeEnv_.irradianceCube.get();
+    tailBindings[3].texture = activeEnv_.prefilteredCube.get();
     tailBindings[4].texture = brdfLut_.get();
     for (std::size_t index = 2; index < 5; ++index) {
         tailBindings[index].sampler = cubeSampler_.get();
@@ -13662,7 +13717,7 @@ void Renderer::renderSky(
         0.0f);
 
     SDL_GPUTextureSamplerBinding binding{};
-    binding.texture = skyCube_.get();
+    binding.texture = activeEnv_.skyCube.get();
     binding.sampler = cubeSampler_.get();
 
     SDL_BindGPUGraphicsPipeline(renderPass, skyPipeline_.get());

@@ -1305,6 +1305,20 @@ TAA 在本树可做，但不能直接替换默认的 MSAA 4×，因为现役有�
 
 **已知限制**：CPU 模拟只提供聚合统计 `MrParticleStats`，不导出逐粒子位置查询；发射器纹理在 adopt / destroy 后按帧延迟释放，不做逐粒子碰撞或流体耦合；降水体积固定在相机周围 ±11 × 14 世界单位、不随相机 FOV 自适应，极端近裁面下可能出现体积边界；`SOFT` 淡出用单采样深度，`softRange = 0.5` 为当前固定值不可由宿主调整；粒子不参与阴影投射、不写运动矢量，TAA 下与透明同规则可能有历史轻微拖影。
 
+### 5.72 天空 / IBL 运行期重烘（M26，2026-12-26，已实现）
+
+**公开面与结构体**：末尾追加 4 个符号（130 → **134**）：`mr_set_sky_params` / `mr_get_sky_params`、`mr_sky_bake`、`mr_sky_status`；新增 `MrSkyParams` 68 B（`size` 0 / `mode` 4 / `sun_direction[3]` 8 / `sun_color[3]` 20 / `zenith_color[3]` 32 / `horizon_color[3]` 44 / `ground_color[3]` 56）与只读 `MrSkyStatus` 20 B（`size` 0 / `pending` 4 / `generation` 8 / `baked_generation` 12 / `last_bake_ms` 16），`_V0_SIZE` 均覆盖全字段。模式常量 `MR_SKY_MODE_LEGACY = 0`、`MR_SKY_MODE_RUNTIME = 1`，重烘档 `MR_SKY_BAKE_QUICK = 0`、`MR_SKY_BAKE_FULL = 1`。`mode` 非 0/1、任何字段非有限、太阳方向长度 `≤ 1e-4`、短 span 或空句柄整组拒绝 `MR_ERR_INVALID_ARGUMENT` 并写入 `mr_get_last_error`；太阳内部归一化、颜色负通道夹 0、太阳 HDR 不夹上限；mode 0 下 `mr_sky_bake` 返回 `MR_ERR_UNAVAILABLE`。参数组保持全局旋钮语义，跨场景 adopt 存活。
+
+**运行时太阳与 CSM 联动**：`sun_direction` 定义为「地面指向太阳」；mode 1 时 `keyLightDirection_ = -sunDirection`、`keyLightColor_ = sunColor`、`keyLightIntensity_ = kRuntimeSkySunIntensity = 4.4f`，并调用 `updateShadowMatrix(false)` 让 M21 级联随太阳改变；`mr_set_light_tuning_params.scale` 不作用于运行时太阳（避免与天空颜色双重乘），只作用于导入灯表。glTF 关键灯的运行时写入保留但被太阳覆盖，切回 mode 0 时 `restoreLegacySky()` 重新解析灯光与阴影矩阵恢复存储值；非关键点光 / 聚光不受影响。`finishSceneInstall` 的 key 变化重烘条件限定为 `sky_.mode == Legacy`，运行时天空不被 adopt 的 glTF 灯覆盖。`flushLightWrites()` 末尾调用 `applyRuntimeSun()` 防止灯表刷新覆盖运行时太阳。
+
+**共享解析天空与双缓冲环境集**：仍复用 `shaders/sky_cube.slang` 与 `shaders/include/sky_common.slang`（产物仍 134 = 67 DXIL + 67 SPIR-V），`Renderer::makeSkyCubeUniforms()` 在 legacy 下填启动常量、runtime 下填 `MrSkyParams`，`SkyCubePSUniforms` 维持 96 B、不新增着色器变体。旧的 `skyCube_` / `irradianceCube_` / `prefilteredCube_` 合并成 `EnvironmentSet activeEnv_`，另持 `legacyEnv_` 与 `legacyEnvIsActive_`；首次进入 runtime 时旧套留在 `activeEnv_`，第一份 runtime bake 完成后才把它移入 `legacyEnv_`，此后 runtime→runtime 完成则把旧 `activeEnv_` 经 `retireTargets` 延迟回收。`releaseIblResources()` 只释放 `activeEnv_` / `legacyEnv_` 的辐照度与预过滤半边，天空立方图在 IBL 开关重建时保持存活（否则 `--no-ibl` 场景重载会让 `renderSky()` 绑定到空纹理）。`logResidentMemory()` 计入 `activeEnv_` 与进行中 `skyBakeJob_->target` 的字节。
+
+**按帧切片的重烘调度**：任何使 `generation` 递增的 `mr_set_sky_params`（mode 1）自动排一次 QUICK；`mr_sky_bake` 递增 `generation` 并排指定档；`mode = 0` 立即 `abandonSkyBake()`、切回 `legacyEnv_` 并恢复旧灯。内部固定切片预算 `kSkyBakeSlicePasses = 12` passes/frame，主线程不在调用里等待：QUICK 为 sky 256²×6 mip（36 face pass）+ irradiance 16²（6）+ prefilter 64²×4 mip（24）= **66 pass**；FULL 为 sky 512²×8 mip（48）+ irradiance 32²（6）+ prefilter 128²×8 mip（48）= **102 pass**（与启动烘焙同规格）。`SkyBakeJob` 持有按 face / level 展开的步骤表与每片 `SDL_SubmitGPUCommandBufferAndAcquireFence` 产生的 fence；每帧 `stepSkyBake()` 录制至多 12 pass 并轮询 fence，全部录完且 fence 清空后才在帧边界原子换集，作业期间继续用旧环境渲染；`retiredSkyBakes_` 按 fence 延迟回收，0 泄漏。BRDF LUT 静态只算一次。`ibl = 0` 时 `skyOnly = true`，仅录 36 个天空 face pass，目标附 1×1 IBL 占位贴图保证采样槽有效，`startSkyBake` 同时把 `bakedGeneration_` 设为当前 `generation_` 使 `status.pending` 恒保持 0。
+
+**验收与门禁**：`sample/api/host.c --sky` 与 `tools/abi_ctypes.py --arm sky` 覆盖 9 / 13 条拒绝、clamp 回读、generation 与 pending、legacy / noon / dusk / night / dusk-full / legacy-return 截图、20 次连续切换；`out/m26-verify.sh` 收口静态、两配置单测、D3D12 / Vulkan / Debug / `MR_GPU_DEBUG=1` 臂、逐字节 legacy 返回、host 与 ctypes 同预设逐像素一致、QUICK / FULL 对照、4 级 CSM 随太阳方向变化（固定天空色下 296,928 px 差）、`--no-ibl` 重载与运行期天空回归（pending 0、0 崩溃、账本 0 live）、12 pass/帧切片日志与历史门禁重放；关闭时默认 720p 像素 `3c494bde0b94c811178b775e63641379` 不变，CLI 仍 97 个旗标（0 新旗标）。`MR_GPU_DEBUG=1` 是 C 宿主侧设备校验层开关（set 且非 `"0"` 生效），不改变 `MrDesc` 布局。
+
+**已知限制**：重烘只在参数变化 / 显式调用时发生，不做逐帧实时 GI、体积云、大气物理级联或自动曝光；QUICK / FULL 的分辨率与 mip 档固定，宿主不能指定自定义烘焙尺寸或外部 HDR 环境；`last_bake_ms` 是墙钟耗时、不进入确定性口径；`mr_sky_status.pending` 只表示环境代差，`ibl = 0` 时恒为 0；重烘切片按 pass 数固定，单帧 GPU 耗时随分辨率与驱动而异。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流

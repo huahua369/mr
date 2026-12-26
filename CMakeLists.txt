@@ -724,7 +724,11 @@ set(MR_CAPI_SYMBOLS
   mr_particle_emitter_set_params
   mr_particle_emitter_destroy
   mr_particle_emit
-  mr_particle_stats)
+  mr_particle_stats
+  mr_set_sky_params
+  mr_get_sky_params
+  mr_sky_bake
+  mr_sky_status)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

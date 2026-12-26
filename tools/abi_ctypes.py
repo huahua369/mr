@@ -583,6 +583,54 @@ class MrParticleStats(ctypes.Structure):
     ]
 
 
+MR_SKY_PARAMS_V0_SIZE = 68
+MR_SKY_STATUS_V0_SIZE = 20
+MR_SKY_MODE_LEGACY = 0
+MR_SKY_MODE_RUNTIME = 1
+MR_SKY_BAKE_QUICK = 0
+MR_SKY_BAKE_FULL = 1
+
+
+class MrSkyParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("mode", ctypes.c_uint32),
+        ("sun_direction", ctypes.c_float * 3),
+        ("sun_color", ctypes.c_float * 3),
+        ("zenith_color", ctypes.c_float * 3),
+        ("horizon_color", ctypes.c_float * 3),
+        ("ground_color", ctypes.c_float * 3),
+    ]
+
+
+class MrSkyStatus(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("pending", ctypes.c_uint32),
+        ("generation", ctypes.c_uint32),
+        ("baked_generation", ctypes.c_uint32),
+        ("last_bake_ms", ctypes.c_float),
+    ]
+
+
+def m26_sky_params() -> MrSkyParams:
+    value = MrSkyParams()
+    value.size = MR_SKY_PARAMS_V0_SIZE
+    value.mode = MR_SKY_MODE_LEGACY
+    value.sun_direction[0], value.sun_direction[1], value.sun_direction[2] = 0.0, 1.0, 0.0
+    value.sun_color[0] = value.sun_color[1] = value.sun_color[2] = 1.0
+    value.zenith_color[0], value.zenith_color[1], value.zenith_color[2] = 0.05, 0.12, 0.35
+    value.horizon_color[0], value.horizon_color[1], value.horizon_color[2] = 0.55, 0.68, 0.85
+    value.ground_color[0], value.ground_color[1], value.ground_color[2] = 0.10, 0.09, 0.08
+    return value
+
+
+def m26_sky_status() -> MrSkyStatus:
+    value = MrSkyStatus()
+    value.size = MR_SKY_STATUS_V0_SIZE
+    return value
+
+
 def m23_fog_params() -> MrFogParams:
     value = MrFogParams()
     value.size = MR_FOG_PARAMS_V0_SIZE
@@ -1339,6 +1387,14 @@ _PLAIN_FUNCTIONS = {
                                            ctypes.c_uint32]),
     "mr_particle_stats": (ctypes.c_uint32, [ctypes.c_void_p,
                                              ctypes.POINTER(MrParticleStats)]),
+    # M26: tier-A runtime sky parameters and the amortised environment rebake.
+    "mr_set_sky_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrSkyParams)]),
+    "mr_get_sky_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                             ctypes.POINTER(MrSkyParams)]),
+    "mr_sky_bake": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32]),
+    "mr_sky_status": (ctypes.c_uint32, [ctypes.c_void_p,
+                                        ctypes.POINTER(MrSkyStatus)]),
 }
 
 
@@ -7331,6 +7387,259 @@ def run_fog_particles_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> in
     return failures
 
 
+SKY_PRESETS = {
+    "noon": (
+        (0.35, 0.90, 0.25), (1.0, 0.96, 0.88),
+        (0.05, 0.16, 0.42), (0.55, 0.70, 0.88), (0.10, 0.10, 0.09)),
+    "dusk": (
+        (-0.86, 0.22, 0.46), (1.35, 0.52, 0.18),
+        (0.10, 0.08, 0.24), (0.85, 0.34, 0.14), (0.08, 0.06, 0.06)),
+    "night": (
+        (-0.32, 0.55, -0.77), (0.22, 0.30, 0.52),
+        (0.008, 0.012, 0.035), (0.025, 0.035, 0.075), (0.012, 0.014, 0.020)),
+}
+
+
+def sky_params_from_preset(name: str) -> MrSkyParams:
+    params = m26_sky_params()
+    params.mode = MR_SKY_MODE_RUNTIME
+    values = SKY_PRESETS[name]
+    for field in ("sun_direction", "sun_color", "zenith_color", "horizon_color", "ground_color"):
+        source = values[("sun_direction", "sun_color", "zenith_color",
+                         "horizon_color", "ground_color").index(field)]
+        target = getattr(params, field)
+        for index in range(3):
+            target[index] = source[index]
+    return params
+
+
+def run_sky_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M26 runtime sky and amortised environment rebake face."""
+    failures = 0
+    for label, got, want in (
+        ("MrSkyParams sizeof", ctypes.sizeof(MrSkyParams), 68),
+        ("MrSkyParams.mode offset", MrSkyParams.mode.offset, 4),
+        ("MrSkyParams.sun_direction offset", MrSkyParams.sun_direction.offset, 8),
+        ("MrSkyParams.sun_color offset", MrSkyParams.sun_color.offset, 20),
+        ("MrSkyParams.zenith_color offset", MrSkyParams.zenith_color.offset, 32),
+        ("MrSkyParams.horizon_color offset", MrSkyParams.horizon_color.offset, 44),
+        ("MrSkyParams.ground_color offset", MrSkyParams.ground_color.offset, 56),
+        ("MR_SKY_PARAMS_V0_SIZE", MR_SKY_PARAMS_V0_SIZE, 68),
+        ("MrSkyStatus sizeof", ctypes.sizeof(MrSkyStatus), 20),
+        ("MrSkyStatus.pending offset", MrSkyStatus.pending.offset, 4),
+        ("MrSkyStatus.generation offset", MrSkyStatus.generation.offset, 8),
+        ("MrSkyStatus.baked_generation offset", MrSkyStatus.baked_generation.offset, 12),
+        ("MrSkyStatus.last_bake_ms offset", MrSkyStatus.last_bake_ms.offset, 16),
+        ("MR_SKY_STATUS_V0_SIZE", MR_SKY_STATUS_V0_SIZE, 20),
+    ):
+        if got != want:
+            print(f"abi_ctypes: FAIL {label} is {got}, the header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    refusals = 0
+
+    def refuse(entry: str, call, want: int = MR_INVALID_ARGUMENT) -> None:
+        nonlocal refusals
+        got = call()
+        message = last_error(lib)
+        if got != want or not message:
+            print(f"abi_ctypes: FAIL sky: {entry} answered {got} {message!r}, "
+                  f"wanted {want} with a reason")
+            failures += 1
+        else:
+            refusals += 1
+
+    def expect(condition: bool, text: str) -> None:
+        nonlocal failures
+        if not condition:
+            print(f"abi_ctypes: FAIL sky: {text}")
+            failures += 1
+
+    def f32(value: float) -> float:
+        return ctypes.c_float(value).value
+
+    def status(handle) -> MrSkyStatus:
+        value = m26_sky_status()
+        expect(lib.mr_sky_status(handle, ctypes.byref(value)) == MR_OK,
+               "mr_sky_status failed")
+        return value
+
+    def read_params(handle) -> MrSkyParams:
+        value = m26_sky_params()
+        expect(lib.mr_get_sky_params(handle, ctypes.byref(value)) == MR_OK,
+               "mr_get_sky_params failed")
+        return value
+
+    def frames(handle, count: int) -> None:
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL sky mr_begin_frame {index}: {last_error(lib)}")
+                failures += 1
+                return
+
+    def wait_baked(handle, limit: int = 30) -> None:
+        for _ in range(limit):
+            value = status(handle)
+            if value.pending == 0 and value.generation == value.baked_generation:
+                return
+            frames(handle, 1)
+        print("abi_ctypes: FAIL sky: the runtime environment never finished baking")
+        failures += 1
+
+    def shoot(handle, base: Path, suffix: str) -> Path | None:
+        target = base.with_name(f"{base.stem}-sky-{suffix}{base.suffix}")
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL sky mr_capture {target}: {last_error(lib)}")
+            failures += 1
+            return None
+        return target
+
+    refuse("mr_set_sky_params?null", lambda: lib.mr_set_sky_params(None, None))
+    refuse("mr_get_sky_params?null", lambda: lib.mr_get_sky_params(None, None))
+    refuse("mr_sky_bake?null", lambda: lib.mr_sky_bake(None, MR_SKY_BAKE_FULL))
+    refuse("mr_sky_status?null", lambda: lib.mr_sky_status(None, None))
+
+    desc = MrDescRetain()
+    create_args = argparse.Namespace(driver=args.driver, width=args.width, height=args.height,
+                                     msaa=args.msaa, scene_index=-1)
+    fill(desc, create_args, asset_root, shader_dir,
+         asset_root + b"/assets/models/csm_street.glb")
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL sky mr_create: {last_error(lib)}")
+        return failures + 1
+    try:
+        for _ in range(40):
+            ready = ctypes.c_uint32(0)
+            pending = ctypes.c_uint32(0)
+            if lib.mr_is_scene_ready(handle, ctypes.byref(ready)) != MR_OK or \
+                    lib.mr_is_pending_load(handle, ctypes.byref(pending)) != MR_OK:
+                failures += 1
+                break
+            if ready.value and not pending.value:
+                break
+            frames(handle, 1)
+        frames(handle, 3)
+
+        initial = read_params(handle)
+        expect(initial.mode == MR_SKY_MODE_LEGACY and
+               initial.sun_direction[1] == f32(1.0) and
+               initial.sun_color[0] == f32(1.0),
+               "the default sky is not the legacy identity")
+        initial_status = status(handle)
+        expect(initial_status.pending == 0 and initial_status.generation == 0 and
+               initial_status.baked_generation == 0 and initial_status.last_bake_ms == 0.0,
+               "the initial sky status is not the zero generation")
+
+        short = m26_sky_params()
+        short.size = 4
+        refuse("mr_set_sky_params?short", lambda: lib.mr_set_sky_params(
+            handle, ctypes.byref(short)))
+        refuse("mr_get_sky_params?short", lambda: lib.mr_get_sky_params(
+            handle, ctypes.byref(short)))
+        short_status = m26_sky_status()
+        short_status.size = 4
+        refuse("mr_sky_status?short", lambda: lib.mr_sky_status(
+            handle, ctypes.byref(short_status)))
+        bad = m26_sky_params()
+        bad.mode = 2
+        refuse("mr_set_sky_params?mode", lambda: lib.mr_set_sky_params(
+            handle, ctypes.byref(bad)))
+        bad = m26_sky_params()
+        bad.sun_direction[0] = float("nan")
+        refuse("mr_set_sky_params?nan-direction", lambda: lib.mr_set_sky_params(
+            handle, ctypes.byref(bad)))
+        bad = m26_sky_params()
+        bad.zenith_color[2] = float("inf")
+        refuse("mr_set_sky_params?inf-colour", lambda: lib.mr_set_sky_params(
+            handle, ctypes.byref(bad)))
+        bad = m26_sky_params()
+        bad.sun_direction[0] = bad.sun_direction[1] = bad.sun_direction[2] = 0.0
+        refuse("mr_set_sky_params?zero-direction", lambda: lib.mr_set_sky_params(
+            handle, ctypes.byref(bad)))
+        refuse("mr_sky_bake?bad-mode", lambda: lib.mr_sky_bake(handle, 2))
+        refuse("mr_sky_bake?legacy", lambda: lib.mr_sky_bake(handle, MR_SKY_BAKE_FULL),
+               MR_UNAVAILABLE)
+
+        # Negative colour clamps and a non-unit sun direction normalise atomically.
+        clamp = m26_sky_params()
+        clamp.mode = MR_SKY_MODE_RUNTIME
+        clamp.sun_direction[0], clamp.sun_direction[1], clamp.sun_direction[2] = 0.0, 6.0, 0.0
+        clamp.sun_color[0], clamp.sun_color[1], clamp.sun_color[2] = -1.0, 0.5, 2.0
+        clamp.horizon_color[0] = -0.25
+        expect(lib.mr_set_sky_params(handle, ctypes.byref(clamp)) == MR_OK,
+               "the clamp round-trip set failed")
+        read = read_params(handle)
+        expect(read.mode == MR_SKY_MODE_RUNTIME and
+               read.sun_direction[1] == f32(1.0) and
+               read.sun_color[0] == 0.0 and read.sun_color[1] == f32(0.5) and
+               read.sun_color[2] == f32(2.0) and read.horizon_color[0] == 0.0,
+               "the sky clamps did not read back")
+        queued = status(handle)
+        expect(queued.generation == 1, "the sky generation did not advance")
+        wait_baked(handle)
+        baked = status(handle)
+        expect(baked.baked_generation == 1 and baked.pending == 0 and baked.last_bake_ms > 0.0,
+               "the first runtime sky bake did not commit")
+
+        if args.capture:
+            base = Path(args.capture)
+            expect(lib.mr_set_sky_params(handle, ctypes.byref(m26_sky_params())) == MR_OK,
+                   "the legacy restore failed")
+            frames(handle, 2)
+            legacy = shoot(handle, base, "legacy")
+            names = ("noon", "dusk", "night")
+            shots = {}
+            for name in names:
+                preset = sky_params_from_preset(name)
+                expect(lib.mr_set_sky_params(handle, ctypes.byref(preset)) == MR_OK,
+                       f"the {name} preset failed")
+                wait_baked(handle)
+                shots[name] = shoot(handle, base, name)
+            # Explicit FULL rebake of the dusk environment for a QUICK/FULL pair.
+            dusk = sky_params_from_preset("dusk")
+            expect(lib.mr_set_sky_params(handle, ctypes.byref(dusk)) == MR_OK and
+                   lib.mr_sky_bake(handle, MR_SKY_BAKE_FULL) == MR_OK,
+                   "the explicit FULL rebake failed")
+            wait_baked(handle)
+            full = shoot(handle, base, "dusk-full")
+            # Twenty consecutive environment switches: no frame may fail, and
+            # each generation must reach a committed environment.
+            for index in range(20):
+                preset = sky_params_from_preset(names[index % 3])
+                expect(lib.mr_set_sky_params(handle, ctypes.byref(preset)) == MR_OK,
+                       f"the stress switch {index} failed")
+                frames(handle, 1)
+            wait_baked(handle, 60)
+            stress = status(handle)
+            expect(stress.pending == 0 and stress.baked_generation == stress.generation,
+                   "the 20-switch stress run left a pending bake")
+            expect(lib.mr_set_sky_params(handle, ctypes.byref(m26_sky_params())) == MR_OK,
+                   "the final legacy restore failed")
+            frames(handle, 2)
+            returned = shoot(handle, base, "legacy-return")
+            if legacy and returned:
+                expect(legacy.read_bytes() == returned.read_bytes(),
+                       "the returned legacy pixel baseline drifted")
+            values = [shots[name].read_bytes() for name in names if shots[name]]
+            expect(len(values) == 3 and len(set(values)) == 3,
+                   "noon / dusk / night frames are not distinct")
+            if full and shots.get("dusk"):
+                print(f"abi_ctypes: sky: FULL rebake captured ({full.stat().st_size} B)")
+            print("abi_ctypes: sky: legacy / noon / dusk / night / full / "
+                  "20-switch stress captured")
+
+        print(f"abi_ctypes: sky: {refusals} refusal(s) verified")
+    finally:
+        lib.mr_destroy(handle)
+
+    if failures:
+        print(f"abi_ctypes: sky: FAIL ({failures} problem(s))")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -7355,7 +7664,8 @@ def main() -> int:
         choices=("both", "v0", "full", "tier", "tier-b", "read-only", "tier-c", "interop", "events",
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
-                 "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles"),
+                 "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles",
+                 "sky"),
         default="both")
     args = parser.parse_args()
 
@@ -7441,6 +7751,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "fog-particles":
         failures += run_fog_particles_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "sky":
+        failures += run_sky_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

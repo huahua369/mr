@@ -6,11 +6,15 @@
 // uniform packer) sits here so the split needs no renderer.h surface.
 
 #include "asset/gltf.h"
+#include "gpu/device.h"
+#include "gpu/resources.h"
 #include "render/shader_types.h"
 
+#include <SDL3/SDL_gpu.h>
 #include <glm/vec3.hpp>
 
 #include <cstdint>
+#include <string>
 
 namespace mr {
 
@@ -25,6 +29,8 @@ inline constexpr std::uint32_t kIrradianceSourceMip = 2;
 inline constexpr std::uint32_t kPrefilterSize = 128;
 inline constexpr std::uint32_t kPrefilterMipLevels = 8;
 inline constexpr std::uint32_t kBrdfLutSize = 256;
+inline constexpr SDL_GPUTextureFormat kHdrFormat =
+    SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 
 inline const glm::vec3 kSkyZenith(0.055f, 0.11f, 0.22f);
 inline const glm::vec3 kSkyHorizon(0.44f, 0.53f, 0.66f);

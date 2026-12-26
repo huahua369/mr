@@ -2544,6 +2544,74 @@ extern "C"
         MrRenderer* renderer,
         MrParticleStats* stats);
 
+    /* M26: runtime sky / IBL rebake modes. */
+#define MR_SKY_MODE_LEGACY                                                    0u
+#define MR_SKY_MODE_RUNTIME                                                   1u
+#define MR_SKY_BAKE_QUICK                                                     0u
+#define MR_SKY_BAKE_FULL                                                      1u
+
+    /* Tier A runtime sky parameters. sun_direction points from the ground
+     * toward the sun and is normalised internally; mode 0 restores the startup
+     * environment and the glTF key light while still storing these fields. */
+    typedef struct MrSkyParams
+    {
+        uint32_t size;
+        uint32_t mode;
+        float sun_direction[3];
+        float sun_color[3];
+        float zenith_color[3];
+        float horizon_color[3];
+        float ground_color[3];
+    } MrSkyParams;
+
+/* Span of the layout first published: every field through ground_color. */
+#define MR_SKY_PARAMS_V0_SIZE MR_FIELD_SPAN(MrSkyParams, ground_color)
+
+#define MR_SKY_PARAMS_INIT                                                     \
+    { (uint32_t)sizeof(MrSkyParams), MR_SKY_MODE_LEGACY,                       \
+      { 0.0f, 1.0f, 0.0f }, { 1.0f, 1.0f, 1.0f },                             \
+      { 0.05f, 0.12f, 0.35f }, { 0.55f, 0.68f, 0.85f },                       \
+      { 0.10f, 0.09f, 0.08f } }
+
+    /* Read-only status of the current sky environment generation. */
+    typedef struct MrSkyStatus
+    {
+        uint32_t size;
+        uint32_t pending;
+        uint32_t generation;
+        uint32_t baked_generation;
+        float last_bake_ms;
+    } MrSkyStatus;
+
+/* Span of the layout first published: every field through last_bake_ms. */
+#define MR_SKY_STATUS_V0_SIZE MR_FIELD_SPAN(MrSkyStatus, last_bake_ms)
+
+#define MR_SKY_STATUS_INIT                                                     \
+    { (uint32_t)sizeof(MrSkyStatus), 0u, 0u, 0u, 0.0f }
+
+    /* Writes the runtime sky parameters (tier A, next frame). Only mode 0 or 1
+     * is accepted; sun_direction must be finite with length > 1e-4 and all
+     * colours must be finite (negative channels clamp to 0). */
+    MR_API MrResult mr_set_sky_params(
+        MrRenderer* renderer,
+        const MrSkyParams* params);
+
+    /* Reads the stored runtime sky parameters. */
+    MR_API MrResult mr_get_sky_params(
+        MrRenderer* renderer,
+        MrSkyParams* params);
+
+    /* Requests an explicit rebake of the runtime environment. Refused with
+     * MR_ERR_UNAVAILABLE while in legacy mode. */
+    MR_API MrResult mr_sky_bake(
+        MrRenderer* renderer,
+        uint32_t mode);
+
+    /* Reads the read-only sky bake status. */
+    MR_API MrResult mr_sky_status(
+        MrRenderer* renderer,
+        MrSkyStatus* status);
+
 #if defined(__cplusplus)
 }
 #endif

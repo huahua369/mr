@@ -2388,6 +2388,32 @@ void testFogAndDebugContract()
         "fog debug view round-trips");
 }
 
+void testSkyRuntimeContract()
+{
+    check(sizeof(mr::shader::SkyCubePSUniforms) == 96u, "sky cube uniform stays 96 bytes");
+    check(static_cast<std::uint32_t>(mr::Renderer::SkyMode::Legacy) == 0u &&
+        static_cast<std::uint32_t>(mr::Renderer::SkyMode::Runtime) == 1u,
+        "sky mode values stay frozen");
+    check(static_cast<std::uint32_t>(mr::Renderer::SkyBakeMode::Quick) == 0u &&
+        static_cast<std::uint32_t>(mr::Renderer::SkyBakeMode::Full) == 1u,
+        "sky bake mode values stay frozen");
+    mr::Renderer::SkyParams params;
+    check(params.mode == mr::Renderer::SkyMode::Legacy, "sky defaults to legacy");
+    check(params.sunDirection == glm::vec3(0.0f, 1.0f, 0.0f), "sun direction defaults up");
+    check(params.sunColor == glm::vec3(1.0f), "sun colour defaults to white");
+    check(params.zenithColor == glm::vec3(0.05f, 0.12f, 0.35f), "zenith defaults to frozen blue");
+    check(params.horizonColor == glm::vec3(0.55f, 0.68f, 0.85f), "horizon defaults to frozen haze");
+    check(params.groundColor == glm::vec3(0.10f, 0.09f, 0.08f), "ground defaults to frozen grey");
+    mr::Renderer::SkyParams copy = params;
+    check(copy == params, "identical sky parameters compare equal");
+    copy.sunDirection = glm::vec3(-0.86f, 0.22f, 0.46f);
+    check(copy != params, "a changed sun direction changes the sky generation key");
+    mr::Renderer::SkyStatus status;
+    check(status.pending == 0u && status.generation == 0u &&
+        status.bakedGeneration == 0u && status.lastBakeMs == 0.0f,
+        "sky status defaults to the zero generation");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2415,6 +2441,7 @@ int main()
     testTerrainMath();
     testParticleSimulation();
     testFogAndDebugContract();
+    testSkyRuntimeContract();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

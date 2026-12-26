@@ -5723,6 +5723,27 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **已知限制 / 未做**：CPU 模拟只提供聚合统计 `MrParticleStats`，不导出逐粒子位置查询；无逐发射器包围盒视锥剔除、无子发射器与粒子间碰撞；降水体积固定在相机周围 ±11 × 14 世界单位、不随 FOV 自适应；`softRange = 0.5` 固定不可调；粒子不写运动矢量、不入 TAA 历史、不投射阴影，TAA 下与透明同规则可能有历史轻微拖影；发射器纹理按帧延迟退休，不做 `.mrpkg` 内嵌；`--debug-view fog` 仅 CLI，C ABI 枚举仍止于 `MR_DEBUG_VIEW_AO`；`out/` 不入库，`out/m23-verify.sh` 留在工作区不提交。
 
+## M26 天空 / IBL 运行期重烘（2026-12-26，续 M23-04）
+
+**范围**：按 `docs/m21-m27-freeze.md` §7 全量落地：公开面 +4 符号（130 → **134**，末尾追加）、2 个新结构体（`MrSkyParams` 68 B、`MrSkyStatus` 20 B，`_V0` 覆全字段）、常量 `MR_SKY_MODE_LEGACY/RUNTIME = 0/1` 与 `MR_SKY_BAKE_QUICK/FULL = 0/1`；复用 `shaders/sky_cube.slang` 与 `shaders/include/sky_common.slang`（变体仍 **67**、产物仍 **134 = 67 DXIL + 67 SPIR-V**），**CLI 0 新旗标（97 不变）**；新增 `MR_GPU_DEBUG` C 宿主设备校验层环境变量（不改 `MrDesc` 与 CLI）。主要文件：`include/mr/mr.h`、`CMakeLists.txt`、`src/api/capi.cpp`、`src/render/{renderer.h,renderer.cpp,pass_common.h,pass_environment.cpp,pass_terrain.cpp}`、`sample/api/host.c`、`tools/abi_ctypes.py`、`tests/{test_capi.c,test_render.cpp}`。
+
+**C ABI 与校验**：`mr_set_sky_params` / `mr_get_sky_params`（档 A，全局旋钮跨 adopt 保留）、`mr_sky_bake`、`mr_sky_status`。`mode` 仅 0/1；所有颜色与太阳方向必须有限；太阳方向模长 `> 1e-4` 并内部归一化；负颜色通道夹 0，太阳 HDR 不夹上限；短 span / 非法 mode / 非有限 / 非法 bake 档整组拒绝 `MR_ERR_INVALID_ARGUMENT` 并点名写 `mr_get_last_error`；legacy 下 `mr_sky_bake` 返回 `MR_ERR_UNAVAILABLE`。`tests/test_capi.c` 追加 3 个 `_Static_assert`（72 → **75** 处，`add_test(` 保持 8 条）；`tests/test_render.cpp` 新增 `testSkyRuntimeContract`；`tools/abi_ctypes.py` `--arm` 26 → **27**（新增 `sky`），绑定 130 → **134**。
+
+**环境与重烘机制**：旧的 `skyCube_` / `irradianceCube_` / `prefilteredCube_` 合成 `EnvironmentSet activeEnv_`，另持 `legacyEnv_` 与 `legacyEnvIsActive_`；`makeSkyCubeUniforms()` 在 legacy 下填启动常量、runtime 下填 `MrSkyParams`（`SkyCubePSUniforms` 96 B 不变）。mode 1 下 `applyRuntimeSun()` 将 `keyLightDirection_ = -sunDirection`、`keyLightColor_ = sunColor`、`keyLightIntensity_ = 4.4f` 并调用 `updateShadowMatrix(false)` 驱动 M21 CSM，`light_tuning.scale` 不作用于运行时太阳；`flushLightWrites()` 末尾再次调用防止灯表刷新覆盖；切回 mode 0 时 `restoreLegacySky()` 放弃未完成作业、切回 `legacyEnv_`、重新 resolve glTF 灯并刷新阴影。`kSkyBakeSlicePasses = 12` passes/frame：QUICK = 36 天空 + 6 辐照度 + 24 预过滤 = **66 pass**（256²/16²/64²×4 mip），FULL = 48 + 6 + 48 = **102 pass**（512²/32²/128²×8 mip，与启动同规格）；每片提交获取 fence，`stepSkyBake()` 在帧路径轮询并录制下一片，全部 fence signaled 后帧边界原子换集，`retiredSkyBakes_` 延迟回收；BRDF LUT 静态只算一次。`ibl = 0` 时 `skyOnly` 只录 36 个天空 face pass，目标附 1×1 IBL 占位贴图、`startSkyBake` 同步 `bakedGeneration_ = generation_` 使 `pending` 恒 0；`releaseIblResources()` 只释放 IBL 半边、保留 `activeEnv_.skyCube`，修复 `--no-ibl` 场景重载后 `renderSky()` 绑定空纹理的访问违例。
+
+**宿主 `--sky` 臂与 ctypes `sky` 臂**：两臂覆盖空句柄 / 短 span / 非法 mode / 非有限 / 零太阳 / 非法 bake 档 / legacy 下显式 bake 拒绝（宿主 **9** 条、ctypes **13** 条）、clamp 与归一化回读、generation / baked_generation / pending / last_bake_ms、legacy / noon / dusk / night / dusk-full / legacy-return 截图和 20 次连续切换压力。
+
+**门禁 `out/m26-verify.sh` 读数（全绿，末行 `M26 verify: PASS`）**：
+1. 静态：`check_capi` `manifest=134 header=134 exported=134` PASS；`check_licenses` 175 文件 / 23,043,327 B / 0 failure；`check_docs` 97 CLI 旗标 + 恰 2 条既有 out/ 失败；`check_ci_workflow` PASS；`ci_shader_census` `manifest=134 dxil=67 spv=67 metallib=0 variants=67` PASS。
+2. 构建与单测：Release / Debug 两配置 `mr` / `mr_api_host` / `mr_render_tests` / `mr_capi_tests` 构建；两配置 `mr_render_tests`（含 `testSkyRuntimeContract`）与 `mr_capi_tests` 退出 0。
+3. 臂：D3D12 Release 宿主 `--sky` 与 ctypes `sky` PASS（9 / 13 条拒绝），Debug 宿主与 Vulkan 宿主 / ctypes 臂 PASS，`MR_GPU_DEBUG=1` 宿主 0 验证错误、账本 `0 live`。
+4. 像素统计：两臂 `legacy == legacy-return`（md5 `272d4f6fb85d`），noon / dusk / night 三态互异（`legacy` 对照分别改 921,600 px、mean 22.915 / 31.539 / 96.168）；host 与 ctypes 六态逐像素一致（0 diff）；dusk QUICK vs FULL 改 **76,348 px**（mean 0.05、max 41）；关闭时默认 720p md5 `3c494bde0b94c811178b775e63641379` 不变。
+5. 联动与回归：4 级 CSM 固定天空色下太阳方向翻转改 **296,928 px**（mean 5.836、max 142）；`ibl = 0` 重载后运行期天空改 921,591 px、`pending` 恒 0、`last_bake_ms > 0`、恢复 legacy 后 `pending == 0`、账本 `0 live`。
+6. 切片预算：15 次已完成 bake、12 passes/frame 固定、`last slice` 最大 **0.29 ms**（CPU 录制跨度，非 GPU 执行时间）；20 次连续切换收敛到 `baked_generation == generation` 且 `pending == 0`。
+7. 历史门禁：`out/m23-verify.sh` + 内嵌 `m22` / `m21` 重放全绿，只把 C ABI 普查 130 抬到 134，其余渲染 / 像素 / 粒子 / 基准断言原样。
+
+**已知限制 / 未做**：重烘只在参数变化 / 显式调用时发生，不做逐帧实时 GI、体积云、大气物理级联或自动曝光；QUICK / FULL 尺寸与 mip 档固定，宿主不能指定自定义烘焙尺寸或外部 HDR 环境；`last_bake_ms` 是墙钟耗时、不进入确定性口径；`pending` 只表示环境代差，`ibl = 0` 时恒为 0；太阳盘大小与夜间环境底色按冻结表不进 `MrSkyParams`；`out/` 不入库，`out/m26-verify.sh` 留在工作区不提交。
+
 ## 需尽早拍板的开放项
 
 

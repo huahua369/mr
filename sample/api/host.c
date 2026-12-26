@@ -28,7 +28,7 @@ static void usage(void)
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
         "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n"
-        "                   [--fog-particles]\n",
+        "                   [--fog-particles] [--sky]\n",
         stderr);
 }
 
@@ -6279,6 +6279,264 @@ static int fog_particles_arm(
     return 0;
 }
 
+/* M26 runtime sky / IBL rebake acceptance arm (C host). */
+#define M26_EXPECT(condition, text) ARM_EXPECT("sky", condition, text)
+#define M26_REFUSE(entry, call) ARM_REFUSE("sky", entry, call, refusals)
+#define M26_UNAVAILABLE(entry, call)                                          \
+    do {                                                                      \
+        char text_[256];                                                      \
+        if ((call) != MR_ERR_UNAVAILABLE) {                                   \
+            fprintf(stderr, "mr_api_host: sky: %s did not refuse "            \
+                "what it must refuse\n", (entry));                            \
+            ++failures;                                                       \
+        } else if (mr_get_last_error(text_, (uint32_t)sizeof(text_)) != MR_OK || \
+            text_[0] == '\0') {                                               \
+            fprintf(stderr, "mr_api_host: sky: %s refused without "           \
+                "leaving a reason\n", (entry));                               \
+            ++failures;                                                       \
+        } else {                                                              \
+            ++refusals;                                                       \
+        }                                                                     \
+    } while (0)
+
+static void m26_sky_preset(MrSkyParams* out, int index)
+{
+    static const float sun_dir[3][3] = {
+        { 0.35f, 0.90f, 0.25f }, { -0.86f, 0.22f, 0.46f }, { -0.32f, 0.55f, -0.77f }
+    };
+    static const float sun_color[3][3] = {
+        { 1.0f, 0.96f, 0.88f }, { 1.35f, 0.52f, 0.18f }, { 0.22f, 0.30f, 0.52f }
+    };
+    static const float zenith[3][3] = {
+        { 0.05f, 0.16f, 0.42f }, { 0.10f, 0.08f, 0.24f }, { 0.008f, 0.012f, 0.035f }
+    };
+    static const float horizon[3][3] = {
+        { 0.55f, 0.70f, 0.88f }, { 0.85f, 0.34f, 0.14f }, { 0.025f, 0.035f, 0.075f }
+    };
+    static const float ground[3][3] = {
+        { 0.10f, 0.10f, 0.09f }, { 0.08f, 0.06f, 0.06f }, { 0.012f, 0.014f, 0.020f }
+    };
+    int channel;
+    *out = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    out->mode = MR_SKY_MODE_RUNTIME;
+    for (channel = 0; channel < 3; ++channel) {
+        out->sun_direction[channel] = sun_dir[index][channel];
+        out->sun_color[channel] = sun_color[index][channel];
+        out->zenith_color[channel] = zenith[index][channel];
+        out->horizon_color[channel] = horizon[index][channel];
+        out->ground_color[channel] = ground[index][channel];
+    }
+}
+
+static int m26_sky_path(const char* capture, const char* suffix, char* path, size_t size)
+{
+    const int written = snprintf(path, size, "%s-sky-%s.bmp", capture, suffix);
+    return written > 0 && (size_t)written < size;
+}
+
+static int m26_shoot(MrRenderer* renderer, const char* capture, const char* suffix)
+{
+    char path[600];
+    if (!m26_sky_path(capture, suffix, path, sizeof(path))) {
+        return 0;
+    }
+    return mr_capture(renderer, path) == MR_OK;
+}
+
+static int m26_sky_files_equal(const char* capture, const char* first, const char* second)
+{
+    char path[600];
+    char a[4096];
+    char b[4096];
+    FILE* left = NULL;
+    FILE* right = NULL;
+    size_t got_a;
+    size_t got_b;
+    int equal = 1;
+
+    if (!m26_sky_path(capture, first, path, sizeof(path))) {
+        return 0;
+    }
+    left = fopen(path, "rb");
+    if (!left) {
+        return 0;
+    }
+    if (!m26_sky_path(capture, second, path, sizeof(path))) {
+        fclose(left);
+        return 0;
+    }
+    right = fopen(path, "rb");
+    if (!right) {
+        fclose(left);
+        return 0;
+    }
+    for (;;) {
+        got_a = fread(a, 1u, sizeof(a), left);
+        got_b = fread(b, 1u, sizeof(b), right);
+        if (got_a != got_b || memcmp(a, b, got_a) != 0) {
+            equal = 0;
+            break;
+        }
+        if (got_a == 0u) {
+            break;
+        }
+    }
+    fclose(left);
+    fclose(right);
+    return equal;
+}
+
+static int sky_arm(MrRenderer* renderer, const char* capture)
+{
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int index;
+    int captured = 0;
+    MrSkyParams params = MR_SKY_PARAMS_INIT;
+    MrSkyParams read = MR_SKY_PARAMS_INIT;
+    MrSkyParams bad = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    MrSkyStatus status = MR_SKY_STATUS_INIT;
+
+    if (!wait_for_scene(renderer, "sky", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: sky: the scene arrived after %d frame(s)\n", waited);
+
+    M26_EXPECT(mr_get_sky_params(renderer, &read) == MR_OK &&
+            read.mode == MR_SKY_MODE_LEGACY &&
+            read.sun_direction[1] == 1.0f && read.sun_color[0] == 1.0f,
+        "the default sky is not the legacy identity");
+    M26_EXPECT(mr_sky_status(renderer, &status) == MR_OK &&
+            status.pending == 0u && status.generation == 0u &&
+            status.baked_generation == 0u && status.last_bake_ms == 0.0f,
+        "the initial sky status is not the zero generation");
+
+    bad = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    bad.size = 4u;
+    M26_REFUSE("mr_set_sky_params short", mr_set_sky_params(renderer, &bad));
+    M26_REFUSE("mr_get_sky_params short", mr_get_sky_params(renderer, &bad));
+    bad = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    bad.mode = 2u;
+    M26_REFUSE("mr_set_sky_params mode", mr_set_sky_params(renderer, &bad));
+    bad = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    bad.sun_direction[0] = NAN;
+    M26_REFUSE("mr_set_sky_params nan", mr_set_sky_params(renderer, &bad));
+    bad = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    bad.zenith_color[2] = INFINITY;
+    M26_REFUSE("mr_set_sky_params inf", mr_set_sky_params(renderer, &bad));
+    bad = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    bad.sun_direction[0] = bad.sun_direction[1] = bad.sun_direction[2] = 0.0f;
+    M26_REFUSE("mr_set_sky_params zero direction", mr_set_sky_params(renderer, &bad));
+    M26_REFUSE("mr_sky_bake bad mode", mr_sky_bake(renderer, 2u));
+    M26_UNAVAILABLE("mr_sky_bake legacy", mr_sky_bake(renderer, MR_SKY_BAKE_FULL));
+    {
+        MrSkyStatus short_status = (MrSkyStatus)MR_SKY_STATUS_INIT;
+        short_status.size = 4u;
+        M26_REFUSE("mr_sky_status short", mr_sky_status(renderer, &short_status));
+    }
+
+    params = (MrSkyParams)MR_SKY_PARAMS_INIT;
+    params.mode = MR_SKY_MODE_RUNTIME;
+    params.sun_direction[1] = 6.0f;
+    params.sun_color[0] = -1.0f;
+    params.sun_color[1] = 0.5f;
+    params.sun_color[2] = 2.0f;
+    params.horizon_color[0] = -0.25f;
+    M26_EXPECT(mr_set_sky_params(renderer, &params) == MR_OK,
+        "the clamp round-trip set failed");
+    M26_EXPECT(mr_get_sky_params(renderer, &read) == MR_OK &&
+            read.mode == MR_SKY_MODE_RUNTIME &&
+            read.sun_direction[1] == 1.0f && read.sun_color[0] == 0.0f &&
+            read.sun_color[1] == 0.5f && read.sun_color[2] == 2.0f &&
+            read.horizon_color[0] == 0.0f,
+        "the sky clamps did not read back");
+    M26_EXPECT(mr_sky_status(renderer, &status) == MR_OK && status.generation == 1u,
+        "the sky generation did not advance");
+    for (index = 0; index < 30; ++index) {
+        M26_EXPECT(mr_sky_status(renderer, &status) == MR_OK, "mr_sky_status failed");
+        if (status.pending == 0u && status.generation == status.baked_generation) {
+            break;
+        }
+        M26_EXPECT(run_frames(renderer, 1, "sky"), "bake frames failed");
+    }
+    M26_EXPECT(status.baked_generation == 1u && status.pending == 0u &&
+            status.last_bake_ms > 0.0f,
+        "the first runtime sky bake did not commit");
+
+    if (capture) {
+        M26_EXPECT(mr_set_sky_params(renderer, &(MrSkyParams)MR_SKY_PARAMS_INIT) == MR_OK,
+            "the legacy restore failed");
+        M26_EXPECT(run_frames(renderer, 2, "sky"), "legacy frames failed");
+        M26_EXPECT(m26_shoot(renderer, capture, "legacy"), "the legacy capture failed");
+        for (index = 0; index < 3; ++index) {
+            m26_sky_preset(&params, index);
+            M26_EXPECT(mr_set_sky_params(renderer, &params) == MR_OK,
+                "a sky preset set failed");
+            for (;;) {
+                M26_EXPECT(mr_sky_status(renderer, &status) == MR_OK,
+                    "mr_sky_status failed");
+                if (status.pending == 0u && status.generation == status.baked_generation) {
+                    break;
+                }
+                M26_EXPECT(run_frames(renderer, 1, "sky"), "preset bake frames failed");
+            }
+            M26_EXPECT(m26_shoot(renderer, capture,
+                index == 0 ? "noon" : (index == 1 ? "dusk" : "night")),
+                "a sky preset capture failed");
+            ++captured;
+        }
+        m26_sky_preset(&params, 1);
+        M26_EXPECT(mr_set_sky_params(renderer, &params) == MR_OK &&
+                mr_sky_bake(renderer, MR_SKY_BAKE_FULL) == MR_OK,
+            "the explicit FULL rebake failed");
+        for (;;) {
+            M26_EXPECT(mr_sky_status(renderer, &status) == MR_OK, "mr_sky_status failed");
+            if (status.pending == 0u && status.generation == status.baked_generation) {
+                break;
+            }
+            M26_EXPECT(run_frames(renderer, 1, "sky"), "FULL bake frames failed");
+        }
+        M26_EXPECT(m26_shoot(renderer, capture, "dusk-full"), "the FULL capture failed");
+        for (index = 0; index < 20; ++index) {
+            m26_sky_preset(&params, index % 3);
+            M26_EXPECT(mr_set_sky_params(renderer, &params) == MR_OK,
+                "a stress sky switch failed");
+            M26_EXPECT(run_frames(renderer, 1, "sky"), "a stress frame failed");
+        }
+        for (index = 0; index < 60; ++index) {
+            M26_EXPECT(mr_sky_status(renderer, &status) == MR_OK, "mr_sky_status failed");
+            if (status.pending == 0u && status.generation == status.baked_generation) {
+                break;
+            }
+            M26_EXPECT(run_frames(renderer, 1, "sky"), "stress bake frames failed");
+        }
+        M26_EXPECT(status.pending == 0u && status.baked_generation == status.generation,
+            "the 20-switch stress run left a pending bake");
+        M26_EXPECT(mr_set_sky_params(renderer, &(MrSkyParams)MR_SKY_PARAMS_INIT) == MR_OK,
+            "the final legacy restore failed");
+        M26_EXPECT(run_frames(renderer, 2, "sky"), "final legacy frames failed");
+        M26_EXPECT(m26_shoot(renderer, capture, "legacy-return"),
+            "the legacy-return capture failed");
+        M26_EXPECT(m26_sky_files_equal(capture, "legacy", "legacy-return"),
+            "the returned legacy pixel baseline drifted");
+    }
+
+    if (failures != 0 || refusals < 9) {
+        fprintf(stderr, "mr_api_host: sky: FAIL (%d check(s), %d refusal(s))\n",
+            failures, refusals);
+        return 1;
+    }
+    printf("mr_api_host: sky: API round trips held, %d refusal(s)\n", refusals);
+    if (capture) {
+        printf("mr_api_host: sky: legacy / noon / dusk / night / full / "
+            "20-switch stress captured\n");
+    }
+    printf("mr_api_host: sky: PASS\n");
+    (void)captured;
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -6311,6 +6569,7 @@ int main(int argc, char** argv)
     int want_csm = 0;
     int want_terrain = 0;
     int want_fog_particles = 0;
+    int want_sky = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -6435,6 +6694,10 @@ int main(int argc, char** argv)
             want_fog_particles = 1;
             continue;
         }
+        if (strcmp(argument, "--sky") == 0) {
+            want_sky = 1;
+            continue;
+        }
         if (strcmp(argument, "--retain") == 0) {
             desc.retain_geometry = 1u;
             retained = 1;
@@ -6538,6 +6801,10 @@ int main(int argc, char** argv)
     }
     if (want_fog_particles && !model) {
         fputs("mr_api_host: --fog-particles needs --model PATH\n", stderr);
+        return 1;
+    }
+    if (want_sky && !model) {
+        fputs("mr_api_host: --sky needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -6735,6 +7002,11 @@ int main(int argc, char** argv)
 
     if (want_fog_particles &&
         fog_particles_arm(renderer, model, desc.scene_index, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_sky && sky_arm(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

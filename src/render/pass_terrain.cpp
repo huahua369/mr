@@ -873,9 +873,9 @@ void Renderer::drawTerrainMain(
     samplers[9].sampler = terrainNearestSampler_.get();
     samplers[10].texture = shadowMap_.get();
     samplers[10].sampler = shadowSampler_.get();
-    samplers[11].texture = irradianceCube_.get();
+    samplers[11].texture = activeEnv_.irradianceCube.get();
     samplers[11].sampler = cubeSampler_.get();
-    samplers[12].texture = prefilteredCube_.get();
+    samplers[12].texture = activeEnv_.prefilteredCube.get();
     samplers[12].sampler = cubeSampler_.get();
     samplers[13].texture = brdfLut_.get();
     samplers[13].sampler = cubeSampler_.get();

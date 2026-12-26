@@ -659,6 +659,38 @@ public:
     // and before advanceAnimation, and once per legacy begin_frame.
     void advanceParticles(float dt, std::uint64_t seed, std::uint64_t tickIndex);
 
+    // M26: runtime sky parameters and the amortised environment rebake.
+    enum class SkyMode : std::uint32_t { Legacy = 0, Runtime = 1 };
+    enum class SkyBakeMode : std::uint32_t { Quick = 0, Full = 1 };
+    struct SkyParams
+    {
+        SkyMode mode = SkyMode::Legacy;
+        glm::vec3 sunDirection{ 0.0f, 1.0f, 0.0f };
+        glm::vec3 sunColor{ 1.0f, 1.0f, 1.0f };
+        glm::vec3 zenithColor{ 0.05f, 0.12f, 0.35f };
+        glm::vec3 horizonColor{ 0.55f, 0.68f, 0.85f };
+        glm::vec3 groundColor{ 0.10f, 0.09f, 0.08f };
+        bool operator==(const SkyParams& other) const
+        {
+            return mode == other.mode && sunDirection == other.sunDirection &&
+                sunColor == other.sunColor && zenithColor == other.zenithColor &&
+                horizonColor == other.horizonColor && groundColor == other.groundColor;
+        }
+        bool operator!=(const SkyParams& other) const { return !(*this == other); }
+    };
+    struct SkyStatus
+    {
+        std::uint32_t pending = 0;
+        std::uint32_t generation = 0;
+        std::uint32_t bakedGeneration = 0;
+        float lastBakeMs = 0.0f;
+    };
+    bool setSkyParams(const SkyParams& params, std::string& error);
+    SkyParams skyParams() const { return sky_; }
+    bool skyBake(SkyBakeMode mode, std::string& error);
+    SkyStatus skyStatus() const;
+    bool stepSkyBake(std::string& error);
+
     void setExposure(float exposure) { exposure_ = exposure; }
     float exposure() const { return exposure_; }
     // The clamped --light-scale the loaded scene is ranked and shaded with.
@@ -1393,6 +1425,68 @@ private:
         std::size_t pendingFences = 0;
     };
 
+    // One complete sky + IBL environment triplet. The BRDF LUT is static and
+    // shared by every set, so it is owned separately.
+    struct EnvironmentSet
+    {
+        gpu::Texture skyCube;
+        gpu::Texture irradianceCube;
+        gpu::Texture prefilteredCube;
+        std::uint32_t skyCubeSize = 0;
+        std::uint32_t skyCubeMips = 0;
+        std::uint32_t irradianceSize = 0;
+        std::uint32_t prefilterSize = 0;
+        std::uint32_t prefilterMips = 0;
+        explicit operator bool() const { return static_cast<bool>(skyCube); }
+        std::size_t residentBytes(std::size_t hdrBytes) const
+        {
+            std::size_t skyTexels = 0;
+            for (std::uint32_t level = 0; level < skyCubeMips; ++level) {
+                const std::size_t side = skyCubeSize >> level;
+                skyTexels += side * side;
+            }
+            std::size_t prefilterTexels = 0;
+            for (std::uint32_t level = 0; level < prefilterMips; ++level) {
+                const std::size_t side = prefilterSize >> level;
+                prefilterTexels += side * side;
+            }
+            // Six cube faces.
+            return (skyTexels + prefilterTexels) * 6u * hdrBytes +
+                static_cast<std::size_t>(irradianceSize) * irradianceSize * 6u * hdrBytes;
+        }
+    };
+
+    // M26: one amortised environment rebake, advanced a bounded number of face
+    // passes per frame with fences so the commit never stalls the main thread.
+    struct SkyBakeStep
+    {
+        enum class Kind : std::uint8_t { SkyFace, IrradianceFace, PrefilterFace };
+        Kind kind = Kind::SkyFace;
+        std::uint32_t face = 0;
+        std::uint32_t level = 0;
+        std::uint32_t size = 0;
+        float roughness = 0.0f;
+        float sourceMip = 0.0f;
+    };
+    struct SkyBakeJob
+    {
+        SkyBakeMode mode = SkyBakeMode::Quick;
+        std::uint32_t generation = 0;
+        EnvironmentSet target;
+        shader::SkyCubePSUniforms skyUniforms{};
+        shader::IblFilterPSUniforms filterUniforms{};
+        std::vector<SkyBakeStep> steps;
+        std::size_t nextStep = 0;
+        std::vector<gpu::Fence> fences;
+        std::chrono::steady_clock::time_point startedAt{};
+        bool skyOnly = false;
+    };
+    struct RetiredSkyBake
+    {
+        std::vector<gpu::Fence> fences;
+        EnvironmentSet env;
+    };
+
     // A decoded scene plus the GPU objects and cursor that carry it to the
     // device one budget-sized step at a time. Defined in renderer.cpp because
     // its cursor only needs the upload code.
@@ -1465,6 +1559,12 @@ private:
     gpu::Texture createSkyCubeTexture(std::string& error);
     bool createSkyCubeResources(std::string& error);
     bool generateSkyCube(std::string& error);
+    shader::SkyCubePSUniforms makeSkyCubeUniforms() const;
+    void applyRuntimeSun(bool forceShadowRefresh = false);
+    void restoreLegacySky();
+    bool startSkyBake(SkyBakeMode mode, std::string& error);
+    void abandonSkyBake();
+    void drainRetiredSkyBakes();
     // Refilters the sky cubemap and the IBL when a swapped-in scene names a
     // different key light than the one they were built from.
     // The two tier-B-2 requests that no per-frame gate can serve (M8-00 batch E3):
@@ -2300,13 +2400,24 @@ private:
     gpu::ComputePipeline aoComputePipeline_;
     gpu::ComputePipeline aoBlurComputePipeline_;
 
-    gpu::Texture skyCube_;
-    gpu::Texture irradianceCube_;
-    gpu::Texture prefilteredCube_;
+    EnvironmentSet activeEnv_;
+    EnvironmentSet legacyEnv_;
     gpu::Texture brdfLut_;
     gpu::Sampler cubeSampler_;
     bool skyCubeEnabled_ = false;
     bool iblEnabled_ = false;
+    bool legacyIblEnabled_ = false;
+    // True between a 0->1 switch and the first committed runtime bake: the
+    // active set is still the legacy set, which is moved (not retired) into
+    // legacyEnv_ when that first bake lands.
+    bool legacyEnvIsActive_ = false;
+    SkyParams sky_;
+    std::uint32_t skyGeneration_ = 0;
+    std::uint32_t skyBakedGeneration_ = 0;
+    float skyLastBakeMs_ = 0.0f;
+    float skyBakeLastSliceMs_ = 0.0f;
+    std::optional<SkyBakeJob> skyBakeJob_;
+    std::vector<RetiredSkyBake> retiredSkyBakes_;
     // The request the resident IBL resources were built for, written where they
     // are built. `config_.ibl` alone cannot answer that: a request that fell back
     // to placeholders because the device has no sky cubemap is satisfied by the

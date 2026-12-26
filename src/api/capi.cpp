@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -628,6 +629,10 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
 
         mr::gpu::DeviceConfig deviceConfig;
         deviceConfig.driver = desc->driver;
+        // Diagnostic opt-in for C ABI hosts: enables the SDL GPU validation
+        // layer without changing the published MrDesc layout or default path.
+        const char* gpuDebug = std::getenv("MR_GPU_DEBUG");
+        deviceConfig.debug = gpuDebug && *gpuDebug && std::strcmp(gpuDebug, "0") != 0;
         if (hostDevice) {
             if (!session->device.adopt(
                     static_cast<SDL_GPUDevice*>(hostDevice),
@@ -4820,6 +4825,168 @@ MR_API MrResult mr_particle_stats(MrRenderer* renderer, MrParticleStats* stats)
         stats->active_particles = value.activeParticles;
         stats->max_particles = value.maxParticles;
         stats->dropped_spawns = value.droppedSpawns;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// M26: runtime sky parameters and amortised environment rebake.
+// ---------------------------------------------------------------------------
+
+static_assert(
+    sizeof(MrSkyParams) == 68 &&
+        MR_SKY_PARAMS_V0_SIZE == 68 &&
+        offsetof(MrSkyParams, mode) == 4 &&
+        offsetof(MrSkyParams, sun_direction) == 8 &&
+        offsetof(MrSkyParams, sun_color) == 20 &&
+        offsetof(MrSkyParams, zenith_color) == 32 &&
+        offsetof(MrSkyParams, horizon_color) == 44 &&
+        offsetof(MrSkyParams, ground_color) == 56,
+    "MrSkyParams has drifted from its frozen 68-byte layout");
+static_assert(
+    sizeof(MrSkyStatus) == 20 &&
+        MR_SKY_STATUS_V0_SIZE == 20 &&
+        offsetof(MrSkyStatus, pending) == 4 &&
+        offsetof(MrSkyStatus, generation) == 8 &&
+        offsetof(MrSkyStatus, baked_generation) == 12 &&
+        offsetof(MrSkyStatus, last_bake_ms) == 16,
+    "MrSkyStatus has drifted from its frozen 20-byte layout");
+static_assert(
+    MR_SKY_MODE_LEGACY == 0 && MR_SKY_MODE_RUNTIME == 1 &&
+        MR_SKY_BAKE_QUICK == 0 && MR_SKY_BAKE_FULL == 1,
+    "MrSky mode constants drifted");
+
+bool skyColoursFinite(const float* values, std::size_t count)
+{
+    for (std::size_t index = 0; index < count; ++index) {
+        if (!std::isfinite(values[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+MR_API MrResult mr_set_sky_params(MrRenderer* renderer, const MrSkyParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_set_sky_params", renderer, params, MR_SKY_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (params->mode != MR_SKY_MODE_LEGACY && params->mode != MR_SKY_MODE_RUNTIME) {
+        remember("mr_set_sky_params: mode must be 0 (legacy) or 1 (runtime).");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!skyColoursFinite(params->sun_direction, 3) ||
+        !skyColoursFinite(params->sun_color, 3) ||
+        !skyColoursFinite(params->zenith_color, 3) ||
+        !skyColoursFinite(params->horizon_color, 3) ||
+        !skyColoursFinite(params->ground_color, 3)) {
+        remember("mr_set_sky_params: a parameter is not finite.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    const float lengthSquared = params->sun_direction[0] * params->sun_direction[0] +
+        params->sun_direction[1] * params->sun_direction[1] +
+        params->sun_direction[2] * params->sun_direction[2];
+    if (lengthSquared <= 1.0e-8f) {
+        remember("mr_set_sky_params: sun_direction length must exceed 1e-4.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+
+    mr::Renderer::SkyParams value;
+    value.mode = static_cast<mr::Renderer::SkyMode>(params->mode);
+    value.sunDirection = glm::normalize(glm::vec3(
+        params->sun_direction[0], params->sun_direction[1], params->sun_direction[2]));
+    const auto clampColour = [](const float* in) {
+        return glm::vec3(
+            std::max(0.0f, in[0]),
+            std::max(0.0f, in[1]),
+            std::max(0.0f, in[2]));
+    };
+    value.sunColor = clampColour(params->sun_color);
+    value.zenithColor = clampColour(params->zenith_color);
+    value.horizonColor = clampColour(params->horizon_color);
+    value.groundColor = clampColour(params->ground_color);
+
+    std::string error;
+    return applyKnob("mr_set_sky_params", [&] {
+        if (!session->renderer.setSkyParams(value, error)) {
+            throw std::runtime_error(error.empty() ? "sky bake could not start" : error);
+        }
+    });
+}
+
+MR_API MrResult mr_get_sky_params(MrRenderer* renderer, MrSkyParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_get_sky_params", renderer, params, MR_SKY_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_get_sky_params", [&] {
+        const mr::Renderer::SkyParams value = session->renderer.skyParams();
+        params->mode = static_cast<uint32_t>(value.mode);
+        params->sun_direction[0] = value.sunDirection.x;
+        params->sun_direction[1] = value.sunDirection.y;
+        params->sun_direction[2] = value.sunDirection.z;
+        params->sun_color[0] = value.sunColor.x;
+        params->sun_color[1] = value.sunColor.y;
+        params->sun_color[2] = value.sunColor.z;
+        params->zenith_color[0] = value.zenithColor.x;
+        params->zenith_color[1] = value.zenithColor.y;
+        params->zenith_color[2] = value.zenithColor.z;
+        params->horizon_color[0] = value.horizonColor.x;
+        params->horizon_color[1] = value.horizonColor.y;
+        params->horizon_color[2] = value.horizonColor.z;
+        params->ground_color[0] = value.groundColor.x;
+        params->ground_color[1] = value.groundColor.y;
+        params->ground_color[2] = value.groundColor.z;
+    });
+}
+
+MR_API MrResult mr_sky_bake(MrRenderer* renderer, uint32_t mode)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_sky_bake", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (mode != MR_SKY_BAKE_QUICK && mode != MR_SKY_BAKE_FULL) {
+        remember("mr_sky_bake: mode must be 0 (quick) or 1 (full).");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (session->renderer.skyParams().mode != mr::Renderer::SkyMode::Runtime) {
+        remember("mr_sky_bake: explicit bake requires MR_SKY_MODE_RUNTIME.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    std::string error;
+    return applyKnob("mr_sky_bake", [&] {
+        if (!session->renderer.skyBake(
+                mode == MR_SKY_BAKE_FULL
+                    ? mr::Renderer::SkyBakeMode::Full
+                    : mr::Renderer::SkyBakeMode::Quick,
+                error)) {
+            throw std::runtime_error(error.empty() ? "sky bake could not start" : error);
+        }
+    });
+}
+
+MR_API MrResult mr_sky_status(MrRenderer* renderer, MrSkyStatus* status)
+{
+    Session* session = nullptr;
+    if (!beginGroup(
+            "mr_sky_status", renderer, status, MR_SKY_STATUS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return applyKnob("mr_sky_status", [&] {
+        const mr::Renderer::SkyStatus value = session->renderer.skyStatus();
+        status->pending = value.pending;
+        status->generation = value.generation;
+        status->baked_generation = value.bakedGeneration;
+        status->last_bake_ms = value.lastBakeMs;
     });
 }
 
