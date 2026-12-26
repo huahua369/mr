@@ -17,7 +17,25 @@ if(MSVC)
 endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Ninja records a header dependency only when cl's /showIncludes output language
+# matches the prefix CMake bakes into the tree at configure time. A tree that is
+# configured from one shell and built from another (a Chinese VS install answers
+# in Chinese unless VSLANG is set) records nothing, and stale objects then get
+# linked against new headers. Pin both sides to English: the launcher sets VSLANG
+# for every compile, and the prefix is fixed again after project() because the
+# detection that produces it does not go through the launcher.
+if(CMAKE_GENERATOR STREQUAL "Ninja" AND CMAKE_HOST_WIN32)
+  set(CMAKE_C_COMPILER_LAUNCHER
+    "${CMAKE_COMMAND}" -E env VSLANG=1033 ${CMAKE_C_COMPILER_LAUNCHER})
+  set(CMAKE_CXX_COMPILER_LAUNCHER
+    "${CMAKE_COMMAND}" -E env VSLANG=1033 ${CMAKE_CXX_COMPILER_LAUNCHER})
+endif()
+
 project(mr VERSION 0.1.0 LANGUAGES C CXX)
+
+if(MSVC AND CMAKE_GENERATOR STREQUAL "Ninja")
+  set(CMAKE_CL_SHOWINCLUDES_PREFIX "Note: including file: ")
+endif()
 
 if(MR_EDITOR_RELEASE_ONLY AND
     (NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64"))
