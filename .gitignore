@@ -368,3 +368,4 @@ vcpkg_installed/
 .trae/
 .screenshots/
 .github/
+.workbuddy/
