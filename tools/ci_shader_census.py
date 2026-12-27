@@ -7,7 +7,7 @@ build dir also holds four retired ibl_env.* products with no .slang source
 (architecture section 12, item 34 note 3). Unregistered files are reported as
 extras and do not fail the census; a fresh CI checkout has none.
 
-Checks: 144 registered products, 72 .dxil + 72 .spv, every variant has both
+Checks: 164 registered products, 82 .dxil + 82 .spv, every variant has both
 formats, every product exists and is non-empty, and dxil-validated.stamp is not
 older than any .dxil container. The stamp depends only on the DXIL outputs, so
 a .spv compiled later in the same mr_shaders target is allowed to be newer.
@@ -49,9 +49,9 @@ def read_manifest(path):
 def inspect(
     manifest_path,
     shader_dir,
-    expect_products=144,
-    expect_dxil=72,
-    expect_spv=72,
+    expect_products=164,
+    expect_dxil=82,
+    expect_spv=82,
     expect_metallib=0,
     stamp_name=STAMP_NAME,
     require_stamp=True,
@@ -197,19 +197,21 @@ def selftest():
         root = Path(temp)
 
         manifest, shaders, stamp = build_fixture(root / "good")
-        stats, problems, extras = inspect(manifest, shaders)
+        stats, problems, extras = inspect(
+            manifest, shaders,
+            expect_products=144, expect_dxil=72, expect_spv=72)
         expect(not problems and not extras, "clean fixture must pass")
         expect(stats["manifest"] == 144 and stats["dxil"] == 72 and stats["spv"] == 72, "clean fixture counts")
 
         (shaders / names[0]).unlink()
-        _, problems, _ = inspect(manifest, shaders)
+        _, problems, _ = inspect(manifest, shaders, expect_products=144, expect_dxil=72, expect_spv=72)
         expect(problems, "missing product must fail")
 
         (shaders / names[0]).write_bytes(b"x")
         now = time.time_ns()
         os.utime(stamp, ns=(now - 2_000_000_000, now - 2_000_000_000))
         os.utime(shaders / names[0], ns=(now, now))
-        _, problems, _ = inspect(manifest, shaders)
+        _, problems, _ = inspect(manifest, shaders, expect_products=144, expect_dxil=72, expect_spv=72)
         expect(problems, "stale stamp must fail")
 
         (shaders / names[0]).write_bytes(b"x")
@@ -218,19 +220,19 @@ def selftest():
         stamp.write_bytes(b"")
         os.utime(stamp, None)
         manifest.write_text("\n".join(names[:-1]) + "\n", encoding="utf-8")
-        _, problems, _ = inspect(manifest, shaders)
+        _, problems, _ = inspect(manifest, shaders, expect_products=144, expect_dxil=72, expect_spv=72)
         expect(problems, "short manifest must fail")
 
         manifest.write_text("\n".join(names) + "\n", encoding="utf-8")
         broken = list(names)
         broken[1] = names[0]
         manifest.write_text("\n".join(broken) + "\n", encoding="utf-8")
-        _, problems, _ = inspect(manifest, shaders)
+        _, problems, _ = inspect(manifest, shaders, expect_products=144, expect_dxil=72, expect_spv=72)
         expect(problems, "variant without a second format must fail")
 
         manifest.write_text("\n".join(names) + "\n", encoding="utf-8")
         (shaders / "retired.frag.dxil").write_bytes(b"x")
-        _, problems, extras = inspect(manifest, shaders)
+        _, problems, extras = inspect(manifest, shaders, expect_products=144, expect_dxil=72, expect_spv=72)
         expect(not problems and extras == ["retired.frag.dxil"], "unregistered extra must be reported, not fatal")
 
         # Linux shape: 72 SPIR-V products, no DXIL, no stamp.
@@ -284,9 +286,9 @@ def main():
     parser.add_argument("--manifest", help="shader-manifest.txt written by CMake at configure time")
     parser.add_argument("--shaders", help="build shader directory")
     parser.add_argument("--stamp", default=STAMP_NAME, help=f"validation stamp name (default: {STAMP_NAME})")
-    parser.add_argument("--expect-products", type=int, default=144)
-    parser.add_argument("--expect-dxil", type=int, default=72)
-    parser.add_argument("--expect-spv", type=int, default=72)
+    parser.add_argument("--expect-products", type=int, default=164)
+    parser.add_argument("--expect-dxil", type=int, default=82)
+    parser.add_argument("--expect-spv", type=int, default=82)
     parser.add_argument("--expect-metallib", type=int, default=0)
     parser.add_argument(
         "--no-stamp",

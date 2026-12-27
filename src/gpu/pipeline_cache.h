@@ -22,7 +22,9 @@ enum class PipelineKind : std::uint8_t
     // The M6-03 depth-normal prepass: no blend, its own single-sample depth,
     // so it must not share a cache entry with the shading pipelines that read
     // the same vertex shaders.
-    Prepass
+    Prepass,
+    // M24 opaque motion-vector pass (RGBA16F target, single-sample depth).
+    Motion
 };
 
 // Everything that changes the compiled graphics pipeline state. Shader

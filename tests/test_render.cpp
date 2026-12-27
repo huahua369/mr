@@ -4,6 +4,7 @@
 #include "core/incident.h"
 #include "core/log.h"
 #include "gpu/pipeline_cache.h"
+#include "render/animation.h"
 #include "render/camera.h"
 #include "render/cluster.h"
 #include "render/debug_view.h"
@@ -2514,6 +2515,142 @@ void testWaterContract()
         "analytic wave normal matches the finite-difference height gradient");
 }
 
+static void testAnimationLayersAndEvents()
+{
+    using namespace mr::animation;
+    std::string error;
+    State state;
+    const std::vector<float> durations{ 2.0f, 1.0f };
+
+    // Forward-crossing predicate: loop wrap, non-loop stop and negative dt.
+    check(crossedEventTime(1.8f, 0.2f, 1.9f, 2.0f, true),
+        "looping forward crossing wraps around the clip boundary");
+    check(crossedEventTime(1.8f, 0.2f, 0.1f, 2.0f, true),
+        "looping forward crossing reaches the wrapped start span");
+    check(!crossedEventTime(1.8f, 0.2f, 0.5f, 2.0f, true),
+        "looping crossing rejects an event inside the untouched middle");
+    check(!crossedEventTime(1.8f, 0.2f, 0.5f, 2.0f, false),
+        "non-looping clip does not wrap");
+    check(!crossedEventTime(0.5f, 0.25f, 0.4f, 2.0f, true),
+        "reverse time does not fire a forward-only event");
+    check(crossedEventTime(0.0f, 0.5f, 0.5f, 2.0f, false),
+        "an event exactly at the landing time fires once");
+
+    LayerParams base{};
+    base.layer = 0;
+    base.clip = 0;
+    base.flags = kFlagLoop;
+    base.weight = 0.6f;
+    check(state.setLayer(7u, base, durations.size(), error),
+        "base layer 0 accepted");
+    LayerParams additive{};
+    additive.layer = 1;
+    additive.clip = 1;
+    additive.flags = kFlagLoop | kFlagAdditive;
+    additive.weight = 0.4f;
+    check(state.setLayer(7u, additive, durations.size(), error),
+        "additive layer 1 accepted");
+    LayerParams illegal = additive;
+    illegal.layer = 0;
+    check(!state.setLayer(7u, illegal, durations.size(), error),
+        "additive layer 0 refused");
+    illegal = additive;
+    illegal.layer = kMaxLayers;
+    check(!state.setLayer(7u, illegal, durations.size(), error),
+        "layer past the 4-layer cap refused");
+    std::vector<Layer> collected;
+    state.collectLayers(7u, collected);
+    check(collected.size() == 2u && !collected[0].additive() &&
+        collected[1].additive(),
+        "base layers are collected before additive layers");
+    check(std::fabs(collected[0].weight - 0.6f) < 1e-6f &&
+        std::fabs(collected[1].weight - 0.4f) < 1e-6f,
+        "layer weights are preserved by the mixer collector");
+
+    EventDesc e1{ 0u, 101u, 0.25f };
+    EventDesc e2{ 0u, 102u, 0.75f };
+    EventDesc e3{ 1u, 201u, 0.25f };
+    check(state.addEvent(e2, durations[0], error) &&
+        state.addEvent(e1, durations[0], error) &&
+        state.addEvent(e3, durations[1], error),
+        "named clip events registered out of time order");
+    check(!state.addEvent(e1, durations[0], error),
+        "duplicate clip event refused");
+    check(!state.addEvent(EventDesc{ 0u, 999u, 2.0f }, durations[0], error),
+        "event at clip duration refused");
+
+    // Layer 0 (clip 0) and layer 1 (clip 1) both cross at 0.25 s; ordering
+    // must be layer ascending, then event time ascending.
+    state.clearLayer(7u, 1u);
+    LayerParams layer1 = additive;
+    layer1.time = 0.0f;
+    check(state.setLayer(7u, layer1, durations.size(), error),
+        "additive layer restored at time 0");
+    base.time = 0.0f;
+    check(state.setLayer(7u, base, durations.size(), error),
+        "base layer reset at time 0");
+    state.advance(0.8f, durations);
+    EventTrigger triggers[kEventQueueCapacity]{};
+    std::uint32_t count = 0u;
+    check(state.pollEvents(7u, nullptr, 0u, count) && count == 0u,
+        "capacity 0 consumes nothing");
+    check(state.pollEvents(7u, triggers, kEventQueueCapacity, count) &&
+        count == 3u,
+        "three forward crossings fired in one 0.8 s step");
+    if (count == 3u) {
+        check(triggers[0].layer == 0u && triggers[0].event_id == 101u &&
+            triggers[1].layer == 0u && triggers[1].event_id == 102u &&
+            triggers[2].layer == 1u && triggers[2].event_id == 201u,
+            "events ordered by layer ascending then event time ascending");
+    }
+    check(state.pollEvents(7u, triggers, kEventQueueCapacity, count) &&
+        count == 0u,
+        "FIFO drained empty");
+
+    // Paused layers do not advance or emit events.
+    LayerParams paused = base;
+    paused.flags = kFlagLoop | kFlagPaused;
+    paused.time = 0.0f;
+    paused.weight = 1.0f;
+    state.clearLayer(7u, 0u);
+    state.clearLayer(7u, 1u);
+    check(state.setLayer(7u, paused, durations.size(), error),
+        "paused base layer accepted");
+    state.advance(1.0f, durations);
+    check(state.pollEvents(7u, triggers, kEventQueueCapacity, count) &&
+        count == 0u,
+        "paused layer emitted no events");
+    check(state.findEntity(7u)->layers[0].time == 0.0f,
+        "paused layer time did not move");
+
+    // Crossfade starts at the current blended pose, ends on target weight 1.
+    state.clearLayer(7u, 0u);
+    base.flags = kFlagLoop;
+    base.time = 0.0f;
+    base.weight = 1.0f;
+    check(state.setLayer(7u, base, durations.size(), error),
+        "crossfade source layer set");
+    check(state.crossfade(7u, 1u, kFlagLoop, 0.0f, 1.0f, 0.25f,
+              durations.size(), error),
+        "crossfade accepted");
+    state.advance(0.125f, durations);
+    collected.clear();
+    state.collectLayers(7u, collected);
+    check(collected.size() == 2u &&
+        std::fabs(collected[0].weight - 0.5f) < 1e-4f &&
+        std::fabs(collected[1].weight - 0.5f) < 1e-4f,
+        "crossfade midpoint splits weight evenly without jumping");
+    state.advance(0.125f, durations);
+    collected.clear();
+    state.collectLayers(7u, collected);
+    check(collected.size() == 1u && collected[0].clip == 1u &&
+        std::fabs(collected[0].weight - 1.0f) < 1e-4f,
+        "crossfade lands on the target clip with weight 1");
+    state.clear();
+    check(state.entityCount() == 0u && state.eventCount() == 0u,
+        "adopt-style state clear drops layers and clip events");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2543,6 +2680,7 @@ int main()
     testFogAndDebugContract();
     testSkyRuntimeContract();
     testWaterContract();
+    testAnimationLayersAndEvents();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

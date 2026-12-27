@@ -1286,7 +1286,8 @@ MR_API MrResult mr_set_pass_toggle_params(
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INVALID_ARGUMENT;
     }
-    return applyKnob("mr_set_pass_toggle_params", [&] {
+    std::string cullError;
+    const MrResult result = applyKnob("mr_set_pass_toggle_params", [&] {
         // The target gate runs at the start of every frame and reads these five
         // members, so this group is served without a scene load -- unlike every
         // other tier B group below.
@@ -1297,7 +1298,18 @@ MR_API MrResult mr_set_pass_toggle_params(
         if (params->size >= MR_PASS_TOGGLE_PARAMS_TAA_SIZE) {
             session->renderer.setTaaEnabled(params->taa != 0u);
         }
+        if (params->size >= MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE) {
+            if (!session->renderer.setOcclusionCulling(
+                    params->occlusion_culling != 0u, cullError)) {
+                remember(std::string("mr_set_pass_toggle_params: ") + cullError);
+                mr::logError("%s", g_lastError.c_str());
+            }
+        }
     });
+    if (result == MR_OK && !cullError.empty()) {
+        return MR_ERR_UNAVAILABLE;
+    }
+    return result;
 }
 
 MR_API MrResult mr_get_pass_toggle_params(MrRenderer* renderer, MrPassToggleParams* params)
@@ -1321,6 +1333,9 @@ MR_API MrResult mr_get_pass_toggle_params(MrRenderer* renderer, MrPassTogglePara
         // carries it: a v0 host's struct ends at transmission.
         if (params->size >= MR_PASS_TOGGLE_PARAMS_TAA_SIZE) {
             params->taa = value.taaRequested() ? 1u : 0u;
+        }
+        if (params->size >= MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE) {
+            params->occlusion_culling = value.occlusionCullingRequested() ? 1u : 0u;
         }
     });
 }
@@ -4031,6 +4046,11 @@ MR_API MrResult mr_entity_clip_set_playback(
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INVALID_ARGUMENT;
     }
+    if (session->renderer.hasEntityClipLayers(entity)) {
+        remember("mr_entity_clip_set_playback: layer table is active; use mr_entity_clip_layer_set.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
     const float speed = std::clamp(params->speed, 0.0f, 10.0f);
     const bool loop = params->loop != 0u;
     const bool paused = params->paused != 0u;
@@ -5237,6 +5257,316 @@ MR_API MrResult mr_water_sample(
     sample->normal[0] = value.normal.x;
     sample->normal[1] = value.normal.y;
     sample->normal[2] = value.normal.z;
+    return MR_OK;
+}
+
+// ---- M24: TAA motion vectors, animation layers and clip events -----------
+
+MR_API MrResult mr_set_taa_params(
+    MrRenderer* renderer,
+    const MrTaaParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_set_taa_params", renderer, params,
+            MR_TAA_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.setTaaParams(
+            params->history_weight, params->sharpening, error)) {
+        const bool unavailable = error.find("require TAA") != std::string::npos;
+        remember(std::string("mr_set_taa_params: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return unavailable ? MR_ERR_UNAVAILABLE : MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_get_taa_params(
+    MrRenderer* renderer,
+    MrTaaParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_get_taa_params", renderer, params,
+            MR_TAA_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    float historyWeight = 0.0f;
+    float sharpening = 0.0f;
+    if (!session->renderer.getTaaParams(historyWeight, sharpening)) {
+        remember("mr_get_taa_params: TAA is not enabled.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_UNAVAILABLE;
+    }
+    params->history_weight = historyWeight;
+    params->sharpening = sharpening;
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_layer_set(
+    MrRenderer* renderer,
+    uint32_t entity,
+    const MrEntityClipLayerParams* params)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_entity_clip_layer_set", renderer, params,
+            MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::animation::LayerParams body;
+    body.layer = params->layer;
+    body.clip = params->clip_index;
+    body.flags = params->flags;
+    body.time = params->time;
+    body.speed = params->speed;
+    body.weight = params->weight;
+    std::string error;
+    if (!session->renderer.setEntityClipLayer(entity, body, error)) {
+        remember(std::string("mr_entity_clip_layer_set: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_layer_clear(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t layer)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_entity_clip_layer_clear", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.clearEntityClipLayer(entity, layer, error)) {
+        remember(std::string("mr_entity_clip_layer_clear: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_crossfade(
+    MrRenderer* renderer,
+    uint32_t entity,
+    uint32_t clip_index,
+    const MrPlaybackParams* playback,
+    float duration_seconds)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_entity_clip_crossfade", renderer, playback,
+            MR_PLAYBACK_PARAMS_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::uint32_t flags = playback->loop ? mr::animation::kFlagLoop : 0u;
+    if (playback->paused) {
+        flags |= mr::animation::kFlagPaused;
+    }
+    std::string error;
+    if (!session->renderer.crossfadeEntityClip(entity, clip_index, flags,
+            playback->time, playback->speed, duration_seconds, error)) {
+        remember(std::string("mr_entity_clip_crossfade: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_clip_event_add(
+    MrRenderer* renderer,
+    const MrClipEventDesc* desc,
+    uint32_t* out_event)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_clip_event_add", renderer, desc,
+            MR_CLIP_EVENT_DESC_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_event) {
+        remember("mr_clip_event_add: out_event is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::animation::EventDesc body;
+    body.clip = desc->clip_index;
+    body.event_id = desc->event_id;
+    body.time = desc->time_seconds;
+    std::string error;
+    if (!session->renderer.addClipEvent(body, error)) {
+        remember(std::string("mr_clip_event_add: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    *out_event = static_cast<std::uint32_t>(session->renderer.clipEventCount() - 1u);
+    return MR_OK;
+}
+
+MR_API MrResult mr_entity_clip_poll_events(
+    MrRenderer* renderer,
+    uint32_t entity,
+    MrClipEventTrigger* out_events,
+    uint32_t capacity,
+    uint32_t* out_count)
+{
+    Session* session = nullptr;
+    if (!beginQuery("mr_entity_clip_poll_events", renderer, out_count,
+            session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (capacity > 0u && !out_events) {
+        remember("mr_entity_clip_poll_events: out_events is null with non-zero capacity.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::vector<mr::animation::EventTrigger> body(capacity);
+    std::uint32_t count = 0;
+    session->renderer.pollClipEvents(entity,
+        capacity > 0u ? body.data() : nullptr, capacity, count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        out_events[index].size = static_cast<std::uint32_t>(sizeof(MrClipEventTrigger));
+        out_events[index].clip_index = body[index].clip;
+        out_events[index].event_id = body[index].event_id;
+        out_events[index].layer = body[index].layer;
+        out_events[index].clip_time = body[index].clip_time;
+    }
+    *out_count = count;
+    return MR_OK;
+}
+
+// ---- M25: instance groups, HZB culling, structural edits -----------------
+
+MR_API MrResult mr_instance_group_create(
+    MrRenderer* renderer,
+    const MrInstanceGroupDesc* desc,
+    uint32_t* out_group)
+{
+    Session* session = nullptr;
+    if (!beginGroup("mr_instance_group_create", renderer, desc,
+            MR_INSTANCE_GROUP_DESC_V0_SIZE, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    if (!out_group) {
+        remember("mr_instance_group_create: out_group is null.");
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    mr::instances::GroupDesc body;
+    body.prototype = desc->prototype_entity;
+    body.maxInstances = desc->max_instances;
+    body.flags = desc->flags;
+    std::string error;
+    if (!session->renderer.createInstanceGroup(body, *out_group, error)) {
+        const bool unavailable = error.find("no own static primitives") !=
+            std::string::npos;
+        remember(std::string("mr_instance_group_create: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return unavailable ? MR_ERR_UNAVAILABLE : MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_instance_group_destroy(
+    MrRenderer* renderer,
+    uint32_t group)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_instance_group_destroy", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.destroyInstanceGroup(group, error)) {
+        remember(std::string("mr_instance_group_destroy: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_instance_group_set_transforms(
+    MrRenderer* renderer,
+    uint32_t group,
+    const MrInstanceTransform* instances,
+    uint32_t count)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_instance_group_set_transforms", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::vector<mr::instances::Transform> body;
+    body.reserve(count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const MrInstanceTransform& item = instances[index];
+        mr::instances::Transform value;
+        value.translation = glm::vec3(
+            item.translation[0], item.translation[1], item.translation[2]);
+        value.rotation = glm::quat(
+            item.rotation[3], item.rotation[0], item.rotation[1], item.rotation[2]);
+        value.scale = glm::vec3(item.scale[0], item.scale[1], item.scale[2]);
+        value.color = glm::vec4(
+            item.color[0], item.color[1], item.color[2], item.color[3]);
+        body.push_back(value);
+    }
+    std::string error;
+    if (!session->renderer.setInstanceGroupTransforms(group,
+            count > 0u ? body.data() : nullptr, count, error)) {
+        remember(std::string("mr_instance_group_set_transforms: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_instance_group_update_transforms(
+    MrRenderer* renderer,
+    uint32_t group,
+    uint32_t first,
+    const MrInstanceTransform* instances,
+    uint32_t count)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_instance_group_update_transforms", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::vector<mr::instances::Transform> body;
+    body.reserve(count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const MrInstanceTransform& item = instances[index];
+        mr::instances::Transform value;
+        value.translation = glm::vec3(
+            item.translation[0], item.translation[1], item.translation[2]);
+        value.rotation = glm::quat(
+            item.rotation[3], item.rotation[0], item.rotation[1], item.rotation[2]);
+        value.scale = glm::vec3(item.scale[0], item.scale[1], item.scale[2]);
+        value.color = glm::vec4(
+            item.color[0], item.color[1], item.color[2], item.color[3]);
+        body.push_back(value);
+    }
+    std::string error;
+    if (!session->renderer.updateInstanceGroupTransforms(group, first,
+            count > 0u ? body.data() : nullptr, count, error)) {
+        remember(std::string("mr_instance_group_update_transforms: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    return MR_OK;
+}
+
+MR_API MrResult mr_instance_group_set_visible(
+    MrRenderer* renderer,
+    uint32_t group,
+    uint32_t visible)
+{
+    Session* session = nullptr;
+    if (!beginHandle("mr_instance_group_set_visible", renderer, session)) {
+        return MR_ERR_INVALID_ARGUMENT;
+    }
+    std::string error;
+    if (!session->renderer.setInstanceGroupVisible(group, visible != 0u, error)) {
+        remember(std::string("mr_instance_group_set_visible: ") + error);
+        mr::logError("%s", g_lastError.c_str());
+        return MR_ERR_INVALID_ARGUMENT;
+    }
     return MR_OK;
 }
 

@@ -50,8 +50,45 @@ struct SceneDrawVS
     glm::mat4 normalMatrix;
     std::uint32_t skinOffset = 0;
     std::uint32_t morphOffset = 0xffffffffu;
-    std::uint32_t padding[2]{};
+    // M25 per-instance linear RGBA tint; legacy draws keep (1,1,1,1) so the
+    // shaded output is bit-identical to the pre-M25 vertex layout.
+    float color[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
 };
+
+// M25 HZB conservative occlusion culling blocks. Mirrors the declarations in
+// shaders/hzb_cull.slang field for field; the draw command is padded to 32 B
+// so slot * 32 addresses SDL's 20 B indirect indexed-draw payload directly.
+struct HzbBox
+{
+    glm::vec4 boundsMin{ 0.0f };
+    glm::vec4 boundsMax{ 0.0f };
+};
+
+struct HzbDrawCommand
+{
+    std::uint32_t header[4]{}; // indexCount, instanceCount, firstIndex, baseVertex
+    std::uint32_t tail[4]{};   // firstInstance, reserved
+};
+
+struct HzbBuildParams
+{
+    std::uint32_t sourceWidth = 0;
+    std::uint32_t sourceHeight = 0;
+    std::uint32_t levelWidth = 0;
+    std::uint32_t levelHeight = 0;
+};
+
+struct HzbCullParams
+{
+    glm::mat4 viewProjection{ 1.0f };
+    glm::uvec4 screen{ 0u }; // width, height, hzbWidth, hzbHeight
+    glm::uvec4 counts{ 0u }; // boxCount, depthValid, depthBiasBits, pad
+};
+
+static_assert(sizeof(HzbBox) == 32);
+static_assert(sizeof(HzbDrawCommand) == 32);
+static_assert(sizeof(HzbBuildParams) == 16);
+static_assert(sizeof(HzbCullParams) == 96);
 
 // M23 fog and weather block shared by scene, OIT, transmission, terrain, sky
 // and particle fragment stages. Mirrors FogWeatherBlock in shaders/include/
@@ -537,17 +574,43 @@ struct FxaaPSUniforms
     float padding;
 };
 
-// M16-01 TAA resolve. The two matrices are the jittered view-projection of the
-// current and the previous frame this history slot was written with, so the
-// shader can turn the current depth back into world space and project it into
-// the history. params: x/y = 1 / target size, z = current-frame weight,
-// w = 1 when the slot holds a usable history.
+// M16-01 / M24 TAA resolve. inverseViewProjection is the jittered VP of the
+// current frame (so current depth reprojects into world space);
+// previousViewProjection is the unjittered VP of the previous frame shared
+// with the motion pass. params: x/y = 1 / target size, z = history weight,
+// w = 1 when the slot holds a usable history. knobs: x = sharpening,
+// y = motion vectors enabled, zw = previous minus current jitter in UV.
 struct TaaPSUniforms
 {
     glm::mat4 inverseViewProjection;
     glm::mat4 previousViewProjection;
     glm::vec4 params;
+    glm::vec4 knobs;
 };
+static_assert(sizeof(TaaPSUniforms) == 160, "TaaPSUniforms drifted from 160 B");
+
+// M24 motion pass. The current and previous view-projection matrices exclude
+// camera jitter; the TAA resolve accounts for its own jitter separately.
+struct MotionFrameVS
+{
+    glm::mat4 viewProjection;
+    glm::mat4 previousViewProjection;
+};
+static_assert(sizeof(MotionFrameVS) == 128, "MotionFrameVS drifted from 128 B");
+
+// Instance-rate layout: current model columns, previous model columns, then
+// packed offsets (x skin, y prevSkin, z morph, w prevMorph) = 9 float4 = 144 B.
+struct MotionDrawVS
+{
+    glm::mat4 model;
+    glm::mat4 previousModel;
+    std::uint32_t skinOffset = 0;
+    std::uint32_t previousSkinOffset = 0;
+    std::uint32_t morphOffset = 0xffffffffu;
+    std::uint32_t previousMorphOffset = 0xffffffffu;
+};
+static_assert(sizeof(MotionDrawVS) == 144, "MotionDrawVS drifted from 144 B");
+inline constexpr std::uint32_t kMotionFragmentSamplers = 2u;
 
 struct ShadowDebugPSUniforms
 {
@@ -589,11 +652,12 @@ static_assert(std::is_trivially_copyable_v<SkyCubePSUniforms>);
 static_assert(std::is_trivially_copyable_v<IblFilterPSUniforms>);
 
 static_assert(sizeof(SceneFrameVS) == 64);
-static_assert(sizeof(SceneDrawVS) == 144);
+static_assert(sizeof(SceneDrawVS) == 152);
 static_assert(offsetof(SceneDrawVS, model) == 0);
 static_assert(offsetof(SceneDrawVS, normalMatrix) == 64);
 static_assert(offsetof(SceneDrawVS, skinOffset) == 128);
 static_assert(offsetof(SceneDrawVS, morphOffset) == 132);
+static_assert(offsetof(SceneDrawVS, color) == 136);
 static_assert(sizeof(SceneFramePS) == 800);
 static_assert(offsetof(SceneFramePS, lightViewProjection) == 80);
 static_assert(offsetof(SceneFramePS, shadowParams) == 144);

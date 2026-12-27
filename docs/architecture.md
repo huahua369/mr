@@ -1331,6 +1331,24 @@ TAA 在本树可做，但不能直接替换默认的 MSAA 4×，因为现役有�
 
 **帧次序与软岸线**：无可见水体时 0 额外拷贝 / 0 额外 RT / 0 水面管线 / 0 额外 pass；有可见水体时冻结次序为 **不透明 → 水面拷贝 → 水面 → 透射 → OIT → 精灵 / 粒子 → 后处理**。`recordWaterCopies()` 先 `SDL_BlitGPUTexture` 把 HDR 颜色拷进 `waterColorCopy`，再用全屏三角形把线性视空间深度写进 `waterDepthCopy`；它自身调用 `ensureWaterResources()`，保证 `--screenshot` 首帧（无前置 `renderFrame()`）也先建好拷贝管线。水面 PS 用 `softEdge = saturate((sceneDepth - waterViewDepth) / 0.25)` 做固定 0.25 m 软交接，`< 0.01` 时 discard；如此建筑入水与岸线不露硬边，且 PS 只读拷贝、不采样正在写入的深度附件。水面写场景深度但不写运动矢量。`--debug-view water` 编码为 5；`scene_shade.slang` / `terrain.slang` / `sky.slang` / `transmission.slang` 的雾调试条件统一限定在 `(3.5, 4.5)`，避免把水体视图吞成雾灰度。透射颜色拷贝在水面之后重拍，因此包含水面。
 
+### 5.74 TAA 运动矢量与动画混合 / 事件（M24，2026-12-27，已实现）
+
+**公开面（7 符号，130 → 137；与 M26/M27 合计停在当前 151）**：`mr_set_taa_params` / `mr_get_taa_params`、`mr_entity_clip_layer_set` / `mr_entity_clip_layer_clear`、`mr_entity_clip_crossfade`、`mr_clip_event_add` / `mr_entity_clip_poll_events`；新增 `MrTaaParams` 12 B（档 A，历史权重 + 锐化）、`MrEntityClipLayerParams` 28 B、`MrClipEventDesc` 16 B、`MrClipEventTrigger` 20 B。`MR_ENTITY_CLIP_MAX_LAYERS = 4`、`MR_ENTITY_CLIP_EVENT_QUEUE = 64`；第 0 层禁止 additive，层表激活时旧入口 `mr_entity_clip_set_playback` 拒绝 `MR_ERR_UNAVAILABLE`，TAA 关闭时 `mr_set_taa_params` / `mr_get_taa_params` 同码拒绝。
+
+**CPU 动画层与事件**：`src/render/animation.{h,cpp}` 与 `src/asset/animation.{h,cpp}` 管四层权重混合（覆盖 + 加法）、`loop` / `paused` / `additive`、按当前混合姿态重起淡入的 `crossfade`（中途切换不跳变）；层权重和为 0 时落绑定姿态而不回退 legacy 单 clip。事件按层号升序、同层按事件时间升序进 64 深 FIFO，只在正向时间跨越事件时间时触发；`advanceAnimation()` 每固定 tick 只推进一次，宿主轮询取回，不在 tick 内回调。单 clip 旧路径逐字节不变。
+
+**motion prepass 与 TAA**：新增不透明几何 motion pass（`src/render/pass_motion.cpp`、`shaders/include/motion_common.slang` 与 4 组 `motion*.slang` 变体），输出当前像素重投影到上帧 UV 的差值到 `RG16F` `motionTarget`；透明、粒子、天空、水体不写。输入含当前/上一帧刚体变换、蒙皮调色板与 morph 权重双缓冲；相机抖动与 TAA 抖动另行扣除。`shaders/taa.slang` 绑定 `motionTarget` 作为第 4 个片元采样器，重投影 + 深度/法线不连续拒收 + 3×3 邻域裁剪；resize / 相机跳变 / 切场景清历史。D3D12 root signature 强约束下，运动顶点着色器采用与 `scene.slang` 一致的顶点输入布局，当前/上帧 draw block 经 `StructuredBuffer<MotionDrawVS> motionDraws : register(t0, space0)` 按 `SV_InstanceID` 索引（`instance_step_rate` 必须为 0），避免顶点属性签名与根签名不匹配。CLI 新增 `--taa-history` / `--taa-sharpen`；`--taa` 仍要求 `msaa == 1`，开启后的 TAA 基线更新为带运动矢量的新基线（默认关闭时 720p md5 `3c494bde0b94c811178b775e63641379` 不变）。`createSkinPaletteBuffers()` 在 `taaEnabled_` 时同步创建 `prevSkinPaletteBuffer`（与 morph 双缓冲同形），修复启动即 `--taa` 时第二帧 motion pass 绑定空缓冲的 D3D12 访问违例。
+
+### 5.75 实例化、HZB 遮挡剔除与增量结构编辑（M25，2026-12-27，已实现）
+
+**公开面（5 符号，137 → 142，累计 151）**：`mr_instance_group_create` / `destroy` / `set_transforms` / `update_transforms` / `set_visible`；新增 `MrInstanceGroupDesc` 16 B 与 `MrInstanceTransform` 56 B（无 size 前缀，含 `translation[3]` / `rotation[4]` / `scale[3]` / `color[4]`）。上限 65536 / group、64 groups、262144 total；原型在 create 时保存静态快照，蒙皮 / morph 原型拒绝。`MrPassToggleParams` 追加 `uint32_t occlusion_culling`（偏移 24，`MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28`）。
+
+**持久实例缓冲与逐实例颜色**：`src/render/instance_groups.{h,cpp}` 管 id、脏区间与可见性，`src/render/pass_instances.cpp` 管容量增长与延迟回收；静态数据一次上传，动态脏区间增量上传。实例组接入 `buildDrawList()` 的 opaque 与 shadow draw list，按 prototype 局部 bounds 和每个 transform 手动计算旋转后世界 AABB（避开 `glm::abs<glm::mat3>` 的 GLM 静态断言）。逐实例颜色写入内部 `SceneDrawVS`（144 → **152 B**，`float color[4]` 位于偏移 136，默认 `(1,1,1,1)`）并经 `scene.slang` 的 `[[vk::location(14)]] float4 instanceColor` 乘进 `output.color`；prepass / shadow / motion 保持较短输入签名。
+
+**GPU HZB 保守剔除**：`src/render/pass_hzb.cpp`、`shaders/hzb_build.slang`、`shaders/hzb_cull.slang` 实现单样本深度上的 4×4 max reduction（上一帧 `frame.depth` → `R32_FLOAT` `frame.hzbTexture`）与 compute 保守投影测试，仅将完全遮挡的 opaque 实例组 batch 的 indirect `instanceCount` 写 0；主 opaque draw 用 `SDL_DrawGPUIndexedPrimitivesIndirect`，其余 pass 保持普通 full draw，漏剔不会隐藏可见几何。D3D12 compute root signature 强绑定为 `t0 space0` / `s0 space0` / `t1 space0` / `u0 space1` / `b0 space2`；`HzbDrawCommand` 32 B 的前 20 B 与 SDL indirect indexed draw payload 对齐。HZB 仅 `occlusion_culling != 0 && msaa == 1` 可用，MSAA 4 写非 0 返回 `MR_ERR_UNAVAILABLE` 并保持原值；计数器区分视锥剔除与遮挡剔除，每 120 帧回读一次以免同步读回拖累帧时。开启 HZB 时深度纹理追加 `SAMPLER` usage 并重建目标，关闭/开启之间少量边缘像素（实测 18 px）来自目标重建而非过度剔除，可见大批量 `occlusion-culled=0`。相机 / 场景变更或 resize 清 `hzbDepthValid_`。
+
+**增量结构编辑**：`mr_entity_add` / `duplicate` / `remove` / `reparent` 走帧内延迟提交与 fence 延迟回收，不再 `waitForAllFences` 同步等待；运行期写回（变换、材质覆盖、动画绑定）在增删后保留，外部 `mr_entity_count` / 节点 id 语义稳定。CLI 新增 `--occlusion-culling`。1000 级同原型蒙皮实体统一调色板合批仍未落地，见 §12 未登记限制。
+
 ## 6. glTF 资产管线
 
 ### 6.1 数据流

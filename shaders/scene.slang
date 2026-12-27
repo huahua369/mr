@@ -65,6 +65,8 @@ struct VSInput
     [[vk::location(13)]] uint2 morphBlock : TEXCOORD13;
     uint vertexId : SV_VertexID;
 #endif
+    // M25 instance-group linear RGBA tint; legacy draws pass (1,1,1,1).
+    [[vk::location(14)]] float4 instanceColor : TEXCOORD14;
 };
 
 struct VSOutput
@@ -183,7 +185,7 @@ VSOutput VSMain(VSInput input)
 #endif
     output.tangentSign = input.tangent.w;
     output.uv = input.uv;
-    output.color = input.color;
+    output.color = input.color * input.instanceColor;
     return output;
 }
 

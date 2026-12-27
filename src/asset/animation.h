@@ -126,6 +126,10 @@ struct AnimationLayer
     const Animation* animation = nullptr;
     float time = 0.0f;
     std::vector<int> nodes;
+    // M24 weighted / additive blending. Defaults reproduce the v1.2
+    // overwrite path bit for bit.
+    float weight = 1.0f;
+    bool additive = false;
 };
 
 void evaluateLayeredPose(
@@ -145,6 +149,8 @@ void applyAnimationChannels(
     const Animation& animation,
     float time,
     const std::vector<int>& nodes,
-    AnimationPose& pose);
+    AnimationPose& pose,
+    float weight = 1.0f,
+    bool additive = false);
 
 }

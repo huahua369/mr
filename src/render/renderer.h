@@ -7,9 +7,11 @@
 #include "gpu/device.h"
 #include "gpu/pipeline_cache.h"
 #include "gpu/resources.h"
+#include "render/animation.h"
 #include "render/camera.h"
 #include "render/cluster.h"
 #include "render/debug_view.h"
+#include "render/instance_groups.h"
 #include "render/gpu_timing.h"
 #include "render/instance_batch.h"
 #include "render/lod.h"
@@ -942,6 +944,44 @@ public:
     // v1.2: the clips whose channels target inside the entity's subtree, in
     // load order — what mr_entity_clip_info publishes.
     std::vector<std::size_t> entityTouchingClips(std::size_t entity) const;
+
+    // M24: TAA resolve knobs, clip layers and FIFO clip events.
+    bool setTaaParams(float historyWeight, float sharpening, std::string& error);
+    bool getTaaParams(float& historyWeight, float& sharpening) const;
+    bool setEntityClipLayer(std::size_t entity,
+        const animation::LayerParams& params, std::string& error);
+    bool clearEntityClipLayer(std::size_t entity, std::uint32_t layer,
+        std::string& error);
+    bool crossfadeEntityClip(std::size_t entity, std::uint32_t clip,
+        std::uint32_t flags, float startTime, float speed, float duration,
+        std::string& error);
+    bool addClipEvent(const animation::EventDesc& desc, std::string& error);
+    bool pollClipEvents(std::uint32_t entity, animation::EventTrigger* out,
+        std::uint32_t capacity, std::uint32_t& outCount);
+    std::size_t clipEventCount() const { return animationLayers_.eventCount(); }
+    bool hasEntityClipLayers(std::uint32_t entity) const
+    {
+        return animationLayers_.hasLayers(entity);
+    }
+
+    // M25: instance groups and HZB occlusion culling.
+    bool createInstanceGroup(const instances::GroupDesc& desc,
+        std::uint32_t& outGroup, std::string& error);
+    bool destroyInstanceGroup(std::uint32_t group, std::string& error);
+    bool setInstanceGroupTransforms(std::uint32_t group,
+        const instances::Transform* instances, std::uint32_t count,
+        std::string& error);
+    bool updateInstanceGroupTransforms(std::uint32_t group, std::uint32_t first,
+        const instances::Transform* instances, std::uint32_t count,
+        std::string& error);
+    bool setInstanceGroupVisible(std::uint32_t group, bool visible,
+        std::string& error);
+    bool setOcclusionCulling(bool enabled, std::string& error);
+    bool ensureInstanceCapacity(std::uint32_t needed, std::string& error);
+    bool ensureHzbResources(std::string& error);
+    void pollHzbStats();
+    bool occlusionCullingRequested() const { return occlusionCullingRequested_; }
+
     // Fixed-step fold (M9-01): consumes the entity and light write flags the
     // same way the top of renderContent does, so a step that wrote either table
     // is applied before the next system of the same tick runs. A frame driven
@@ -1403,6 +1443,17 @@ private:
         // one. The slot's fence is waited before recording, which is what makes
         // reusing this slot's own history safe with two frames in flight.
         gpu::Texture taaColor[2];
+        // M24 opaque motion vectors (RGBA16F, XY = prevUv - currentUv) and the
+        // per-frame instance block carrying current / previous transforms.
+        gpu::Texture motionTarget;
+        // M25 HZB: single R32F max-depth pyramid level built from this slot's
+        // previous-frame depth before the main pass clears it.
+        gpu::Texture hzbTexture;
+        gpu::Buffer motionDrawBuffer;
+        gpu::TransferBuffer motionDrawTransfer;
+        // Previous-frame joint palettes and morph state for the motion VS.
+        gpu::Buffer prevSkinPaletteBuffer;
+        gpu::Buffer prevMorphStateBuffer;
         // M23 particle layer. particleColor is the single-sample premultiplied
         // layer composited after the OIT resolve; particleDepth is the
         // single-sample main-view depth the soft-particle shader samples when
@@ -1991,6 +2042,10 @@ private:
     // the pass is on, so a runtime enable creates them on the frame's target
     // gate instead of at initialize.
     bool ensureTaaResources(std::string& error);
+    bool ensureMotionResources(std::string& error);
+    bool createMotionPipeline(const char* debugName, VertexVariant variant,
+        bool doubleSided, SDL_GPUGraphicsPipeline*& pipeline,
+        std::string& error);
     bool ensureScreenshotTarget(int width, int height, std::string& error);
     // Recreates the viewport's colour/depth pair when the requested size moved.
     // The caller has already waited the host fence on every path that could
@@ -2151,11 +2206,15 @@ private:
         SDL_GPUCommandBuffer* command,
         FrameResources& frame,
         SDL_GPUTexture* sourceColor,
-        SDL_GPUTexture* target);
+        SDL_GPUTexture* target,
+        SDL_GPUTexture* motionTarget);
     // Drops every slot's history: resize, scene swap and the debug views use it,
     // because a reprojection across those boundaries samples content that no
     // longer corresponds to the current depth.
     void resetTaaHistory();
+    void recordMotionPass(SDL_GPUCommandBuffer* command, FrameResources& frame,
+        const glm::mat4& unjitteredViewProjection,
+        const std::vector<InstanceBatch>& opaqueBatches);
     void renderShadowMapDebug(
         SDL_GPUCommandBuffer* command,
         SDL_GPUTexture* target,
@@ -2304,6 +2363,9 @@ private:
     gpu::Shader fxaaFragmentShader_;
     gpu::Shader taaVertexShader_;
     gpu::Shader taaFragmentShader_;
+    // M24 motion-vector family (4 vertex variants, shared fragment stage).
+    gpu::Shader motionVertexShaders_[4];
+    gpu::Shader motionFragmentShader_;
 
     // Indexed by scenePipelineSlot(variant, kind) + doubleSided, and by
     // variant for the depth-only pass. Slots the scene never draws with stay
@@ -2315,6 +2377,7 @@ private:
     // tier or family dimension: one fragment stage reads only the view and the
     // material UBO, and it always renders single-sample.
     std::array<SDL_GPUGraphicsPipeline*, kVertexVariants * 2> prepassPipelines_{};
+    std::array<SDL_GPUGraphicsPipeline*, kVertexVariants * 2> motionPipelines_{};
     gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline spritePipeline_;
@@ -2466,6 +2529,22 @@ private:
     // frame never compiles them.
     gpu::ComputePipeline aoComputePipeline_;
     gpu::ComputePipeline aoBlurComputePipeline_;
+    // M25 HZB compute stages: 4x4 max reduction and conservative batch cull.
+    gpu::ComputePipeline hzbBuildPipeline_;
+    gpu::ComputePipeline hzbCullPipeline_;
+    gpu::Sampler hzbSampler_;
+    gpu::Buffer hzbBoxBuffer_;
+    gpu::Buffer hzbCommandBuffer_;
+    gpu::TransferBuffer hzbBoxTransfer_;
+    gpu::TransferBuffer hzbCommandTransfer_;
+    std::vector<shader::HzbBox> hzbBoxes_;
+    std::uint32_t hzbFrustumCulledGroups_ = 0;
+    std::uint32_t hzbCandidateGroups_ = 0;
+    std::uint32_t hzbOcclusionCulledGroups_ = 0;
+    std::uint32_t hzbFramesSinceLog_ = 0;
+    bool hzbDepthValid_ = false;
+    void recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& frame,
+        const glm::mat4& viewProjection);
 
     EnvironmentSet activeEnv_;
     EnvironmentSet legacyEnv_;
@@ -2613,8 +2692,17 @@ private:
     // jitter cycle). Copied into the pass uniform so the shader holds no
     // constant that the C++ side cannot explain.
     static constexpr float kTaaBlend = 0.125f;
+    // M24 tier A resolve knobs; default reproduces the frozen 1/8 + no sharpen.
+    float taaHistoryWeight_ = 0.9f;
+    float taaSharpening_ = 0.0f;
 
     bool postEnabled() const { return bloomEnabled_ || fxaaEnabled_; }
+
+    // M24 animation layers and clip events; cleared on scene adopt.
+    animation::State animationLayers_;
+    // M25 instance groups; cleared on scene adopt.
+    instances::Registry instanceGroups_;
+    bool occlusionCullingRequested_ = false;
 
     int animationIndex_ = -1;
     std::string animationName_;
@@ -2624,6 +2712,16 @@ private:
     bool animationPaused_ = false;
     bool animationLoop_ = true;
     asset::AnimationPose animationPose_;
+    // M24 previous-frame pose / palette / morph state for motion vectors.
+    asset::AnimationPose prevAnimationPose_;
+    std::vector<glm::mat4> prevSkinPaletteScratch_;
+    std::vector<glm::vec4> prevMorphStateScratch_;
+    glm::mat4 prevUnjitteredViewProjection_{ 1.0f };
+    glm::vec2 jitterUv_{ 0.0f };
+    glm::vec2 prevJitterUv_{ 0.0f };
+    std::vector<glm::mat4> prevPrimitiveWorlds_;
+    bool motionHistoryValid_ = false;
+    std::string motionError_;
     std::vector<std::int8_t> primitiveWindingSigns_;
     // Set by a successful setEntityTransform and consumed once by
     // flushEntityTransforms. Cleared again at the load tail, so a write never

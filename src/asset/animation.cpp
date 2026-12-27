@@ -346,7 +346,7 @@ void evaluateLayeredPose(
             continue;
         }
         applyAnimationChannels(scene, *layer.animation, layer.time, layer.nodes,
-            pose);
+            pose, layer.weight, layer.additive);
     }
     composeWorldPose(scene, pose);
 }
@@ -356,13 +356,17 @@ void applyAnimationChannels(
     const Animation& animation,
     float time,
     const std::vector<int>& nodes,
-    AnimationPose& pose)
+    AnimationPose& pose,
+    float weight,
+    bool additive)
 {
     const std::size_t nodeCount = scene.nodes.size();
     const bool filter = !nodes.empty();
     const auto wanted = [&nodes](int node) {
         return std::find(nodes.begin(), nodes.end(), node) != nodes.end();
     };
+    const float w = std::clamp(weight, 0.0f, 1.0f);
+    const bool exact = !additive && w >= 1.0f;
 
     for (const AnimationChannel& channel : animation.channels) {
         if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= nodeCount) {
@@ -381,20 +385,57 @@ void applyAnimationChannels(
                 static_cast<std::size_t>(range.offset) + range.count > pose.weights.size()) {
                 continue;
             }
-            sampleAnimationWeightsChannel(channel, time, pose.weights.data() + range.offset);
+            float* target = pose.weights.data() + range.offset;
+            if (exact) {
+                sampleAnimationWeightsChannel(channel, time, target);
+            } else {
+                std::vector<float> sampled(range.count, 0.0f);
+                sampleAnimationWeightsChannel(channel, time, sampled.data());
+                for (std::size_t k = 0; k < range.count; ++k) {
+                    target[k] = additive
+                        ? std::clamp(target[k] + sampled[k] * w, 0.0f, 1.0f)
+                        : glm::mix(target[k], sampled[k], w);
+                }
+            }
             continue;
         }
 
         const glm::vec4 value = sampleAnimationChannel(channel, time);
         switch (channel.path) {
         case AnimationPath::Translation:
-            pose.translations[node] = glm::vec3(value);
+            if (exact) {
+                pose.translations[node] = glm::vec3(value);
+            } else if (additive) {
+                pose.translations[node] += glm::vec3(value) * w;
+            } else {
+                pose.translations[node] = glm::mix(
+                    pose.translations[node], glm::vec3(value), w);
+            }
             break;
-        case AnimationPath::Rotation:
-            pose.rotations[node] = normalizedOrIdentity(value);
+        case AnimationPath::Rotation: {
+            const glm::quat target = normalizedOrIdentity(value);
+            if (exact) {
+                pose.rotations[node] = target;
+            } else if (additive) {
+                const glm::quat delta = glm::slerp(
+                    glm::quat(1.0f, 0.0f, 0.0f, 0.0f), target, w);
+                pose.rotations[node] = glm::normalize(pose.rotations[node] * delta);
+            } else {
+                pose.rotations[node] = glm::normalize(
+                    glm::slerp(pose.rotations[node], target, w));
+            }
             break;
+        }
         case AnimationPath::Scale:
-            pose.scales[node] = glm::vec3(value);
+            if (exact) {
+                pose.scales[node] = glm::vec3(value);
+            } else if (additive) {
+                pose.scales[node] *= glm::vec3(1.0f) +
+                    (glm::vec3(value) - glm::vec3(1.0f)) * w;
+            } else {
+                pose.scales[node] = glm::mix(
+                    pose.scales[node], glm::vec3(value), w);
+            }
             break;
         case AnimationPath::Weights:
             break;

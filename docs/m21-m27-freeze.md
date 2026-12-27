@@ -231,6 +231,8 @@
 
 **M24 验收**：新夹具行走 / 奔跑循环、带命名事件关键帧的 clip；门禁 `out/m24-verify.sh`，宿主臂 `--taa-layers`，ctypes 臂 `taa-layers`；粒子与透明不入运动矢量的像素断言；角色横穿镜头的残影指标；混合姿态与离线参考在容差内；同 dt / seed 序列事件序逐行一致；单 clip 旧路径逐字节不变。
 
+> **实施与验收（2026-12-27）**：上述 7 符号、4 结构体、2 CLI 旗标、夹具 `assets/models/animation_layers.glb`（26,264 B）与门禁全部落地；累计 C ABI 达到规划表的 **151**（含 M26 / M27），`ci_shader_census` **164 = 82 + 82**、`check_docs` **105 README 表旗标（加 `--help` 共 106）**、`check_licenses` 180 份资产 / 23,464,555 B。motion prepass 采用与 `scene.slang` 一致的顶点输入 + `StructuredBuffer<MotionDrawVS>` 按 `SV_InstanceID` 索引以规避 D3D12 根签名失配；`createSkinPaletteBuffers()` 在 `taaEnabled_` 时补齐 `prevSkinPaletteBuffer` 双缓冲。TAA 仍要求 `msaa == 1`，开启后基线更新为新基线 `e9fae8b5085ad71f550f3dd3dabe3f4e`，默认关闭时历史 720p 像素 `3c494bde0b94c811178b775e63641379` 不变。逐项读数见 `docs/implementation-checklist.md` 的 M24 节与架构 §5.74。
+
 ## 6. M25 实例化、遮挡剔除与增量结构编辑
 
 **符号增量：5。** 公开符号 137 → 142；另在 `MrPassToggleParams` 追加 1 个 B 档字段。**结构编辑本身不新增符号**（沿用 `mr_entity_add/duplicate/remove/reparent`），只移除同步 fence 等待，CPU 可见结果与调用返回语义保持旧契约，GPU 资源回收延迟到引用帧完成。
@@ -262,6 +264,8 @@
 - 场景 adopt 时实例组与原型快照全部清空；失败装载不清。
 
 **M25 验收**：新夹具 10k 静态实例 + 1,000 蒙皮实体；门禁 `out/m25-verify.sh`，宿主臂 `--instances`，ctypes 臂 `instances`；1080p 4× 主档预算；60 FPS 下每秒 100 次结构编辑 p99 帧时达标、`--gpu-debug` 0 验证错误、账本 0 泄漏；遮挡关闭时与 M24 基线像素一致；蒙皮合批前后画面一致（同姿态参考）。
+
+> **实施与验收（2026-12-27）**：上述 5 符号、2 结构体、1 CLI 旗标、夹具 `assets/models/instance_stress.glb`（21,340 B）与门禁全部落地；实例组进入 opaque / shadow draw list、逐实例颜色经 `SceneDrawVS`（152 B）与 `scene.slang` location 14 生效；真实 GPU HZB 采用上一帧单样本深度 4×4 max reduction + compute 保守剔除 + indirect indexed draw，MSAA ≠ 1 时 `occlusion_culling` 请求返回 `MR_ERR_UNAVAILABLE`。开启 HZB 时深度纹理追加 `SAMPLER` usage 引发目标重建，off/on 之间实测 18 px 边缘差且 `occlusion-culled=0`，未误剔可见大批量。1000 级同原型蒙皮实体统一调色板合批（M25-02）仍未实施，登记为未达成项。逐项读数见 `docs/implementation-checklist.md` 的 M25 节与架构 §5.75。
 
 ## 7. M26 天空 / IBL 运行期重烘
 
@@ -397,6 +401,8 @@
 | M26 | `out/m26-verify.sh` | 4 | 146 | 2 | — | `sky` | 0 |
 | M27 | `out/m27-verify.sh` | 5 | 151 | 3 | — | `water` | 5 |
 | 合计 | 7 份 | **36** | **151** | **17** | **3** | 23 → 30 | 81 → 106 |
+
+> **CLI 分母口径（2026-12-27 实测）**：`README.md`「主要 CLI」表列出 **105** 个旗标（冻结前 80 + 新增 25），`mr.exe --help` 另含 `--help` 共 **106** 个；冻结表的 81 → 106 以 `--help` 计入基数 81，因此 `check_docs.py` 的 `cli: 105 flag(s)` 与冻结 106 一致，无缺项。
 
 - **M21 CLI 4 个**：`--shadow-cascades`、`--cascade-lambda`、`--cascade-distance`、`--cascade-blend`。
 - **M23 CLI 13 个**：`--fog`、`--fog-density`、`--fog-height-falloff`、`--fog-base-height`、`--fog-start`、`--fog-max-opacity`、`--fog-sun-scatter`、`--weather-wind-x`、`--weather-wind-z`、`--weather-wetness`、`--weather-snow-cover`、`--weather-rain`、`--weather-snow`。

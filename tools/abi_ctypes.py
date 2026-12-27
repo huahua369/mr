@@ -361,13 +361,16 @@ _GROUPS_TIER_B = [
             ("fxaa", ctypes.c_uint32),
             ("oit", ctypes.c_uint32),
             ("transmission", ctypes.c_uint32),
-            # M16-05 appended taa beyond the V0 span: the mirror carries the full
-            # struct (sizeof 24 > span 20) and the write below stays 0 -- the
-            # discriminating taa=1 write needs MrDesc.msaa == 1, which is
-            # M16-05's own arm territory, not the tier-b round trip.
+            # M16-05 appended taa beyond the V0 span, M25 appended
+            # occlusion_culling: the mirror carries the full struct
+            # (sizeof 28 > span 20) and both writes stay 0 -- taa=1 needs
+            # MrDesc.msaa == 1 (M16-05's arm) and occlusion_culling is the
+            # M25 instances arm's territory.
             ("taa", ctypes.c_uint32),
+            ("occlusion_culling", ctypes.c_uint32),
         ],
-        {"bloom": 0, "fxaa": 0, "oit": 0, "transmission": 0, "taa": 0},
+        {"bloom": 0, "fxaa": 0, "oit": 0, "transmission": 0, "taa": 0,
+         "occlusion_culling": 0},
         "pass_toggle",
         (),
     ),
@@ -694,6 +697,130 @@ class MrWaterSample(ctypes.Structure):
         ("depth", ctypes.c_float),
         ("normal", ctypes.c_float * 3),
     ]
+
+
+# M24: TAA resolve parameters, animation layer / clip event PODs.
+MR_TAA_PARAMS_V0_SIZE = 12
+MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE = 28
+MR_CLIP_EVENT_DESC_V0_SIZE = 16
+MR_CLIP_EVENT_TRIGGER_V0_SIZE = 20
+MR_ENTITY_CLIP_MAX_LAYERS = 4
+MR_CLIP_EVENT_MAX_PER_CLIP = 64
+MR_CLIP_EVENT_MAX_TOTAL = 1024
+MR_ENTITY_CLIP_EVENT_QUEUE = 64
+MR_ENTITY_CLIP_LAYER_ALL = 0xFFFFFFFF
+MR_ENTITY_CLIP_LAYER_FLAG_LOOP = 1 << 0
+MR_ENTITY_CLIP_LAYER_FLAG_PAUSED = 1 << 1
+MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE = 1 << 2
+
+# M25: instance group descriptor, array element and frozen ceilings.
+MR_INSTANCE_GROUP_DESC_V0_SIZE = 16
+MR_INSTANCE_TRANSFORM_STRIDE = 56
+MR_INSTANCE_GROUP_MAX_INSTANCES = 65536
+MR_INSTANCE_GROUP_MAX_GROUPS = 64
+MR_INSTANCE_GROUP_TOTAL_MAX = 262144
+MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE = 28
+
+
+class MrTaaParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("history_weight", ctypes.c_float),
+        ("sharpening", ctypes.c_float),
+    ]
+
+
+class MrEntityClipLayerParams(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("layer", ctypes.c_uint32),
+        ("clip_index", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("time", ctypes.c_float),
+        ("speed", ctypes.c_float),
+        ("weight", ctypes.c_float),
+    ]
+
+
+class MrClipEventDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("clip_index", ctypes.c_uint32),
+        ("event_id", ctypes.c_uint32),
+        ("time_seconds", ctypes.c_float),
+    ]
+
+
+class MrClipEventTrigger(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("clip_index", ctypes.c_uint32),
+        ("event_id", ctypes.c_uint32),
+        ("layer", ctypes.c_uint32),
+        ("clip_time", ctypes.c_float),
+    ]
+
+
+class MrInstanceGroupDesc(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("prototype_entity", ctypes.c_uint32),
+        ("max_instances", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class MrInstanceTransform(ctypes.Structure):
+    _fields_ = [
+        ("translation", ctypes.c_float * 3),
+        ("rotation", ctypes.c_float * 4),
+        ("scale", ctypes.c_float * 3),
+        ("color", ctypes.c_float * 4),
+    ]
+
+
+def m24_taa_params() -> MrTaaParams:
+    value = MrTaaParams()
+    value.size = MR_TAA_PARAMS_V0_SIZE
+    value.history_weight = 0.9
+    value.sharpening = 0.0
+    return value
+
+
+def m24_layer_params() -> MrEntityClipLayerParams:
+    value = MrEntityClipLayerParams()
+    value.size = MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE
+    value.flags = MR_ENTITY_CLIP_LAYER_FLAG_LOOP
+    value.speed = 1.0
+    value.weight = 1.0
+    return value
+
+
+def m24_event_desc() -> MrClipEventDesc:
+    value = MrClipEventDesc()
+    value.size = MR_CLIP_EVENT_DESC_V0_SIZE
+    return value
+
+
+def m24_event_trigger() -> MrClipEventTrigger:
+    value = MrClipEventTrigger()
+    value.size = MR_CLIP_EVENT_TRIGGER_V0_SIZE
+    return value
+
+
+def m25_group_desc() -> MrInstanceGroupDesc:
+    value = MrInstanceGroupDesc()
+    value.size = MR_INSTANCE_GROUP_DESC_V0_SIZE
+    return value
+
+
+def m25_transform(x: float, y: float, z: float) -> MrInstanceTransform:
+    value = MrInstanceTransform()
+    value.translation[0], value.translation[1], value.translation[2] = x, y, z
+    value.rotation[3] = 1.0
+    value.scale[0] = value.scale[1] = value.scale[2] = 1.0
+    value.color[0] = value.color[1] = value.color[2] = value.color[3] = 1.0
+    return value
 
 
 def m27_water_desc() -> MrWaterDesc:
@@ -1505,6 +1632,48 @@ _PLAIN_FUNCTIONS = {
     "mr_water_sample": (ctypes.c_uint32, [ctypes.c_void_p, ctypes.c_uint32,
                                           ctypes.c_float, ctypes.c_float,
                                           ctypes.POINTER(MrWaterSample)]),
+    # M24: TAA resolve parameters, animation layers and deterministic clip events.
+    "mr_set_taa_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                            ctypes.POINTER(MrTaaParams)]),
+    "mr_get_taa_params": (ctypes.c_uint32, [ctypes.c_void_p,
+                                            ctypes.POINTER(MrTaaParams)]),
+    "mr_entity_clip_layer_set": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                   ctypes.c_uint32,
+                                                   ctypes.POINTER(MrEntityClipLayerParams)]),
+    "mr_entity_clip_layer_clear": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                     ctypes.c_uint32,
+                                                     ctypes.c_uint32]),
+    "mr_entity_clip_crossfade": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                   ctypes.c_uint32,
+                                                   ctypes.c_uint32,
+                                                   ctypes.c_void_p,
+                                                   ctypes.c_float]),
+    "mr_clip_event_add": (ctypes.c_uint32, [ctypes.c_void_p,
+                                            ctypes.POINTER(MrClipEventDesc),
+                                            ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_entity_clip_poll_events": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                     ctypes.c_uint32,
+                                                     ctypes.POINTER(MrClipEventTrigger),
+                                                     ctypes.c_uint32,
+                                                     ctypes.POINTER(ctypes.c_uint32)]),
+    # M25: static instance groups and incremental transform / visibility edits.
+    "mr_instance_group_create": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                   ctypes.POINTER(MrInstanceGroupDesc),
+                                                   ctypes.POINTER(ctypes.c_uint32)]),
+    "mr_instance_group_destroy": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                    ctypes.c_uint32]),
+    "mr_instance_group_set_transforms": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                           ctypes.c_uint32,
+                                                           ctypes.POINTER(MrInstanceTransform),
+                                                           ctypes.c_uint32]),
+    "mr_instance_group_update_transforms": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                              ctypes.c_uint32,
+                                                              ctypes.c_uint32,
+                                                              ctypes.POINTER(MrInstanceTransform),
+                                                              ctypes.c_uint32]),
+    "mr_instance_group_set_visible": (ctypes.c_uint32, [ctypes.c_void_p,
+                                                        ctypes.c_uint32,
+                                                        ctypes.c_uint32]),
 }
 
 
@@ -8067,6 +8236,473 @@ def run_water_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+class _M24ClipInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("clip_index", ctypes.c_uint32),
+        ("duration", ctypes.c_float),
+    ]
+
+
+def run_taa_layers_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M24 face: motion-vector TAA params, 4-layer mixing and clip events."""
+    failures = 0
+    layout = (
+        ("MrTaaParams sizeof", ctypes.sizeof(MrTaaParams), 12),
+        ("MrTaaParams.history_weight", MrTaaParams.history_weight.offset, 4),
+        ("MrTaaParams.sharpening", MrTaaParams.sharpening.offset, 8),
+        ("MR_TAA_PARAMS_V0_SIZE", MR_TAA_PARAMS_V0_SIZE, 12),
+        ("MrEntityClipLayerParams sizeof",
+         ctypes.sizeof(MrEntityClipLayerParams), 28),
+        ("MrEntityClipLayerParams.layer", MrEntityClipLayerParams.layer.offset, 4),
+        ("MrEntityClipLayerParams.clip_index",
+         MrEntityClipLayerParams.clip_index.offset, 8),
+        ("MrEntityClipLayerParams.flags", MrEntityClipLayerParams.flags.offset, 12),
+        ("MrEntityClipLayerParams.time", MrEntityClipLayerParams.time.offset, 16),
+        ("MrEntityClipLayerParams.speed", MrEntityClipLayerParams.speed.offset, 20),
+        ("MrEntityClipLayerParams.weight", MrEntityClipLayerParams.weight.offset, 24),
+        ("MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE",
+         MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE, 28),
+        ("MrClipEventDesc sizeof", ctypes.sizeof(MrClipEventDesc), 16),
+        ("MrClipEventDesc.clip_index", MrClipEventDesc.clip_index.offset, 4),
+        ("MrClipEventDesc.event_id", MrClipEventDesc.event_id.offset, 8),
+        ("MrClipEventDesc.time_seconds", MrClipEventDesc.time_seconds.offset, 12),
+        ("MR_CLIP_EVENT_DESC_V0_SIZE", MR_CLIP_EVENT_DESC_V0_SIZE, 16),
+        ("MrClipEventTrigger sizeof", ctypes.sizeof(MrClipEventTrigger), 20),
+        ("MrClipEventTrigger.clip_index", MrClipEventTrigger.clip_index.offset, 4),
+        ("MrClipEventTrigger.event_id", MrClipEventTrigger.event_id.offset, 8),
+        ("MrClipEventTrigger.layer", MrClipEventTrigger.layer.offset, 12),
+        ("MrClipEventTrigger.clip_time", MrClipEventTrigger.clip_time.offset, 16),
+        ("MR_CLIP_EVENT_TRIGGER_V0_SIZE", MR_CLIP_EVENT_TRIGGER_V0_SIZE, 20),
+        ("MR_ENTITY_CLIP_MAX_LAYERS", MR_ENTITY_CLIP_MAX_LAYERS, 4),
+        ("MR_CLIP_EVENT_MAX_PER_CLIP", MR_CLIP_EVENT_MAX_PER_CLIP, 64),
+        ("MR_CLIP_EVENT_MAX_TOTAL", MR_CLIP_EVENT_MAX_TOTAL, 1024),
+        ("MR_ENTITY_CLIP_EVENT_QUEUE", MR_ENTITY_CLIP_EVENT_QUEUE, 64),
+        ("MR_ENTITY_CLIP_LAYER_ALL", MR_ENTITY_CLIP_LAYER_ALL, 0xFFFFFFFF),
+        ("MR_ENTITY_CLIP_LAYER_FLAG_LOOP", MR_ENTITY_CLIP_LAYER_FLAG_LOOP, 1),
+        ("MR_ENTITY_CLIP_LAYER_FLAG_PAUSED", MR_ENTITY_CLIP_LAYER_FLAG_PAUSED, 2),
+        ("MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE", MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE, 4),
+    )
+    for label, got, want in layout:
+        if got != want:
+            print(f"abi_ctypes: FAIL taa-layers {label} is {got}, header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def refuse(entry, call, want=MR_INVALID_ARGUMENT):
+        nonlocal failures
+        got = call()
+        message = last_error(lib)
+        if got != want or not message:
+            print(f"abi_ctypes: FAIL taa-layers {entry} answered {got} {message!r}, "
+                  f"wanted {want}")
+            failures += 1
+
+    def frames(handle, count):
+        nonlocal failures
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL taa-layers mr_begin_frame {index}: "
+                      f"{last_error(lib)}")
+                failures += 1
+                return
+
+    def shoot(handle, base, suffix):
+        nonlocal failures
+        target = base.with_name(f"{base.stem}-taa-layers-{suffix}{base.suffix}")
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers capture {target}: {last_error(lib)}")
+            failures += 1
+        return target
+
+    taa = m24_taa_params()
+    layer = m24_layer_params()
+    event = m24_event_desc()
+    trigger = m24_event_trigger()
+    out_event = ctypes.c_uint32(0)
+    out_count = ctypes.c_uint32(0)
+    refuse("mr_set_taa_params?null", lambda: lib.mr_set_taa_params(None, None))
+    refuse("mr_get_taa_params?null", lambda: lib.mr_get_taa_params(None, None))
+    refuse("mr_entity_clip_layer_set?null",
+           lambda: lib.mr_entity_clip_layer_set(None, 0, None))
+    refuse("mr_entity_clip_layer_clear?null",
+           lambda: lib.mr_entity_clip_layer_clear(None, 0, 0))
+    refuse("mr_entity_clip_crossfade?null",
+           lambda: lib.mr_entity_clip_crossfade(None, 0, 0, None, 0.0))
+    refuse("mr_clip_event_add?null", lambda: lib.mr_clip_event_add(None, None, None))
+    refuse("mr_entity_clip_poll_events?null",
+           lambda: lib.mr_entity_clip_poll_events(None, 0, None, 0, None))
+
+    model = asset_root + b"/assets/models/animation_layers.glb"
+    desc = MrDescRetain()
+    create_args = argparse.Namespace(driver=args.driver, width=args.width,
+                                     height=args.height, msaa=1, scene_index=-1)
+    fill(desc, create_args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL taa-layers mr_create: {last_error(lib)}")
+        return failures + 1
+    try:
+        ok, _ = wait_for_scene(lib, handle, "taa-layers")
+        if not ok:
+            return failures + 1
+        # TAA params are invisible before TAA is turned on.
+        refuse("set_taa_params?taa-off",
+               lambda: lib.mr_set_taa_params(handle, ctypes.byref(taa)),
+               MR_UNAVAILABLE)
+        toggles = _GROUP_TYPES_TIER_B[0][2]()
+        toggles.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE
+        toggles.taa = 1
+        if lib.mr_set_pass_toggle_params(handle, ctypes.byref(toggles)) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers taa toggle: {last_error(lib)}")
+            failures += 1
+        frames(handle, 2)
+        taa.history_weight = 0.75
+        taa.sharpening = 0.2
+        if lib.mr_set_taa_params(handle, ctypes.byref(taa)) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers set params: {last_error(lib)}")
+            failures += 1
+        readback = m24_taa_params()
+        if lib.mr_get_taa_params(handle, ctypes.byref(readback)) != MR_OK or \
+                abs(readback.history_weight - 0.75) > 1e-4 or \
+                abs(readback.sharpening - 0.2) > 1e-4:
+            print(f"abi_ctypes: FAIL taa-layers get params: {last_error(lib)}")
+            failures += 1
+
+        # Find an entity touched by at least two clips (walking / running).
+        count = query_one(lib, "mr_entity_count", handle)
+        entity = 0
+        durations = []
+        for candidate in range(count):
+            probe = ctypes.c_uint32(0)
+            if lib.mr_entity_clip_info(handle, candidate, 0, None,
+                                       ctypes.byref(probe)) != MR_OK:
+                continue
+            if probe.value >= 2:
+                clips = (_M24ClipInfo * probe.value)()
+                filled = ctypes.c_uint32(0)
+                if lib.mr_entity_clip_info(handle, candidate, probe.value, clips,
+                                           ctypes.byref(filled)) == MR_OK:
+                    durations = [(clips[i].clip_index, clips[i].duration)
+                                 for i in range(filled.value)]
+                    entity = candidate
+                    break
+        if not durations:
+            print("abi_ctypes: FAIL taa-layers fixture has no multi-clip entity")
+            return failures + 1
+
+        event_ids = []
+        for index, (clip, duration) in enumerate(durations[:2]):
+            for slot in range(2):
+                event = m24_event_desc()
+                event.clip_index = clip
+                event.event_id = 100 + index * 10 + slot
+                event.time_seconds = duration * (0.15 + 0.25 * slot)
+                if lib.mr_clip_event_add(handle, ctypes.byref(event),
+                                         ctypes.byref(out_event)) != MR_OK:
+                    print(f"abi_ctypes: FAIL taa-layers clip_event_add: "
+                          f"{last_error(lib)}")
+                    failures += 1
+                else:
+                    event_ids.append(event.event_id)
+        # The additive layer on layer 1 and the base layer on layer 0.
+        first = m24_layer_params()
+        first.layer = 0
+        first.clip_index = durations[0][0]
+        first.flags = MR_ENTITY_CLIP_LAYER_FLAG_LOOP
+        first.weight = 1.0
+        second = m24_layer_params()
+        second.layer = 1
+        second.clip_index = durations[1][0]
+        second.flags = (MR_ENTITY_CLIP_LAYER_FLAG_LOOP |
+                        MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE)
+        second.weight = 0.5
+        if lib.mr_entity_clip_layer_set(handle, entity,
+                                        ctypes.byref(first)) != MR_OK or \
+                lib.mr_entity_clip_layer_set(handle, entity,
+                                             ctypes.byref(second)) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers layer_set: {last_error(lib)}")
+            failures += 1
+        # Playback on a layer table is refused; edit the layer instead.
+        playback_cls = next(e[2] for e in _GROUP_TYPES_TIER_A
+                            if e[0] == "MrPlaybackParams")
+        playback = playback_cls()
+        playback.size = 20
+        playback.loop = 1
+        playback.speed = 1.0
+        refuse("set_playback?layered",
+               lambda: lib.mr_entity_clip_set_playback(
+                   handle, entity, ctypes.byref(playback)), MR_UNAVAILABLE)
+
+        def drain():
+            got = []
+            for _ in range(4):
+                out = (MrClipEventTrigger * MR_ENTITY_CLIP_EVENT_QUEUE)()
+                count_out = ctypes.c_uint32(0)
+                if lib.mr_entity_clip_poll_events(
+                        handle, entity, out, MR_ENTITY_CLIP_EVENT_QUEUE,
+                        ctypes.byref(count_out)) != MR_OK:
+                    print("abi_ctypes: FAIL taa-layers poll_events")
+                    failures += 1
+                    return got
+                got.extend((out[i].layer, out[i].event_id, round(out[i].clip_time, 4))
+                           for i in range(count_out.value))
+            return got
+
+        # Two identical dt / seed sequences must produce identical event FIFO.
+        drain()
+        frames(handle, 60)
+        first_run = drain()
+        for _ in range(2):
+            lib.mr_entity_clip_layer_clear(handle, entity, 0)
+            lib.mr_entity_clip_layer_clear(handle, entity, 1)
+            lib.mr_entity_clip_layer_set(handle, entity, ctypes.byref(first))
+            lib.mr_entity_clip_layer_set(handle, entity, ctypes.byref(second))
+            drain()
+        frames(handle, 60)
+        second_run = drain()
+        if not first_run or first_run != second_run:
+            print(f"abi_ctypes: FAIL taa-layers event sequence mismatch: "
+                  f"{first_run} vs {second_run}")
+            failures += 1
+        # Crossfade to the running clip over 0.25 s, then verify events survive.
+        fade = playback_cls()
+        fade.size = 20
+        fade.loop = 1
+        fade.speed = 1.0
+        if lib.mr_entity_clip_crossfade(handle, entity, durations[1][0],
+                                        ctypes.byref(fade), 0.25) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers crossfade: {last_error(lib)}")
+            failures += 1
+        frames(handle, 30)
+        after_fade = drain()
+        if not after_fade:
+            print("abi_ctypes: FAIL taa-layers no events after crossfade")
+            failures += 1
+        if lib.mr_entity_clip_layer_clear(
+                handle, entity, MR_ENTITY_CLIP_LAYER_ALL) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers clear all: {last_error(lib)}")
+            failures += 1
+        # Legacy single clip still works after clearing layers.
+        if lib.mr_entity_clip_bind(handle, entity, durations[0][0]) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers legacy bind: {last_error(lib)}")
+            failures += 1
+        frames(handle, 30)
+        if lib.mr_entity_clip_unbind(handle, entity) != MR_OK:
+            print(f"abi_ctypes: FAIL taa-layers legacy unbind: {last_error(lib)}")
+            failures += 1
+
+        if args.capture:
+            base = Path(args.capture)
+            shoot(handle, base, "taa-layers")
+        print(f"abi_ctypes: taa-layers: TAA params, {len(durations)} clip(s), "
+              f"{len(event_ids)} event(s), {len(first_run)} FIFO trigger(s) "
+              f"deterministic, crossfade and legacy path held")
+    finally:
+        lib.mr_destroy(handle)
+
+    if failures:
+        print(f"abi_ctypes: taa-layers: FAIL ({failures} problem(s))")
+    return failures
+
+
+def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """The M25 face: static instance groups, HZB toggle, incremental edits."""
+    failures = 0
+    layout = (
+        ("MrInstanceGroupDesc sizeof", ctypes.sizeof(MrInstanceGroupDesc), 16),
+        ("MrInstanceGroupDesc.prototype_entity",
+         MrInstanceGroupDesc.prototype_entity.offset, 4),
+        ("MrInstanceGroupDesc.max_instances",
+         MrInstanceGroupDesc.max_instances.offset, 8),
+        ("MrInstanceGroupDesc.flags", MrInstanceGroupDesc.flags.offset, 12),
+        ("MR_INSTANCE_GROUP_DESC_V0_SIZE", MR_INSTANCE_GROUP_DESC_V0_SIZE, 16),
+        ("MrInstanceTransform sizeof", ctypes.sizeof(MrInstanceTransform), 56),
+        ("MrInstanceTransform.translation", MrInstanceTransform.translation.offset, 0),
+        ("MrInstanceTransform.rotation", MrInstanceTransform.rotation.offset, 12),
+        ("MrInstanceTransform.scale", MrInstanceTransform.scale.offset, 28),
+        ("MrInstanceTransform.color", MrInstanceTransform.color.offset, 40),
+        ("MR_INSTANCE_TRANSFORM_STRIDE", MR_INSTANCE_TRANSFORM_STRIDE, 56),
+        ("MR_INSTANCE_GROUP_MAX_INSTANCES", MR_INSTANCE_GROUP_MAX_INSTANCES, 65536),
+        ("MR_INSTANCE_GROUP_MAX_GROUPS", MR_INSTANCE_GROUP_MAX_GROUPS, 64),
+        ("MR_INSTANCE_GROUP_TOTAL_MAX", MR_INSTANCE_GROUP_TOTAL_MAX, 262144),
+        ("MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE",
+         MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE, 28),
+    )
+    for label, got, want in layout:
+        if got != want:
+            print(f"abi_ctypes: FAIL instances {label} is {got}, header says {want}")
+            failures += 1
+    if failures:
+        return failures
+
+    def refuse(entry, call, want=MR_INVALID_ARGUMENT):
+        nonlocal failures
+        got = call()
+        message = last_error(lib)
+        if got != want or not message:
+            print(f"abi_ctypes: FAIL instances {entry} answered {got} {message!r}, "
+                  f"wanted {want}")
+            failures += 1
+
+    def frames(handle, count):
+        nonlocal failures
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                print(f"abi_ctypes: FAIL instances mr_begin_frame {index}: "
+                      f"{last_error(lib)}")
+                failures += 1
+                return
+
+    def shoot(handle, base, suffix):
+        target = base.with_name(f"{base.stem}-instances-{suffix}{base.suffix}")
+        if lib.mr_capture(handle, str(target).encode("utf-8")) != MR_OK:
+            print(f"abi_ctypes: FAIL instances capture {target}: {last_error(lib)}")
+            failures += 1
+        return target
+
+    desc_in = m25_group_desc()
+    transform_in = m25_transform(0.0, 0.0, 0.0)
+    out_group = ctypes.c_uint32(0)
+    refuse("mr_instance_group_create?null",
+           lambda: lib.mr_instance_group_create(None, None, None))
+    refuse("mr_instance_group_destroy?null",
+           lambda: lib.mr_instance_group_destroy(None, 1))
+    refuse("mr_instance_group_set_transforms?null",
+           lambda: lib.mr_instance_group_set_transforms(None, 1, None, 0))
+    refuse("mr_instance_group_update_transforms?null",
+           lambda: lib.mr_instance_group_update_transforms(None, 1, 0, None, 0))
+    refuse("mr_instance_group_set_visible?null",
+           lambda: lib.mr_instance_group_set_visible(None, 1, 1))
+
+    model = asset_root + b"/assets/models/instance_stress.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL instances mr_create: {last_error(lib)}")
+        return failures + 1
+    try:
+        ok, _ = wait_for_scene(lib, handle, "instances")
+        if not ok:
+            return failures + 1
+        # The fixture's first static node is the prototype; the second node
+        # carries a skin and must be refused.
+        desc_in.prototype_entity = 1
+        desc_in.max_instances = 0
+        refuse("create?zero-max", lambda: lib.mr_instance_group_create(
+            handle, ctypes.byref(desc_in), ctypes.byref(out_group)))
+        desc_in.max_instances = 1024
+        desc_in.flags = 1
+        refuse("create?bad-flags", lambda: lib.mr_instance_group_create(
+            handle, ctypes.byref(desc_in), ctypes.byref(out_group)))
+        desc_in.flags = 0
+        desc_in.prototype_entity = 0xFFFFFFFF
+        refuse("create?bad-prototype", lambda: lib.mr_instance_group_create(
+            handle, ctypes.byref(desc_in), ctypes.byref(out_group)))
+        desc_in.prototype_entity = 0
+        desc_in.max_instances = 10000
+        if lib.mr_instance_group_create(
+                handle, ctypes.byref(desc_in), ctypes.byref(out_group)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances create: {last_error(lib)}")
+            return failures + 1
+        gid = out_group.value
+
+        transforms = (MrInstanceTransform * 10000)()
+        for index in range(10000):
+            item = transforms[index]
+            item.translation[0] = (index % 100) * 1.5 - 75.0
+            item.translation[1] = 0.0
+            item.translation[2] = (index // 100) * 1.5 - 75.0
+            item.rotation[3] = 1.0
+            item.scale[0] = item.scale[1] = item.scale[2] = 0.4
+            item.color[0] = item.color[1] = item.color[2] = item.color[3] = 1.0
+        if lib.mr_instance_group_set_transforms(
+                handle, gid, transforms, 10000) != MR_OK:
+            print(f"abi_ctypes: FAIL instances set_transforms: {last_error(lib)}")
+            failures += 1
+        refuse("update_transforms?past-end",
+               lambda: lib.mr_instance_group_update_transforms(
+                   handle, gid, 9995, transforms, 10))
+        patch = (MrInstanceTransform * 4)()
+        for index in range(4):
+            patch[index] = transforms[16 + index]
+            patch[index].translation[0] = 3.0 + index
+        if lib.mr_instance_group_update_transforms(
+                handle, gid, 16, patch, 4) != MR_OK:
+            print(f"abi_ctypes: FAIL instances update_transforms: {last_error(lib)}")
+            failures += 1
+        frames(handle, 6)
+        if args.capture:
+            base = Path(args.capture)
+            shoot(handle, base, "off")
+
+        # HZB toggle round trip; a backend without the path must refuse with
+        # UNAVAILABLE and leave the stored flag unchanged.
+        toggles = _GROUP_TYPES_TIER_B[0][2]()
+        toggles.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE
+        if lib.mr_get_pass_toggle_params(handle, ctypes.byref(toggles)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances read current toggles: {last_error(lib)}")
+            failures += 1
+        toggles.occlusion_culling = 1
+        rc = lib.mr_set_pass_toggle_params(handle, ctypes.byref(toggles))
+        if rc not in (MR_OK, MR_UNAVAILABLE):
+            print(f"abi_ctypes: FAIL instances occlusion toggle: {rc} "
+                  f"{last_error(lib)}")
+            failures += 1
+        readback = _GROUP_TYPES_TIER_B[0][2]()
+        readback.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE
+        if lib.mr_get_pass_toggle_params(handle, ctypes.byref(readback)) != MR_OK \
+                or readback.occlusion_culling != (1 if rc == MR_OK else 0):
+            print("abi_ctypes: FAIL instances occlusion readback")
+            failures += 1
+        frames(handle, 6)
+        if args.capture:
+            shoot(handle, base, "on")
+
+        # Full group visibility switch and a 100-edits-per-second burst.
+        if lib.mr_instance_group_set_visible(handle, gid, 0) != MR_OK:
+            print(f"abi_ctypes: FAIL instances hide: {last_error(lib)}")
+            failures += 1
+        frames(handle, 4)
+        if args.capture:
+            shoot(handle, base, "hidden")
+        if lib.mr_instance_group_set_visible(handle, gid, 1) != MR_OK:
+            print(f"abi_ctypes: FAIL instances show: {last_error(lib)}")
+            failures += 1
+
+        import time
+        duration = 0.0
+        added = []
+        for index in range(100):
+            start = time.perf_counter()
+            created = ctypes.c_uint32(0xFFFFFFFF)
+            if lib.mr_entity_add(handle, 0, ctypes.byref(created)) != MR_OK:
+                print(f"abi_ctypes: FAIL instances entity_add: {last_error(lib)}")
+                failures += 1
+                break
+            added.append(created.value)
+            if lib.mr_entity_remove(handle, created.value) != MR_OK:
+                print(f"abi_ctypes: FAIL instances entity_remove: {last_error(lib)}")
+                failures += 1
+                break
+            duration += time.perf_counter() - start
+        frames(handle, 4)
+        if lib.mr_instance_group_destroy(handle, gid) != MR_OK:
+            print(f"abi_ctypes: FAIL instances destroy: {last_error(lib)}")
+            failures += 1
+        refuse("destroy?again", lambda: lib.mr_instance_group_destroy(handle, gid))
+        print(f"abi_ctypes: instances: 10000 transforms, dirty patch, HZB rc={rc}, "
+              f"{len(added)} structural edit pair(s) in {duration * 1000.0:.2f} ms")
+    finally:
+        lib.mr_destroy(handle)
+
+    if failures:
+        print(f"abi_ctypes: instances: FAIL ({failures} problem(s))")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -8092,7 +8728,7 @@ def main() -> int:
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
                  "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles",
-                 "sky", "water"),
+                 "sky", "water", "taa-layers", "instances"),
         default="both")
     args = parser.parse_args()
 
@@ -8184,6 +8820,12 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "water":
         failures += run_water_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "taa-layers":
+        failures += run_taa_layers_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "instances":
+        failures += run_instances_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

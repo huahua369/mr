@@ -83,6 +83,9 @@ struct Options
     bool fxaa = true;
     // M16-01: opt-in temporal anti-aliasing. Requires --msaa 1; refused below.
     bool taa = false;
+    float taaHistory = 0.9f;
+    float taaSharpen = 0.0f;
+    bool occlusionCulling = false;
     bool lod = true;
     int lodMaxLevel = 3;
     bool lodDebug = false;
@@ -204,7 +207,10 @@ void printUsage()
         "  --bloom-threshold V  bloom soft-knee threshold on exposure-scaled HDR, 0-100 (default 1.0)\n"
         "  --bloom-intensity V  bloom contribution scale in the composite, 0-10 (default 0.10)\n"
         "  --no-fxaa            skip the FXAA pass and write the tonemap result directly\n"
-        "  --taa                resolve with 8-phase temporal AA (requires --msaa 1)\n"
+        "  --taa                resolve with 8-phase temporal AA and motion vectors (requires --msaa 1)\n"
+        "  --taa-history V      TAA history weight 0-0.98 (default 0.9)\n"
+        "  --taa-sharpen V      TAA unsharp strength 0-1 (default 0)\n"
+        "  --occlusion-culling V  enable HZB occlusion culling 0-1 (default 0)\n"
         "  --no-lod             draw every MSFT_lod chain at level 0 instead of by coverage\n"
         "  --lod-max-level N    highest LOD level allowed to be chosen, 0-3 (default 3)\n"
         "  --lod-debug          overlay the selected LOD level's bounds as wireframes\n"
@@ -552,6 +558,33 @@ bool parseOptions(int argc, char** argv, Options& options)
             options.fxaa = false;
         } else if (argument == "--taa") {
             options.taa = true;
+        } else if (argument == "--taa-history" || argument == "--taa-sharpen" ||
+            argument == "--occlusion-culling") {
+            if (index + 1 >= argc) {
+                mr::logError("Missing value for %s", argument);
+                return false;
+            }
+            float value = 0.0f;
+            float low = 0.0f;
+            float high = 1.0f;
+            if (argument == "--taa-history") {
+                high = 0.98f;
+            } else if (argument == "--occlusion-culling") {
+                high = 1.0f;
+            }
+            if (!parseFloat(argv[++index], value, low, high)) {
+                mr::logError("Value for %s is outside %.3f..%.3f.", argument, low, high);
+                return false;
+            }
+            if (argument == "--taa-history") {
+                options.taaHistory = value;
+                options.taa = true;
+            } else if (argument == "--taa-sharpen") {
+                options.taaSharpen = value;
+                options.taa = true;
+            } else {
+                options.occlusionCulling = value > 0.5f;
+            }
         } else if (argument == "--no-lod") {
             options.lod = false;
         } else if (argument == "--lod-max-level") {
@@ -1350,6 +1383,14 @@ int main(int argc, char** argv)
             value.rain = options.weatherRain;
             value.snow = options.weatherSnow;
             renderer.setWeatherParams(value);
+        }
+        if (options.taa) {
+            std::string taaError;
+            renderer.setTaaParams(options.taaHistory, options.taaSharpen, taaError);
+        }
+        if (options.occlusionCulling) {
+            std::string cullError;
+            renderer.setOcclusionCulling(true, cullError);
         }
 
         // Automatic framing needs the real bounds, so an explicit --camera-*

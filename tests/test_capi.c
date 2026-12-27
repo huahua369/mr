@@ -508,6 +508,75 @@ _Static_assert(
         MR_WATER_FLAG_REFLECTION == (1u << 4) &&
         MR_WATER_FLAG_RECEIVE_SHADOWS == (1u << 5),
     "MrWater constants drifted");
+_Static_assert(
+    offsetof(MrPassToggleParams, occlusion_culling) == 24u &&
+        sizeof(MrPassToggleParams) == 28u &&
+        MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28u,
+    "MrPassToggleParams occlusion tail drifted");
+_Static_assert(
+    sizeof(MrTaaParams) == 12u &&
+        offsetof(MrTaaParams, size) == 0u &&
+        offsetof(MrTaaParams, history_weight) == 4u &&
+        offsetof(MrTaaParams, sharpening) == 8u &&
+        MR_TAA_PARAMS_V0_SIZE == 12u,
+    "MrTaaParams is the frozen 12-byte v0 layout");
+_Static_assert(
+    sizeof(MrEntityClipLayerParams) == 28u &&
+        offsetof(MrEntityClipLayerParams, size) == 0u &&
+        offsetof(MrEntityClipLayerParams, layer) == 4u &&
+        offsetof(MrEntityClipLayerParams, clip_index) == 8u &&
+        offsetof(MrEntityClipLayerParams, flags) == 12u &&
+        offsetof(MrEntityClipLayerParams, time) == 16u &&
+        offsetof(MrEntityClipLayerParams, speed) == 20u &&
+        offsetof(MrEntityClipLayerParams, weight) == 24u &&
+        MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE == 28u,
+    "MrEntityClipLayerParams is the frozen 28-byte v0 layout");
+_Static_assert(
+    sizeof(MrClipEventDesc) == 16u &&
+        offsetof(MrClipEventDesc, size) == 0u &&
+        offsetof(MrClipEventDesc, clip_index) == 4u &&
+        offsetof(MrClipEventDesc, event_id) == 8u &&
+        offsetof(MrClipEventDesc, time_seconds) == 12u &&
+        MR_CLIP_EVENT_DESC_V0_SIZE == 16u,
+    "MrClipEventDesc is the frozen 16-byte v0 layout");
+_Static_assert(
+    sizeof(MrClipEventTrigger) == 20u &&
+        offsetof(MrClipEventTrigger, size) == 0u &&
+        offsetof(MrClipEventTrigger, clip_index) == 4u &&
+        offsetof(MrClipEventTrigger, event_id) == 8u &&
+        offsetof(MrClipEventTrigger, layer) == 12u &&
+        offsetof(MrClipEventTrigger, clip_time) == 16u &&
+        MR_CLIP_EVENT_TRIGGER_V0_SIZE == 20u,
+    "MrClipEventTrigger is the frozen 20-byte v0 layout");
+_Static_assert(
+    sizeof(MrInstanceGroupDesc) == 16u &&
+        offsetof(MrInstanceGroupDesc, size) == 0u &&
+        offsetof(MrInstanceGroupDesc, prototype_entity) == 4u &&
+        offsetof(MrInstanceGroupDesc, max_instances) == 8u &&
+        offsetof(MrInstanceGroupDesc, flags) == 12u &&
+        MR_INSTANCE_GROUP_DESC_V0_SIZE == 16u,
+    "MrInstanceGroupDesc is the frozen 16-byte v0 layout");
+_Static_assert(
+    sizeof(MrInstanceTransform) == 56u &&
+        offsetof(MrInstanceTransform, translation) == 0u &&
+        offsetof(MrInstanceTransform, rotation) == 12u &&
+        offsetof(MrInstanceTransform, scale) == 28u &&
+        offsetof(MrInstanceTransform, color) == 40u &&
+        MR_INSTANCE_TRANSFORM_STRIDE == 56u,
+    "MrInstanceTransform is the frozen 56-byte array element");
+_Static_assert(
+    MR_ENTITY_CLIP_MAX_LAYERS == 4u &&
+        MR_CLIP_EVENT_MAX_PER_CLIP == 64u &&
+        MR_CLIP_EVENT_MAX_TOTAL == 1024u &&
+        MR_ENTITY_CLIP_EVENT_QUEUE == 64u &&
+        MR_ENTITY_CLIP_LAYER_ALL == 0xffffffffu &&
+        MR_ENTITY_CLIP_LAYER_FLAG_LOOP == (1u << 0) &&
+        MR_ENTITY_CLIP_LAYER_FLAG_PAUSED == (1u << 1) &&
+        MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE == (1u << 2) &&
+        MR_INSTANCE_GROUP_MAX_INSTANCES == 65536u &&
+        MR_INSTANCE_GROUP_MAX_GROUPS == 64u &&
+        MR_INSTANCE_GROUP_TOTAL_MAX == 262144u,
+    "M24/M25 constants drifted");
 
 static void testVersionIsDerived(void)
 {
@@ -562,13 +631,15 @@ static void testPassToggleInitialiser(void)
     MrPassToggleParams toggles = MR_PASS_TOGGLE_PARAMS_INIT;
     CHECK(MR_PASS_TOGGLE_PARAMS_V0_SIZE == 20u);
     CHECK(MR_PASS_TOGGLE_PARAMS_TAA_SIZE == 24u);
+    CHECK(MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28u);
     CHECK(toggles.size == (uint32_t)sizeof(MrPassToggleParams));
-    CHECK(toggles.size == MR_PASS_TOGGLE_PARAMS_TAA_SIZE);
+    CHECK(toggles.size == MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE);
     CHECK(toggles.bloom == 0u);
     CHECK(toggles.fxaa == 0u);
     CHECK(toggles.oit == 0u);
     CHECK(toggles.transmission == 0u);
     CHECK(toggles.taa == 0u);
+    CHECK(toggles.occlusion_culling == 0u);
 }
 
 /* M21-00: the shadow and scene-resource initialisers declare the enlarged
@@ -1208,6 +1279,49 @@ static void testWaterInitialisers(void)
     CHECK(mr_water_sample(0, 1u, 0.0f, 0.0f, &sample) == MR_ERR_INVALID_ARGUMENT);
 }
 
+static void testM24M25Initialisers(void)
+{
+    MrTaaParams taa = MR_TAA_PARAMS_INIT;
+    MrEntityClipLayerParams layer = MR_ENTITY_CLIP_LAYER_PARAMS_INIT;
+    MrClipEventDesc event = MR_CLIP_EVENT_DESC_INIT;
+    MrClipEventTrigger trigger = MR_CLIP_EVENT_TRIGGER_INIT;
+    MrInstanceGroupDesc group = MR_INSTANCE_GROUP_DESC_INIT;
+    MrInstanceTransform transform;
+    uint32_t out_event = 0u;
+    uint32_t out_group = 0u;
+    uint32_t count = 0u;
+    char text[128];
+
+    memset(&transform, 0, sizeof(transform));
+    CHECK(taa.size == sizeof(MrTaaParams) && taa.history_weight == 0.9f &&
+          taa.sharpening == 0.0f);
+    CHECK(layer.size == sizeof(MrEntityClipLayerParams) &&
+          layer.flags == MR_ENTITY_CLIP_LAYER_FLAG_LOOP &&
+          layer.speed == 1.0f && layer.weight == 1.0f);
+    CHECK(event.size == sizeof(MrClipEventDesc) && event.clip_index == 0u);
+    CHECK(trigger.size == sizeof(MrClipEventTrigger) && trigger.layer == 0u);
+    CHECK(group.size == sizeof(MrInstanceGroupDesc) &&
+          group.prototype_entity == 0u && group.max_instances == 0u);
+    CHECK(sizeof(transform) == MR_INSTANCE_TRANSFORM_STRIDE);
+    CHECK(mr_set_taa_params(0, &taa) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_taa_params(0, &taa) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_entity_clip_layer_set(0, 0u, &layer) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_entity_clip_layer_clear(0, 0u, 0u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_entity_clip_crossfade(0, 0u, 0u, 0, 0.0f) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_clip_event_add(0, &event, &out_event) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_entity_clip_poll_events(0, 0u, &trigger, 1u, &count) ==
+          MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_instance_group_create(0, &group, &out_group) ==
+          MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_instance_group_destroy(0, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_instance_group_set_transforms(0, 1u, &transform, 1u) ==
+          MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_instance_group_update_transforms(0, 1u, 0u, &transform, 1u) ==
+          MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_instance_group_set_visible(0, 1u, 1u) == MR_ERR_INVALID_ARGUMENT);
+    CHECK(mr_get_last_error(text, (uint32_t)sizeof(text)) == MR_OK);
+}
+
 int main(void)
 {
     testVersionIsDerived();
@@ -1238,6 +1352,7 @@ int main(void)
     testFogWeatherParticleInitialisers();
     testSkyInitialisers();
     testWaterInitialisers();
+    testM24M25Initialisers();
 
     if (failures != 0) {
         (void)printf("%d check(s) failed\n", failures);

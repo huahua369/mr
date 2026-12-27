@@ -136,13 +136,13 @@ struct FxaaPSUniforms
     float padding;
 };
 
-// M16-01 TAA resolve. Keep in sync with src/render/shader_types.h. xy is
-// 1 / target size, z the current-frame weight, w 1 when history is usable.
+// M16-01 / M24 TAA resolve. Keep in sync with src/render/shader_types.h.
 struct TaaPSUniforms
 {
     float4x4 inverseViewProjection;
     float4x4 previousViewProjection;
-    float4 params;
+    float4 params; // xy 1/size, z history weight, w history valid
+    float4 knobs;  // x sharpening, y motion enabled, zw jitter delta in UV
 };
 
 struct ShadowDebugPSUniforms

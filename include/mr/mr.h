@@ -497,6 +497,10 @@ extern "C"
          * the depth sampler and the resolve pipeline on the next frame, and
          * disabling retires the pair; requires MrDesc.msaa == 1. */
         uint32_t taa;
+        /* M25 HZB occlusion culling. Non-zero builds the depth pyramid and
+         * conservatively culls instance groups. Backends without a usable
+         * indirect path refuse non-zero with MR_ERR_UNAVAILABLE. */
+        uint32_t occlusion_culling;
     } MrPassToggleParams;
 
 /* Span of the layout first published: every field through transmission. */
@@ -506,8 +510,12 @@ extern "C"
  * v0 span keeps the four-pass behaviour it was written for. */
 #define MR_PASS_TOGGLE_PARAMS_TAA_SIZE MR_FIELD_SPAN(MrPassToggleParams, taa)
 
+/* Span after the M25 occlusion-culling tail field. */
+#define MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE \
+    MR_FIELD_SPAN(MrPassToggleParams, occlusion_culling)
+
 #define MR_PASS_TOGGLE_PARAMS_INIT \
-    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0, 0 }
+    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0, 0, 0 }
 
     /* Group 11: the two skinned-animation channels and the two device objects
      * sized by a request. skinning and morph are read by the load of the next
@@ -2727,6 +2735,178 @@ extern "C"
         float x,
         float z,
         MrWaterSample* sample);
+
+    /* ---- M24: TAA motion vectors, animation layers and clip events ------ */
+
+#define MR_ENTITY_CLIP_MAX_LAYERS                                              4u
+#define MR_CLIP_EVENT_MAX_PER_CLIP                                             64u
+#define MR_CLIP_EVENT_MAX_TOTAL                                                1024u
+#define MR_ENTITY_CLIP_EVENT_QUEUE                                             64u
+
+#define MR_ENTITY_CLIP_LAYER_ALL                                               \
+    ((uint32_t)0xffffffffu)
+
+#define MR_ENTITY_CLIP_LAYER_FLAG_LOOP                                         (1u << 0)
+#define MR_ENTITY_CLIP_LAYER_FLAG_PAUSED                                       (1u << 1)
+#define MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE                                     (1u << 2)
+
+    /* Tier A TAA resolve parameters. Invisible unless TAA is enabled. */
+    typedef struct MrTaaParams
+    {
+        uint32_t size;
+        float history_weight;
+        float sharpening;
+    } MrTaaParams;
+
+#define MR_TAA_PARAMS_V0_SIZE MR_FIELD_SPAN(MrTaaParams, sharpening)
+
+#define MR_TAA_PARAMS_INIT \
+    { (uint32_t)sizeof(MrTaaParams), 0.9f, 0.0f }
+
+    typedef struct MrEntityClipLayerParams
+    {
+        uint32_t size;
+        uint32_t layer;
+        uint32_t clip_index;
+        uint32_t flags;
+        float time;
+        float speed;
+        float weight;
+    } MrEntityClipLayerParams;
+
+#define MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE \
+    MR_FIELD_SPAN(MrEntityClipLayerParams, weight)
+
+#define MR_ENTITY_CLIP_LAYER_PARAMS_INIT \
+    { (uint32_t)sizeof(MrEntityClipLayerParams), 0u, 0u, \
+      MR_ENTITY_CLIP_LAYER_FLAG_LOOP, 0.0f, 1.0f, 1.0f }
+
+    typedef struct MrClipEventDesc
+    {
+        uint32_t size;
+        uint32_t clip_index;
+        uint32_t event_id;
+        float time_seconds;
+    } MrClipEventDesc;
+
+#define MR_CLIP_EVENT_DESC_V0_SIZE MR_FIELD_SPAN(MrClipEventDesc, time_seconds)
+
+#define MR_CLIP_EVENT_DESC_INIT \
+    { (uint32_t)sizeof(MrClipEventDesc), 0u, 0u, 0.0f }
+
+    typedef struct MrClipEventTrigger
+    {
+        uint32_t size;
+        uint32_t clip_index;
+        uint32_t event_id;
+        uint32_t layer;
+        float clip_time;
+    } MrClipEventTrigger;
+
+#define MR_CLIP_EVENT_TRIGGER_V0_SIZE MR_FIELD_SPAN(MrClipEventTrigger, clip_time)
+
+#define MR_CLIP_EVENT_TRIGGER_INIT \
+    { (uint32_t)sizeof(MrClipEventTrigger), 0u, 0u, 0u, 0.0f }
+
+    MR_API MrResult mr_set_taa_params(
+        MrRenderer* renderer,
+        const MrTaaParams* params);
+
+    MR_API MrResult mr_get_taa_params(
+        MrRenderer* renderer,
+        MrTaaParams* params);
+
+    /* The first successful layer set on an entity clears its legacy single
+     * clip binding; mr_entity_clip_bind clears the layer table and any fade. */
+    MR_API MrResult mr_entity_clip_layer_set(
+        MrRenderer* renderer,
+        uint32_t entity,
+        const MrEntityClipLayerParams* params);
+
+    /* layer == MR_ENTITY_CLIP_LAYER_ALL clears every layer. */
+    MR_API MrResult mr_entity_clip_layer_clear(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t layer);
+
+    /* duration <= 0 switches immediately; otherwise fades from the current
+     * blended pose to the target clip at layer 0 over [0, 60] seconds. */
+    MR_API MrResult mr_entity_clip_crossfade(
+        MrRenderer* renderer,
+        uint32_t entity,
+        uint32_t clip_index,
+        const MrPlaybackParams* playback,
+        float duration_seconds);
+
+    MR_API MrResult mr_clip_event_add(
+        MrRenderer* renderer,
+        const MrClipEventDesc* desc,
+        uint32_t* out_event);
+
+    /* FIFO drain; capacity == 0 is legal and consumes nothing. */
+    MR_API MrResult mr_entity_clip_poll_events(
+        MrRenderer* renderer,
+        uint32_t entity,
+        MrClipEventTrigger* out_events,
+        uint32_t capacity,
+        uint32_t* out_count);
+
+    /* ---- M25: instance groups, HZB culling, structural edits ------------ */
+
+#define MR_INSTANCE_GROUP_MAX_INSTANCES                                        65536u
+#define MR_INSTANCE_GROUP_MAX_GROUPS                                           64u
+#define MR_INSTANCE_GROUP_TOTAL_MAX                                            262144u
+#define MR_INSTANCE_TRANSFORM_STRIDE                                           56u
+
+    typedef struct MrInstanceGroupDesc
+    {
+        uint32_t size;
+        uint32_t prototype_entity;
+        uint32_t max_instances;
+        uint32_t flags;
+    } MrInstanceGroupDesc;
+
+#define MR_INSTANCE_GROUP_DESC_V0_SIZE \
+    MR_FIELD_SPAN(MrInstanceGroupDesc, flags)
+
+#define MR_INSTANCE_GROUP_DESC_INIT \
+    { (uint32_t)sizeof(MrInstanceGroupDesc), 0u, 0u, 0u }
+
+    /* Array element with no size prefix; stride is pinned to 56 bytes. */
+    typedef struct MrInstanceTransform
+    {
+        float translation[3];
+        float rotation[4];
+        float scale[3];
+        float color[4];
+    } MrInstanceTransform;
+
+    MR_API MrResult mr_instance_group_create(
+        MrRenderer* renderer,
+        const MrInstanceGroupDesc* desc,
+        uint32_t* out_group);
+
+    MR_API MrResult mr_instance_group_destroy(
+        MrRenderer* renderer,
+        uint32_t group);
+
+    MR_API MrResult mr_instance_group_set_transforms(
+        MrRenderer* renderer,
+        uint32_t group,
+        const MrInstanceTransform* instances,
+        uint32_t count);
+
+    MR_API MrResult mr_instance_group_update_transforms(
+        MrRenderer* renderer,
+        uint32_t group,
+        uint32_t first,
+        const MrInstanceTransform* instances,
+        uint32_t count);
+
+    MR_API MrResult mr_instance_group_set_visible(
+        MrRenderer* renderer,
+        uint32_t group,
+        uint32_t visible);
 
 #if defined(__cplusplus)
 }

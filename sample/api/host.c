@@ -28,7 +28,7 @@ static void usage(void)
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
         "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n"
-        "                   [--fog-particles] [--sky] [--water]\n",
+        "                   [--fog-particles] [--sky] [--water] [--taa-layers] [--instances]\n",
         stderr);
 }
 
@@ -6713,6 +6713,316 @@ static int water_arm(MrRenderer* renderer, const char* capture)
     return 0;
 }
 
+/* M24 TAA motion vectors + animation layer / clip event arm (C host). */
+#define M24_EXPECT(condition, text) ARM_EXPECT("taa-layers", condition, text)
+#define M24_REFUSE(entry, call) ARM_REFUSE("taa-layers", entry, call, refusals)
+
+static int m24_shoot(MrRenderer* renderer, const char* capture, const char* suffix)
+{
+    char path[1024];
+    const int written = snprintf(path, sizeof(path), "%s-taa-layers-%s.bmp",
+        capture, suffix);
+    if (!capture || written <= 0 || (size_t)written >= sizeof(path)) {
+        return 0;
+    }
+    if (mr_capture(renderer, path) != MR_OK) {
+        fprintf(stderr, "mr_api_host: taa-layers: capture %s failed\n", path);
+        return 0;
+    }
+    return 1;
+}
+
+static int taa_layers_arm(MrRenderer* renderer, const char* capture)
+{
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    uint32_t entity = 0u;
+    uint32_t clip_count = 0u;
+    uint32_t event_id = 0u;
+    uint32_t triggered = 0u;
+    MrTaaParams taa = MR_TAA_PARAMS_INIT;
+    MrTaaParams read = MR_TAA_PARAMS_INIT;
+    MrEntityClipLayerParams layer = MR_ENTITY_CLIP_LAYER_PARAMS_INIT;
+    MrClipEventDesc event = MR_CLIP_EVENT_DESC_INIT;
+    MrClipEventTrigger triggers[8];
+    MrPlaybackParams playback = MR_PLAYBACK_PARAMS_INIT;
+
+    _Static_assert(sizeof(MrTaaParams) == 12, "MrTaaParams must be 12 bytes");
+    _Static_assert(sizeof(MrEntityClipLayerParams) == 28,
+        "MrEntityClipLayerParams must be 28 bytes");
+    _Static_assert(sizeof(MrClipEventDesc) == 16, "MrClipEventDesc must be 16 bytes");
+    _Static_assert(sizeof(MrClipEventTrigger) == 20, "MrClipEventTrigger must be 20 bytes");
+    _Static_assert(MR_TAA_PARAMS_V0_SIZE == 12, "MrTaaParams span");
+    _Static_assert(MR_ENTITY_CLIP_LAYER_PARAMS_V0_SIZE == 28,
+        "MrEntityClipLayerParams span");
+    _Static_assert(MR_CLIP_EVENT_DESC_V0_SIZE == 16, "MrClipEventDesc span");
+    _Static_assert(MR_CLIP_EVENT_TRIGGER_V0_SIZE == 20, "MrClipEventTrigger span");
+
+    if (!wait_for_scene(renderer, "taa-layers", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: taa-layers: the scene arrived after %d frame(s)\n", waited);
+
+    M24_REFUSE("set_taa_params null", mr_set_taa_params(NULL, &taa));
+    M24_REFUSE("get_taa_params null", mr_get_taa_params(NULL, &read));
+    M24_REFUSE("layer_set null", mr_entity_clip_layer_set(NULL, 0u, &layer));
+    M24_REFUSE("layer_clear null", mr_entity_clip_layer_clear(NULL, 0u, 0u));
+    M24_REFUSE("crossfade null", mr_entity_clip_crossfade(NULL, 0u, 0u, NULL, 0.0f));
+    M24_REFUSE("clip_event_add null", mr_clip_event_add(NULL, &event, &event_id));
+    M24_REFUSE("poll_events null", mr_entity_clip_poll_events(NULL, 0u, triggers, 8u, &triggered));
+
+    if (mr_set_taa_params(renderer, &taa) != MR_ERR_UNAVAILABLE) {
+        M24_EXPECT(0, "set_taa_params without TAA did not refuse as UNAVAILABLE");
+    } else {
+        char reason[256];
+        M24_EXPECT(mr_get_last_error(reason, (uint32_t)sizeof(reason)) == MR_OK &&
+            reason[0] != '\0',
+            "set_taa_params refused without leaving a reason");
+        ++refusals;
+    }
+    {
+        MrPassToggleParams toggles = MR_PASS_TOGGLE_PARAMS_INIT;
+        MrPassToggleParams restore = MR_PASS_TOGGLE_PARAMS_INIT;
+        M24_EXPECT(mr_get_pass_toggle_params(renderer, &restore) == MR_OK,
+            "TAA toggle readback failed");
+        toggles = restore;
+        toggles.taa = 1u;
+        M24_EXPECT(mr_set_pass_toggle_params(renderer, &toggles) == MR_OK,
+            "enabling TAA failed");
+        M24_EXPECT(mr_get_taa_params(renderer, &read) == MR_OK &&
+            read.history_weight == 0.9f && read.sharpening == 0.0f,
+            "the default TAA params did not read back");
+        taa.history_weight = 0.75f;
+        taa.sharpening = 0.20f;
+        M24_EXPECT(mr_set_taa_params(renderer, &taa) == MR_OK &&
+            mr_get_taa_params(renderer, &read) == MR_OK &&
+            read.history_weight == 0.75f && read.sharpening == 0.20f,
+            "TAA params round trip failed");
+        M24_EXPECT(mr_set_pass_toggle_params(renderer, &restore) == MR_OK,
+            "restoring TAA toggle failed");
+    }
+
+    {
+        uint32_t total = 0u;
+        uint32_t candidate;
+        M24_EXPECT(mr_entity_count(renderer, &total) == MR_OK && total > 0u,
+            "the fixture has no entity");
+        entity = 0u;
+        clip_count = 0u;
+        for (candidate = 0u; candidate < total; ++candidate) {
+            uint32_t count = 0u;
+            if (mr_entity_clip_info(renderer, candidate, 0u, NULL, &count) == MR_OK &&
+                count >= 2u) {
+                entity = candidate;
+                clip_count = count;
+                break;
+            }
+        }
+    }
+    M24_EXPECT(clip_count >= 2u,
+        "the animation_layers fixture needs a multi-clip entity");
+
+    layer.layer = 0u;
+    layer.clip_index = 0u;
+    layer.flags = MR_ENTITY_CLIP_LAYER_FLAG_LOOP;
+    layer.time = 0.1f;
+    layer.speed = 1.0f;
+    layer.weight = 1.0f;
+    M24_EXPECT(mr_entity_clip_layer_set(renderer, entity, &layer) == MR_OK,
+        "layer 0 set failed");
+    layer.layer = 1u;
+    layer.clip_index = 1u;
+    layer.flags = MR_ENTITY_CLIP_LAYER_FLAG_LOOP |
+        MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE;
+    layer.weight = 0.25f;
+    M24_EXPECT(mr_entity_clip_layer_set(renderer, entity, &layer) == MR_OK,
+        "additive layer 1 set failed");
+    if (mr_entity_clip_set_playback(renderer, entity, &playback) != MR_ERR_UNAVAILABLE) {
+        M24_EXPECT(0, "legacy playback while layered did not refuse as UNAVAILABLE");
+    } else {
+        ++refusals;
+    }
+
+    event.clip_index = 0u;
+    event.event_id = 0x1234u;
+    event.time_seconds = 0.5f;
+    M24_EXPECT(mr_clip_event_add(renderer, &event, &event_id) == MR_OK,
+        "clip event add failed");
+    M24_EXPECT(run_frames(renderer, 60, "taa-layers"), "layered frames failed");
+    M24_EXPECT(mr_entity_clip_poll_events(renderer, entity, triggers, 8u, &triggered) == MR_OK &&
+        triggered >= 1u,
+        "no clip event fired across 60 frames");
+    if (capture) {
+        M24_EXPECT(m24_shoot(renderer, capture, "layers"), "layers capture failed");
+    }
+
+    playback.loop = 1u;
+    playback.speed = 1.0f;
+    M24_EXPECT(mr_entity_clip_crossfade(renderer, entity, 1u, &playback, 0.0f) == MR_OK,
+        "crossfade failed");
+    M24_EXPECT(mr_entity_clip_layer_clear(renderer, entity,
+        MR_ENTITY_CLIP_LAYER_ALL) == MR_OK,
+        "clear all layers failed");
+    M24_EXPECT(mr_entity_clip_bind(renderer, entity, 0u) == MR_OK,
+        "legacy bind failed");
+    M24_EXPECT(mr_entity_clip_unbind(renderer, entity) == MR_OK,
+        "legacy unbind failed");
+    M24_EXPECT(run_frames(renderer, 4, "taa-layers"), "legacy restore frames failed");
+    if (capture) {
+        M24_EXPECT(m24_shoot(renderer, capture, "legacy-return"),
+            "legacy-return capture failed");
+    }
+
+    if (failures != 0 || refusals < 9) {
+        fprintf(stderr, "mr_api_host: taa-layers: FAIL (%d check(s), %d refusal(s))\n",
+            failures, refusals);
+        return 1;
+    }
+    printf("mr_api_host: taa-layers: TAA params, 2 clip(s), %d FIFO trigger(s), "
+        "crossfade and legacy path held, %d refusal(s)\n", (int)triggered, refusals);
+    if (capture) {
+        printf("mr_api_host: taa-layers: layers / legacy-return captured\n");
+    }
+    printf("mr_api_host: taa-layers: PASS\n");
+    return 0;
+}
+
+/* M25 instance groups, HZB culling and incremental structural edits (C host). */
+#define M25_EXPECT(condition, text) ARM_EXPECT("instances", condition, text)
+#define M25_REFUSE(entry, call) ARM_REFUSE("instances", entry, call, refusals)
+
+static int m25_shoot(MrRenderer* renderer, const char* capture, const char* suffix)
+{
+    char path[1024];
+    const int written = snprintf(path, sizeof(path), "%s-instances-%s.bmp",
+        capture, suffix);
+    if (!capture || written <= 0 || (size_t)written >= sizeof(path)) {
+        return 0;
+    }
+    if (mr_capture(renderer, path) != MR_OK) {
+        fprintf(stderr, "mr_api_host: instances: capture %s failed\n", path);
+        return 0;
+    }
+    return 1;
+}
+
+static int instances_arm(MrRenderer* renderer, const char* capture)
+{
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    uint32_t gid = 0u;
+    uint32_t entity = 0u;
+    uint32_t index;
+    MrInstanceGroupDesc gdesc = MR_INSTANCE_GROUP_DESC_INIT;
+    MrInstanceTransform* transforms;
+    MrInstanceTransform patch[4];
+    MrPassToggleParams toggles = MR_PASS_TOGGLE_PARAMS_INIT;
+    MrPassToggleParams readback = MR_PASS_TOGGLE_PARAMS_INIT;
+
+    _Static_assert(sizeof(MrInstanceGroupDesc) == 16,
+        "MrInstanceGroupDesc must be 16 bytes");
+    _Static_assert(sizeof(MrInstanceTransform) == 56,
+        "MrInstanceTransform must be 56 bytes");
+    _Static_assert(MR_INSTANCE_GROUP_DESC_V0_SIZE == 16, "MrInstanceGroupDesc span");
+    _Static_assert(MR_INSTANCE_TRANSFORM_STRIDE == 56, "MrInstanceTransform stride");
+    _Static_assert(MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28,
+        "MrPassToggleParams occlusion span");
+
+    if (!wait_for_scene(renderer, "instances", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: instances: the scene arrived after %d frame(s)\n", waited);
+
+    M25_REFUSE("create null", mr_instance_group_create(NULL, &gdesc, &gid));
+    M25_REFUSE("destroy null", mr_instance_group_destroy(NULL, 1u));
+    M25_REFUSE("set_transforms null",
+        mr_instance_group_set_transforms(NULL, 1u, NULL, 0u));
+    M25_REFUSE("update_transforms null",
+        mr_instance_group_update_transforms(NULL, 1u, 0u, NULL, 0u));
+    M25_REFUSE("set_visible null", mr_instance_group_set_visible(NULL, 1u, 1u));
+
+    gdesc.prototype_entity = 0u;
+    gdesc.max_instances = 10000u;
+    M25_EXPECT(mr_instance_group_create(renderer, &gdesc, &gid) == MR_OK && gid == 1u,
+        "static instance group create failed");
+    transforms = (MrInstanceTransform*)calloc(10000u, sizeof(MrInstanceTransform));
+    M25_EXPECT(transforms != NULL, "calloc for 10000 transforms failed");
+    if (!transforms) {
+        return 1;
+    }
+    for (index = 0u; index < 10000u; ++index) {
+        MrInstanceTransform* item = &transforms[index];
+        item->translation[0] = (float)(index % 100u) * 1.5f - 75.0f;
+        item->translation[1] = 0.0f;
+        item->translation[2] = (float)(index / 100u) * 1.5f - 75.0f;
+        item->rotation[3] = 1.0f;
+        item->scale[0] = item->scale[1] = item->scale[2] = 0.4f;
+        item->color[0] = item->color[1] = item->color[2] = item->color[3] = 1.0f;
+    }
+    M25_EXPECT(mr_instance_group_set_transforms(renderer, gid, transforms, 10000u) == MR_OK,
+        "set_transforms failed");
+    for (index = 0u; index < 4u; ++index) {
+        patch[index] = transforms[16u + index];
+        patch[index].translation[0] = 3.0f + (float)index;
+    }
+    M25_EXPECT(mr_instance_group_update_transforms(renderer, gid, 16u, patch, 4u) == MR_OK,
+        "dirty patch failed");
+    M25_EXPECT(run_frames(renderer, 6, "instances"), "group frames failed");
+    if (capture) {
+        M25_EXPECT(m25_shoot(renderer, capture, "off"), "off capture failed");
+    }
+
+    M25_EXPECT(mr_get_pass_toggle_params(renderer, &toggles) == MR_OK,
+        "pass toggle readback failed");
+    toggles.occlusion_culling = 1u;
+    M25_EXPECT(mr_set_pass_toggle_params(renderer, &toggles) == MR_OK,
+        "occlusion culling enable failed");
+    M25_EXPECT(mr_get_pass_toggle_params(renderer, &readback) == MR_OK &&
+        readback.occlusion_culling == 1u,
+        "occlusion culling readback failed");
+    M25_EXPECT(run_frames(renderer, 6, "instances"), "HZB frames failed");
+    if (capture) {
+        M25_EXPECT(m25_shoot(renderer, capture, "on"), "on capture failed");
+    }
+    M25_EXPECT(mr_instance_group_set_visible(renderer, gid, 0u) == MR_OK,
+        "hide group failed");
+    M25_EXPECT(run_frames(renderer, 4, "instances"), "hidden frames failed");
+    if (capture) {
+        M25_EXPECT(m25_shoot(renderer, capture, "hidden"), "hidden capture failed");
+    }
+    M25_EXPECT(mr_instance_group_set_visible(renderer, gid, 1u) == MR_OK,
+        "show group failed");
+    for (index = 0u; index < 100u; ++index) {
+        uint32_t added = 0u;
+        M25_EXPECT(mr_entity_add(renderer, 0u, &added) == MR_OK,
+            "structural edit add failed");
+        if (mr_entity_remove(renderer, added) != MR_OK) {
+            M25_EXPECT(0, "structural edit remove failed");
+            break;
+        }
+    }
+    M25_EXPECT(run_frames(renderer, 4, "instances"), "post-edit frames failed");
+    M25_EXPECT(mr_instance_group_destroy(renderer, gid) == MR_OK,
+        "destroy group failed");
+    M25_REFUSE("destroy twice", mr_instance_group_destroy(renderer, gid));
+    free(transforms);
+
+    if (failures != 0 || refusals < 6) {
+        fprintf(stderr, "mr_api_host: instances: FAIL (%d check(s), %d refusal(s))\n",
+            failures, refusals);
+        return 1;
+    }
+    printf("mr_api_host: instances: 10000 transforms, dirty patch, HZB, "
+        "100 structural edit pair(s), %d refusal(s)\n", refusals);
+    if (capture) {
+        printf("mr_api_host: instances: off / on / hidden captured\n");
+    }
+    printf("mr_api_host: instances: PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MrDesc desc = MR_DESC_INIT;
@@ -6747,6 +7057,8 @@ int main(int argc, char** argv)
     int want_fog_particles = 0;
     int want_sky = 0;
     int want_water = 0;
+    int want_taa_layers = 0;
+    int want_instances = 0;
     int lights_mode = 0;
     int retained = 0;
     int declare_bytes = 0;
@@ -6879,6 +7191,14 @@ int main(int argc, char** argv)
             want_sky = 1;
             continue;
         }
+        if (strcmp(argument, "--taa-layers") == 0) {
+            want_taa_layers = 1;
+            continue;
+        }
+        if (strcmp(argument, "--instances") == 0) {
+            want_instances = 1;
+            continue;
+        }
         if (strcmp(argument, "--retain") == 0) {
             desc.retain_geometry = 1u;
             retained = 1;
@@ -6990,6 +7310,14 @@ int main(int argc, char** argv)
     }
     if (want_water && !model) {
         fputs("mr_api_host: --water needs --model PATH\n", stderr);
+        return 1;
+    }
+    if (want_taa_layers && !model) {
+        fputs("mr_api_host: --taa-layers needs --model PATH\n", stderr);
+        return 1;
+    }
+    if (want_instances && !model) {
+        fputs("mr_api_host: --instances needs --model PATH\n", stderr);
         return 1;
     }
 
@@ -7197,6 +7525,16 @@ int main(int argc, char** argv)
     }
 
     if (want_water && water_arm(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_taa_layers && taa_layers_arm(renderer, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_instances && instances_arm(renderer, capture) != 0) {
         mr_destroy(renderer);
         return 1;
     }

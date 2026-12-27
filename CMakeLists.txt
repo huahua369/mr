@@ -322,6 +322,16 @@ mr_add_shader_variant(water fragment PSMain)
 mr_add_shader_variant(water_fp fragment PSMain)
 mr_add_shader_variant(water_depth_copy vertex VSMain)
 mr_add_shader_variant(water_depth_copy fragment PSMain)
+mr_add_shader_variant(motion vertex VSMain)
+mr_add_shader_variant(motion fragment PSMain)
+mr_add_shader_variant(motion_skin vertex VSMain)
+mr_add_shader_variant(motion_skin fragment PSMain)
+mr_add_shader_variant(motion_morph vertex VSMain)
+mr_add_shader_variant(motion_morph fragment PSMain)
+mr_add_shader_variant(motion_skin_morph vertex VSMain)
+mr_add_shader_variant(motion_skin_morph fragment PSMain)
+mr_add_shader_variant(hzb_build compute CSMain)
+mr_add_shader_variant(hzb_cull compute CSMain)
 
 # CI (M4-05) reads the registered product list and the dxil.dll the build
 # validated with instead of globbing the shader dir or guessing vcpkg's layout;
@@ -393,6 +403,11 @@ set(MR_CORE_SOURCES
   src/render/pass_water.cpp
   src/render/particle.cpp
   src/render/terrain.cpp
+  src/render/animation.cpp
+  src/render/instance_groups.cpp
+  src/render/pass_motion.cpp
+  src/render/pass_instances.cpp
+  src/render/pass_hzb.cpp
   src/render/water.cpp
   src/render/renderer.cpp
   src/render/shadow.cpp
@@ -740,7 +755,19 @@ set(MR_CAPI_SYMBOLS
   mr_water_destroy
   mr_water_set_params
   mr_water_get_params
-  mr_water_sample)
+  mr_water_sample
+  mr_set_taa_params
+  mr_get_taa_params
+  mr_entity_clip_layer_set
+  mr_entity_clip_layer_clear
+  mr_entity_clip_crossfade
+  mr_clip_event_add
+  mr_entity_clip_poll_events
+  mr_instance_group_create
+  mr_instance_group_destroy
+  mr_instance_group_set_transforms
+  mr_instance_group_update_transforms
+  mr_instance_group_set_visible)
 set(MR_CAPI_MANIFEST_TEXT "")
 foreach(capi_symbol IN LISTS MR_CAPI_SYMBOLS)
   string(APPEND MR_CAPI_MANIFEST_TEXT "${capi_symbol}\n")

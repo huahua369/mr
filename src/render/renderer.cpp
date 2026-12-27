@@ -1641,6 +1641,12 @@ void Renderer::shutdown()
         // with the rest of its targets, or the device ledger exits non-zero.
         frame.taaColor[0].reset();
         frame.taaColor[1].reset();
+        frame.motionTarget.reset();
+        frame.hzbTexture.reset();
+        frame.motionDrawBuffer.reset();
+        frame.motionDrawTransfer.reset();
+        frame.prevSkinPaletteBuffer.reset();
+        frame.prevMorphStateBuffer.reset();
         frame.particleColor.reset();
         frame.particleDepth.reset();
         frame.particleLayerValid = false;
@@ -1695,6 +1701,14 @@ void Renderer::shutdown()
     shadowSampler_.reset();
     postSampler_.reset();
     taaDepthSampler_.reset();
+    hzbBuildPipeline_.reset();
+    hzbCullPipeline_.reset();
+    hzbSampler_.reset();
+    hzbBoxBuffer_.reset();
+    hzbCommandBuffer_.reset();
+    hzbBoxTransfer_.reset();
+    hzbCommandTransfer_.reset();
+    hzbBoxes_.clear();
     oitPlaceholderWeights_.reset();
     oitPlaceholderAccum_.reset();
     bloomPlaceholder_.reset();
@@ -1746,6 +1760,12 @@ void Renderer::shutdown()
     taaFragmentShader_.reset();
     taaVertexShader_.reset();
     taaPipeline_.reset();
+    motionFragmentShader_.reset();
+    for (gpu::Shader& shader : motionVertexShaders_) {
+        shader.reset();
+    }
+    motionPipelines_.fill(nullptr);
+    motionError_.clear();
     bloomUpsampleFragmentShader_.reset();
     bloomUpsampleVertexShader_.reset();
     bloomDownsampleFragmentShader_.reset();
@@ -2632,6 +2652,10 @@ bool Renderer::initializeAnimation(std::string& error)
     // v1.2：重合并/重装载会重编号节点索引——逐实体槽按索引寻址，换代即作废
     //（宿主在装载后按新表重新绑定）。
     animationSlots_.clear();
+    // M24 / M25: clip layer tables, event registrations and instance groups
+    // address node indices and are cleared on every successful scene adopt.
+    animationLayers_.clear();
+    instanceGroups_.clear();
     // v1.5：运行期姿态层同样按索引寻址，换代即作废（装载尾从导入姿态重建，
     // 编辑层无从谈起——编辑器在装载后自行重启 Play 才有新层）。
     runtimeOverrides_.clear();
@@ -2848,6 +2872,19 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
             covered.push_back(static_cast<int>(member));
         }
     }
+    // M24: an entity with a clip-layer table owns its subtree exclusively; the
+    // global clip and legacy slot must not write channels into it.
+    for (const auto& entry : animationLayers_.entities()) {
+        const std::size_t entity = entry.first;
+        if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+            continue;
+        }
+        std::vector<std::size_t> subtree;
+        collectSubtreeNodes(entity, subtree);
+        for (const std::size_t member : subtree) {
+            covered.push_back(static_cast<int>(member));
+        }
+    }
     if (animationIndex_ >= 0) {
         asset::AnimationLayer global;
         global.animation = &scene_.animations[static_cast<std::size_t>(animationIndex_)];
@@ -2869,6 +2906,9 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
         const float layerTime = editedPose && slotIndex < editedSlotTimes_.size()
             ? editedSlotTimes_[slotIndex] : slot.time;
         ++slotIndex;
+        if (animationLayers_.hasLayers(slot.node)) {
+            continue;
+        }
         if (slot.node >= scene_.nodes.size() || !scene_.nodes[slot.node].inScene
             || slot.clip >= scene_.animations.size()) {
             continue;
@@ -2885,6 +2925,36 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
         layer.time = layerTime;
         layer.nodes = std::move(nodes);
         layers.push_back(std::move(layer));
+    }
+    // M24 weighted / additive layer table. Layers are returned with base
+    // layers before additive ones by collectLayers().
+    std::vector<animation::Layer> activeLayers;
+    for (const auto& entry : animationLayers_.entities()) {
+        const std::size_t entity = entry.first;
+        if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+            continue;
+        }
+        animationLayers_.collectLayers(static_cast<std::uint32_t>(entity),
+            activeLayers);
+        std::vector<std::size_t> subtree;
+        collectSubtreeNodes(entity, subtree);
+        std::vector<int> nodes;
+        nodes.reserve(subtree.size());
+        for (const std::size_t member : subtree) {
+            nodes.push_back(static_cast<int>(member));
+        }
+        for (const animation::Layer& layer : activeLayers) {
+            if (!layer.active || layer.clip >= scene_.animations.size()) {
+                continue;
+            }
+            asset::AnimationLayer evaluated;
+            evaluated.animation = &scene_.animations[layer.clip];
+            evaluated.time = layer.time;
+            evaluated.nodes = nodes;
+            evaluated.weight = layer.weight;
+            evaluated.additive = layer.additive();
+            layers.push_back(std::move(evaluated));
+        }
     }
     if (layers.empty()) {
         if (editedPose)
@@ -3889,6 +3959,8 @@ bool Renderer::bindEntityClip(std::size_t entity, std::size_t clip)
     } else {
         animationSlots_.push_back(AnimationSlot{entity, clip, 0.0f, 1.0f, false, true});
     }
+    animationLayers_.clearLayer(static_cast<std::uint32_t>(entity),
+        std::numeric_limits<std::uint32_t>::max());
     applyMixerPose(animationTime_);
     applyPoseDerivedState(true);
     return true;
@@ -3902,6 +3974,8 @@ bool Renderer::unbindEntityClip(std::size_t entity)
         return false;
     }
     animationSlots_.erase(it);
+    animationLayers_.clearLayer(static_cast<std::uint32_t>(entity),
+        std::numeric_limits<std::uint32_t>::max());
     applyAnimationTime(animationTime_);
     return true;
 }
@@ -3992,6 +4066,113 @@ std::vector<std::size_t> Renderer::entityTouchingClips(std::size_t entity) const
     return out;
 }
 
+// ---- M24: TAA resolve knobs, clip layers and FIFO clip events -------------
+
+bool Renderer::setTaaParams(float historyWeight, float sharpening,
+    std::string& error)
+{
+    if (!taaEnabled_) {
+        error = "TAA parameters require TAA to be enabled.";
+        return false;
+    }
+    if (!std::isfinite(historyWeight) || !std::isfinite(sharpening)) {
+        error = "TAA parameters must be finite.";
+        return false;
+    }
+    taaHistoryWeight_ = std::clamp(historyWeight, 0.0f, 0.98f);
+    taaSharpening_ = std::clamp(sharpening, 0.0f, 1.0f);
+    return true;
+}
+
+bool Renderer::getTaaParams(float& historyWeight, float& sharpening) const
+{
+    if (!taaEnabled_) {
+        return false;
+    }
+    historyWeight = taaHistoryWeight_;
+    sharpening = taaSharpening_;
+    return true;
+}
+
+bool Renderer::setEntityClipLayer(std::size_t entity,
+    const animation::LayerParams& params, std::string& error)
+{
+    if (!sceneReady_ || pendingLoad() || scene_.animations.empty()) {
+        error = "clip layers require a ready scene with animation clips.";
+        return false;
+    }
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        error = "entity is not part of the scene.";
+        return false;
+    }
+    if (!animationLayers_.setLayer(static_cast<std::uint32_t>(entity), params,
+            scene_.animations.size(), error)) {
+        return false;
+    }
+    // First successful layer set clears the legacy single-clip binding.
+    unbindEntityClip(entity);
+    applyMixerPose(animationTime_);
+    applyPoseDerivedState(true);
+    return true;
+}
+
+bool Renderer::clearEntityClipLayer(std::size_t entity, std::uint32_t layer,
+    std::string& error)
+{
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        error = "entity is not part of the scene.";
+        return false;
+    }
+    if (!animationLayers_.clearLayer(static_cast<std::uint32_t>(entity), layer,
+            error)) {
+        return false;
+    }
+    applyMixerPose(animationTime_);
+    applyPoseDerivedState(true);
+    return true;
+}
+
+bool Renderer::crossfadeEntityClip(std::size_t entity, std::uint32_t clip,
+    std::uint32_t flags, float startTime, float speed, float duration,
+    std::string& error)
+{
+    if (!sceneReady_ || pendingLoad() || scene_.animations.empty()) {
+        error = "crossfade requires a ready scene with animation clips.";
+        return false;
+    }
+    if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
+        error = "entity is not part of the scene.";
+        return false;
+    }
+    if (!animationLayers_.crossfade(static_cast<std::uint32_t>(entity), clip,
+            flags, startTime, speed, duration, scene_.animations.size(), error)) {
+        return false;
+    }
+    unbindEntityClip(entity);
+    applyMixerPose(animationTime_);
+    applyPoseDerivedState(true);
+    return true;
+}
+
+bool Renderer::addClipEvent(const animation::EventDesc& desc,
+    std::string& error)
+{
+    if (!sceneReady_ || pendingLoad() ||
+        desc.clip >= scene_.animations.size()) {
+        error = "clip_index is out of range or the scene is not ready.";
+        return false;
+    }
+    return animationLayers_.addEvent(desc,
+        scene_.animations[desc.clip].duration, error);
+}
+
+bool Renderer::pollClipEvents(std::uint32_t entity,
+    animation::EventTrigger* out, std::uint32_t capacity,
+    std::uint32_t& outCount)
+{
+    return animationLayers_.pollEvents(entity, out, capacity, outCount);
+}
+
 bool Renderer::advanceSlots(float deltaSeconds)
 {
     bool moved = false;
@@ -4014,12 +4195,50 @@ bool Renderer::advanceSlots(float deltaSeconds)
 
 void Renderer::advanceAnimation(float deltaSeconds)
 {
+    // M24: advance the layer table once per fixed tick and emit forward
+    // crossing events (layer ascending, event time ascending).
+    const bool hasLayers = animationLayers_.entityCount() > 0u;
+    const bool hasEvents = animationLayers_.eventCount() > 0u;
+    if (hasLayers || hasEvents) {
+        std::vector<float> clipDurations;
+        clipDurations.reserve(scene_.animations.size());
+        for (const asset::Animation& clip : scene_.animations) {
+            clipDurations.push_back(clip.duration);
+        }
+        animationLayers_.advance(deltaSeconds, clipDurations);
+        if (deltaSeconds > 0.0f && animationLayers_.eventCount() > 0u) {
+            for (const AnimationSlot& slot : animationSlots_) {
+                if (slot.paused || slot.speed <= 0.0f ||
+                    animationLayers_.hasLayers(slot.node) ||
+                    slot.clip >= clipDurations.size()) {
+                    continue;
+                }
+                const float duration = clipDurations[slot.clip];
+                if (!(duration > 0.0f)) {
+                    continue;
+                }
+                const float next = asset::advanceAnimationTime(
+                    slot.time, duration, deltaSeconds, slot.speed, slot.loop);
+                for (const animation::EventDesc& desc :
+                    animationLayers_.eventsForClip(static_cast<std::uint32_t>(slot.clip))) {
+                    if (animation::crossedEventTime(
+                            slot.time, next, desc.time, duration, slot.loop)) {
+                        animationLayers_.pushLegacyEvent(
+                            static_cast<std::uint32_t>(slot.node),
+                            animation::EventTrigger{
+                                static_cast<std::uint32_t>(slot.clip),
+                                desc.event_id, 0u, desc.time });
+                    }
+                }
+            }
+        }
+    }
     // 槽先推进（各自 speed/paused/loop），随后全局时钟的一次 mixer 应用
     // 连带把新槽时间画出来；全局停走时槽移动仍需一次应用。
     const bool slotsMoved = advanceSlots(deltaSeconds);
     if (animationIndex_ < 0 || animationPaused_ || animationSpeed_ <= 0.0f ||
         animationDuration_ <= 0.0f) {
-        if (slotsMoved) {
+        if (hasLayers || slotsMoved) {
             applyMixerPose(animationTime_);
             applyPoseDerivedState(true);
         }
@@ -4031,7 +4250,7 @@ void Renderer::advanceAnimation(float deltaSeconds)
         deltaSeconds,
         animationSpeed_,
         animationLoop_);
-    if (next == animationTime_ && !slotsMoved) {
+    if (next == animationTime_ && !slotsMoved && !hasLayers) {
         return;
     }
     animationTime_ = next;
@@ -4390,13 +4609,21 @@ void Renderer::setTaaEnabled(bool enabled)
         // The pair only exists while the pass is on: leaving it resident would
         // hold 16 B/px with nothing writing it, and a re-enable has to rebuild
         // the depth target with SAMPLER anyway.
-        std::vector<gpu::Texture> retired;
-        retired.reserve(frames_.size() * 2);
+        std::vector<gpu::Texture> retiredTextures;
+        std::vector<gpu::Buffer> retiredBuffers;
+        std::vector<gpu::TransferBuffer> retiredTransfers;
+        retiredTextures.reserve(frames_.size() * 3);
         for (FrameResources& frame : frames_) {
-            retired.push_back(std::move(frame.taaColor[0]));
-            retired.push_back(std::move(frame.taaColor[1]));
+            retiredTextures.push_back(std::move(frame.taaColor[0]));
+            retiredTextures.push_back(std::move(frame.taaColor[1]));
+            retiredTextures.push_back(std::move(frame.motionTarget));
+            retiredBuffers.push_back(std::move(frame.motionDrawBuffer));
+            retiredBuffers.push_back(std::move(frame.prevSkinPaletteBuffer));
+            retiredBuffers.push_back(std::move(frame.prevMorphStateBuffer));
+            retiredTransfers.push_back(std::move(frame.motionDrawTransfer));
         }
-        retireTargets(std::move(retired));
+        retireTargets(std::move(retiredTextures), std::move(retiredBuffers),
+            std::move(retiredTransfers));
     }
     logInfo("Knob: TAA request %s (pass %s)%s",
         enabled ? "on" : "off",
@@ -5164,7 +5391,7 @@ bool Renderer::loadShaders(std::string& error)
                     taaFragmentPath,
                     SDL_GPU_SHADERSTAGE_FRAGMENT,
                     "PSMain",
-                    3,
+                    4,
                     1,
                     taaFragmentShader_,
                     error)));
@@ -5421,7 +5648,8 @@ bool Renderer::createPipelines(std::string& error)
 Uint32 fillSceneVertexInput(
     Renderer::VertexVariant variant,
     SDL_GPUVertexBufferDescription* vertexBuffers,
-    SDL_GPUVertexAttribute* attributes)
+    SDL_GPUVertexAttribute* attributes,
+    bool includeColor = false)
 {
     const bool skinned = Renderer::variantSkinned(variant);
     const bool morphed = Renderer::variantMorphed(variant);
@@ -5515,6 +5743,16 @@ Uint32 fillSceneVertexInput(
             offsetof(shader::SceneDrawVS, skinOffset));
         ++attributeCount;
     }
+    if (includeColor) {
+        // Only the shading pipelines declare location 14; prepass, shadow and
+        // motion keep their shorter input signatures.
+        SDL_GPUVertexAttribute& attribute = attributes[attributeCount];
+        attribute.location = 14;
+        attribute.buffer_slot = 1;
+        attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+        attribute.offset = static_cast<Uint32>(offsetof(shader::SceneDrawVS, color));
+        ++attributeCount;
+    }
     return attributeCount;
 }
 
@@ -5533,13 +5771,13 @@ bool Renderer::createScenePipeline(
     const bool oitTargets = batchUsesOitTargets(kind);
 
     SDL_GPUVertexBufferDescription vertexBuffers[2]{};
-    SDL_GPUVertexAttribute attributes[14]{};
+    SDL_GPUVertexAttribute attributes[15]{};
     SDL_GPUVertexInputState vertexInputState{};
     vertexInputState.vertex_buffer_descriptions = vertexBuffers;
     vertexInputState.num_vertex_buffers = 2;
     vertexInputState.vertex_attributes = attributes;
     vertexInputState.num_vertex_attributes =
-        fillSceneVertexInput(variant, vertexBuffers, attributes);
+        fillSceneVertexInput(variant, vertexBuffers, attributes, true);
 
     SDL_GPUColorTargetDescription colorTargets[2]{};
     colorTargets[0].format = kHdrFormat;
@@ -6354,6 +6592,17 @@ bool Renderer::createSkinPaletteBuffers(std::string& error)
             return false;
         }
         frame.skinPaletteTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+        if (taaEnabled_ && !frame.prevSkinPaletteBuffer) {
+            SDL_GPUBuffer* prevBuffer = SDL_CreateGPUBuffer(
+                device_->handle(), &bufferInfo);
+            if (!prevBuffer) {
+                error = "SDL_CreateGPUBuffer failed for the previous skin palette: " +
+                    std::string(SDL_GetError());
+                return false;
+            }
+            frame.prevSkinPaletteBuffer = gpu::Buffer(device_->handle(), prevBuffer);
+            uploadedBytes_ += byteSize;
+        }
     }
 
     uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
@@ -6452,6 +6701,17 @@ bool Renderer::createMorphStateBuffers(std::string& error)
             return false;
         }
         frame.morphStateTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+        if (taaEnabled_ && !frame.prevMorphStateBuffer) {
+            SDL_GPUBuffer* prevBuffer = SDL_CreateGPUBuffer(
+                device_->handle(), &bufferInfo);
+            if (!prevBuffer) {
+                error = "SDL_CreateGPUBuffer failed for the previous morph state: " +
+                    std::string(SDL_GetError());
+                return false;
+            }
+            frame.prevMorphStateBuffer = gpu::Buffer(device_->handle(), prevBuffer);
+            uploadedBytes_ += stateBytes;
+        }
     }
 
     uploadedBytes_ += stateBytes * static_cast<Uint32>(frames_.size());
@@ -9444,7 +9704,7 @@ bool Renderer::ensureTaaResources(std::string& error)
             joinPath(config_.shaderDir, "taa.frag." + extension),
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            3,
+            4,
             1,
             taaFragmentShader_,
             error)) {
@@ -9457,6 +9717,9 @@ bool Renderer::ensureTaaResources(std::string& error)
             "taa",
             taaPipeline_,
             error)) {
+        return false;
+    }
+    if (!ensureMotionResources(error)) {
         return false;
     }
 
@@ -10694,7 +10957,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     // M16-05: a runtime enable creates the resolve shaders, pipeline and depth
     // sampler here, on the frame's target gate, so a renderer created with the
     // pass off keeps the historical object set until a host asks for it.
-    if (!ensureTaaResources(error)) {
+    // M25: the HZB compute stages follow the same lazy rule.
+    if (!ensureTaaResources(error) || !ensureHzbResources(error)) {
         return false;
     }
 
@@ -10734,7 +10998,12 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             targetsReady = targetsReady && frame.ldrColor;
         }
         if (taaEnabled_) {
-            targetsReady = targetsReady && frame.taaColor[0] && frame.taaColor[1];
+            targetsReady = targetsReady && frame.taaColor[0] && frame.taaColor[1] &&
+                frame.motionTarget && frame.motionDrawBuffer &&
+                frame.motionDrawTransfer;
+        }
+        if (occlusionCullingRequested_) {
+            targetsReady = targetsReady && frame.hzbTexture;
         }
         if (config_.screenAo) {
             targetsReady = targetsReady && frame.aoGbuffer && frame.aoDepth;
@@ -10746,6 +11015,8 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
     }
 
     std::vector<gpu::Texture> oldTargets;
+    std::vector<gpu::Buffer> oldBuffers;
+    std::vector<gpu::TransferBuffer> oldTransfers;
     oldTargets.reserve(kFramesInFlight * (8 + kBloomLevelCount + 3) + 1);
     for (FrameResources& frame : frames_) {
         oldTargets.push_back(std::move(frame.hdrColor));
@@ -10766,13 +11037,20 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         oldTargets.push_back(std::move(frame.ldrColor));
         oldTargets.push_back(std::move(frame.taaColor[0]));
         oldTargets.push_back(std::move(frame.taaColor[1]));
+        oldTargets.push_back(std::move(frame.motionTarget));
+        oldTargets.push_back(std::move(frame.hzbTexture));
+        oldBuffers.push_back(std::move(frame.motionDrawBuffer));
+        oldBuffers.push_back(std::move(frame.prevSkinPaletteBuffer));
+        oldBuffers.push_back(std::move(frame.prevMorphStateBuffer));
+        oldTransfers.push_back(std::move(frame.motionDrawTransfer));
         oldTargets.push_back(std::move(frame.particleColor));
         oldTargets.push_back(std::move(frame.particleDepth));
     }
     oldTargets.push_back(std::move(screenshotTarget_));
     screenshotWidth_ = 0;
     screenshotHeight_ = 0;
-    retireTargets(std::move(oldTargets));
+    retireTargets(std::move(oldTargets), std::move(oldBuffers),
+        std::move(oldTransfers));
     waterCopyBytes_ = 0;
 
     const Uint32 targetWidth = static_cast<Uint32>(width);
@@ -10874,7 +11152,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             // added only in that mode so the default targets keep the exact
             // usage set the historical gates measured.
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                ((taaEnabled_ || waterCopyActive_ ||
+                ((taaEnabled_ || waterCopyActive_ || occlusionCullingRequested_ ||
                      (wantParticleTargets && !msaaEnabled()))
                     ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0u),
             targetWidth,
@@ -10885,6 +11163,28 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             error);
         if (!frame.depth) {
             return false;
+        }
+        if (occlusionCullingRequested_) {
+            const std::uint32_t hzbWidth =
+                (static_cast<std::uint32_t>(targetWidth) + 3u) / 4u;
+            const std::uint32_t hzbHeight =
+                (static_cast<std::uint32_t>(targetHeight) + 3u) / 4u;
+            const std::string hzbName = "hzb-max-" + std::to_string(slot);
+            frame.hzbTexture = createTexture(
+                *device_,
+                SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+                SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                    SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                hzbWidth,
+                hzbHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                hzbName.c_str(),
+                error);
+            if (!frame.hzbTexture) {
+                return false;
+            }
+            hzbDepthValid_ = false;
         }
 
         if (oitEnabled_) {
@@ -10989,6 +11289,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         // starts without history.
         frame.taaIndex = 0;
         frame.taaHistoryValid = false;
+        hzbDepthValid_ = false;
         if (taaEnabled_) {
             for (std::uint32_t index = 0; index < 2; ++index) {
                 const std::string taaName =
@@ -11006,6 +11307,77 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 if (!frame.taaColor[index]) {
                     return false;
                 }
+            }
+            // M24: opaque UV velocity target and the per-frame draw block.
+            const std::string motionName = "motion-vector-" + std::to_string(slot);
+            frame.motionTarget = createTexture(
+                *device_,
+                kHdrFormat,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                targetWidth,
+                targetHeight,
+                1,
+                SDL_GPU_SAMPLECOUNT_1,
+                motionName.c_str(),
+                error);
+            if (!frame.motionTarget) {
+                return false;
+            }
+            const Uint32 motionBytes = std::max<std::uint32_t>(
+                64u, instanceCapacity_) *
+                static_cast<Uint32>(sizeof(shader::MotionDrawVS));
+            SDL_GPUBufferCreateInfo motionBufferInfo{};
+            motionBufferInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+            motionBufferInfo.size = motionBytes;
+            SDL_GPUBuffer* motionBuffer =
+                SDL_CreateGPUBuffer(device_->handle(), &motionBufferInfo);
+            if (!motionBuffer) {
+                error = "SDL_CreateGPUBuffer failed for the motion draw stream: " +
+                    std::string(SDL_GetError());
+                return false;
+            }
+            frame.motionDrawBuffer = gpu::Buffer(device_->handle(), motionBuffer);
+            SDL_GPUTransferBufferCreateInfo motionTransferInfo{};
+            motionTransferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            motionTransferInfo.size = motionBytes;
+            SDL_GPUTransferBuffer* motionTransfer =
+                SDL_CreateGPUTransferBuffer(device_->handle(), &motionTransferInfo);
+            if (!motionTransfer) {
+                error = "SDL_CreateGPUTransferBuffer failed for the motion draw stream: " +
+                    std::string(SDL_GetError());
+                return false;
+            }
+            frame.motionDrawTransfer =
+                gpu::TransferBuffer(device_->handle(), motionTransfer);
+            if (frame.skinPaletteBuffer) {
+                SDL_GPUBufferCreateInfo prevPaletteInfo{};
+                prevPaletteInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+                prevPaletteInfo.size =
+                    skinPaletteMatrixCount_ * static_cast<Uint32>(sizeof(glm::mat4));
+                SDL_GPUBuffer* prevPalette =
+                    SDL_CreateGPUBuffer(device_->handle(), &prevPaletteInfo);
+                if (!prevPalette) {
+                    error = "SDL_CreateGPUBuffer failed for the previous skin palette: " +
+                        std::string(SDL_GetError());
+                    return false;
+                }
+                frame.prevSkinPaletteBuffer =
+                    gpu::Buffer(device_->handle(), prevPalette);
+            }
+            if (frame.morphStateBuffer) {
+                SDL_GPUBufferCreateInfo prevMorphInfo{};
+                prevMorphInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+                prevMorphInfo.size =
+                    morphStateFloat4Count_ * static_cast<Uint32>(sizeof(glm::vec4));
+                SDL_GPUBuffer* prevMorph =
+                    SDL_CreateGPUBuffer(device_->handle(), &prevMorphInfo);
+                if (!prevMorph) {
+                    error = "SDL_CreateGPUBuffer failed for the previous morph state: " +
+                        std::string(SDL_GetError());
+                    return false;
+                }
+                frame.prevMorphStateBuffer =
+                    gpu::Buffer(device_->handle(), prevMorph);
             }
         }
 
@@ -11885,7 +12257,8 @@ bool Renderer::renderFrame(std::string& error)
     if (taaEnabled_ && !config_.shadowMapDebug && frame.taaColor[frame.taaIndex]) {
         SDL_GPUTexture* taaTarget = frame.taaColor[frame.taaIndex].get();
         const auto taaStart = std::chrono::steady_clock::now();
-        renderTaa(command, frame, frame.hdrColor.get(), taaTarget);
+        renderTaa(command, frame, frame.hdrColor.get(), taaTarget,
+            frame.motionTarget.get());
         recordPassTiming(PassTimingTaa, elapsedMilliseconds(taaStart));
         postSource = taaTarget;
     }
@@ -11939,6 +12312,11 @@ bool Renderer::renderFrame(std::string& error)
         std::chrono::steady_clock::now() - recordStart).count();
     frame.fence = gpu::Fence(device_->handle(), rawFence);
     ++frameSubmits_;
+    // This slot now carries a single-sample depth buffer from the submitted
+    // frame; the next frame can build its HZB from it.
+    if (occlusionCullingRequested_) {
+        hzbDepthValid_ = true;
+    }
     if (submitInjected) {
         // The fence the real submit produced is owned by the frame slot before
         // the injected failure is reported, so nothing escapes the ledger.
@@ -12010,7 +12388,8 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
     SDL_GPUTexture* captureSource = captureFrame.hdrColor.get();
     if (taaEnabled_ && !config_.shadowMapDebug && captureFrame.taaColor[captureFrame.taaIndex]) {
         SDL_GPUTexture* taaTarget = captureFrame.taaColor[captureFrame.taaIndex].get();
-        renderTaa(command, captureFrame, captureFrame.hdrColor.get(), taaTarget);
+        renderTaa(command, captureFrame, captureFrame.hdrColor.get(), taaTarget,
+            captureFrame.motionTarget.get());
         captureSource = taaTarget;
     }
     if (config_.shadowMapDebug && shadowMap_) {
@@ -12405,6 +12784,11 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
         std::chrono::steady_clock::now() - recordStart).count();
     hostFence_ = gpu::Fence(device_->handle(), rawFence);
     ++frameSubmits_;
+    // This slot now carries a single-sample depth buffer written by the frame
+    // just submitted; the next frame can conservatively build its HZB from it.
+    if (occlusionCullingRequested_) {
+        hzbDepthValid_ = true;
+    }
     return true;
 }
 
@@ -12726,7 +13110,86 @@ void Renderer::buildDrawList(
         }
     };
 
+    // M25: static instance groups share the same instance stream. Each group
+    // already snapshots its prototype's own static primitives at create(), so
+    // one batch per primitive keeps whole groups separable for HZB culling.
+    auto appendInstanceGroups = [&](
+        std::vector<InstanceBatch>& batches, const Frustum* cullFrustum,
+        std::vector<shader::HzbBox>* boxes = nullptr) {
+        for (const auto& entry : instanceGroups_.groups()) {
+            const instances::Group& group = entry.second;
+            if (!group.visible || group.transforms.empty()) {
+                continue;
+            }
+            const glm::vec3 localCenter = (group.boundsMin + group.boundsMax) * 0.5f;
+            const glm::vec3 localHalf = (group.boundsMax - group.boundsMin) * 0.5f;
+            glm::vec3 worldMin(std::numeric_limits<float>::max());
+            glm::vec3 worldMax(-std::numeric_limits<float>::max());
+            for (const instances::Transform& item : group.transforms) {
+                const glm::mat3 rotation = glm::mat3_cast(item.rotation);
+                const glm::vec3 center = item.translation + rotation * localCenter;
+                const glm::vec3 scaled = glm::abs(item.scale) * localHalf;
+                const glm::vec3 half(
+                    std::abs(rotation[0][0]) * scaled.x +
+                        std::abs(rotation[1][0]) * scaled.y +
+                        std::abs(rotation[2][0]) * scaled.z,
+                    std::abs(rotation[0][1]) * scaled.x +
+                        std::abs(rotation[1][1]) * scaled.y +
+                        std::abs(rotation[2][1]) * scaled.z,
+                    std::abs(rotation[0][2]) * scaled.x +
+                        std::abs(rotation[1][2]) * scaled.y +
+                        std::abs(rotation[2][2]) * scaled.z);
+                worldMin = glm::min(worldMin, center - half);
+                worldMax = glm::max(worldMax, center + half);
+            }
+            if (cullFrustum && !cullFrustum->intersects(worldMin, worldMax)) {
+                if (boxes) {
+                    ++hzbFrustumCulledGroups_;
+                }
+                continue;
+            }
+            for (std::uint32_t primitive : group.primitives) {
+                if (primitive >= scene_.primitives.size()) {
+                    continue;
+                }
+                const asset::Primitive& source = scene_.primitives[primitive];
+                const std::uint32_t firstInstance =
+                    static_cast<std::uint32_t>(instanceScratch_.size());
+                std::uint32_t hzbSlot = 0xffffffffu;
+                if (boxes && boxes->size() < 256u) {
+                    hzbSlot = static_cast<std::uint32_t>(boxes->size());
+                    boxes->push_back(shader::HzbBox{
+                        glm::vec4(worldMin, 1.0f), glm::vec4(worldMax, 1.0f) });
+                }
+                batches.push_back(InstanceBatch{
+                    InstanceKey{
+                        source.firstIndex, source.indexCount, source.material,
+                        source.doubleSided, false, false },
+                    firstInstance,
+                    static_cast<std::uint32_t>(group.transforms.size()),
+                    hzbSlot });
+                for (const instances::Transform& item : group.transforms) {
+                    const glm::mat4 model =
+                        glm::translate(glm::mat4(1.0f), item.translation) *
+                        glm::mat4_cast(item.rotation) *
+                        glm::scale(glm::mat4(1.0f), item.scale);
+                    const glm::mat4 normalTransform(
+                        glm::mat3(glm::transpose(glm::inverse(glm::mat3(model)))));
+                    shader::SceneDrawVS payload{ model, normalTransform };
+                    for (int channel = 0; channel < 4; ++channel) {
+                        payload.color[channel] =
+                            std::max(0.0f, item.color[channel]);
+                    }
+                    instanceScratch_.push_back(payload);
+                }
+            }
+        }
+    };
+
     appendRegion(opaqueDraws_, instancingEnabled_, true, opaqueBatches_);
+    hzbBoxes_.clear();
+    hzbFrustumCulledGroups_ = 0u;
+    appendInstanceGroups(opaqueBatches_, nullptr, &hzbBoxes_);
     appendRegion(
         transparentDraws_,
         instancingEnabled_ && oitEnabled_,
@@ -12740,10 +13203,18 @@ void Renderer::buildDrawList(
                 instancingEnabled_,
                 false,
                 shadowCascadeBatches_[cascade]);
+            appendInstanceGroups(
+                shadowCascadeBatches_[cascade], &cascadeFrusta[cascade]);
             shadowCascadeEmpty_[cascade] = shadowCascadeBatches_[cascade].empty();
         }
     } else {
         appendRegion(shadowDraws_, instancingEnabled_, false, shadowBatches_);
+        appendInstanceGroups(shadowBatches_, &lightFrustum);
+    }
+    std::string capacityError;
+    if (!ensureInstanceCapacity(
+            static_cast<std::uint32_t>(instanceScratch_.size()), capacityError)) {
+        logError("%s", capacityError.c_str());
     }
 }
 
@@ -12872,6 +13343,8 @@ void Renderer::renderContent(
     // Viewports keep their exact projection: their result is lent to the host
     // outside the temporal history, so a jitter there would only be noise. The
     // offset is in pixels and becomes a clip-space shift of 2 * px / size.
+    const glm::mat4 unjitteredViewProjection = projection * view;
+    jitterUv_ = glm::vec2(0.0f);
     if (taaEnabled_ && !viewOverride) {
         static constexpr float kTaaJitterPixels[8][2] = {
             { 0.0f, -0.166667f },
@@ -12889,12 +13362,16 @@ void Renderer::renderContent(
             2.0f * kTaaJitterPixels[phase][0] / static_cast<float>(targetWidth_);
         projection[2][1] +=
             2.0f * kTaaJitterPixels[phase][1] / static_cast<float>(targetHeight_);
+        jitterUv_ = glm::vec2(
+            kTaaJitterPixels[phase][0] / static_cast<float>(targetWidth_),
+            -kTaaJitterPixels[phase][1] / static_cast<float>(targetHeight_));
     }
     const glm::mat4 viewProjection = projection * view;
     if (taaEnabled_ && !viewOverride) {
-        // The resolve and the next frame's reprojection read this exact matrix,
-        // jitter included, so depth and history stay in one space.
+        // The resolve reprojects current depth through this jittered matrix;
+        // motion vectors and history use the unjittered previous frame.
         frame.taaViewProjection = viewProjection;
+        frame.taaPrevViewProjection = prevUnjitteredViewProjection_;
     }
     const glm::vec3 cameraPosition =
         viewOverride ? viewOverride->position : camera_.position();
@@ -13133,6 +13610,10 @@ void Renderer::renderContent(
         frameVS.viewProjection = viewProjection;
     }
 
+    // M25: build the previous-frame HZB and conservatively cull opaque
+    // instance-group batches before the main pass clears this slot's depth.
+    recordHzbPass(command, frame, viewProjection);
+
     const auto sceneStart = std::chrono::steady_clock::now();
     SDL_GPURenderPass* renderPass =
         SDL_BeginGPURenderPass(command, &colorTarget, 1, &depthTarget);
@@ -13229,6 +13710,14 @@ void Renderer::renderContent(
     SDL_EndGPURenderPass(renderPass);
     recordPassTiming(PassTimingScene, elapsedMilliseconds(sceneStart));
 
+    // M24: opaque motion vectors precede water / transparency / post; only
+    // opaque geometry writes UV velocity.
+    if (taaEnabled_ && !viewOverride) {
+        const auto motionStart = std::chrono::steady_clock::now();
+        recordMotionPass(command, frame, unjitteredViewProjection, opaqueBatches_);
+        recordPassTiming(PassTimingScene, elapsedMilliseconds(motionStart));
+    }
+
     // M27: the frozen order is opaque -> water copies -> water -> transmission
     // -> OIT -> sprites/particles -> post. Both copies and the water pass are
     // recorded only when a visible body survives culling, so the default path
@@ -13322,6 +13811,20 @@ void Renderer::renderContent(
             cameraNear,
             cameraFar,
             perspectiveCamera);
+    }
+
+    // M24: latch this frame's pose / palette / morph state as the source for
+    // the next frame's rigid, skinning and morph motion vectors.
+    if (taaEnabled_ && !viewOverride) {
+        prevSkinPaletteScratch_ = skinPaletteScratch_;
+        prevMorphStateScratch_ = morphStateScratch_;
+        prevPrimitiveWorlds_.resize(scene_.primitives.size());
+        for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
+            prevPrimitiveWorlds_[index] = scene_.primitives[index].worldTransform;
+        }
+        prevUnjitteredViewProjection_ = unjitteredViewProjection;
+        prevJitterUv_ = jitterUv_;
+        motionHistoryValid_ = true;
     }
 }
 
@@ -13470,13 +13973,25 @@ void Renderer::drawBatches(
             makeMaterialUniform(scene_.materials[batch.key.material]);
         SDL_PushGPUFragmentUniformData(command, 1, &materialPS, sizeof(materialPS));
 
-        SDL_DrawGPUIndexedPrimitives(
-            renderPass,
-            batch.key.indexCount,
-            batch.instanceCount,
-            batch.key.firstIndex,
-            0,
-            batch.firstInstance);
+        if (occlusionCullingRequested_ && hzbDepthValid_ &&
+            batch.hzbSlot != 0xffffffffu) {
+            // M25: the compute stage wrote this batch's full or zeroed
+            // indirect argument at slot * 32 B; the remaining passes keep the
+            // conservative full draw (missed culling cannot hide geometry).
+            SDL_DrawGPUIndexedPrimitivesIndirect(
+                renderPass,
+                hzbCommandBuffer_.get(),
+                batch.hzbSlot * static_cast<Uint32>(sizeof(shader::HzbDrawCommand)),
+                1u);
+        } else {
+            SDL_DrawGPUIndexedPrimitives(
+                renderPass,
+                batch.key.indexCount,
+                batch.instanceCount,
+                batch.key.firstIndex,
+                0,
+                batch.firstInstance);
+        }
         ++lastDrawCalls_;
         lastInstances_ += batch.instanceCount;
     }

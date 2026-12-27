@@ -231,7 +231,8 @@ void Renderer::renderTaa(
     SDL_GPUCommandBuffer* command,
     FrameResources& frame,
     SDL_GPUTexture* sourceColor,
-    SDL_GPUTexture* target)
+    SDL_GPUTexture* target,
+    SDL_GPUTexture* motionTarget)
 {
     const std::uint32_t historyIndex = 1u - frame.taaIndex;
 
@@ -249,23 +250,30 @@ void Renderer::renderTaa(
 
     SDL_BindGPUGraphicsPipeline(renderPass, taaPipeline_.get());
 
-    SDL_GPUTextureSamplerBinding bindings[3]{};
+    SDL_GPUTextureSamplerBinding bindings[4]{};
     bindings[0].texture = sourceColor;
     bindings[0].sampler = postSampler_.get();
     bindings[1].texture = frame.depth.get();
     bindings[1].sampler = taaDepthSampler_.get();
     bindings[2].texture = frame.taaColor[historyIndex].get();
     bindings[2].sampler = postSampler_.get();
-    SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 3);
+    bindings[3].texture = motionTarget;
+    bindings[3].sampler = postSampler_.get();
+    SDL_BindGPUFragmentSamplers(renderPass, 0, bindings, 4);
 
     shader::TaaPSUniforms uniforms{};
     uniforms.inverseViewProjection = glm::inverse(frame.taaViewProjection);
-    uniforms.previousViewProjection = frame.taaPrevViewProjection;
+    uniforms.previousViewProjection = prevUnjitteredViewProjection_;
     uniforms.params = glm::vec4(
         1.0f / static_cast<float>(targetWidth_),
         1.0f / static_cast<float>(targetHeight_),
-        kTaaBlend,
+        taaHistoryWeight_,
         frame.taaHistoryValid ? 1.0f : 0.0f);
+    uniforms.knobs = glm::vec4(
+        taaSharpening_,
+        motionTarget && motionHistoryValid_ ? 1.0f : 0.0f,
+        prevJitterUv_.x - jitterUv_.x,
+        prevJitterUv_.y - jitterUv_.y);
     SDL_PushGPUFragmentUniformData(command, 0, &uniforms, sizeof(uniforms));
 
     SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
@@ -274,7 +282,7 @@ void Renderer::renderTaa(
 
     // The frame just resolved becomes the history the next use of this slot
     // reads, and the slot's write target flips to the one it just left.
-    frame.taaPrevViewProjection = frame.taaViewProjection;
+    frame.taaPrevViewProjection = prevUnjitteredViewProjection_;
     frame.taaHistoryValid = true;
     frame.taaIndex = historyIndex;
 }

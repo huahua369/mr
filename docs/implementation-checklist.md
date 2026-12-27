@@ -5765,6 +5765,31 @@ Windows x64 Release 构建树静态宿主及链接当前 `mr.dll`、`SDL3.dll` �
 
 **已知限制 / 未做**：因 SDL_GPU 3.4.14 无 depth multisample resolve 且 MSAA 深度不可采样，可见水体期间离屏 MSAA 从配置值切到 1×（最后一块隐藏 / 销毁后恢复），故冻结的 1080p 4× 预算在有可见水体时按单样本深度路径验收；无流场 / 浮力 / 船只 / 水下后处理 / 结冰 / 焦散；不建平面反射相机（反射仅 IBL + 屏幕空间）；同水位重叠会 z-fighting，由宿主用相邻不重叠矩形拼接；水面不写运动矢量，TAA 下细波可能轻微抖动；水面不入 `mr_query_ray` / `mr_query_box`；`out/` 不入库，`out/m27-verify.sh` 与 3 张水夹具留在工作区不提交（夹具由 `tools/generate_water_assets.py` 确定性复现）。
 
+## M24 TAA 运动矢量与动画混合 / 事件（2026-12-27，续 M27）
+
+**公开面与静态普查**：末尾追加 7 符号（`mr_set_taa_params` / `mr_get_taa_params`、`mr_entity_clip_layer_set` / `mr_entity_clip_layer_clear`、`mr_entity_clip_crossfade`、`mr_clip_event_add` / `mr_entity_clip_poll_events`），新增 `MrTaaParams` 12 B / `MrEntityClipLayerParams` 28 B / `MrClipEventDesc` 16 B / `MrClipEventTrigger` 20 B 及逐字段 `_Static_assert`。加上 M25/M26/M27，当前 `check_capi` **151 / 151 / 151 PASS**；`ci_shader_census` **164 = 82 DXIL + 82 SPIR-V**（新增 `motion` 四变体与 `hzb_build` / `hzb_cull` 两 compute 变体）；`check_docs` **105 README 表旗标**（加 `--help` 共 106）、2 条 standing failures（缺 `out/m6-01-verify.sh` 相对链接与发布包）；`check_licenses` **180 文件 / 23,464,555 B，0 failure**；`check_ci_workflow` 81/81。
+
+**实现要点**：`src/render/animation.{h,cpp}` + `src/asset/animation.{h,cpp}` 实现 4 层覆盖 / 加法权重混合、crossfade 从当前混合姿态重起、loop / paused、每 tick 一次推进与 64 深 FIFO 事件（层升序、同层时间升序，仅正向跨越触发）；`mr_entity_clip_set_playback` 在层表激活时拒 `MR_ERR_UNAVAILABLE`。`tests/test_render.cpp` 新增 `testAnimationLayersAndEvents()`，覆盖循环 / 非循环 / 反向 / 暂停事件跨越谓词、4 层上限与第 0 层禁 additive、层升序 + 事件时间升序 FIFO、容量 0 不消费、crossfade 权重首尾连续与 adopt 清空；该单测发现并修复了 `collectLayers()` 在 crossfade 期间未按 `1 - t` 缩放源层权重的问题。`src/render/pass_motion.cpp` + `shaders/include/motion_common.slang` + 4 组 `motion*.slang` 输出不透明几何屏幕空间运动矢量（当前/上帧刚体、调色板与 morph 权重双缓冲，相机抖动另扣）；D3D12 下 draw block 改走 `StructuredBuffer<MotionDrawVS> motionDraws : register(t0, space0)` 按 `SV_InstanceID` 索引，顶点布局与 `scene.slang` 一致、`instance_step_rate = 0`。`shaders/taa.slang` 第 4 个片元采样器绑定 `motionTarget`，重投影 + 深度/法线拒收 + 3×3 邻域裁剪。CLI 新增 `--taa-history` / `--taa-sharpen`；`mr_set_taa_params` 在 TAA 未开启时返回 `MR_ERR_UNAVAILABLE`。修复启动即 `--taa` 时 `createSkinPaletteBuffers()` 漏建 `prevSkinPaletteBuffer` 导致第二帧 motion pass 绑定空指针的 D3D12 访问违例。
+
+**门禁 `out/m24-verify.sh` 读数**：
+1. 产物 `assets/models/animation_layers.glb`（26,264 B，`tools/generate_m24_m25_assets.py` 确定性复现）进许可表；Release / Debug 两配置构建与 `mr_render_tests` / `mr_capi_tests` 通过。
+2. 宿主 `--taa-layers`（2 clip、1 FIFO trigger、crossfade 与 legacy 路径、9 条拒绝）与 ctypes `taa-layers`（4 event、4 FIFO trigger 两轮序列逐行一致、crossfade 与 legacy）在 D3D12 / Vulkan / Debug / `MR_GPU_DEBUG=1` 下 PASS，0 验证错误、账本 `0 live`。
+3. 像素：`--msaa 1 --taa` 运动矢量新基线 md5 `e9fae8b5085ad71f550f3dd3dabe3f4e`（区别于旧相机重投影基线 `df6166621074f6344c849beb39bfa2cf`）；宿主 `layers` vs `legacy-return` 改 **570 px**（mean 0.005 / max 71）；默认 720p 关闭时仍为 `3c494bde0b94c811178b775e63641379`。
+4. 1080p `--msaa 1 --taa --frames 120 --benchmark`：GPU submit-span mean **1.62 ms**（median 1.62 / p95 2.05 / max 3.33）、wall mean 2.62 ms，远低于 16.7 ms；账本 `0 live`。
+5. 历史 12 臂逐字节不变，`m27` / `m26` / `m23` / `m22` / `m21` 门禁重放只抬升着色器 / 资产 / CLI 普查到 164 / 180 / 105。
+
+## M25 实例化、遮挡剔除与增量结构编辑（2026-12-27，续 M24）
+
+**公开面与实现要点**：末尾追加 5 符号（`mr_instance_group_create` / `destroy` / `set_transforms` / `update_transforms` / `set_visible`），新增 `MrInstanceGroupDesc` 16 B 与 `MrInstanceTransform` 56 B（逐实例颜色）；`MrPassToggleParams` 追加 `uint32_t occlusion_culling`（`MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28`）。上限 65536 / group、64 groups、262144 total，原型静态快照拒绝蒙皮 / morph。`src/render/instance_groups.{h,cpp}` + `src/render/pass_instances.cpp` 做脏区间增量上传，实例组进入 opaque 与 shadow draw list；`SceneDrawVS` 144 → **152 B**（`color` 偏移 136），`scene.slang` location 14 `instanceColor` 乘进 `output.color`。`src/render/pass_hzb.cpp` + `shaders/hzb_build.slang` + `shaders/hzb_cull.slang` 用上一帧单样本深度做 4×4 max reduction 与保守 AABB 投影剔除，完全遮挡 batch 的 indirect `instanceCount` 写 0；D3D12 compute 绑定 `t0/s0/t1 space0`、`u0 space1`、`b0 space2`，`HzbDrawCommand` 32 B。仅 `msaa == 1` 可用，其他值写非 0 返回 `MR_ERR_UNAVAILABLE`；计数器每 120 帧回读一次避免同步读回拖累帧时。结构编辑删除 `waitForAllFences` 改延迟提交 + fence 延迟回收。CLI 新增 `--occlusion-culling`。
+
+**门禁 `out/m25-verify.sh` 读数**：
+1. 产物 `assets/models/instance_stress.glb`（21,340 B）进许可表；两配置构建与单测通过。
+2. 宿主 `--instances`（10,000 transforms、脏 patch、HZB、100 次结构增删对、6 条拒绝）与 ctypes `instances` 在 D3D12 / Vulkan / Debug / `MR_GPU_DEBUG=1` 下 PASS，0 验证错误、账本 `0 live`。
+3. 像素：宿主与 ctypes 的 `off` / `on` / `hidden` 三态**逐字节一致**；`off` vs `hidden` 改 **44,297 px**（max 84）；`off` vs `on` 仅 **18 px**（max 22，来自 HZB 目标重建的深度 `SAMPLER` usage 边缘变化），HZB 保守计数 `candidate=1 frustum-culled=0 occlusion-culled=0`，未误剔可见大批量；MSAA 4 下 `occlusion_culling` 写 1 返回 `MR_UNAVAILABLE`（6）。
+4. 1080p 10,000 静态实例 + HZB：VSYNC 60 FPS 墙钟 mean **16.65 ms**（median 16.69 / p95 19.97 / p99 23.27）、100 次结构编辑 + 帧 p99 **21.84 ms**（≤33.4 ms）；同一模型无实例组 CLI `--msaa 4 --novsync` GPU submit-span mean 0.89 ms、wall mean 2.31 ms；账本 `0 live`。
+
+**已知限制 / 未做**：1000 级同原型蒙皮实体统一调色板合批（M25-02）未实施；实例组不入 `mr_query_ray` / `mr_query_box`；HZB 需单样本深度（与 M24 TAA、M27 可见水体同口径）；开启 HZB 时深度目标重建有 18 px 边缘差。`out/` 不入库，两份门禁与两份夹具留在工作区不提交（夹具由 `tools/generate_m24_m25_assets.py` 确定性复现）。
+
 ## 需尽早拍板的开放项
 
 

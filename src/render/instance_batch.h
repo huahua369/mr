@@ -39,6 +39,9 @@ struct InstanceBatch
     InstanceKey key;
     std::uint32_t firstInstance = 0;
     std::uint32_t instanceCount = 0;
+    // M25: index into the HZB candidate/indirect-command array for opaque
+    // instance-group batches; 0xffffffff means draw normally (legacy or shadow).
+    std::uint32_t hzbSlot = 0xffffffffu;
 };
 
 template <typename Payload>
