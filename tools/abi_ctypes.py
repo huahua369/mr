@@ -6185,7 +6185,7 @@ def run_structure_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
             out = ctypes.c_uint32(0xFFFFFFFF)
             code = lib.mr_entity_duplicate(handle, morph_node, ctypes.byref(out))
             message = last_error(lib)
-            if code != MR_UNAVAILABLE or "skinned or morphed primitive" not in message:
+            if code != MR_UNAVAILABLE or "morphed primitive" not in message:
                 print(f"abi_ctypes: FAIL structure static-only refusal: code {code}, "
                       f"message {message!r}")
                 failures += 1
@@ -6193,7 +6193,7 @@ def run_structure_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
                 print("abi_ctypes: FAIL structure refusal changed the node table")
                 failures += 1
             if not failures:
-                print("abi_ctypes: structure: skinned/morphed duplicate refused, table unchanged")
+                print("abi_ctypes: structure: morphed duplicate refused, table unchanged")
     finally:
         lib.mr_destroy(handle)
 
@@ -8587,6 +8587,24 @@ def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         ok, _ = wait_for_scene(lib, handle, "instances")
         if not ok:
             return failures + 1
+        # Freeze the villagers' sway so the off / on / hidden captures compare
+        # the same pose; restored before the skinned crowd baseline.
+        playback_cls = next(e[2] for e in _GROUP_TYPES_TIER_A
+                            if e[0] == "MrPlaybackParams")
+        saved_playback = playback_cls()
+        saved_playback.size = 20
+        if lib.mr_get_playback_params(handle, ctypes.byref(saved_playback)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances playback readback: {last_error(lib)}")
+            failures += 1
+        frozen_playback = playback_cls()
+        frozen_playback.size = 20
+        frozen_playback.loop = saved_playback.loop
+        frozen_playback.speed = saved_playback.speed
+        frozen_playback.paused = 1
+        if lib.mr_set_playback_params(handle, ctypes.byref(frozen_playback)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances pause: {last_error(lib)}")
+            failures += 1
+        frames(handle, 2)
         # The fixture's first static node is the prototype; the second node
         # carries a skin and must be refused.
         desc_in.prototype_entity = 1
@@ -8693,8 +8711,63 @@ def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
             print(f"abi_ctypes: FAIL instances destroy: {last_error(lib)}")
             failures += 1
         refuse("destroy?again", lambda: lib.mr_instance_group_destroy(handle, gid))
+        # The destroy only takes effect on the next presented frame; render past
+        # it so the crowd baseline does not still count the 10,000 group.
+        frames(handle, 2)
+        if lib.mr_set_playback_params(handle, ctypes.byref(saved_playback)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances resume: {last_error(lib)}")
+            failures += 1
+
+        # M25-02 skinned crowd: 1,000 duplicates of the 30-joint villager root
+        # (node 18) merge into the prototype's draw and instance stream.
+        crowd_base = stats_snapshot(lib, handle)
+        crowd_copies = []
+        for _ in range(1000):
+            created = ctypes.c_uint32(0xFFFFFFFF)
+            if lib.mr_entity_duplicate(handle, 18, ctypes.byref(created)) != MR_OK:
+                print(f"abi_ctypes: FAIL instances duplicate skinned: {last_error(lib)}")
+                failures += 1
+                break
+            crowd_copies.append(created.value)
+        move = MrEntityTransform()
+        move.size = ctypes.sizeof(MrEntityTransform)
+        move.rotation[3] = 1.0
+        move.scale[0] = move.scale[1] = move.scale[2] = 1.0
+        for index, entity in enumerate(crowd_copies):
+            move.translation[0] = (index % 40) * 1.2 - 24.0
+            move.translation[1] = 0.0
+            move.translation[2] = (index // 40) * 1.2 - 14.0
+            if lib.mr_entity_set_transform(handle, entity, ctypes.byref(move)) != MR_OK:
+                print(f"abi_ctypes: FAIL instances crowd transform: {last_error(lib)}")
+                failures += 1
+                break
+        frames(handle, 8)
+        crowd = stats_snapshot(lib, handle)
+        if crowd is None or crowd_base is None:
+            failures += 1
+        elif crowd.instances != crowd_base.instances + len(crowd_copies) or \
+                crowd.draw_calls != crowd_base.draw_calls or \
+                crowd.shadow_instances != crowd_base.shadow_instances + len(crowd_copies) or \
+                crowd.shadow_draw_calls != crowd_base.shadow_draw_calls:
+            print(f"abi_ctypes: FAIL instances skinned crowd did not merge: "
+                  f"draw {crowd_base.draw_calls}->{crowd.draw_calls}, "
+                  f"instances {crowd_base.instances}->{crowd.instances}, "
+                  f"shadow {crowd_base.shadow_instances}->{crowd.shadow_instances}")
+            failures += 1
+        if args.capture:
+            shoot(handle, base, "crowd")
+        for entity in crowd_copies:
+            if lib.mr_entity_remove(handle, entity) != MR_OK:
+                print(f"abi_ctypes: FAIL instances crowd remove: {last_error(lib)}")
+                failures += 1
+                break
+        frames(handle, 4)
+
         print(f"abi_ctypes: instances: 10000 transforms, dirty patch, HZB rc={rc}, "
               f"{len(added)} structural edit pair(s) in {duration * 1000.0:.2f} ms")
+        print(f"abi_ctypes: instances: skinned crowd {len(crowd_copies)} x 30 joints, "
+              f"draw_calls {crowd_base.draw_calls} -> {crowd.draw_calls}, "
+              f"instances +{crowd.instances - crowd_base.instances}")
     finally:
         lib.mr_destroy(handle)
 

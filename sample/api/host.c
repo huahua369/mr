@@ -6892,6 +6892,8 @@ static int taa_layers_arm(MrRenderer* renderer, const char* capture)
 #define M25_EXPECT(condition, text) ARM_EXPECT("instances", condition, text)
 #define M25_REFUSE(entry, call) ARM_REFUSE("instances", entry, call, refusals)
 
+static int instances_skinned_arm(MrRenderer* renderer, const char* capture);
+
 static int m25_shoot(MrRenderer* renderer, const char* capture, const char* suffix)
 {
     char path[1024];
@@ -6920,6 +6922,8 @@ static int instances_arm(MrRenderer* renderer, const char* capture)
     MrInstanceTransform patch[4];
     MrPassToggleParams toggles = MR_PASS_TOGGLE_PARAMS_INIT;
     MrPassToggleParams readback = MR_PASS_TOGGLE_PARAMS_INIT;
+    MrPlaybackParams playback_saved = MR_PLAYBACK_PARAMS_INIT;
+    MrPlaybackParams playback_frozen = MR_PLAYBACK_PARAMS_INIT;
 
     _Static_assert(sizeof(MrInstanceGroupDesc) == 16,
         "MrInstanceGroupDesc must be 16 bytes");
@@ -6934,6 +6938,18 @@ static int instances_arm(MrRenderer* renderer, const char* capture)
         return 1;
     }
     printf("mr_api_host: instances: the scene arrived after %d frame(s)\n", waited);
+
+    /* Freeze the villagers' sway so the off / on / hidden captures compare the
+     * same pose; restored before the skinned crowd arm starts. */
+    if (mr_get_playback_params(renderer, &playback_saved) == MR_OK) {
+        playback_frozen = playback_saved;
+        playback_frozen.paused = 1u;
+        M25_EXPECT(mr_set_playback_params(renderer, &playback_frozen) == MR_OK,
+            "instances pause failed");
+    } else {
+        M25_EXPECT(0, "instances playback readback failed");
+    }
+    M25_EXPECT(run_frames(renderer, 2, "instances"), "paused frames failed");
 
     M25_REFUSE("create null", mr_instance_group_create(NULL, &gdesc, &gid));
     M25_REFUSE("destroy null", mr_instance_group_destroy(NULL, 1u));
@@ -7008,6 +7024,10 @@ static int instances_arm(MrRenderer* renderer, const char* capture)
         "destroy group failed");
     M25_REFUSE("destroy twice", mr_instance_group_destroy(renderer, gid));
     free(transforms);
+    M25_EXPECT(mr_set_playback_params(renderer, &playback_saved) == MR_OK,
+        "instances resume failed");
+
+    failures += instances_skinned_arm(renderer, capture);
 
     if (failures != 0 || refusals < 6) {
         fprintf(stderr, "mr_api_host: instances: FAIL (%d check(s), %d refusal(s))\n",
@@ -7021,6 +7041,126 @@ static int instances_arm(MrRenderer* renderer, const char* capture)
     }
     printf("mr_api_host: instances: PASS\n");
     return 0;
+}
+
+/* M25-02: 1,000 same-prototype skinned villagers share one palette storage
+ * buffer and one draw. The fixture pins the 30-joint villager's root joint at
+ * node 18 (mesh node 17); duplicating that subtree copies the skeleton, the
+ * skin and the skinned primitive together. */
+static int instances_skinned_arm(MrRenderer* renderer, const char* capture)
+{
+    int failures = 0;
+    int index;
+    uint32_t copies[1000];
+    uint32_t copy_count = 0u;
+    uint32_t clip_count = 0u;
+    MrSceneStats base = MR_SCENE_STATS_INIT;
+    MrSceneStats crowd = MR_SCENE_STATS_INIT;
+    MrSceneStats paused = MR_SCENE_STATS_INIT;
+    MrEntityTransform move = MR_ENTITY_TRANSFORM_INIT;
+    MrPlaybackParams saved = MR_PLAYBACK_PARAMS_INIT;
+    MrPlaybackParams playback = MR_PLAYBACK_PARAMS_INIT;
+    MrEntityClipLayerParams layers[4];
+    MrEntityClipLayerParams template_layer = MR_ENTITY_CLIP_LAYER_PARAMS_INIT;
+    const uint32_t villager30_root = 18u;
+
+    /* The group destroy above only takes effect on the next presented frame;
+     * render past it so the baseline does not still count the 10,000 group. */
+    M25_EXPECT(run_frames(renderer, 2, "instances"), "post-group frames failed");
+    M25_EXPECT(mr_scene_stats(renderer, &base) == MR_OK, "crowd baseline stats failed");
+    M25_EXPECT(mr_get_playback_params(renderer, &saved) == MR_OK,
+        "crowd playback readback failed");
+    for (index = 0; index < 1000; ++index) {
+        uint32_t created = 0xFFFFFFFFu;
+        if (mr_entity_duplicate(renderer, villager30_root, &created) != MR_OK) {
+            M25_EXPECT(0, "skinned duplicate was refused");
+            break;
+        }
+        copies[copy_count++] = created;
+    }
+    M25_EXPECT(copy_count == 1000u, "the skinned crowd did not reach 1000 entities");
+    for (index = 0; index < (int)copy_count; ++index) {
+        move.translation[0] = (float)(index % 40) * 1.2f - 24.0f;
+        move.translation[1] = 0.0f;
+        move.translation[2] = (float)(index / 40) * 1.2f - 14.0f;
+        if (mr_entity_set_transform(renderer, copies[index], &move) != MR_OK) {
+            M25_EXPECT(0, "skinned crowd transform failed");
+            break;
+        }
+    }
+    /* A duplicated skeleton resolves the prototype's clip through its node map. */
+    if (copy_count > 0u) {
+        M25_EXPECT(mr_entity_clip_info(renderer, copies[0], 0u, NULL, &clip_count) == MR_OK &&
+            clip_count == 1u, "the duplicated skeleton does not resolve the sway clip");
+    }
+    M25_EXPECT(run_frames(renderer, 8, "instances"), "crowd frames failed");
+    M25_EXPECT(mr_scene_stats(renderer, &crowd) == MR_OK, "crowd stats failed");
+    M25_EXPECT(crowd.instances == base.instances + 1000u,
+        "crowd instances were not counted per villager");
+    M25_EXPECT(crowd.shadow_instances == base.shadow_instances + 1000u,
+        "crowd shadow instances were not counted per villager");
+    M25_EXPECT(crowd.draw_calls == base.draw_calls,
+        "the skinned crowd did not merge into the prototype's draw call");
+    M25_EXPECT(crowd.shadow_draw_calls == base.shadow_draw_calls,
+        "the skinned crowd did not merge into the prototype's shadow draw call");
+    if (capture) {
+        M25_EXPECT(m25_shoot(renderer, capture, "crowd"), "crowd capture failed");
+    }
+    /* M24 4-layer mixing on duplicated skeletons: base, blended and additive. */
+    if (copy_count > 0u) {
+        for (index = 0; index < 4; ++index) {
+            layers[index] = template_layer;
+            layers[index].layer = (uint32_t)index;
+            layers[index].clip_index = 0u;
+            layers[index].flags = MR_ENTITY_CLIP_LAYER_FLAG_LOOP |
+                (((index % 2) != 0) ? MR_ENTITY_CLIP_LAYER_FLAG_ADDITIVE : 0u);
+            layers[index].weight = index == 0 ? 1.0f : (index == 1 ? 0.5f : 0.25f);
+        }
+        M25_EXPECT(
+            mr_entity_clip_layer_set(renderer, copies[0], &layers[0]) == MR_OK &&
+            mr_entity_clip_layer_set(renderer, copies[0], &layers[1]) == MR_OK &&
+            mr_entity_clip_layer_set(renderer, copies[0], &layers[2]) == MR_OK &&
+            mr_entity_clip_layer_set(renderer, copies[0], &layers[3]) == MR_OK,
+            "the four-layer table on a duplicated skeleton was refused");
+        M25_EXPECT(
+            mr_entity_clip_layer_set(renderer, copies[copy_count - 1u], &layers[1]) == MR_OK,
+            "the layered duplicate at the end of the crowd was refused");
+        M25_EXPECT(run_frames(renderer, 4, "instances"), "layered crowd frames failed");
+        M25_EXPECT(
+            mr_entity_clip_layer_clear(renderer, copies[0], MR_ENTITY_CLIP_LAYER_ALL) == MR_OK,
+            "clearing the four-layer table failed");
+        M25_EXPECT(
+            mr_entity_clip_layer_clear(renderer, copies[copy_count - 1u],
+                MR_ENTITY_CLIP_LAYER_ALL) == MR_OK,
+            "clearing the additive layer failed");
+    }
+    /* Pause the global clip: nothing moves, so the palette upload goes idle. */
+    playback = saved;
+    playback.paused = 1u;
+    M25_EXPECT(mr_set_playback_params(renderer, &playback) == MR_OK, "crowd pause failed");
+    M25_EXPECT(run_frames(renderer, 6, "instances"), "paused crowd frames failed");
+    M25_EXPECT(mr_scene_stats(renderer, &paused) == MR_OK, "paused crowd stats failed");
+    M25_EXPECT(paused.instances == base.instances + 1000u,
+        "pausing the crowd changed the drawn instances");
+    playback = saved;
+    M25_EXPECT(mr_set_playback_params(renderer, &playback) == MR_OK, "crowd resume failed");
+    for (index = 0; index < (int)copy_count; ++index) {
+        if (mr_entity_remove(renderer, copies[index]) != MR_OK) {
+            M25_EXPECT(0, "crowd removal failed");
+            break;
+        }
+    }
+    M25_EXPECT(run_frames(renderer, 4, "instances"), "post-crowd frames failed");
+    M25_EXPECT(mr_scene_stats(renderer, &crowd) == MR_OK &&
+        crowd.instances == base.instances && crowd.draw_calls == base.draw_calls &&
+        crowd.shadow_instances == base.shadow_instances,
+        "removing the crowd did not restore the draw counters");
+    if (failures == 0) {
+        printf("mr_api_host: instances: skinned crowd 1000 x 30 joints, 1 draw "
+            "(%u -> %u -> %u draw call(s)), clip %u, 4-layer mix, idle upload\n",
+            base.draw_calls, crowd.draw_calls, paused.draw_calls, clip_count);
+    }
+    return failures;
 }
 
 int main(int argc, char** argv)

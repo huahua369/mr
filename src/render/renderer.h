@@ -2631,17 +2631,81 @@ private:
         int skin = -1;
         std::uint32_t offset = 0;
         std::uint32_t matrixCount = 0;
+        // Per-instance joint node per palette slot (M25-02). Empty keeps the
+        // skin's own joint table, which is the imported prototype's case.
+        std::vector<int> joints;
     };
 
     static constexpr std::uint32_t kNoSkinPalette = 0xffffffffu;
+
+    // Upload interval a frame slot still owes the GPU. `first == 0xffffffff`
+    // is empty; every range that changed is unioned into every slot, so a
+    // slot that skipped frames still receives every edit since its last copy.
+    struct SkinPaletteDirty
+    {
+        std::uint32_t first = 0xffffffffu;
+        std::uint32_t end = 0;
+
+        bool empty() const { return first >= end; }
+        void clear()
+        {
+            first = 0xffffffffu;
+            end = 0;
+        }
+        void include(std::uint32_t begin, std::uint32_t finish)
+        {
+            if (begin >= finish) {
+                return;
+            }
+            if (empty()) {
+                first = begin;
+                end = finish;
+                return;
+            }
+            first = std::min(first, begin);
+            end = std::max(end, finish);
+        }
+    };
 
     // One contiguous range per skinned mesh node; every primitive of the node
     // shares it. primitivePaletteOffsets_ is indexed like scene_.primitives and
     // holds kNoSkinPalette for static or fallen-back primitives.
     std::vector<SkinPaletteRange> skinPaletteRanges_;
+
+    // M25-02: a palette range is the slice of the shared palette storage one
+    // skinned node writes. `range.joints` carries the per-instance joint node
+    // mapping a duplicated skeleton needs; empty means the skin's own joints.
+    bool computeRangePalette(
+        const SkinPaletteRange& range, std::vector<glm::mat4>& palette) const;
+    // Returns a removed skeleton's slice to the free list.
+    void releaseSkinPaletteRange(const SkinPaletteRange& range);
+    // Replaces the palette scratch + per-frame GPU buffers at a larger matrix
+    // count. The caller has already waited the frame fences.
+    bool growSkinPaletteStorage(std::uint32_t matrixCount, std::string& error);
+    void markAllSkinPaletteDirty();
+
     std::vector<std::uint32_t> primitivePaletteOffsets_;
     std::vector<glm::mat4> skinPaletteScratch_;
     std::uint32_t skinPaletteMatrixCount_ = 0;
+    // Blocks released by a removed entity, reused by later duplicates so a
+    // create/destroy loop never grows the storage.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> skinPaletteFreeBlocks_;
+    // Per-frame-slot pending upload intervals (M25-02 dirty-only upload).
+    std::array<SkinPaletteDirty, kFramesInFlight> skinPaletteDirty_{};
+    // Per-range view of which palette blocks changed in the last refresh so
+    // the bounds pass only touches skinned primitives whose palette moved.
+    std::vector<std::uint8_t> skinPaletteChangedMark_;
+    // Bytes uploaded by the last frame; a non-zero -> zero edge logs the idle
+    // transition once so a paused crowd is visible in the log.
+    std::uint32_t lastSkinPaletteUploadBytes_ = 0;
+
+    // M25-02: duplicated skinned skeletons. Each entry maps a node of the
+    // copied-from subtree (template ids, which are what clips reference) to the
+    // copy's node. duplicateOwners_ maps every copied node id back to the
+    // duplicate root, so binding a clip to any node of the copy resolves too.
+    std::unordered_map<std::uint32_t, std::unordered_map<int, int>> duplicateNodeMaps_;
+    std::unordered_map<std::uint32_t, std::uint32_t> duplicateOwners_;
+    const std::unordered_map<int, int>* duplicateNodeMapFor(std::size_t entity) const;
 
     // Morph state. Blocks are packed in float4 units: [header, weights...],
     // where the header holds the raw bits of (deltaBase, vertexBase,

@@ -2282,6 +2282,10 @@ bool Renderer::initializeSkinning(std::string& error)
     primitivePaletteOffsets_.assign(scene_.primitives.size(), kNoSkinPalette);
     skinPaletteScratch_.clear();
     skinPaletteMatrixCount_ = 0;
+    skinPaletteFreeBlocks_.clear();
+    skinPaletteChangedMark_.clear();
+    skinPaletteDirty_ = {};
+    lastSkinPaletteUploadBytes_ = 0;
     resetPoseToBind();
 
     if (!skinningEnabled_) {
@@ -2384,7 +2388,11 @@ bool Renderer::initializeSkinning(std::string& error)
     }
 
     if (skinPaletteMatrixCount_ > 0) {
-        skinPaletteScratch_.assign(skinPaletteMatrixCount_, glm::mat4(1.0f));
+        // NaN sentinel: the first refresh must see every range as changed so
+        // the bounds pass and the upload both run for it.
+        glm::mat4 sentinel = glm::mat4(0.0f);
+        sentinel[0][0] = std::numeric_limits<float>::quiet_NaN();
+        skinPaletteScratch_.assign(skinPaletteMatrixCount_, sentinel);
         refreshSkinPalettes();
     }
     recomputeSceneBounds();
@@ -2398,22 +2406,135 @@ bool Renderer::initializeSkinning(std::string& error)
     return true;
 }
 
+bool Renderer::computeRangePalette(
+    const SkinPaletteRange& range, std::vector<glm::mat4>& palette) const
+{
+    if (range.skin < 0 ||
+        static_cast<std::size_t>(range.skin) >= scene_.skins.size()) {
+        return false;
+    }
+    const asset::Skin& skin = scene_.skins[static_cast<std::size_t>(range.skin)];
+    // A duplicated skeleton carries its own joint nodes; the imported prototype
+    // leaves `joints` empty and reads the skin's table.
+    const std::vector<int>& joints = range.joints.empty() ? skin.joints : range.joints;
+    if (!skin.valid || joints.size() != skin.inverseBindMatrices.size() ||
+        joints.size() > asset::kMaxSkinJoints) {
+        return false;
+    }
+    palette.resize(joints.size());
+    for (std::size_t joint = 0; joint < joints.size(); ++joint) {
+        const int node = joints[joint];
+        if (node < 0 ||
+            static_cast<std::size_t>(node) >= animationPose_.world.size()) {
+            return false;
+        }
+        palette[joint] = animationPose_.world[static_cast<std::size_t>(node)] *
+            skin.inverseBindMatrices[joint];
+    }
+    return true;
+}
+
+void Renderer::markAllSkinPaletteDirty()
+{
+    const std::uint32_t size = static_cast<std::uint32_t>(skinPaletteScratch_.size());
+    for (SkinPaletteDirty& dirty : skinPaletteDirty_) {
+        dirty.first = 0;
+        dirty.end = size;
+    }
+}
+
+void Renderer::releaseSkinPaletteRange(const SkinPaletteRange& range)
+{
+    if (range.matrixCount == 0) {
+        return;
+    }
+    skinPaletteFreeBlocks_.emplace_back(range.offset, range.matrixCount);
+    // The freed block is poisoned so the next owner is always seen as changed.
+    glm::mat4 sentinel = glm::mat4(0.0f);
+    sentinel[0][0] = std::numeric_limits<float>::quiet_NaN();
+    if (range.offset + range.matrixCount <= skinPaletteScratch_.size()) {
+        std::fill(
+            skinPaletteScratch_.begin() + range.offset,
+            skinPaletteScratch_.begin() + range.offset + range.matrixCount,
+            sentinel);
+    }
+    // Coalesce an adjacent pair: duplicates of one prototype allocate and
+    // release in step, so the blocks merge back to the prototype's own size.
+    for (std::size_t left = 0; left < skinPaletteFreeBlocks_.size(); ++left) {
+        for (std::size_t right = left + 1; right < skinPaletteFreeBlocks_.size(); ++right) {
+            const std::uint32_t leftEnd = skinPaletteFreeBlocks_[left].first +
+                skinPaletteFreeBlocks_[left].second;
+            const std::uint32_t rightEnd = skinPaletteFreeBlocks_[right].first +
+                skinPaletteFreeBlocks_[right].second;
+            if (leftEnd == skinPaletteFreeBlocks_[right].first ||
+                rightEnd == skinPaletteFreeBlocks_[left].first) {
+                const std::uint32_t begin = std::min(
+                    skinPaletteFreeBlocks_[left].first,
+                    skinPaletteFreeBlocks_[right].first);
+                skinPaletteFreeBlocks_[left] = { begin,
+                    skinPaletteFreeBlocks_[left].second + skinPaletteFreeBlocks_[right].second };
+                skinPaletteFreeBlocks_.erase(
+                    skinPaletteFreeBlocks_.begin() + static_cast<std::ptrdiff_t>(right));
+                left = static_cast<std::size_t>(-1);
+                break;
+            }
+        }
+    }
+}
+
+bool Renderer::growSkinPaletteStorage(std::uint32_t matrixCount, std::string& error)
+{
+    if (matrixCount <= skinPaletteMatrixCount_) {
+        return true;
+    }
+    const std::size_t perMatrix = sizeof(glm::mat4);
+    std::size_t oldBytes =
+        frames_.size() * static_cast<std::size_t>(skinPaletteMatrixCount_) * perMatrix;
+    if (frames_[0].prevSkinPaletteBuffer) {
+        oldBytes += frames_.size() * static_cast<std::size_t>(skinPaletteMatrixCount_) * perMatrix;
+    }
+    uploadedBytes_ = uploadedBytes_ >= oldBytes ? uploadedBytes_ - oldBytes : 0;
+
+    glm::mat4 sentinel = glm::mat4(0.0f);
+    sentinel[0][0] = std::numeric_limits<float>::quiet_NaN();
+    skinPaletteScratch_.resize(matrixCount, sentinel);
+    skinPaletteMatrixCount_ = matrixCount;
+    prevSkinPaletteScratch_.resize(matrixCount, glm::mat4(1.0f));
+    if (!createSkinPaletteBuffers(error)) {
+        return false;
+    }
+    markAllSkinPaletteDirty();
+    return true;
+}
+
 void Renderer::refreshSkinPalettes()
 {
     if (!skinningEnabled_ || skinPaletteScratch_.empty()) {
         return;
     }
+    skinPaletteChangedMark_.assign(skinPaletteScratch_.size(), 0);
 
     std::vector<glm::mat4> palette;
     for (const SkinPaletteRange& range : skinPaletteRanges_) {
-        if (!asset::computeSkinPalette(scene_, animationPose_.world, range.skin, palette) ||
-            palette.size() != range.matrixCount) {
+        if (range.offset + range.matrixCount > skinPaletteScratch_.size()) {
             continue;
         }
-        std::copy(
-            palette.begin(),
-            palette.end(),
-            skinPaletteScratch_.begin() + range.offset);
+        if (!computeRangePalette(range, palette) || palette.size() != range.matrixCount) {
+            continue;
+        }
+        const glm::mat4* current = skinPaletteScratch_.data() + range.offset;
+        // M25-02: only a palette that actually moved is copied and uploaded.
+        if (std::memcmp(
+                current,
+                palette.data(),
+                palette.size() * sizeof(glm::mat4)) == 0) {
+            continue;
+        }
+        std::copy(palette.begin(), palette.end(), skinPaletteScratch_.begin() + range.offset);
+        skinPaletteChangedMark_[range.offset] = 1;
+        for (SkinPaletteDirty& dirty : skinPaletteDirty_) {
+            dirty.include(range.offset, range.offset + range.matrixCount);
+        }
     }
 
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
@@ -2422,7 +2543,8 @@ void Renderer::refreshSkinPalettes()
             continue;
         }
         const std::uint32_t offset = primitivePaletteOffsets_[index];
-        if (offset == kNoSkinPalette) {
+        if (offset == kNoSkinPalette || offset >= skinPaletteChangedMark_.size() ||
+            skinPaletteChangedMark_[offset] == 0) {
             continue;
         }
         const std::size_t matrixCount =
@@ -2656,6 +2778,10 @@ bool Renderer::initializeAnimation(std::string& error)
     // address node indices and are cleared on every successful scene adopt.
     animationLayers_.clear();
     instanceGroups_.clear();
+    // M25-02: duplicated-skeleton node maps address the adopted scene's node
+    // indices and die with it.
+    duplicateNodeMaps_.clear();
+    duplicateOwners_.clear();
     // v1.5：运行期姿态层同样按索引寻址，换代即作废（装载尾从导入姿态重建，
     // 编辑层无从谈起——编辑器在装载后自行重启 Play 才有新层）。
     runtimeOverrides_.clear();
@@ -2859,18 +2985,62 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
     // overrides; the simulated pose folds exactly as before.
     // 层表：全局 clip 一层（跳过被槽子树独占的节点），逐槽一层（各自子树 +
     // 各自时钟）。无槽时与单 clip 评估逐位一致。
+    const std::size_t nodeCount = scene_.nodes.size();
+    // M25-02: one children index for the whole evaluation. A crowd of N
+    // skeletons would otherwise walk the node table N times per frame.
+    std::vector<std::uint32_t> childStart(nodeCount + 1u, 0u);
+    for (const asset::SceneNode& node : scene_.nodes) {
+        if (node.inScene && node.parent >= 0 &&
+            static_cast<std::size_t>(node.parent) < nodeCount) {
+            ++childStart[static_cast<std::size_t>(node.parent) + 1u];
+        }
+    }
+    for (std::size_t index = 1; index <= nodeCount; ++index) {
+        childStart[index] += childStart[index - 1u];
+    }
+    std::vector<std::uint32_t> childIndex(childStart[nodeCount]);
+    std::vector<std::uint32_t> childCursor(
+        childStart.begin(), childStart.begin() + static_cast<std::ptrdiff_t>(nodeCount));
+    for (std::size_t index = 0; index < nodeCount; ++index) {
+        const asset::SceneNode& node = scene_.nodes[index];
+        if (!node.inScene || node.parent < 0 ||
+            static_cast<std::size_t>(node.parent) >= nodeCount) {
+            continue;
+        }
+        const std::size_t parent = static_cast<std::size_t>(node.parent);
+        childIndex[childCursor[parent]++] = static_cast<std::uint32_t>(index);
+    }
+    std::vector<std::size_t> subtree;
+    const auto collect = [&](std::size_t root) {
+        subtree.clear();
+        if (root >= nodeCount || !scene_.nodes[root].inScene) {
+            return;
+        }
+        subtree.push_back(root);
+        for (std::size_t cursor = 0; cursor < subtree.size(); ++cursor) {
+            const std::size_t node = subtree[cursor];
+            for (std::uint32_t child = childStart[node]; child < childStart[node + 1u]; ++child) {
+                subtree.push_back(childIndex[child]);
+            }
+        }
+    };
+
     std::vector<asset::AnimationLayer> layers;
-    std::vector<int> covered;
+    std::vector<char> coveredMask(nodeCount, 0);
+    bool anyCovered = false;
+    const auto markCovered = [&](std::size_t root) {
+        collect(root);
+        for (const std::size_t member : subtree) {
+            coveredMask[member] = 1;
+            anyCovered = true;
+        }
+    };
     for (const AnimationSlot& slot : animationSlots_) {
         if (slot.node >= scene_.nodes.size() || !scene_.nodes[slot.node].inScene
             || slot.clip >= scene_.animations.size()) {
             continue;
         }
-        std::vector<std::size_t> subtree;
-        collectSubtreeNodes(slot.node, subtree);
-        for (const std::size_t member : subtree) {
-            covered.push_back(static_cast<int>(member));
-        }
+        markCovered(slot.node);
     }
     // M24: an entity with a clip-layer table owns its subtree exclusively; the
     // global clip and legacy slot must not write channels into it.
@@ -2879,22 +3049,18 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
         if (entity >= scene_.nodes.size() || !scene_.nodes[entity].inScene) {
             continue;
         }
-        std::vector<std::size_t> subtree;
-        collectSubtreeNodes(entity, subtree);
-        for (const std::size_t member : subtree) {
-            covered.push_back(static_cast<int>(member));
-        }
+        markCovered(entity);
     }
     if (animationIndex_ >= 0) {
         asset::AnimationLayer global;
         global.animation = &scene_.animations[static_cast<std::size_t>(animationIndex_)];
         global.time = editedPose ? editedAnimationTime_ : globalTime;
-        if (!covered.empty()) {
+        if (anyCovered) {
             std::vector<int> remaining;
-            const int nodeCount = static_cast<int>(scene_.nodes.size());
-            for (int i = 0; i < nodeCount; ++i) {
-                if (std::find(covered.begin(), covered.end(), i) == covered.end()) {
-                    remaining.push_back(i);
+            remaining.reserve(nodeCount);
+            for (std::size_t index = 0; index < nodeCount; ++index) {
+                if (coveredMask[index] == 0) {
+                    remaining.push_back(static_cast<int>(index));
                 }
             }
             global.nodes = std::move(remaining);
@@ -2913,8 +3079,7 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
             || slot.clip >= scene_.animations.size()) {
             continue;
         }
-        std::vector<std::size_t> subtree;
-        collectSubtreeNodes(slot.node, subtree);
+        collect(slot.node);
         std::vector<int> nodes;
         nodes.reserve(subtree.size());
         for (const std::size_t member : subtree) {
@@ -2924,6 +3089,7 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
         layer.animation = &scene_.animations[slot.clip];
         layer.time = layerTime;
         layer.nodes = std::move(nodes);
+        layer.nodeRemap = duplicateNodeMapFor(slot.node);
         layers.push_back(std::move(layer));
     }
     // M24 weighted / additive layer table. Layers are returned with base
@@ -2936,13 +3102,16 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
         }
         animationLayers_.collectLayers(static_cast<std::uint32_t>(entity),
             activeLayers);
-        std::vector<std::size_t> subtree;
-        collectSubtreeNodes(entity, subtree);
+        if (activeLayers.empty()) {
+            continue;
+        }
+        collect(entity);
         std::vector<int> nodes;
         nodes.reserve(subtree.size());
         for (const std::size_t member : subtree) {
             nodes.push_back(static_cast<int>(member));
         }
+        const std::unordered_map<int, int>* nodeRemap = duplicateNodeMapFor(entity);
         for (const animation::Layer& layer : activeLayers) {
             if (!layer.active || layer.clip >= scene_.animations.size()) {
                 continue;
@@ -2953,6 +3122,7 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
             evaluated.nodes = nodes;
             evaluated.weight = layer.weight;
             evaluated.additive = layer.additive();
+            evaluated.nodeRemap = nodeRemap;
             layers.push_back(std::move(evaluated));
         }
     }
@@ -3240,6 +3410,10 @@ void Renderer::finishStructuralEdit()
     ++visibilityStamp_;
     visibilityCache_.clear();
     lightsDirty_ = true;
+    // M25-02: an edit can add or drop nodes and skinned skeletons, so the pose
+    // tables (and with them the per-entity palettes) re-derive at the next
+    // drawn frame through the existing entity-write flush.
+    entityTransformsDirty_ = true;
     resetTaaHistory();
 }
 
@@ -3281,6 +3455,25 @@ bool Renderer::addEntityNode(int parent, uint32_t& out, std::string& error)
     return true;
 }
 
+const std::unordered_map<int, int>* Renderer::duplicateNodeMapFor(
+    std::size_t entity) const
+{
+    if (entity > 0xffffffffu) {
+        return nullptr;
+    }
+    const std::uint32_t key = static_cast<std::uint32_t>(entity);
+    const auto direct = duplicateNodeMaps_.find(key);
+    if (direct != duplicateNodeMaps_.end()) {
+        return &direct->second;
+    }
+    const auto owner = duplicateOwners_.find(key);
+    if (owner == duplicateOwners_.end()) {
+        return nullptr;
+    }
+    const auto found = duplicateNodeMaps_.find(owner->second);
+    return found == duplicateNodeMaps_.end() ? nullptr : &found->second;
+}
+
 bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::string& error)
 {
     if (!sceneReady_) {
@@ -3308,7 +3501,7 @@ bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::strin
     }
 
     // Pre-flight: the whole copy is refused before anything moves, so a
-    // skinned/morphed subtree or a full table leaves the scene untouched.
+    // morphed subtree or a full table leaves the scene untouched.
     std::vector<std::size_t> copiedPrimitives;
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         const asset::Primitive& primitive = scene_.primitives[index];
@@ -3317,8 +3510,8 @@ bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::strin
             inSubtree[static_cast<std::size_t>(primitive.node)] == 0) {
             continue;
         }
-        if (primitive.skin >= 0 || primitive.morph >= 0) {
-            error = "source subtree has a skinned or morphed primitive.";
+        if (primitive.morph >= 0) {
+            error = "source subtree has a morphed primitive.";
             return false;
         }
         // A chain's deeper levels never draw untagged; the copy keeps only the
@@ -3337,17 +3530,100 @@ bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::strin
         return false;
     }
 
+    // M25-02: plan one shared-buffer palette slice per copied skinned node.
+    // The plan runs against copies of the free list and high-water mark, so a
+    // budget refusal leaves the scene and the palette storage untouched.
+    struct PlannedPalette
+    {
+        std::size_t sourceNode = 0;
+        int skin = -1;
+        std::uint32_t matrixCount = 0;
+        std::uint32_t offset = 0;
+    };
+    std::vector<PlannedPalette> planned;
+    std::vector<char> plannedSourceNode(scene_.nodes.size(), 0);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> plannedFree =
+        skinPaletteFreeBlocks_;
+    std::uint32_t plannedHighWater = skinPaletteMatrixCount_;
+    if (skinningEnabled_) {
+        for (const std::size_t old : copiedPrimitives) {
+            const asset::Primitive& primitive = scene_.primitives[old];
+            if (primitive.skin < 0 || primitive.node < 0 ||
+                static_cast<std::size_t>(primitive.node) >= plannedSourceNode.size() ||
+                plannedSourceNode[static_cast<std::size_t>(primitive.node)] != 0) {
+                continue;
+            }
+            const std::size_t skinIndex = static_cast<std::size_t>(primitive.skin);
+            if (skinIndex >= scene_.skins.size()) {
+                continue;
+            }
+            const asset::Skin& skin = scene_.skins[skinIndex];
+            if (!skin.valid || skin.joints.empty() ||
+                skin.joints.size() != skin.inverseBindMatrices.size()) {
+                continue;
+            }
+            const std::uint32_t count = static_cast<std::uint32_t>(skin.joints.size());
+            if (count > asset::kMaxPaletteMatrices) {
+                error = "the skin palette matrix table is full (65536 entries).";
+                return false;
+            }
+            bool reused = false;
+            std::uint32_t offset = 0;
+            for (std::size_t block = 0; block < plannedFree.size(); ++block) {
+                if (plannedFree[block].second < count) {
+                    continue;
+                }
+                offset = plannedFree[block].first;
+                if (plannedFree[block].second == count) {
+                    plannedFree.erase(
+                        plannedFree.begin() + static_cast<std::ptrdiff_t>(block));
+                } else {
+                    plannedFree[block].first += count;
+                    plannedFree[block].second -= count;
+                }
+                reused = true;
+                break;
+            }
+            if (!reused) {
+                if (plannedHighWater + count > asset::kMaxPaletteMatrices) {
+                    error = "the skin palette matrix table is full (65536 entries).";
+                    return false;
+                }
+                offset = plannedHighWater;
+                plannedHighWater += count;
+            }
+            plannedSourceNode[static_cast<std::size_t>(primitive.node)] = 1;
+            planned.push_back(PlannedPalette{
+                static_cast<std::size_t>(primitive.node),
+                primitive.skin,
+                count,
+                offset });
+        }
+    }
+
     if (!waitForAllFences(error)) {
         return false;
     }
     // Grow the per-frame instance stream before the tables change, so an
-    // allocation failure leaves the edit unapplied.
+    // allocation failure leaves the edit unapplied. Runtime growth asks for
+    // headroom: one duplicate at a time would otherwise reallocate the stream
+    // on every call once the capacity matches the primitive count exactly.
     const std::size_t finalPrimitives =
         scene_.primitives.size() + copiedPrimitives.size();
-    if (finalPrimitives * 2u > instanceCapacity_ &&
-        !createInstanceBuffers(finalPrimitives, error)) {
+    if (finalPrimitives * 2u > instanceCapacity_) {
+        const std::size_t headroom =
+            finalPrimitives + finalPrimitives / 2u + 8u;
+        if (!createInstanceBuffers(headroom, error)) {
+            return false;
+        }
+    }
+    // The palette storage (and its GPU buffers) is grown here too: a failure
+    // still leaves every table as it was.
+    if (plannedHighWater > skinPaletteMatrixCount_ &&
+        !growSkinPaletteStorage(plannedHighWater, error)) {
         return false;
     }
+    skinPaletteFreeBlocks_ = plannedFree;
 
     // The "not copied" sentinel must not collide with a real index: the first
     // copy always lands exactly at the pre-append table size, so a size-based
@@ -3380,14 +3656,18 @@ bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::strin
         asset::Primitive copy = scene_.primitives[old];
         const std::size_t owner = static_cast<std::size_t>(copy.node);
         copy.node = static_cast<int>(remap[owner]);
-        // The copy is static and always draws its root level: the source's
-        // palette, morph weights and chain membership do not transfer.
-        copy.skin = -1;
+        // M25-02: a skinned copy keeps its skin and gets its own palette slice
+        // below; morph weights and chain membership still do not transfer.
+        if (!skinningEnabled_ || copy.skin < 0) {
+            copy.skin = -1;
+        }
         copy.morph = -1;
         copy.morphWeightBase = 0;
         copy.morphWeightCount = 0;
-        copy.jointBoundsMin.clear();
-        copy.jointBoundsMax.clear();
+        if (copy.skin < 0) {
+            copy.jointBoundsMin.clear();
+            copy.jointBoundsMax.clear();
+        }
         copy.lod = -1;
         copy.lodLevel = 0;
         copy.enabled = true;
@@ -3404,6 +3684,64 @@ bool Renderer::duplicateEntityNode(std::size_t source, uint32_t& out, std::strin
     if (primitivePaletteOffsets_.size() == firstNewPrimitive) {
         primitivePaletteOffsets_.insert(
             primitivePaletteOffsets_.end(), appended, kNoSkinPalette);
+    }
+    // M25-02: register one palette range per copied skinned node, its joints
+    // remapped onto the copy's skeleton, and point the copied primitives at it.
+    std::unordered_map<int, std::uint32_t> paletteOffsetByNewNode;
+    for (const PlannedPalette& plan : planned) {
+        const std::size_t newNode = remap[plan.sourceNode];
+        SkinPaletteRange range;
+        range.node = static_cast<int>(newNode);
+        range.skin = plan.skin;
+        range.offset = plan.offset;
+        range.matrixCount = plan.matrixCount;
+        const asset::Skin& skin = scene_.skins[static_cast<std::size_t>(plan.skin)];
+        range.joints.reserve(plan.matrixCount);
+        for (const int joint : skin.joints) {
+            const std::size_t jointNode = joint >= 0
+                ? static_cast<std::size_t>(joint) : remap.size();
+            range.joints.push_back(
+                jointNode < remap.size() && remap[jointNode] != noRemap
+                    ? static_cast<int>(remap[jointNode]) : joint);
+        }
+        paletteOffsetByNewNode.emplace(range.node, range.offset);
+        skinPaletteRanges_.push_back(std::move(range));
+    }
+    for (std::size_t index = firstNewPrimitive; index < scene_.primitives.size(); ++index) {
+        const asset::Primitive& primitive = scene_.primitives[index];
+        if (primitive.skin < 0 || primitive.node < 0 ||
+            index >= primitivePaletteOffsets_.size()) {
+            continue;
+        }
+        const auto found = paletteOffsetByNewNode.find(primitive.node);
+        if (found != paletteOffsetByNewNode.end()) {
+            primitivePaletteOffsets_[index] = found->second;
+        }
+    }
+    // M25-02: node map of the duplicated skeleton, so clips authored on the
+    // prototype resolve onto the copy's joints through the M24 layer mixer.
+    const bool tracksSkeleton =
+        !planned.empty() || duplicateNodeMapFor(source) != nullptr;
+    if (tracksSkeleton) {
+        std::unordered_map<int, int> nodeMap;
+        nodeMap.reserve(subtree.size() + 8u);
+        for (const std::size_t oldNode : subtree) {
+            nodeMap.emplace(static_cast<int>(oldNode), static_cast<int>(remap[oldNode]));
+        }
+        if (const std::unordered_map<int, int>* sourceMap = duplicateNodeMapFor(source)) {
+            for (const auto& entry : *sourceMap) {
+                const std::size_t mapped = entry.second >= 0
+                    ? static_cast<std::size_t>(entry.second) : remap.size();
+                if (mapped < remap.size() && remap[mapped] != noRemap) {
+                    nodeMap[entry.first] = static_cast<int>(remap[mapped]);
+                }
+            }
+        }
+        const std::uint32_t root = static_cast<std::uint32_t>(remap[source]);
+        duplicateNodeMaps_[root] = std::move(nodeMap);
+        for (const std::size_t oldNode : subtree) {
+            duplicateOwners_[static_cast<std::uint32_t>(remap[oldNode])] = root;
+        }
     }
     if (morphBlockRanges_.size() == firstNewPrimitive) {
         morphBlockRanges_.insert(morphBlockRanges_.end(), appended, MorphBlockRange{});
@@ -3461,6 +3799,28 @@ bool Renderer::removeEntityNode(std::size_t node, std::string& error)
             static_cast<std::size_t>(primitive.node) < removed.size() &&
             removed[static_cast<std::size_t>(primitive.node)] != 0) {
             primitive.enabled = false;
+        }
+    }
+    // M25-02: return the removed skeletons' palette slices to the free list and
+    // drop their node maps, so a create/destroy loop reuses the same storage.
+    for (auto it = skinPaletteRanges_.begin(); it != skinPaletteRanges_.end();) {
+        if (it->node >= 0 && static_cast<std::size_t>(it->node) < removed.size() &&
+            removed[static_cast<std::size_t>(it->node)] != 0) {
+            releaseSkinPaletteRange(*it);
+            it = skinPaletteRanges_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const std::size_t member : subtree) {
+        duplicateNodeMaps_.erase(static_cast<std::uint32_t>(member));
+    }
+    for (auto it = duplicateOwners_.begin(); it != duplicateOwners_.end();) {
+        if (static_cast<std::size_t>(it->first) < removed.size() &&
+            removed[static_cast<std::size_t>(it->first)] != 0) {
+            it = duplicateOwners_.erase(it);
+        } else {
+            ++it;
         }
     }
     finishStructuralEdit();
@@ -4050,13 +4410,23 @@ std::vector<std::size_t> Renderer::entityTouchingClips(std::size_t entity) const
     }
     std::vector<std::size_t> subtree;
     collectSubtreeNodes(entity, subtree);
+    // M25-02: a duplicated skeleton resolves its prototype's channel nodes
+    // onto its own joints, so it reports the same touching clips as its source.
+    const std::unordered_map<int, int>* nodeRemap = duplicateNodeMapFor(entity);
     for (std::size_t clip = 0; clip < scene_.animations.size(); ++clip) {
         const bool touches = std::any_of(
             scene_.animations[clip].channels.begin(),
             scene_.animations[clip].channels.end(),
-            [&subtree](const asset::AnimationChannel& channel) {
-                return channel.node >= 0 && std::find(subtree.begin(),
-                    subtree.end(), static_cast<std::size_t>(channel.node))
+            [&subtree, nodeRemap](const asset::AnimationChannel& channel) {
+                int node = channel.node;
+                if (nodeRemap != nullptr) {
+                    const auto found = nodeRemap->find(node);
+                    if (found != nodeRemap->end()) {
+                        node = found->second;
+                    }
+                }
+                return node >= 0 && std::find(subtree.begin(),
+                    subtree.end(), static_cast<std::size_t>(node))
                     != subtree.end();
             });
         if (touches) {
@@ -6592,7 +6962,7 @@ bool Renderer::createSkinPaletteBuffers(std::string& error)
             return false;
         }
         frame.skinPaletteTransfer = gpu::TransferBuffer(device_->handle(), transfer);
-        if (taaEnabled_ && !frame.prevSkinPaletteBuffer) {
+        if (taaEnabled_) {
             SDL_GPUBuffer* prevBuffer = SDL_CreateGPUBuffer(
                 device_->handle(), &bufferInfo);
             if (!prevBuffer) {
@@ -6606,6 +6976,9 @@ bool Renderer::createSkinPaletteBuffers(std::string& error)
     }
 
     uploadedBytes_ += byteSize * static_cast<Uint32>(frames_.size());
+    // Fresh GPU buffers have undefined contents: every frame slot owes a full
+    // upload before it draws through the palette again.
+    markAllSkinPaletteDirty();
     return true;
 }
 
@@ -6614,9 +6987,31 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
     if (!frame.skinPaletteBuffer || skinPaletteScratch_.empty()) {
         return true;
     }
-
+    const std::size_t slot = static_cast<std::size_t>(&frame - frames_.data());
+    SkinPaletteDirty& dirty = skinPaletteDirty_[
+        slot < skinPaletteDirty_.size() ? slot : skinPaletteDirty_.size() - 1];
+    if (dirty.empty()) {
+        // M25-02: an idle frame (nothing moved, or no entity changed) sends no
+        // palette bytes at all; log the transition once.
+        if (lastSkinPaletteUploadBytes_ != 0) {
+            logInfo("Skinning: palette upload idle (0 B of %zu matrix/matrices cached)",
+                skinPaletteScratch_.size());
+            lastSkinPaletteUploadBytes_ = 0;
+        }
+        return true;
+    }
+    if (dirty.end > skinPaletteScratch_.size()) {
+        dirty.end = static_cast<std::uint32_t>(skinPaletteScratch_.size());
+    }
+    if (dirty.first >= dirty.end) {
+        dirty.clear();
+        return true;
+    }
+    const Uint32 firstMatrix = dirty.first;
+    const Uint32 byteOffset =
+        firstMatrix * static_cast<Uint32>(sizeof(glm::mat4));
     const Uint32 byteSize =
-        static_cast<Uint32>(skinPaletteScratch_.size() * sizeof(glm::mat4));
+        (dirty.end - dirty.first) * static_cast<Uint32>(sizeof(glm::mat4));
     void* mapped = SDL_MapGPUTransferBuffer(
         device_->handle(),
         frame.skinPaletteTransfer.get(),
@@ -6625,7 +7020,10 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
         logError("SDL_MapGPUTransferBuffer failed for the skin palette: %s", SDL_GetError());
         return false;
     }
-    std::memcpy(mapped, skinPaletteScratch_.data(), byteSize);
+    std::memcpy(
+        mapped,
+        skinPaletteScratch_.data() + firstMatrix,
+        byteSize);
     SDL_UnmapGPUTransferBuffer(device_->handle(), frame.skinPaletteTransfer.get());
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
@@ -6639,10 +7037,23 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
     source.offset = 0;
     SDL_GPUBufferRegion destination{};
     destination.buffer = frame.skinPaletteBuffer.get();
-    destination.offset = 0;
+    destination.offset = byteOffset;
     destination.size = byteSize;
     SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
     SDL_EndGPUCopyPass(copyPass);
+    dirty.clear();
+    const Uint32 fullBytes =
+        static_cast<Uint32>(skinPaletteScratch_.size() * sizeof(glm::mat4));
+    if (byteSize != lastSkinPaletteUploadBytes_) {
+        if (byteSize >= fullBytes) {
+            logInfo("Skinning: palette upload %u B (all %zu matrix/matrices)",
+                byteSize, skinPaletteScratch_.size());
+        } else {
+            logInfo("Skinning: palette upload %u B (dirty range of %zu matrix/matrices)",
+                byteSize, skinPaletteScratch_.size());
+        }
+        lastSkinPaletteUploadBytes_ = byteSize;
+    }
     return true;
 }
 

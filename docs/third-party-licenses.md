@@ -156,7 +156,7 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 
 ## 5. 样例资产逐项记录
 
-`assets/`（60 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 180 份、23,464,555 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
+`assets/`（60 份）、`tests/fixtures/`（119 份）与 `tests/outside.png`（1 份，escape-root 守卫用例的被引用图，**故意**落在资产根之外）共 180 份、23,520,683 字节，全部由本项目的生成脚本、手写 JSON 夹具产出，唯一例外是 `assets/textures/checker.bmp`——它在仓库初始提交里就存在、由本项目绘制，**没有任何模型或贴图来自外部下载**，因此第三方义务只来自代码。`out/make_transparency_stress.py` 写的是 `out/transparency_stress.glb`，一次性实验产物、不随包交付，不在普查里。
 
 | 文件 | 字节 | 来源 | 权利归属 |
 | --- | --- | --- | --- |
@@ -168,7 +168,7 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 | `assets/models/draco_showcase_raw.glb` | 824408 | `tools/generate_draco_assets.py` | 本项目 |
 | `assets/models/external/.gitkeep` | 0 | 空目录占位文件 | 本项目 |
 | `assets/models/instance_showcase.glb` | 37440 | `tools/generate_test_assets.py` | 本项目 |
-| `assets/models/instance_stress.glb` | 21340 | `tools/generate_m24_m25_assets.py` | 本项目 |
+| `assets/models/instance_stress.glb` | 77468 | `tools/generate_m24_m25_assets.py` | 本项目 |
 | `assets/models/ktx2_showcase.glb` | 294328 | `tools/generate_ktx2_assets.py` | 本项目 |
 | `assets/models/ktx2_showcase_png.glb` | 294280 | `tools/generate_ktx2_assets.py` | 本项目 |
 | `assets/models/light_probe.glb` | 2060 | `tools/generate_test_assets.py` | 本项目 |

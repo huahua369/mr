@@ -346,7 +346,7 @@ void evaluateLayeredPose(
             continue;
         }
         applyAnimationChannels(scene, *layer.animation, layer.time, layer.nodes,
-            pose, layer.weight, layer.additive);
+            pose, layer.weight, layer.additive, layer.nodeRemap);
     }
     composeWorldPose(scene, pose);
 }
@@ -358,10 +358,18 @@ void applyAnimationChannels(
     const std::vector<int>& nodes,
     AnimationPose& pose,
     float weight,
-    bool additive)
+    bool additive,
+    const std::unordered_map<int, int>* nodeRemap)
 {
     const std::size_t nodeCount = scene.nodes.size();
     const bool filter = !nodes.empty();
+    const auto resolve = [nodeRemap](int node) {
+        if (nodeRemap == nullptr) {
+            return node;
+        }
+        const auto it = nodeRemap->find(node);
+        return it == nodeRemap->end() ? node : it->second;
+    };
     const auto wanted = [&nodes](int node) {
         return std::find(nodes.begin(), nodes.end(), node) != nodes.end();
     };
@@ -369,13 +377,17 @@ void applyAnimationChannels(
     const bool exact = !additive && w >= 1.0f;
 
     for (const AnimationChannel& channel : animation.channels) {
-        if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= nodeCount) {
+        if (channel.node < 0) {
             continue;
         }
-        if (filter && !wanted(channel.node)) {
+        const int mapped = resolve(channel.node);
+        if (mapped < 0 || static_cast<std::size_t>(mapped) >= nodeCount) {
             continue;
         }
-        const std::size_t node = static_cast<std::size_t>(channel.node);
+        if (filter && !wanted(mapped)) {
+            continue;
+        }
+        const std::size_t node = static_cast<std::size_t>(mapped);
         if (channel.path == AnimationPath::Weights) {
             if (node >= scene.nodeMorphWeights.size()) {
                 continue;

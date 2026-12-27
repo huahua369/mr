@@ -231,7 +231,7 @@
 
 **M24 验收**：新夹具行走 / 奔跑循环、带命名事件关键帧的 clip；门禁 `out/m24-verify.sh`，宿主臂 `--taa-layers`，ctypes 臂 `taa-layers`；粒子与透明不入运动矢量的像素断言；角色横穿镜头的残影指标；混合姿态与离线参考在容差内；同 dt / seed 序列事件序逐行一致；单 clip 旧路径逐字节不变。
 
-> **实施与验收（2026-12-27）**：上述 7 符号、4 结构体、2 CLI 旗标、夹具 `assets/models/animation_layers.glb`（26,264 B）与门禁全部落地；累计 C ABI 达到规划表的 **151**（含 M26 / M27），`ci_shader_census` **164 = 82 + 82**、`check_docs` **105 README 表旗标（加 `--help` 共 106）**、`check_licenses` 180 份资产 / 23,464,555 B。motion prepass 采用与 `scene.slang` 一致的顶点输入 + `StructuredBuffer<MotionDrawVS>` 按 `SV_InstanceID` 索引以规避 D3D12 根签名失配；`createSkinPaletteBuffers()` 在 `taaEnabled_` 时补齐 `prevSkinPaletteBuffer` 双缓冲。TAA 仍要求 `msaa == 1`，开启后基线更新为新基线 `e9fae8b5085ad71f550f3dd3dabe3f4e`，默认关闭时历史 720p 像素 `3c494bde0b94c811178b775e63641379` 不变。逐项读数见 `docs/implementation-checklist.md` 的 M24 节与架构 §5.74。
+> **实施与验收（2026-12-27）**：上述 7 符号、4 结构体、2 CLI 旗标、夹具 `assets/models/animation_layers.glb`（26,264 B）与门禁全部落地；累计 C ABI 达到规划表的 **151**（含 M26 / M27），`ci_shader_census` **164 = 82 + 82**、`check_docs` **105 README 表旗标（加 `--help` 共 106）**、`check_licenses` 180 份资产 / 23,520,683 B（M25-02 后 `instance_stress.glb` 77,468 B）。motion prepass 采用与 `scene.slang` 一致的顶点输入 + `StructuredBuffer<MotionDrawVS>` 按 `SV_InstanceID` 索引以规避 D3D12 根签名失配；`createSkinPaletteBuffers()` 在 `taaEnabled_` 时补齐 `prevSkinPaletteBuffer` 双缓冲。TAA 仍要求 `msaa == 1`，开启后基线更新为新基线 `e9fae8b5085ad71f550f3dd3dabe3f4e`，默认关闭时历史 720p 像素 `3c494bde0b94c811178b775e63641379` 不变。逐项读数见 `docs/implementation-checklist.md` 的 M24 节与架构 §5.74。
 
 ## 6. M25 实例化、遮挡剔除与增量结构编辑
 
@@ -265,7 +265,7 @@
 
 **M25 验收**：新夹具 10k 静态实例 + 1,000 蒙皮实体；门禁 `out/m25-verify.sh`，宿主臂 `--instances`，ctypes 臂 `instances`；1080p 4× 主档预算；60 FPS 下每秒 100 次结构编辑 p99 帧时达标、`--gpu-debug` 0 验证错误、账本 0 泄漏；遮挡关闭时与 M24 基线像素一致；蒙皮合批前后画面一致（同姿态参考）。
 
-> **实施与验收（2026-12-27）**：上述 5 符号、2 结构体、1 CLI 旗标、夹具 `assets/models/instance_stress.glb`（21,340 B）与门禁全部落地；实例组进入 opaque / shadow draw list、逐实例颜色经 `SceneDrawVS`（152 B）与 `scene.slang` location 14 生效；真实 GPU HZB 采用上一帧单样本深度 4×4 max reduction + compute 保守剔除 + indirect indexed draw，MSAA ≠ 1 时 `occlusion_culling` 请求返回 `MR_ERR_UNAVAILABLE`。开启 HZB 时深度纹理追加 `SAMPLER` usage 引发目标重建，off/on 之间实测 18 px 边缘差且 `occlusion-culled=0`，未误剔可见大批量。1000 级同原型蒙皮实体统一调色板合批（M25-02）仍未实施，登记为未达成项。逐项读数见 `docs/implementation-checklist.md` 的 M25 节与架构 §5.75。
+> **实施与验收（2026-12-27）**：上述 5 符号、2 结构体、1 CLI 旗标、夹具 `assets/models/instance_stress.glb`（M25-02 后 77,468 B）与门禁全部落地；实例组进入 opaque / shadow draw list、逐实例颜色经 `SceneDrawVS`（152 B）与 `scene.slang` location 14 生效；真实 GPU HZB 采用上一帧单样本深度 4×4 max reduction + compute 保守剔除 + indirect indexed draw，MSAA ≠ 1 时 `occlusion_culling` 请求返回 `MR_ERR_UNAVAILABLE`。开启 HZB 时深度纹理追加 `SAMPLER` usage 引发目标重建，off/on 之间实测 18 px 边缘差且 `occlusion-culled=0`，未误剔可见大批量。1000 级同原型蒙皮实体统一调色板合批（M25-02）同日续落：不新增公开符号，`mr_entity_duplicate` 接受 skinned 子树（仅 morph 仍拒 `MR_ERR_UNAVAILABLE`），副本在共享调色板 storage buffer 分配自己的 range 并经 `duplicateNodeMaps_` / `AnimationLayer::nodeRemap` 解析原型 clip（M24 4 层混合在副本上可用），上传统一为脏区间（静止 0 B / 仅原型 2,816 B / 全量 1,922,816 B）；1000 × 30 关节副本 30,044 矩阵（7.34 MiB，开 TAA 11.00 MiB）、500 × 10 关节 5,044 矩阵（1.23 MiB / 1.85 MiB），1000 × 30 与 500 × 10 两档 1080p 墙钟 mean 16.20–16.64 ms 与 16.61 ms，`draw_calls 19 -> 19`、`instances 5 -> 1005`、`shadow_instances 5 -> 1005`，四臂（宿主 / ctypes × D3D12 / Vulkan 与 Debug / `MR_GPU_DEBUG=1`）PASS、0 验证错误、账本 0 live。逐项读数见 `docs/implementation-checklist.md` 的 M25 节与架构 §5.75。
 
 ## 7. M26 天空 / IBL 运行期重烘
 

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -130,6 +131,10 @@ struct AnimationLayer
     // overwrite path bit for bit.
     float weight = 1.0f;
     bool additive = false;
+    // M25-02: optional template-node -> copy-node map applied to every channel
+    // before the `nodes` filter, so a clip authored on the prototype drives a
+    // duplicated skeleton. Null keeps the identity.
+    const std::unordered_map<int, int>* nodeRemap = nullptr;
 };
 
 void evaluateLayeredPose(
@@ -151,6 +156,7 @@ void applyAnimationChannels(
     const std::vector<int>& nodes,
     AnimationPose& pose,
     float weight = 1.0f,
-    bool additive = false);
+    bool additive = false,
+    const std::unordered_map<int, int>* nodeRemap = nullptr);
 
 }

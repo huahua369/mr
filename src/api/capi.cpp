@@ -100,7 +100,7 @@ MrResult structureFailure(const char* entry, const std::string& error)
         return resultForFailure(error);
     }
     if (error == "there is no imported scene." || error == "a load is pending." ||
-        error == "source subtree has a skinned or morphed primitive." ||
+        error == "source subtree has a morphed primitive." ||
         error.find("table is full") != std::string::npos) {
         return MR_ERR_UNAVAILABLE;
     }
