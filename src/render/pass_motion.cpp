@@ -219,7 +219,7 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
 {
     if (!taaEnabled_ || !frame.motionTarget || !frame.motionDrawBuffer ||
         !frame.motionDrawTransfer || !motionFragmentShader_ ||
-        opaqueBatches.empty()) {
+        frame.motionDrawCapacity == 0u || opaqueBatches.empty()) {
         motionHistoryValid_ = false;
         return;
     }
@@ -230,9 +230,32 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
 
     // Reconstruct the primitive index for every opaque instance by matching
     // the same key order buildDrawList used, then pair its current transform
-    // with the previous frame's recorded world transform.
-    std::vector<shader::MotionDrawVS> motionScratch;
-    motionScratch.reserve(instanceScratch_.size());
+    // with the previous frame's recorded world transform. Slots are addressed
+    // absolutely: static instances live in instanceScratch_, groups start at
+    // their ring base, so motionDraws[SV_InstanceID] lines up with both vertex
+    // streams.
+    const std::uint32_t motionLimit = frame.motionDrawCapacity;
+    std::uint32_t maxSlot = 0u;
+    for (const InstanceBatch& batch : opaqueBatches) {
+        if (batch.instanceCount == 0u) {
+            continue;
+        }
+        if (batch.group != 0u) {
+            const instances::Group* group = instanceGroups_.find(batch.group);
+            if (!group || group->transforms.empty()) {
+                continue;
+            }
+            maxSlot = std::max(maxSlot, batch.firstInstance +
+                static_cast<std::uint32_t>(group->transforms.size()));
+        } else {
+            maxSlot = std::max(maxSlot, batch.firstInstance + batch.instanceCount);
+        }
+    }
+    if (maxSlot == 0u || maxSlot > motionLimit) {
+        motionHistoryValid_ = false;
+        return;
+    }
+    std::vector<shader::MotionDrawVS> motionScratch(maxSlot);
     for (const InstanceBatch& batch : opaqueBatches) {
         std::vector<std::uint32_t> primitives;
         for (const DrawItem& item : opaqueDraws_) {
@@ -247,9 +270,41 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
                 primitives.push_back(item.primitive);
             }
         }
+        if (batch.group != 0u) {
+            // Instance groups carry their own transforms; primitives are never
+            // skinned or morphed, so only the model block is rebuilt here.
+            const instances::Group* group = instanceGroups_.find(batch.group);
+            if (!group) {
+                continue;
+            }
+            const std::uint32_t count = std::min<std::uint32_t>(
+                batch.instanceCount,
+                static_cast<std::uint32_t>(group->transforms.size()));
+            for (std::uint32_t index = 0; index < count; ++index) {
+                const std::uint32_t slot = batch.firstInstance + index;
+                if (slot >= motionLimit) {
+                    break;
+                }
+                const shader::SceneDrawVS current =
+                    makeInstancePayload(group->transforms[index]);
+                shader::MotionDrawVS draw{};
+                draw.model = current.model;
+                draw.previousModel = current.model;
+                draw.skinOffset = 0u;
+                draw.previousSkinOffset = 0u;
+                draw.morphOffset = 0xffffffffu;
+                draw.previousMorphOffset = 0xffffffffu;
+                if (motionHistoryValid_ && index < primitives.size() &&
+                    primitives[index] < prevPrimitiveWorlds_.size()) {
+                    draw.previousModel = prevPrimitiveWorlds_[primitives[index]];
+                }
+                motionScratch[slot] = draw;
+            }
+            continue;
+        }
         for (std::uint32_t index = 0; index < batch.instanceCount; ++index) {
             const std::uint32_t slot = batch.firstInstance + index;
-            if (slot >= instanceScratch_.size() || index >= primitives.size()) {
+            if (slot >= instanceScratch_.size() || slot >= motionLimit) {
                 continue;
             }
             const shader::SceneDrawVS& current = instanceScratch_[slot];
@@ -270,17 +325,10 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
                 draw.morphOffset = current.morphOffset;
                 draw.previousMorphOffset = current.morphOffset;
             }
-            // Instance-group slots have no matching scene primitive: they stay
-            // static between frames so TAA reprojects them by camera motion only.
-            motionScratch.push_back(draw);
+            motionScratch[slot] = draw;
         }
     }
-    if (motionScratch.empty()) {
-        motionHistoryValid_ = false;
-        return;
-    }
-    if (motionScratch.size() > std::max<std::size_t>(64u, instanceCapacity_) ||
-        prevSkinPaletteScratch_.size() > skinPaletteMatrixCount_ ||
+    if (prevSkinPaletteScratch_.size() > skinPaletteMatrixCount_ ||
         prevMorphStateScratch_.size() > morphStateFloat4Count_) {
         motionHistoryValid_ = false;
         return;
@@ -394,8 +442,6 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
 
     SDL_GPUBufferBinding vertexBuffers[2]{};
     vertexBuffers[0].buffer = vertexBuffer_;
-    vertexBuffers[1].buffer = frame.instanceBuffer.get();
-    std::uint32_t slot = 0;
     for (const InstanceBatch& batch : opaqueBatches) {
         const VertexVariant variant =
             variantFor(batch.key.skinned, batch.key.morphed);
@@ -403,13 +449,19 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
             motionPipelines_[static_cast<std::size_t>(variant) * 2u +
                 (batch.key.doubleSided ? 1u : 0u)];
         if (!pipeline) {
-            slot += batch.instanceCount;
             continue;
         }
+        SDL_GPUBuffer* instanceStream = batch.group != 0u
+            ? frame.groupInstanceBuffer.get()
+            : sceneInstances_.buffer.get();
+        if (!variantSkinned(variant) && !instanceStream) {
+            continue;
+        }
+        vertexBuffers[1].buffer = instanceStream;
+        vertexBuffers[1].offset = 0;
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
         vertexBuffers[0].offset = 0;
-        vertexBuffers[1].offset = 0;
         SDL_BindGPUVertexBuffers(
             pass, 0, vertexBuffers, variantSkinned(variant) ? 1u : 2u);
 
@@ -448,9 +500,8 @@ void Renderer::recordMotionPass(SDL_GPUCommandBuffer* command,
         sampler.sampler = resolveSampler(material.baseColorTexture);
         SDL_BindGPUFragmentSamplers(pass, 0, &sampler, 1);
         SDL_DrawGPUIndexedPrimitives(pass, batch.key.indexCount,
-            batch.instanceCount, batch.key.firstIndex, 0, slot);
+            batch.instanceCount, batch.key.firstIndex, 0, batch.firstInstance);
         ++lastDrawCalls_;
-        slot += batch.instanceCount;
     }
     SDL_EndGPURenderPass(pass);
 }

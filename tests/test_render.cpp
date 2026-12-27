@@ -2789,6 +2789,96 @@ static void testSkinPaletteDirty()
         "clear empties a full-palette record");
 }
 
+static void testInstanceGroupSlots()
+{
+    using namespace mr::instances;
+    check(kInstanceSlots == 2u, "two frames in flight give the instance ring two slots");
+    check(kNoGroupBase == 0xffffffffu, "an unallocated group base is the sentinel");
+
+    Registry registry;
+    GroupDesc desc;
+    desc.prototype = 0u;
+    desc.maxInstances = 8u;
+    std::uint32_t id = 0u;
+    std::string error;
+    check(registry.create(desc, { 0u }, glm::vec3(0.0f), glm::vec3(1.0f), id, error),
+        "instance group creation succeeds");
+    Group* group = registry.find(id);
+    check(group != nullptr && group->base == kNoGroupBase && group->capacity == 0u &&
+        group->slots[0].resident == 0u && group->slots[1].resident == 0u,
+        "a new instance group owns no ring region and no resident slots");
+
+    const std::array<Transform, 4> full{ Transform{ glm::vec3(0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(1.0f), glm::vec4(1.0f) },
+        Transform{ glm::vec3(1.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(1.0f), glm::vec4(1.0f) },
+        Transform{ glm::vec3(2.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(1.0f), glm::vec4(1.0f) },
+        Transform{ glm::vec3(3.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(1.0f), glm::vec4(1.0f) } };
+    check(registry.setTransforms(id, full.data(), 4u, error),
+        "setTransforms accepts valid transforms");
+    group = registry.find(id);
+    check(group != nullptr && group->transforms.size() == 4u,
+        "setTransforms stores the instance transforms");
+    for (const SlotResidency& slot : group->slots) {
+        check(slot.dirty.spanCount() == 1u && slot.dirty.spanAt(0).first == 0u &&
+            slot.dirty.spanAt(0).end == 4u && slot.dirty.totalMatrices() == 4u,
+            "setTransforms marks the full range in every ring slot");
+    }
+
+    // Once each slot has already uploaded the full group, an incremental edit
+    // touches only its own span in both slots.
+    for (SlotResidency& slot : group->slots) {
+        slot.dirty.clear();
+        slot.resident = 4u;
+    }
+    const std::array<Transform, 2> patch{ full[1], full[2] };
+    check(registry.updateTransforms(id, 1u, patch.data(), 2u, error),
+        "updateTransforms accepts an in-range patch");
+    group = registry.find(id);
+    for (const SlotResidency& slot : group->slots) {
+        check(slot.dirty.spanCount() == 1u && slot.dirty.spanAt(0).first == 1u &&
+            slot.dirty.spanAt(0).end == 3u && slot.resident == 4u,
+            "updateTransforms marks only the dirty instance span in every slot");
+    }
+
+    const std::array<Transform, 2> outOfRange{ full[0], full[1] };
+    check(!registry.updateTransforms(id, 3u, outOfRange.data(), 2u, error),
+        "an update past the instance count is refused");
+    check(!registry.updateTransforms(id, 0u, full.data(), 5u, error),
+        "an update larger than the group is refused");
+    group = registry.find(id);
+    for (const SlotResidency& slot : group->slots) {
+        check(slot.dirty.spanCount() == 1u && slot.dirty.spanAt(0).first == 1u &&
+            slot.dirty.spanAt(0).end == 3u,
+            "a refused update leaves the recorded dirty spans untouched");
+    }
+
+    // Only the slot that consumed its spans forgets them; the other keeps the
+    // edit for its next frame in flight.
+    group->slots[0].dirty.clear();
+    check(group->slots[1].dirty.spanCount() == 1u &&
+        group->slots[1].dirty.spanAt(0).first == 1u,
+        "consuming one ring slot keeps the other slot's pending spans");
+    check(registry.updateTransforms(id, 0u, outOfRange.data(), 1u, error),
+        "a one-instance update succeeds");
+    group = registry.find(id);
+    check(group->slots[0].dirty.spanCount() == 1u &&
+        group->slots[0].dirty.spanAt(0).first == 0u && group->slots[0].dirty.spanAt(0).end == 1u &&
+        group->slots[1].dirty.spanCount() == 1u &&
+        group->slots[1].dirty.spanAt(0).first == 0u && group->slots[1].dirty.spanAt(0).end == 3u,
+        "each ring slot tracks its own pending spans");
+
+    check(registry.setTransforms(id, full.data(), 2u, error),
+        "setTransforms accepts a shrink");
+    group = registry.find(id);
+    for (const SlotResidency& slot : group->slots) {
+        check(slot.dirty.spanCount() == 1u && slot.dirty.spanAt(0).first == 0u &&
+            slot.dirty.spanAt(0).end == 2u,
+            "a shrunk group re-marks the full remaining range in every slot");
+    }
+
+    check(registry.destroy(id, error), "destroy removes the group");
+    check(registry.find(id) == nullptr, "a destroyed group is no longer addressable");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2821,6 +2911,7 @@ int main()
     testWaterContract();
     testAnimationLayersAndEvents();
     testSkinPaletteDirty();
+    testInstanceGroupSlots();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

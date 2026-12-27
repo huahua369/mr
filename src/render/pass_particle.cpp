@@ -665,7 +665,8 @@ void Renderer::renderParticleDepthPass(
     if (!opaqueBatches_.empty()) {
         SDL_GPUBufferBinding vertexBindings[2]{};
         vertexBindings[0].buffer = vertexBuffer_;
-        vertexBindings[1].buffer = frame.instanceBuffer.get();
+        vertexBindings[1].buffer = sceneInstances_.buffer.get();
+        SDL_GPUBuffer* boundInstances = sceneInstances_.buffer.get();
         SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
         SDL_GPUBufferBinding indexBinding{};
         indexBinding.buffer = indexBuffer_;
@@ -680,6 +681,19 @@ void Renderer::renderParticleDepthPass(
                 shadowPipelines_[static_cast<std::size_t>(variant)];
             if (!pipeline) {
                 continue;
+            }
+            SDL_GPUBuffer* wanted = batch.group != 0u
+                ? frame.groupInstanceBuffer.get()
+                : sceneInstances_.buffer.get();
+            if (!wanted) {
+                continue;
+            }
+            if (wanted != boundInstances) {
+                SDL_GPUBufferBinding rebind[2]{};
+                rebind[0].buffer = vertexBuffer_;
+                rebind[1].buffer = wanted;
+                SDL_BindGPUVertexBuffers(renderPass, 0, rebind, 2);
+                boundInstances = wanted;
             }
             if (pipeline != currentPipeline) {
                 SDL_BindGPUGraphicsPipeline(renderPass, pipeline);

@@ -43,7 +43,8 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
         if (drawScene) {
             SDL_GPUBufferBinding vertexBindings[2]{};
             vertexBindings[0].buffer = vertexBuffer_;
-            vertexBindings[1].buffer = frame.instanceBuffer.get();
+            vertexBindings[1].buffer = sceneInstances_.buffer.get();
+            SDL_GPUBuffer* boundInstances = sceneInstances_.buffer.get();
             SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
             SDL_GPUBufferBinding indexBinding{};
@@ -58,6 +59,17 @@ void Renderer::renderShadowPass(SDL_GPUCommandBuffer* command, FrameResources& f
             SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
             std::uint8_t boundVariant = kNoVariantBound;
             for (const InstanceBatch& batch : batches) {
+                SDL_GPUBuffer* wanted = batch.group != 0u
+                    ? frame.groupInstanceBuffer.get()
+                    : sceneInstances_.buffer.get();
+                if (!wanted) {
+                    continue;
+                }
+                if (wanted != boundInstances) {
+                    vertexBindings[1].buffer = wanted;
+                    SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
+                    boundInstances = wanted;
+                }
                 const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
                 SDL_GPUGraphicsPipeline* pipeline =
                     shadowPipelines_[static_cast<std::size_t>(variant)];

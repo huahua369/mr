@@ -19,25 +19,22 @@ bool finiteVec(glm::vec4 v)
         std::isfinite(v.z) && std::isfinite(v.w);
 }
 
-void markDirty(Group& group, std::uint32_t first, std::uint32_t count)
+void markAllSlots(Group& group, std::uint32_t count)
+{
+    for (SlotResidency& slot : group.slots) {
+        slot.dirty.clear();
+        slot.dirty.setAll(count);
+    }
+}
+
+void markSlotRange(Group& group, std::uint32_t first, std::uint32_t count)
 {
     if (count == 0u) {
         return;
     }
-    // Coalesce adjacent ranges so a dense per-frame update stays O(1).
-    DirtyRange incoming{ first, count };
-    for (DirtyRange& range : group.dirty) {
-        if (incoming.first <= range.first + range.count &&
-            range.first <= incoming.first + incoming.count) {
-            const std::uint32_t lo = std::min(range.first, incoming.first);
-            const std::uint32_t hi = std::max(
-                range.first + range.count, incoming.first + incoming.count);
-            range.first = lo;
-            range.count = hi - lo;
-            return;
-        }
+    for (SlotResidency& slot : group.slots) {
+        slot.dirty.include(first, first + count);
     }
-    group.dirty.push_back(incoming);
 }
 
 } // namespace
@@ -159,8 +156,7 @@ bool Registry::setTransforms(std::uint32_t id, const Transform* instances,
         clean.push_back(validated);
     }
     group->transforms = std::move(clean);
-    group->dirty.clear();
-    markDirty(*group, 0u, count);
+    markAllSlots(*group, count);
     return true;
 }
 
@@ -193,7 +189,7 @@ bool Registry::updateTransforms(std::uint32_t id, std::uint32_t first,
     for (std::uint32_t index = 0; index < count; ++index) {
         group->transforms[first + index] = clean[index];
     }
-    markDirty(*group, first, count);
+    markSlotRange(*group, first, count);
     return true;
 }
 

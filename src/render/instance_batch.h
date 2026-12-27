@@ -42,6 +42,9 @@ struct InstanceBatch
     // M25: index into the HZB candidate/indirect-command array for opaque
     // instance-group batches; 0xffffffff means draw normally (legacy or shadow).
     std::uint32_t hzbSlot = 0xffffffffu;
+    // M25-01: id of the instance group this batch draws from the dynamic ring
+    // buffer; 0 marks a static scene batch that reads the persistent stream.
+    std::uint32_t group = 0;
 };
 
 template <typename Payload>

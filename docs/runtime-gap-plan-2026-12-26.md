@@ -180,10 +180,10 @@
 - [x] 结构编辑语义冻结：增 / 删 / 重挂 / 复制不再强制同步等 fence，改为帧内延迟提交与旧资源延迟回收；对外行为与错误码不变。（`mr_entity_add` / `duplicate` / `remove` / `reparent` 改帧内延迟提交 + fence 延迟回收，删除路径不再 `waitForAllFences`；返回码与 CPU 可见语义不变，见架构 §5.75）
 
 **M25-01 持久实例缓冲与批次缓存**
-- [ ] 静态实例数据一次上传；动态实例按脏区间增量上传，替代每帧全量重传；2 帧在飞槽位只对动态部分做环形缓冲。
-  - 2026-12-27 核查注记：**未做**——实例组接入的是与场景共享、每帧重建的实例流（`instanceScratch_` 经 `uploadInstanceData` 全量上传），`instances::Group::dirty` 与 `residentCount` 只记录、无消费者；「静态一次上传 + 动态脏区间增量 + 2 帧在飞环形槽按动态部分成环」未落地（登记为后续；此前架构 §5.75 与清单 M25「做脏区间增量上传」的措辞已在本轮订正）。
+- [x] 静态实例数据一次上传；动态实例按脏区间增量上传，替代每帧全量重传；2 帧在飞槽位只对动态部分做环形缓冲。
+  - 2026-12-27 落地：静态场景实例流改为单块共享持久缓冲 `SceneInstanceStream`（每帧按 `memcmp` 与镜像比对收集差异 span，短于 64 槽的未变 run 并入、span 上限 32，超限折叠为单区间；日志 `Instance stream: static upload N B in K range(s) of M instance slot(s)` / `static upload idle`）；实例组改为 2 帧在飞环形槽（`Group::slots` 每槽 `SkinPaletteDirty` + `resident`，环形基址从 `groupBufferBase_ = instanceCapacity_` 起、容量按 64 取整，释放进有序空闲块表并相邻合并与尾部回收），上传按槽取脏 span 逐段 `SDL_UploadToGPUBuffer`（日志 `Instance stream: group upload N B in K range(s) across G group(s) (ring slot S of 2)` / `group upload idle`）；`InstanceBatch` 新增 `group` 字段，opaque / shadow / particle prepass / motion 绘制按批次在静态流与环形槽之间切换绑定，TAA motion 块改为绝对槽位寻址（容量 `max(64, instanceCapacity_) + groupHighWater_`）。实测（`tools/verify_instance_streams.py`，D3D12 / Vulkan，`MR_GPU_DEBUG=1`）：静态 10 槽首帧 1,520 B 单段、其后 idle；100 实例满量 15,200 B 单段、4 实例脏补丁 **608 B 单段**、130 实例扩容 **19,760 B**、50 实例收缩 **7,600 B**、销毁后两组复用环形区间 **19,760 B in 2 ranges across 2 groups**；两槽交替帧截图逐字节一致（满量 / 脏补丁 / 隐藏再显示 / 扩缩容 / 复用），默认 720p 基线 md5 `3c494bde0b94c811178b775e63641379` 不变；宿主 `--instances` 满量 1,520,000 B 单段后 idle，ctypes `--arm city` 25 组（24×1,000 + 9×4 近墙）3,653,472 B in 25 ranges；`csm_street` 默认账本随静态流由 2 槽变 1 槽 250.02 → 249.98 MiB（instances 0.08 → 0.04）。
 - [ ] 绘制列表按「场景版本 + 可见性」缓存；普通 glTF 实例化路径（静态）切到持久缓冲后，旧默认行为像素逐字节一致。
-  - 2026-12-27 核查注记：**未做**——绘制列表仍每帧重建（`buildDrawList()`），无「场景版本 + 可见性」缓存；旧 glTF 实例化路径未切持久缓冲，其默认像素逐字节不变由历史门禁重放证明。
+  - 2026-12-27 半落：普通 glTF 实例化路径（静态）已切到共享持久缓冲（见上条），旧默认行为像素逐字节一致（720p 默认基线 md5 不变、历史门禁重放通过）；「绘制列表按「场景版本 + 可见性」缓存」**仍未做**——`buildDrawList()` 仍每帧按相机视锥 / LOD / 材质分桶重建批次（现有 `visibilityCache_` 只按 `visibilityStamp_` 缓存节点有效可见性），留待后续。
 - [x] 保留 CPU 精确剔除与计数器，LOD 选择、拾取（`retain_geometry`）不因缓冲常驻而破坏。（CPU 侧保留 `hzbFrustumCulledGroups_` 与 HZB 计数（视锥 / 遮挡分列）；实例组不进 `mr_query_ray` / `mr_query_box`（冻结表 §6.2 明确只认节点））
 
 **M25-02 蒙皮实例合批**

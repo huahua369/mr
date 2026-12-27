@@ -1356,13 +1356,26 @@ private:
 
     static constexpr std::size_t kFramesInFlight = 2;
 
+    // M25-01: persistent static scene instance stream. One GPU buffer shared by
+    // every frame slot because a copy pass executed in frame N's command buffer
+    // is ordered after frame N-1's draws; `shadow` mirrors what the buffer
+    // holds so only changed spans are uploaded again.
+    struct SceneInstanceStream
+    {
+        gpu::Buffer buffer;
+        std::vector<shader::SceneDrawVS> shadow;
+    };
+
     struct SceneStreams
     {
-        // One instance buffer per slot so a slot is only rewritten after its
-        // own fence passed, which is what makes the per-frame repack safe with
-        // two frames in flight.
-        gpu::Buffer instanceBuffer;
+        // M25-01: only the dynamic instance-group payloads are ring-buffered per
+        // frame slot; the static scene payloads live in the shared persistent
+        // buffer above. The per-slot transfer stages changed spans of both
+        // streams for the one slot whose fence already passed.
         gpu::TransferBuffer instanceTransfer;
+        gpu::Buffer groupInstanceBuffer;
+        gpu::TransferBuffer groupInstanceTransfer;
+        std::uint32_t groupInstanceCapacity = 0;
         // Concatenated world-space joint palettes read by the skinned vertex
         // shaders. Only allocated when the scene has a usable skinned node.
         gpu::Buffer skinPaletteBuffer;
@@ -1452,6 +1465,7 @@ private:
         gpu::Texture hzbTexture;
         gpu::Buffer motionDrawBuffer;
         gpu::TransferBuffer motionDrawTransfer;
+        std::uint32_t motionDrawCapacity = 0;
         // Previous-frame joint palettes and morph state for the motion VS.
         gpu::Buffer prevSkinPaletteBuffer;
         gpu::Buffer prevMorphStateBuffer;
@@ -2116,6 +2130,23 @@ private:
         const glm::mat4& viewProjection,
         const glm::vec3* cameraPosition = nullptr);
     bool uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    bool uploadStaticInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    bool uploadGroupInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame);
+    // Recreates the persistent static stream and both ring slots for the given
+    // static capacity, relocating instance-group bases when the shared prefix
+    // grows. Old buffers are retired through the fence-aware queue.
+    bool rebuildInstanceStreams(std::uint32_t newCapacity, std::string& error);
+    bool createGroupInstanceBuffer(FrameResources& frame, std::uint32_t needed, std::string& error);
+    bool ensureMotionDrawBuffers(std::string& error);
+    std::uint32_t motionDrawCapacity() const
+    {
+        return std::max<std::uint32_t>(64u, instanceCapacity_) + groupHighWater_;
+    }
+    // Instance-group region allocator inside the dynamic ring buffer.
+    void resetInstanceGroupAllocator();
+    void ensureGroupAllocation(instances::Group& group);
+    void releaseGroupAllocation(instances::Group& group);
+    static shader::SceneDrawVS makeInstancePayload(const instances::Transform& item);
     void renderContent(
         SDL_GPUCommandBuffer* command,
         FrameResources& frame,
@@ -2619,9 +2650,23 @@ private:
     // legacy single-map path.
     std::array<std::vector<DrawItem>, shadow::kMaxCascades> shadowCascadeDraws_;
     std::array<std::vector<InstanceBatch>, shadow::kMaxCascades> shadowCascadeBatches_;
-    // Packed per frame as [opaque instances | transparent | transmission |
-    // shadow casters]; every batch range above indexes into it.
+    // M25-01 packed static scene payloads: [opaque | transparent |
+    // transmission | shadow casters]. Dynamic instance groups live in the
+    // per-slot ring buffers instead.
     std::vector<shader::SceneDrawVS> instanceScratch_;
+    SceneInstanceStream sceneInstances_;
+    // First group instance index inside the ring buffers; always at least
+    // instanceCapacity_ so the motion-vector block can index both streams.
+    std::uint32_t groupBufferBase_ = 0;
+    // Bump high-water of group allocations relative to groupBufferBase_.
+    std::uint32_t groupHighWater_ = 0;
+    // Free (offset, capacity) blocks of released group regions, disjoint and
+    // sorted so a sorted-by-base batch order stays monotonic.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> groupFreeBlocks_;
+    std::uint32_t lastStaticInstanceUploadBytes_ = 0;
+    std::uint32_t lastStaticInstanceUploadRanges_ = 0;
+    std::uint32_t lastGroupInstanceUploadBytes_ = 0;
+    std::uint32_t lastGroupInstanceUploadRanges_ = 0;
     // Reused by recordClusterBuild so a clustered frame allocates nothing.
     std::vector<cluster::Light> clusterScratch_;
     std::uint32_t instanceCapacity_ = 0;

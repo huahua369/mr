@@ -1400,8 +1400,11 @@ void Renderer::logResidentMemory() const
     const std::size_t index = residentIndexBytes_;
     // The four 1x1 defaults (16 B total) fill image slots a scene leaves empty.
     const std::size_t images = residentImageBytes_ + 16;
-    const std::size_t instances = static_cast<std::size_t>(instanceCapacity_) *
-        sizeof(shader::SceneDrawVS) * kFramesInFlight;
+    const std::size_t instances =
+        static_cast<std::size_t>(instanceCapacity_) * sizeof(shader::SceneDrawVS) +
+        (static_cast<std::size_t>(frames_[0].groupInstanceCapacity) +
+            static_cast<std::size_t>(frames_[1].groupInstanceCapacity)) *
+            sizeof(shader::SceneDrawVS);
     const std::size_t palette = frames_[0].skinPaletteBuffer
         ? static_cast<std::size_t>(skinPaletteMatrixCount_) * sizeof(glm::mat4) * kFramesInFlight
         : 0;
@@ -1645,14 +1648,17 @@ void Renderer::shutdown()
         frame.hzbTexture.reset();
         frame.motionDrawBuffer.reset();
         frame.motionDrawTransfer.reset();
+        frame.motionDrawCapacity = 0;
         frame.prevSkinPaletteBuffer.reset();
         frame.prevMorphStateBuffer.reset();
         frame.particleColor.reset();
         frame.particleDepth.reset();
         frame.particleLayerValid = false;
         frame.fence.reset();
-        frame.instanceBuffer.reset();
         frame.instanceTransfer.reset();
+        frame.groupInstanceBuffer.reset();
+        frame.groupInstanceTransfer.reset();
+        frame.groupInstanceCapacity = 0;
         frame.skinPaletteBuffer.reset();
         frame.skinPaletteTransfer.reset();
         frame.morphStateBuffer.reset();
@@ -1853,6 +1859,15 @@ void Renderer::shutdown()
         batches.clear();
     }
     instanceScratch_.clear();
+    sceneInstances_.buffer.reset();
+    sceneInstances_.shadow.clear();
+    groupBufferBase_ = 0;
+    groupHighWater_ = 0;
+    groupFreeBlocks_.clear();
+    lastStaticInstanceUploadBytes_ = 0;
+    lastStaticInstanceUploadRanges_ = 0;
+    lastGroupInstanceUploadBytes_ = 0;
+    lastGroupInstanceUploadRanges_ = 0;
     instanceCapacity_ = 0;
     lodOverlayScratch_.clear();
     lodOverlayBoxes_.clear();
@@ -2777,6 +2792,7 @@ bool Renderer::initializeAnimation(std::string& error)
     // address node indices and are cleared on every successful scene adopt.
     animationLayers_.clear();
     instanceGroups_.clear();
+    resetInstanceGroupAllocator();
     // M25-02: duplicated-skeleton node maps address the adopted scene's node
     // indices and die with it.
     duplicateNodeMaps_.clear();
@@ -6850,8 +6866,7 @@ bool Renderer::createInstanceBuffers(std::string& error)
         return false;
     }
     uploadedBytes_ += instanceCapacity_ *
-        static_cast<Uint32>(sizeof(shader::SceneDrawVS)) *
-        static_cast<Uint32>(frames_.size());
+        static_cast<Uint32>(sizeof(shader::SceneDrawVS));
     return true;
 }
 
@@ -6860,73 +6875,162 @@ bool Renderer::createInstanceBuffers(std::size_t primitiveCount, std::string& er
     // Worst case: every primitive is camera-visible and a caster in every
     // cascade layer. The default single cascade keeps the historical 2x.
     const std::uint32_t cascadeLayers = shadow::sanitizeCascadeCount(config_.shadowCascades);
-    instanceCapacity_ = static_cast<std::uint32_t>(primitiveCount) * (1u + cascadeLayers);
-    const Uint32 byteSize =
-        instanceCapacity_ * static_cast<Uint32>(sizeof(shader::SceneDrawVS));
+    const std::uint64_t capacity64 =
+        static_cast<std::uint64_t>(primitiveCount) * (1u + cascadeLayers);
+    const std::uint32_t capacity = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(capacity64, 0x7fffffffu));
+    return rebuildInstanceStreams(capacity, error);
+}
 
-    for (FrameResources& frame : frames_) {
-        SDL_GPUBufferCreateInfo bufferInfo{};
-        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-        bufferInfo.size = byteSize;
-        SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
-        if (!buffer) {
-            error = std::string("SDL_CreateGPUBuffer failed for the instance stream: ") +
-                SDL_GetError();
-            return false;
-        }
-        frame.instanceBuffer = gpu::Buffer(device_->handle(), buffer);
-
+bool Renderer::rebuildInstanceStreams(std::uint32_t newCapacity, std::string& error)
+{
+    constexpr Uint32 kStride = static_cast<Uint32>(sizeof(shader::SceneDrawVS));
+    const Uint32 staticBytes = newCapacity * kStride;
+    // Create the replacement set first so a failed allocation leaves the
+    // current streams untouched.
+    SDL_GPUBufferCreateInfo bufferInfo{};
+    bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    bufferInfo.size = staticBytes;
+    SDL_GPUBuffer* staticBuffer = SDL_CreateGPUBuffer(device_->handle(), &bufferInfo);
+    if (!staticBuffer) {
+        error = std::string("SDL_CreateGPUBuffer failed for the instance stream: ") +
+            SDL_GetError();
+        return false;
+    }
+    std::array<SDL_GPUTransferBuffer*, kFramesInFlight> staticTransfers{};
+    std::array<SDL_GPUBuffer*, kFramesInFlight> groupBuffers{};
+    std::array<SDL_GPUTransferBuffer*, kFramesInFlight> groupTransfers{};
+    const std::uint32_t groupBase = newCapacity;
+    const std::uint32_t groupTotal = groupBase + groupHighWater_;
+    const Uint32 groupBytes = groupTotal * kStride;
+    const bool needGroups = groupHighWater_ > 0u;
+    bool ok = true;
+    for (std::size_t slot = 0; slot < kFramesInFlight && ok; ++slot) {
         SDL_GPUTransferBufferCreateInfo transferInfo{};
         transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        transferInfo.size = byteSize;
-        SDL_GPUTransferBuffer* transfer =
+        transferInfo.size = staticBytes;
+        staticTransfers[slot] =
             SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
-        if (!transfer) {
+        if (!staticTransfers[slot]) {
             error = std::string("SDL_CreateGPUTransferBuffer failed for the instance stream: ") +
                 SDL_GetError();
-            return false;
+            ok = false;
+            break;
         }
-        frame.instanceTransfer = gpu::TransferBuffer(device_->handle(), transfer);
+        if (needGroups) {
+            SDL_GPUBufferCreateInfo groupInfo{};
+            groupInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            groupInfo.size = groupBytes;
+            groupBuffers[slot] = SDL_CreateGPUBuffer(device_->handle(), &groupInfo);
+            if (!groupBuffers[slot]) {
+                error = std::string("SDL_CreateGPUBuffer failed for the instance ring: ") +
+                    SDL_GetError();
+                ok = false;
+                break;
+            }
+            transferInfo.size = groupBytes;
+            groupTransfers[slot] =
+                SDL_CreateGPUTransferBuffer(device_->handle(), &transferInfo);
+            if (!groupTransfers[slot]) {
+                error = std::string("SDL_CreateGPUTransferBuffer failed for the instance ring: ") +
+                    SDL_GetError();
+                ok = false;
+                break;
+            }
+        }
     }
+    if (!ok) {
+        SDL_ReleaseGPUBuffer(device_->handle(), staticBuffer);
+        for (std::size_t slot = 0; slot < kFramesInFlight; ++slot) {
+            if (staticTransfers[slot]) {
+                SDL_ReleaseGPUTransferBuffer(device_->handle(), staticTransfers[slot]);
+            }
+            if (groupBuffers[slot]) {
+                SDL_ReleaseGPUBuffer(device_->handle(), groupBuffers[slot]);
+            }
+            if (groupTransfers[slot]) {
+                SDL_ReleaseGPUTransferBuffer(device_->handle(), groupTransfers[slot]);
+            }
+        }
+        return false;
+    }
+    // Swap in and retire the previous set through the fence-aware queue; the
+    // static stream is a single shared buffer while the group ring is per slot.
+    std::vector<gpu::Buffer> oldBuffers;
+    std::vector<gpu::TransferBuffer> oldTransfers;
+    if (sceneInstances_.buffer) {
+        oldBuffers.push_back(std::move(sceneInstances_.buffer));
+    }
+    sceneInstances_.buffer = gpu::Buffer(device_->handle(), staticBuffer);
+    sceneInstances_.shadow.clear();
+    for (std::size_t slot = 0; slot < kFramesInFlight; ++slot) {
+        FrameResources& frame = frames_[slot];
+        if (frame.instanceTransfer) {
+            oldTransfers.push_back(std::move(frame.instanceTransfer));
+        }
+        frame.instanceTransfer = gpu::TransferBuffer(device_->handle(), staticTransfers[slot]);
+        if (frame.groupInstanceBuffer) {
+            oldBuffers.push_back(std::move(frame.groupInstanceBuffer));
+        }
+        if (frame.groupInstanceTransfer) {
+            oldTransfers.push_back(std::move(frame.groupInstanceTransfer));
+        }
+        if (needGroups) {
+            frame.groupInstanceBuffer = gpu::Buffer(device_->handle(), groupBuffers[slot]);
+            frame.groupInstanceTransfer =
+                gpu::TransferBuffer(device_->handle(), groupTransfers[slot]);
+            frame.groupInstanceCapacity = groupTotal;
+        } else {
+            frame.groupInstanceCapacity = 0u;
+        }
+    }
+    retireTargets({}, std::move(oldBuffers), std::move(oldTransfers));
 
+    // Instance-group regions are addressed relative to the shared prefix, so a
+    // capacity change slides every base by the same amount. The replacement
+    // ring slots start empty and every group re-uploads in full.
+    const std::uint32_t oldBase = groupBufferBase_;
+    for (const auto& entry : instanceGroups_.groups()) {
+        instances::Group* group = instanceGroups_.find(entry.first);
+        if (!group) {
+            continue;
+        }
+        if (group->base != instances::kNoGroupBase) {
+            const std::uint32_t offset =
+                group->base >= oldBase ? group->base - oldBase : 0u;
+            group->base = groupBase + offset;
+        }
+        const std::uint32_t count =
+            static_cast<std::uint32_t>(group->transforms.size());
+        for (instances::SlotResidency& slot : group->slots) {
+            slot.resident = 0u;
+            slot.dirty.clear();
+            slot.dirty.setAll(count);
+        }
+    }
+    groupBufferBase_ = groupBase;
+    instanceCapacity_ = newCapacity;
+    lastStaticInstanceUploadBytes_ = 0u;
+    lastStaticInstanceUploadRanges_ = 0u;
+    if (!ensureMotionDrawBuffers(error)) {
+        return false;
+    }
     return true;
 }
 
-// The batch layout depends on the per-frame cull results, so the instance
-// stream is repacked every frame. Writing into the slot's own transfer buffer
-// is safe because the caller waited on that slot's fence first.
 bool Renderer::uploadInstanceData(SDL_GPUCommandBuffer* command, FrameResources& frame)
 {
-    if (instanceScratch_.empty()) {
-        return true;
-    }
-
-    const Uint32 byteSize =
-        static_cast<Uint32>(instanceScratch_.size() * sizeof(shader::SceneDrawVS));
-    void* mapped =
-        SDL_MapGPUTransferBuffer(device_->handle(), frame.instanceTransfer.get(), false);
-    if (!mapped) {
-        logError("SDL_MapGPUTransferBuffer failed for the instance stream: %s", SDL_GetError());
+    if (!uploadStaticInstanceData(command, frame)) {
         return false;
     }
-    std::memcpy(mapped, instanceScratch_.data(), byteSize);
-    SDL_UnmapGPUTransferBuffer(device_->handle(), frame.instanceTransfer.get());
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    if (!copyPass) {
-        logError("SDL_BeginGPUCopyPass failed for the instance stream: %s", SDL_GetError());
+    if (!uploadGroupInstanceData(command, frame)) {
         return false;
     }
-
-    SDL_GPUTransferBufferLocation source{};
-    source.transfer_buffer = frame.instanceTransfer.get();
-    source.offset = 0;
-    SDL_GPUBufferRegion destination{};
-    destination.buffer = frame.instanceBuffer.get();
-    destination.offset = 0;
-    destination.size = byteSize;
-    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
-    SDL_EndGPUCopyPass(copyPass);
+    std::string error;
+    if (!ensureMotionDrawBuffers(error)) {
+        logError("%s", error.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -9187,6 +9291,9 @@ bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entr
     auto streams = [this]<std::size_t... Index>(std::index_sequence<Index...>) {
         return SceneCheckpoint(static_cast<SceneStreams&>(frames_[Index])...);
     }(std::make_index_sequence<kFramesInFlight>{});
+    SceneCheckpoint instanceStream(sceneInstances_, groupBufferBase_, groupHighWater_,
+        groupFreeBlocks_, lastStaticInstanceUploadBytes_, lastStaticInstanceUploadRanges_,
+        lastGroupInstanceUploadBytes_, lastGroupInstanceUploadRanges_);
 
     std::vector<asset::AssetRegistry::ViewRef> views;
     RetainedScene& entry = retainedFor(entryId);
@@ -9328,6 +9435,7 @@ bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entr
     lights.commit();
     draws.commit();
     streams.commit();
+    instanceStream.commit();
     return true;
 }
 
@@ -11753,8 +11861,10 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             if (!frame.motionTarget) {
                 return false;
             }
-            const Uint32 motionBytes = std::max<std::uint32_t>(
-                64u, instanceCapacity_) *
+            // The motion block indexes both streams: static slots first, then
+            // the group ring starting at instanceCapacity_.
+            const std::uint32_t motionCapacity = motionDrawCapacity();
+            const Uint32 motionBytes = motionCapacity *
                 static_cast<Uint32>(sizeof(shader::MotionDrawVS));
             SDL_GPUBufferCreateInfo motionBufferInfo{};
             motionBufferInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
@@ -11779,6 +11889,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             }
             frame.motionDrawTransfer =
                 gpu::TransferBuffer(device_->handle(), motionTransfer);
+            frame.motionDrawCapacity = motionCapacity;
             if (frame.skinPaletteBuffer) {
                 SDL_GPUBufferCreateInfo prevPaletteInfo{};
                 prevPaletteInfo.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
@@ -12379,7 +12490,8 @@ bool Renderer::renderPrepassPass(
 
     SDL_GPUBufferBinding vertexBindings[2]{};
     vertexBindings[0].buffer = vertexBuffer_;
-    vertexBindings[1].buffer = frame.instanceBuffer.get();
+    vertexBindings[1].buffer = sceneInstances_.buffer.get();
+    SDL_GPUBuffer* boundInstances = sceneInstances_.buffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
     SDL_GPUBufferBinding indexBinding{};
@@ -12394,6 +12506,17 @@ bool Renderer::renderPrepassPass(
     SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
     std::uint8_t boundVariant = kNoVariantBound;
     for (const InstanceBatch& batch : opaqueBatches_) {
+        SDL_GPUBuffer* wanted = batch.group != 0u
+            ? frame.groupInstanceBuffer.get()
+            : sceneInstances_.buffer.get();
+        if (!wanted) {
+            continue;
+        }
+        if (wanted != boundInstances) {
+            vertexBindings[1].buffer = wanted;
+            SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
+            boundInstances = wanted;
+        }
         const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
         SDL_GPUGraphicsPipeline* pipeline = prepassPipelines_[
             static_cast<std::size_t>(variant) * 2u + (batch.key.doubleSided ? 1u : 0u)];
@@ -13544,17 +13667,29 @@ void Renderer::buildDrawList(
         }
     };
 
-    // M25: static instance groups share the same instance stream. Each group
-    // already snapshots its prototype's own static primitives at create(), so
-    // one batch per primitive keeps whole groups separable for HZB culling.
+    // M25: static instance groups read their per-instance payloads from the
+    // dynamic ring buffer (M25-01), one region per group shared by every one of
+    // its primitives. Groups are appended in ascending region order so the
+    // motion-vector block's dense slot order stays monotonic with the bases.
     auto appendInstanceGroups = [&](
         std::vector<InstanceBatch>& batches, const Frustum* cullFrustum,
         std::vector<shader::HzbBox>* boxes = nullptr) {
+        std::vector<instances::Group*> ordered;
+        ordered.reserve(instanceGroups_.groups().size());
         for (const auto& entry : instanceGroups_.groups()) {
-            const instances::Group& group = entry.second;
-            if (!group.visible || group.transforms.empty()) {
+            instances::Group* group = instanceGroups_.find(entry.first);
+            if (!group || !group->visible || group->transforms.empty() ||
+                group->base == instances::kNoGroupBase) {
                 continue;
             }
+            ordered.push_back(group);
+        }
+        std::sort(ordered.begin(), ordered.end(),
+            [](const instances::Group* left, const instances::Group* right) {
+                return left->base < right->base;
+            });
+        for (instances::Group* groupPtr : ordered) {
+            const instances::Group& group = *groupPtr;
             const glm::vec3 localCenter = (group.boundsMin + group.boundsMax) * 0.5f;
             const glm::vec3 localHalf = (group.boundsMax - group.boundsMin) * 0.5f;
             glm::vec3 worldMin(std::numeric_limits<float>::max());
@@ -13587,8 +13722,6 @@ void Renderer::buildDrawList(
                     continue;
                 }
                 const asset::Primitive& source = scene_.primitives[primitive];
-                const std::uint32_t firstInstance =
-                    static_cast<std::uint32_t>(instanceScratch_.size());
                 std::uint32_t hzbSlot = 0xffffffffu;
                 if (boxes && boxes->size() < 256u) {
                     hzbSlot = static_cast<std::uint32_t>(boxes->size());
@@ -13599,23 +13732,10 @@ void Renderer::buildDrawList(
                     InstanceKey{
                         source.firstIndex, source.indexCount, source.material,
                         source.doubleSided, false, false },
-                    firstInstance,
+                    group.base,
                     static_cast<std::uint32_t>(group.transforms.size()),
-                    hzbSlot });
-                for (const instances::Transform& item : group.transforms) {
-                    const glm::mat4 model =
-                        glm::translate(glm::mat4(1.0f), item.translation) *
-                        glm::mat4_cast(item.rotation) *
-                        glm::scale(glm::mat4(1.0f), item.scale);
-                    const glm::mat4 normalTransform(
-                        glm::mat3(glm::transpose(glm::inverse(glm::mat3(model)))));
-                    shader::SceneDrawVS payload{ model, normalTransform };
-                    for (int channel = 0; channel < 4; ++channel) {
-                        payload.color[channel] =
-                            std::max(0.0f, item.color[channel]);
-                    }
-                    instanceScratch_.push_back(payload);
-                }
+                    hzbSlot,
+                    group.id });
             }
         }
     };
@@ -13765,7 +13885,7 @@ void Renderer::renderContent(
     const bool hasScene = sceneReady_ &&
         vertexBuffer_ &&
         indexBuffer_ &&
-        frame.instanceBuffer &&
+        sceneInstances_.buffer &&
         !scene_.primitives.empty();
 
     const float aspect =
@@ -14333,11 +14453,12 @@ void Renderer::bindSceneResources(
 
     SDL_GPUBufferBinding vertexBindings[2]{};
     vertexBindings[0].buffer = vertexBuffer_;
-    vertexBindings[1].buffer = frame.instanceBuffer.get();
+    vertexBindings[1].buffer = sceneInstances_.buffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
     // Vertex storage depends on the vertex variant, so drawBatches binds it per
-    // batch instead of here.
+    // batch instead of here. The instance ring buffer is also rebound there
+    // when a batch draws an M25 instance group.
 
     SDL_GPUBufferBinding indexBinding{};
     indexBinding.buffer = indexBuffer_;
@@ -14354,7 +14475,24 @@ void Renderer::drawBatches(
 {
     SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
     std::uint8_t boundVariant = kNoVariantBound;
+    // bindSceneResources bound the persistent stream; group batches switch the
+    // instance binding to this slot's ring buffer and the next static batch
+    // switches it back.
+    SDL_GPUBuffer* boundInstances = sceneInstances_.buffer.get();
     for (const InstanceBatch& batch : batches) {
+        SDL_GPUBuffer* wanted = batch.group != 0u
+            ? frame.groupInstanceBuffer.get()
+            : sceneInstances_.buffer.get();
+        if (!wanted) {
+            continue;
+        }
+        if (wanted != boundInstances) {
+            SDL_GPUBufferBinding vertexBindings[2]{};
+            vertexBindings[0].buffer = vertexBuffer_;
+            vertexBindings[1].buffer = wanted;
+            SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
+            boundInstances = wanted;
+        }
         const VertexVariant variant = variantFor(batch.key.skinned, batch.key.morphed);
         const MaterialBinding& binding = materialBindings_[batch.key.material];
         const shader::MaterialTier tier = opaqueTier(
@@ -14649,7 +14787,7 @@ void Renderer::bindTransmissionResources(
 
     SDL_GPUBufferBinding vertexBindings[2]{};
     vertexBindings[0].buffer = vertexBuffer_;
-    vertexBindings[1].buffer = frame.instanceBuffer.get();
+    vertexBindings[1].buffer = sceneInstances_.buffer.get();
     SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 2);
 
     SDL_GPUBufferBinding indexBinding{};

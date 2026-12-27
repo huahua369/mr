@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -10,6 +11,8 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "render/skin_palette_dirty.h"
+
 namespace mr::instances {
 
 // M25 frozen limits (docs/m21-m27-freeze.md §6.1).
@@ -17,6 +20,10 @@ constexpr std::uint32_t kMaxInstancesPerGroup = 65536u;
 constexpr std::uint32_t kMaxGroups = 64u;
 constexpr std::uint32_t kTotalMaxInstances = 262144u;
 constexpr std::uint32_t kTransformStride = 56u;
+// Frames in flight whose dynamic instance ring slots track their own
+// residency for an instance group (M25-01).
+constexpr std::uint32_t kInstanceSlots = 2u;
+constexpr std::uint32_t kNoGroupBase = 0xffffffffu;
 
 struct GroupDesc
 {
@@ -36,10 +43,13 @@ struct Transform
 static_assert(sizeof(Transform) == kTransformStride,
     "mr::instances::Transform drifted from 56 B");
 
-struct DirtyRange
+// Residency of one instance group inside one frame-in-flight dynamic slot
+// (M25-01). `dirty` holds group-local instance spans that the slot has not
+// uploaded yet; `resident` is the leading count the slot already carries.
+struct SlotResidency
 {
-    std::uint32_t first = 0;
-    std::uint32_t count = 0;
+    mr::SkinPaletteDirty dirty;
+    std::uint32_t resident = 0;
 };
 
 struct Group
@@ -52,11 +62,13 @@ struct Group
     glm::vec3 boundsMin{ 0.0f };
     glm::vec3 boundsMax{ 0.0f };
     std::vector<Transform> transforms;
-    std::vector<DirtyRange> dirty;
+    std::array<SlotResidency, kInstanceSlots> slots;
+    // First instance index inside the renderer's dynamic instance ring buffer;
+    // kNoGroupBase until a region is allocated for the group.
+    std::uint32_t base = kNoGroupBase;
+    // Instance slots reserved at `base` (>= transforms.size()).
+    std::uint32_t capacity = 0;
     bool visible = true;
-    // Number of instances already resident in the frame's instance buffer.
-    // A slot with fewer resident instances than transforms uploads the tail.
-    std::uint32_t residentCount = 0;
 };
 
 // Pure CPU registry for instance groups. The renderer snapshots the prototype's
