@@ -6023,7 +6023,10 @@ static int fog_particles_arm(
     MrParticleEmitterDesc desc = (MrParticleEmitterDesc)MR_PARTICLE_EMITTER_DESC_INIT;
     MrParticleEmitterDesc changed = MR_PARTICLE_EMITTER_DESC_INIT;
     MrParticleStats stats = MR_PARTICLE_STATS_INIT;
+    MrSceneStats scene_before = MR_SCENE_STATS_INIT;
+    MrSceneStats scene_after = MR_SCENE_STATS_INIT;
     uint64_t active_before_rain = 0ull;
+    uint64_t active_before_far = 0ull;
 
     if (!wait_for_scene(renderer, "fog-particles", &waited)) {
         return 1;
@@ -6256,8 +6259,46 @@ static int fog_particles_arm(
         ++captured;
     }
 
+    /* M23 follow-up: an emitter outside the camera frustum is culled whole.
+     * Its particles keep simulating, but it adds no draw call and no pixel.
+     * Warm up past the first continuous spawn so every enabled emitter already
+     * owns a batch; the draw-call comparison then isolates the far emitter. */
+    if (!run_frames(renderer, 6, "fog-particles")) {
+        return 1;
+    }
+    M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+            mr_scene_stats(renderer, &scene_before) == MR_OK,
+        "the pre-cull stats failed");
+    active_before_far = stats.active_particles;
+    desc = (MrParticleEmitterDesc)MR_PARTICLE_EMITTER_DESC_INIT;
+    desc.max_particles = 64u;
+    desc.position[0] = 0.0f;
+    desc.position[1] = 4.0f;
+    desc.position[2] = 4096.0f;
+    desc.lifetime_min = 10.0f;
+    desc.lifetime_max = 10.0f;
+    desc.size_start = 2.0f;
+    desc.size_end = 2.0f;
+    desc.texture_path = atlases[0];
+    M23_EXPECT(mr_particle_emitter_create(renderer, &desc, &emitter) == MR_OK &&
+            emitter == last_id + 2u,
+        "the far emitter did not get the next id");
+    M23_EXPECT(mr_particle_emit(renderer, emitter, 16u) == MR_OK,
+        "the far burst was refused");
+    if (!run_frames(renderer, 2, "fog-particles")) {
+        return 1;
+    }
+    M23_EXPECT(mr_particle_stats(renderer, &stats) == MR_OK &&
+            stats.emitters == 7u && stats.dropped_spawns == 16ull &&
+            stats.active_particles >= active_before_far + 16ull,
+        "the far emitter was not simulated");
+    M23_EXPECT(mr_scene_stats(renderer, &scene_after) == MR_OK &&
+            scene_after.draw_calls == scene_before.draw_calls &&
+            scene_after.shadow_draw_calls == scene_before.shadow_draw_calls,
+        "the frustum-culled emitter added a draw call");
+
     /* Destroy every emitter: the readout goes back to zero. */
-    for (index = 0; index < 6; ++index) {
+    for (index = 0; index < 7; ++index) {
         M23_EXPECT(mr_particle_emitter_destroy(renderer, (uint32_t)(index + 1)) == MR_OK,
             "an emitter destroy failed");
     }
@@ -6274,6 +6315,8 @@ static int fog_particles_arm(
     printf("mr_api_host: fog-particles: API round trips held, clamped 0/0/0.5, "
         "%d refusal(s)\n", refusals);
     printf("mr_api_host: fog-particles: rain / snow / emitters / off captured\n");
+    printf("mr_api_host: fog-particles: far emitter culled, 16 particle(s) skipped, "
+        "draw calls held at %u\n", scene_after.draw_calls);
     printf("mr_api_host: fog-particles: PASS\n");
     (void)captured;
     return 0;

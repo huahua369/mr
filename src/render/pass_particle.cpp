@@ -4,6 +4,7 @@
 #include "core/log.h"
 #include "platform/window.h"
 #include "render/mip.h"
+#include "render/particle_cull.h"
 #include "render/pass_common.h"
 
 #include <algorithm>
@@ -464,7 +465,6 @@ bool Renderer::uploadParticleInstances(
     const glm::vec3& cameraPosition)
 {
     (void)view;
-    (void)viewProjection;
     particleInstanceScratch_.clear();
     particleBatches_.clear();
 
@@ -487,13 +487,43 @@ bool Renderer::uploadParticleInstances(
     pushWeather(1u, weatherRainCount());
     pushWeather(2u, weatherSnowCount());
 
+    // M23 follow-up: emitters outside the camera frustum are skipped whole --
+    // no sort, no instance append, no upload, no batch and no draw call.
+    Frustum frustum;
+    frustum.fromViewProjection(viewProjection);
+
     const bool alphaSort = true;
     std::vector<const particle::Emitter*> ordered;
     ordered.reserve(particleSim_.emitters().size());
+    std::uint32_t activeEmitters = 0u;
+    std::uint32_t culledEmitters = 0u;
+    std::uint32_t culledParticles = 0u;
     for (const particle::Emitter& emitter : particleSim_.emitters()) {
-        if (!emitter.particles.empty()) {
-            ordered.push_back(&emitter);
+        if (emitter.particles.empty()) {
+            continue;
         }
+        ++activeEmitters;
+        if (!particle::emitterVisible(emitter, frustum)) {
+            ++culledEmitters;
+            culledParticles += static_cast<std::uint32_t>(emitter.particles.size());
+            continue;
+        }
+        ordered.push_back(&emitter);
+    }
+    if (activeEmitters == 0u) {
+        lastParticleCullActive_ = 0xffffffffu;
+        lastParticleCullCulled_ = 0xffffffffu;
+    } else if (activeEmitters != lastParticleCullActive_ ||
+        culledEmitters != lastParticleCullCulled_) {
+        if (culledEmitters > 0u) {
+            logInfo("Particles: frustum culled %u of %u emitter(s), %u particle(s) skipped",
+                culledEmitters, activeEmitters, culledParticles);
+        } else if (lastParticleCullCulled_ != 0xffffffffu && lastParticleCullCulled_ > 0u) {
+            logInfo("Particles: frustum culled 0 of %u emitter(s), 0 particle(s) skipped",
+                activeEmitters);
+        }
+        lastParticleCullActive_ = activeEmitters;
+        lastParticleCullCulled_ = culledEmitters;
     }
     const auto distanceSquared = [&cameraPosition](const glm::vec3& position) {
         const glm::vec3 delta = position - cameraPosition;

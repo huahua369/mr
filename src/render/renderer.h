@@ -2919,6 +2919,10 @@ private:
     std::vector<shader::ParticleInstance> particleInstanceScratch_;
     std::vector<ParticleBatch> particleBatches_;
     std::uint32_t particleInstanceBytes_ = 0;
+    // Last per-emitter frustum cull tally that was logged, so the info line
+    // fires on changes instead of every frame. Both start as 0xffffffff.
+    std::uint32_t lastParticleCullActive_ = 0xffffffffu;
+    std::uint32_t lastParticleCullCulled_ = 0xffffffffu;
     bool particleTargetsNeeded_ = false;
 
     // M22 terrain GPU objects handed back by a destroy stay alive until the

@@ -12,6 +12,7 @@
 #include "render/instance_batch.h"
 #include "render/lod.h"
 #include "render/oit.h"
+#include "render/particle_cull.h"
 #include "render/post.h"
 #include "render/punctual_light.h"
 #include "render/renderer.h"
@@ -2375,6 +2376,66 @@ void testParticleSimulation()
     check(!capped.create(tiny, lastId, error), "the 65th emitter is refused");
 }
 
+void testParticleCulling()
+{
+    mr::Camera camera;
+    const glm::vec3 boundsMin(-2.0f, 0.0f, -2.0f);
+    const glm::vec3 boundsMax(2.0f, 2.0f, 2.0f);
+    camera.frame(boundsMin, boundsMax, mr::CameraMode::Orbit, 16.0f / 9.0f);
+    mr::Frustum frustum;
+    frustum.fromViewProjection(camera.projectionMatrix(16.0f / 9.0f) * camera.viewMatrix());
+
+    mr::particle::Emitter emitter;
+    emitter.desc.flags = 0u;
+    mr::particle::Particle item;
+    item.position = glm::vec3(0.0f, 1.0f, 0.0f);
+    item.sizeStart = 2.0f;
+    item.sizeEnd = 2.0f;
+    item.lifetime = 2.0f;
+    item.age = 0.0f;
+    emitter.particles.push_back(item);
+
+    glm::vec3 low;
+    glm::vec3 high;
+    check(mr::particle::emitterBounds(emitter, low, high), "billboard emitter produces bounds");
+    const float billboardRadius = 0.5f * std::sqrt(2.0f) * 2.0f * 1.0001f + 1.0e-4f;
+    check(std::abs((high.x - low.x) - 2.0f * billboardRadius) < 1.0e-4f,
+        "billboard bounds span 0.5 * sqrt(2) * size");
+    check(mr::particle::emitterVisible(emitter, frustum), "an in-view emitter stays drawable");
+
+    mr::particle::Emitter aged = emitter;
+    aged.particles[0].sizeEnd = 0.5f;
+    aged.particles[0].age = 1.0f;
+    aged.particles[0].lifetime = 2.0f;
+    check(mr::particle::emitterBounds(aged, low, high), "aged emitter produces bounds");
+    const float agedRadius = 0.5f * std::sqrt(2.0f) * 1.25f * 1.0001f + 1.0e-4f;
+    check(std::abs((high.z - low.z) - 2.0f * agedRadius) < 1.0e-4f,
+        "bounds interpolate the particle size over age");
+
+    mr::particle::Emitter stretched = emitter;
+    stretched.desc.flags = mr::particle::kFlagStretch;
+    stretched.particles[0].velocity = glm::vec3(100.0f, 0.0f, 0.0f);
+    check(mr::particle::emitterBounds(stretched, low, high), "stretched emitter produces bounds");
+    const float stretchLength = 2.0f + 100.0f * 0.03f;
+    const float stretchRadius =
+        0.5f * std::sqrt(4.0f + stretchLength * stretchLength) * 1.0001f + 1.0e-4f;
+    check(std::abs((high.x - low.x) - 2.0f * stretchRadius) < 1.0e-4f,
+        "stretched bounds follow velocity * 0.03");
+
+    mr::particle::Emitter hidden = emitter;
+    hidden.particles[0].position = camera.position() - camera.forward() * 50.0f;
+    check(!mr::particle::emitterVisible(hidden, frustum), "an emitter behind the camera is culled");
+    mr::particle::Emitter farAway = emitter;
+    farAway.particles[0].position = camera.position() + camera.forward() * 5000.0f;
+    check(!mr::particle::emitterVisible(farAway, frustum), "an emitter past the far plane is culled");
+
+    mr::particle::Emitter empty;
+    check(mr::particle::emitterVisible(empty, frustum), "an empty emitter is not culled");
+    mr::particle::Emitter broken = emitter;
+    broken.particles[0].position.x = std::numeric_limits<float>::quiet_NaN();
+    check(mr::particle::emitterVisible(broken, frustum), "a non-finite emitter is not culled");
+}
+
 void testFogAndDebugContract()
 {
     check(sizeof(mr::shader::FogWeatherBlock) == 112u, "fog block stays 112 bytes");
@@ -2754,6 +2815,7 @@ int main()
     testCascadeShadows();
     testTerrainMath();
     testParticleSimulation();
+    testParticleCulling();
     testFogAndDebugContract();
     testSkyRuntimeContract();
     testWaterContract();

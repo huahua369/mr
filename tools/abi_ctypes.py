@@ -7579,10 +7579,12 @@ def run_fog_particles_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> in
                cleared.max_particles == 0, "destroy did not release the emitters")
 
         # 16k first-frame accounting and same-seed determinism across two runs.
-        def heavy_case(seed: int, tag: str):
+        # The `far` variant adds one more emitter outside the camera frustum:
+        # its particles simulate, so it must add no draw call and no pixel.
+        def heavy_case(seed: int, tag: str, far: bool = False):
             second = make_handle(model)
             if not second:
-                return None, None, None
+                return None, None, None, None
             try:
                 params = _tick_params(1.0 / 60.0, 4)
                 params.seed = seed
@@ -7617,21 +7619,44 @@ def run_fog_particles_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> in
                 expect(lib.mr_particle_emit(
                     second, out.value, MR_PARTICLE_MAX_PER_EMITTER) == MR_OK,
                     f"{tag}: the 16k burst was refused")
+                if far:
+                    hidden_desc = m23_emitter_desc(noise)
+                    hidden_desc.max_particles = 64
+                    hidden_desc.position[1] = 4.0
+                    hidden_desc.position[2] = 4096.0
+                    hidden_desc.lifetime_min = hidden_desc.lifetime_max = 10.0
+                    hidden_desc.size_start = hidden_desc.size_end = 2.0
+                    hidden_id = ctypes.c_uint32(0)
+                    expect(lib.mr_particle_emitter_create(
+                        second, ctypes.byref(hidden_desc), ctypes.byref(hidden_id)) == MR_OK and
+                        hidden_id.value == 2,
+                        f"{tag}: the far emitter could not be created")
+                    expect(lib.mr_particle_emit(second, hidden_id.value, 16) == MR_OK,
+                           f"{tag}: the far burst was refused")
                 frames(second, 1)
                 before = stats(second)
-                expect(before.emitters == 1 and before.max_particles ==
-                       MR_PARTICLE_MAX_PER_EMITTER and
-                       before.active_particles == MR_PARTICLE_MAX_PER_EMITTER and
-                       before.dropped_spawns == 0,
-                       f"{tag}: the 16k first-frame accounting failed")
+                if far:
+                    expect(before.emitters == 2 and before.max_particles ==
+                           MR_PARTICLE_MAX_PER_EMITTER + 64 and
+                           before.active_particles == MR_PARTICLE_MAX_PER_EMITTER + 16 and
+                           before.dropped_spawns == 0,
+                           f"{tag}: the far emitter first-frame accounting failed")
+                else:
+                    expect(before.emitters == 1 and before.max_particles ==
+                           MR_PARTICLE_MAX_PER_EMITTER and
+                           before.active_particles == MR_PARTICLE_MAX_PER_EMITTER and
+                           before.dropped_spawns == 0,
+                           f"{tag}: the 16k first-frame accounting failed")
+                scene = stats_snapshot(lib, second)
+                draw_calls = scene.draw_calls if scene is not None else None
                 shot = shoot(second, base, tag) if base is not None else None
-                return second, before, shot
+                return second, before, shot, draw_calls
             except Exception:
                 lib.mr_destroy(second)
                 raise
 
-        first, first_stats, first_shot = heavy_case(0x2A3B4C5D6E7F8091, "seed-a")
-        second, second_stats, second_shot = heavy_case(0x2A3B4C5D6E7F8091, "seed-b")
+        first, first_stats, first_shot, first_draws = heavy_case(0x2A3B4C5D6E7F8091, "seed-a")
+        second, second_stats, second_shot, second_draws = heavy_case(0x2A3B4C5D6E7F8091, "seed-b")
         if first and second and first_shot and second_shot:
             expect(first_shot.read_bytes() == second_shot.read_bytes(),
                    "the same seed produced different captured frames")
@@ -7649,10 +7674,27 @@ def run_fog_particles_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> in
             zero = stats(second)
             expect(zero.emitters == 0 and zero.active_particles == 0 and
                    zero.max_particles == 0, "the 0-particle readout was not zero")
+        # M23 follow-up: an emitter outside the frustum is culled whole; the
+        # far run's particles still simulate (16 more active) but its draw
+        # calls and captured pixels must match the visible-only run.
+        far_handle, far_stats, far_shot, far_draws = heavy_case(
+            0x2A3B4C5D6E7F8091, "far", True)
+        if far_handle:
+            if far_stats is not None and first_stats is not None:
+                expect(far_stats.active_particles ==
+                       first_stats.active_particles + 16, "far stats drifted")
+            expect(far_draws is not None and first_draws is not None and
+                   far_draws == first_draws,
+                   "the frustum-culled emitter still added a draw call")
+            if far_shot is not None and first_shot is not None:
+                expect(far_shot.read_bytes() == first_shot.read_bytes(),
+                       "the frustum-culled emitter changed the captured frame")
         if first:
             lib.mr_destroy(first)
         if second:
             lib.mr_destroy(second)
+        if far_handle:
+            lib.mr_destroy(far_handle)
     finally:
         lib.mr_destroy(handle)
 
@@ -7661,6 +7703,8 @@ def run_fog_particles_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> in
     if base is not None:
         print("abi_ctypes: fog-particles: rain / snow / emitters / off / "
               "seed-a / seed-b / zero captured")
+    print("abi_ctypes: fog-particles: far emitter culled, 16 particle(s) skipped, "
+          "frame and draw calls unchanged")
     if failures:
         print(f"abi_ctypes: fog-particles: FAIL ({failures} problem(s))")
     return failures
