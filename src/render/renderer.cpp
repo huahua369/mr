@@ -2438,8 +2438,7 @@ void Renderer::markAllSkinPaletteDirty()
 {
     const std::uint32_t size = static_cast<std::uint32_t>(skinPaletteScratch_.size());
     for (SkinPaletteDirty& dirty : skinPaletteDirty_) {
-        dirty.first = 0;
-        dirty.end = size;
+        dirty.setAll(size);
     }
 }
 
@@ -7000,18 +6999,25 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
         }
         return true;
     }
-    if (dirty.end > skinPaletteScratch_.size()) {
-        dirty.end = static_cast<std::uint32_t>(skinPaletteScratch_.size());
-    }
-    if (dirty.first >= dirty.end) {
+    dirty.clampTo(static_cast<std::uint32_t>(skinPaletteScratch_.size()));
+    if (dirty.empty()) {
         dirty.clear();
         return true;
     }
-    const Uint32 firstMatrix = dirty.first;
-    const Uint32 byteOffset =
-        firstMatrix * static_cast<Uint32>(sizeof(glm::mat4));
-    const Uint32 byteSize =
-        (dirty.end - dirty.first) * static_cast<Uint32>(sizeof(glm::mat4));
+    const std::uint32_t spanCount = dirty.spanCount();
+    std::array<SkinPaletteDirty::Span, SkinPaletteDirty::kMaxSpans> spans{};
+    for (std::uint32_t i = 0; i < spanCount; ++i) {
+        spans[i] = dirty.spanAt(i);
+    }
+    const Uint32 matrixBytes = static_cast<Uint32>(sizeof(glm::mat4));
+    Uint32 totalBytes = 0;
+    for (std::uint32_t i = 0; i < spanCount; ++i) {
+        totalBytes += (spans[i].end - spans[i].first) * matrixBytes;
+    }
+    if (totalBytes == 0) {
+        dirty.clear();
+        return true;
+    }
     void* mapped = SDL_MapGPUTransferBuffer(
         device_->handle(),
         frame.skinPaletteTransfer.get(),
@@ -7020,10 +7026,15 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
         logError("SDL_MapGPUTransferBuffer failed for the skin palette: %s", SDL_GetError());
         return false;
     }
-    std::memcpy(
-        mapped,
-        skinPaletteScratch_.data() + firstMatrix,
-        byteSize);
+    Uint32 transferOffset = 0;
+    for (std::uint32_t i = 0; i < spanCount; ++i) {
+        const Uint32 bytes = (spans[i].end - spans[i].first) * matrixBytes;
+        std::memcpy(
+            static_cast<std::uint8_t*>(mapped) + transferOffset,
+            skinPaletteScratch_.data() + spans[i].first,
+            bytes);
+        transferOffset += bytes;
+    }
     SDL_UnmapGPUTransferBuffer(device_->handle(), frame.skinPaletteTransfer.get());
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
@@ -7032,27 +7043,35 @@ bool Renderer::uploadSkinPaletteData(SDL_GPUCommandBuffer* command, FrameResourc
         return false;
     }
 
-    SDL_GPUTransferBufferLocation source{};
-    source.transfer_buffer = frame.skinPaletteTransfer.get();
-    source.offset = 0;
-    SDL_GPUBufferRegion destination{};
-    destination.buffer = frame.skinPaletteBuffer.get();
-    destination.offset = byteOffset;
-    destination.size = byteSize;
-    SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+    Uint32 sourceOffset = 0;
+    for (std::uint32_t i = 0; i < spanCount; ++i) {
+        const Uint32 bytes = (spans[i].end - spans[i].first) * matrixBytes;
+        SDL_GPUTransferBufferLocation source{};
+        source.transfer_buffer = frame.skinPaletteTransfer.get();
+        source.offset = sourceOffset;
+        SDL_GPUBufferRegion destination{};
+        destination.buffer = frame.skinPaletteBuffer.get();
+        destination.offset = spans[i].first * matrixBytes;
+        destination.size = bytes;
+        SDL_UploadToGPUBuffer(copyPass, &source, &destination, false);
+        sourceOffset += bytes;
+    }
     SDL_EndGPUCopyPass(copyPass);
     dirty.clear();
     const Uint32 fullBytes =
         static_cast<Uint32>(skinPaletteScratch_.size() * sizeof(glm::mat4));
-    if (byteSize != lastSkinPaletteUploadBytes_) {
-        if (byteSize >= fullBytes) {
+    if (totalBytes != lastSkinPaletteUploadBytes_) {
+        if (totalBytes >= fullBytes) {
             logInfo("Skinning: palette upload %u B (all %zu matrix/matrices)",
-                byteSize, skinPaletteScratch_.size());
+                totalBytes, skinPaletteScratch_.size());
+        } else if (spanCount > 1) {
+            logInfo("Skinning: palette upload %u B (dirty range of %zu matrix/matrices) in %u ranges",
+                totalBytes, skinPaletteScratch_.size(), spanCount);
         } else {
             logInfo("Skinning: palette upload %u B (dirty range of %zu matrix/matrices)",
-                byteSize, skinPaletteScratch_.size());
+                totalBytes, skinPaletteScratch_.size());
         }
-        lastSkinPaletteUploadBytes_ = byteSize;
+        lastSkinPaletteUploadBytes_ = totalBytes;
     }
     return true;
 }

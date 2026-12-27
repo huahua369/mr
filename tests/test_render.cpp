@@ -16,6 +16,7 @@
 #include "render/punctual_light.h"
 #include "render/renderer.h"
 #include "render/shadow.h"
+#include "render/skin_palette_dirty.h"
 #include "render/terrain.h"
 #include "render/water.h"
 
@@ -2651,6 +2652,82 @@ static void testAnimationLayersAndEvents()
         "adopt-style state clear drops layers and clip events");
 }
 
+static void testSkinPaletteDirty()
+{
+    mr::SkinPaletteDirty dirty;
+    check(dirty.empty() && dirty.spanCount() == 0u && dirty.totalMatrices() == 0u,
+        "a fresh skin palette upload record is empty");
+    dirty.include(10u, 10u);
+    check(dirty.empty(), "an empty include is ignored");
+
+    // M25-02 mixed case: prototype at offset 0 and the last duplicate at the
+    // tail both move; the middle 999 copies must not be uploaded.
+    dirty.include(30014u, 30044u);
+    dirty.include(0u, 44u);
+    check(dirty.spanCount() == 2u && dirty.totalMatrices() == 74u &&
+        dirty.spanAt(0).first == 0u && dirty.spanAt(0).end == 44u &&
+        dirty.spanAt(1).first == 30014u && dirty.spanAt(1).end == 30044u,
+        "two disjoint palette spans keep their gap out of the upload");
+
+    dirty.include(44u, 60u);
+    check(dirty.spanCount() == 2u && dirty.totalMatrices() == 90u &&
+        dirty.spanAt(0).first == 0u && dirty.spanAt(0).end == 60u,
+        "touching spans merge");
+    dirty.include(10u, 20u);
+    check(dirty.spanCount() == 2u && dirty.totalMatrices() == 90u,
+        "a span inside an existing one changes nothing");
+
+    mr::SkinPaletteDirty bridging;
+    bridging.include(0u, 5u);
+    bridging.include(10u, 15u);
+    bridging.include(30u, 35u);
+    bridging.include(5u, 10u);
+    check(bridging.spanCount() == 2u && bridging.totalMatrices() == 20u &&
+        bridging.spanAt(0).first == 0u && bridging.spanAt(0).end == 15u &&
+        bridging.spanAt(1).first == 30u && bridging.spanAt(1).end == 35u,
+        "a bridging span merges its neighbours");
+
+    mr::SkinPaletteDirty capped;
+    for (std::uint32_t i = 0u; i < mr::SkinPaletteDirty::kMaxSpans; ++i) {
+        capped.include(i * 10u, i * 10u + 2u);
+    }
+    check(capped.spanCount() == mr::SkinPaletteDirty::kMaxSpans &&
+        capped.totalMatrices() == 2u * mr::SkinPaletteDirty::kMaxSpans,
+        "up to kMaxSpans disjoint spans are kept individually");
+    capped.include(500u, 505u);
+    check(capped.collapsed && capped.spanCount() == 1u &&
+        capped.spanAt(0).first == 0u && capped.spanAt(0).end == 505u &&
+        capped.totalMatrices() == 505u,
+        "the span past the cap collapses to its bounding range");
+    capped.include(600u, 610u);
+    check(capped.collapsed && capped.spanAt(0).end == 610u,
+        "collapsed spans keep growing with later edits");
+
+    mr::SkinPaletteDirty clamped;
+    clamped.include(0u, 40u);
+    clamped.include(100u, 140u);
+    clamped.clampTo(120u);
+    check(clamped.spanCount() == 2u && clamped.spanAt(1).end == 120u &&
+        clamped.totalMatrices() == 60u,
+        "clampTo trims spans that cross the storage size");
+    clamped.clampTo(100u);
+    check(clamped.spanCount() == 1u && clamped.totalMatrices() == 40u,
+        "clampTo drops spans past the storage size");
+    clamped.clampTo(10u);
+    clamped.clampTo(0u);
+    check(clamped.empty(), "clampTo zero clears the record");
+
+    mr::SkinPaletteDirty all;
+    all.include(0u, 44u);
+    all.setAll(30044u);
+    check(all.spanCount() == 1u && all.totalMatrices() == 30044u &&
+        all.spanAt(0).first == 0u && all.spanAt(0).end == 30044u,
+        "setAll marks the whole palette in one span");
+    all.clear();
+    check(all.empty() && all.spanCount() == 0u,
+        "clear empties a full-palette record");
+}
+
 int main()
 {
     testCameraFraming();
@@ -2681,6 +2758,7 @@ int main()
     testSkyRuntimeContract();
     testWaterContract();
     testAnimationLayersAndEvents();
+    testSkinPaletteDirty();
 
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

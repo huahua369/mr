@@ -386,7 +386,7 @@
 
 **M27 验收**：新夹具河流（含流向 + 弯曲岸线）/ 湖泊（高山水位）/ 海岸（大平面 + 沙滩）+ 临水建筑 + 半没入水中的树；门禁 `out/m27-verify.sh`，宿主臂 `--water`，ctypes 臂 `water`；无水体时历史 12 臂逐字节不变；白天 / 黄昏（M26）/ 雨天（M23）对照图；岸线与入水建筑 120 帧贴水面扫掠无硬边、无深度撕裂；`mr_water_sample` 与参考解析波场误差在容差、越界 `inside = 0`、隐藏体 `inside = 0`；8 体上限与第 9 个拒绝、id 不复用；`--debug-view water` 截图；1080p 4× 200 m 村庄含 1 河 1 湖 ≤ 16.7 ms（M3-10 主档预算）；`--gpu-debug` 0 验证错误、账本 0 泄漏；水面颜色 / 深度拷贝与水面管线显存进 `logResidentMemory`。
 
-> **实施与验收（2026-12-26）**：上述 5 符号、3 结构体、两臂、5 个 CLI 旗标与门禁全部落地。`check_capi` **139/139/139**（M24 / M25 未实施，故未达规划表的 151）、`ci_shader_census` **144 = 72 + 72**、`check_docs` **102 CLI 旗标**、`check_licenses` 178 份资产 / 23,416,951 B；M27-00 探针结论为 SDL_GPU 3.4.14 无 depth multisample resolve 且 MSAA 深度不可采样，故采用全屏深度复制 + **可见水体期间单样本深度路径**（MSAA 4 → 1，隐藏 / 销毁后恢复配置值），该偏差与 1080p 4× 预算口径见 `docs/architecture.md` §5.73。逐项读数见 `docs/implementation-checklist.md` 的 M27 节。
+> **实施与验收（2026-12-26）**：上述 5 符号、3 结构体、两臂、5 个 CLI 旗标与门禁全部落地。`check_capi` **139/139/139**（M24 / M25 未实施，故未达规划表的 151）、`ci_shader_census` **144 = 72 + 72**、`check_docs` **102 CLI 旗标**、`check_licenses` 178 份资产 / 23,416,951 B；M27-00 探针结论为 SDL_GPU 3.4.14 无 depth multisample resolve 且 MSAA 深度不可采样，故采用全屏深度复制 + **可见水体期间单样本深度路径**（MSAA 4 → 1，隐藏 / 销毁后恢复配置值），该偏差与 1080p 4× 预算口径见 `docs/architecture.md` §5.73。逐项读数见 `docs/implementation-checklist.md` 的 M27 节。（**2026-12-27 订正**：M24 与 M25 随后落地（含 M25-02 蒙皮实体合批），当前静态普查为 `check_capi` **151/151/151**、`ci_shader_census` **164 = 82 DXIL + 82 SPIR-V**、`check_docs` **105 README CLI 旗标**、`check_licenses` **180 份 / 23,520,683 B**；逐项读数见清单 M24 / M25 节。）
 
 ## 9. 分母与门禁计划
 

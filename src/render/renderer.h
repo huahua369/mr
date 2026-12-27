@@ -21,6 +21,7 @@
 #include "render/post.h"
 #include "render/shader_types.h"
 #include "render/shadow.h"
+#include "render/skin_palette_dirty.h"
 #include "render/terrain_runtime.h"
 #include "render/water.h"
 
@@ -2637,35 +2638,6 @@ private:
     };
 
     static constexpr std::uint32_t kNoSkinPalette = 0xffffffffu;
-
-    // Upload interval a frame slot still owes the GPU. `first == 0xffffffff`
-    // is empty; every range that changed is unioned into every slot, so a
-    // slot that skipped frames still receives every edit since its last copy.
-    struct SkinPaletteDirty
-    {
-        std::uint32_t first = 0xffffffffu;
-        std::uint32_t end = 0;
-
-        bool empty() const { return first >= end; }
-        void clear()
-        {
-            first = 0xffffffffu;
-            end = 0;
-        }
-        void include(std::uint32_t begin, std::uint32_t finish)
-        {
-            if (begin >= finish) {
-                return;
-            }
-            if (empty()) {
-                first = begin;
-                end = finish;
-                return;
-            }
-            first = std::min(first, begin);
-            end = std::max(end, finish);
-        }
-    };
 
     // One contiguous range per skinned mesh node; every primitive of the node
     // shares it. primitivePaletteOffsets_ is indexed like scene_.primitives and
