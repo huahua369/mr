@@ -8820,6 +8820,146 @@ def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
+def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+    """M25-03 acceptance: a block of 24 hidden groups behind a near wall, so
+    the HZB pyramid removes overdraw while the frame and bit-identical pixels
+    stay. The gate greps the periodic `M25 HZB:` line for the culled counts."""
+    import time
+
+    failures = 0
+
+    def expect(cond, text):
+        nonlocal failures
+        if not cond:
+            print(f"abi_ctypes: FAIL city: {text}")
+            failures += 1
+
+    model = asset_root + b"/assets/models/instance_stress.glb"
+    desc = MrDescRetain()
+    fill(desc, args, asset_root, shader_dir, model)
+    handle = lib.mr_create(ctypes.byref(desc))
+    if not handle:
+        print(f"abi_ctypes: FAIL city mr_create: {last_error(lib)}")
+        return failures + 1
+
+    def frames(count):
+        for index in range(count):
+            if lib.mr_begin_frame(handle, 1.0 / 60.0) != MR_OK:
+                expect(False, f"mr_begin_frame {index}: {last_error(lib)}")
+                return
+
+    def group(items):
+        group_desc = m25_group_desc()
+        group_desc.prototype_entity = 0
+        group_desc.max_instances = len(items)
+        out = ctypes.c_uint32(0)
+        expect(lib.mr_instance_group_create(handle, ctypes.byref(group_desc),
+                                            ctypes.byref(out)) == MR_OK,
+               f"group create: {last_error(lib)}")
+        array = (MrInstanceTransform * len(items))()
+        for index, (x, y, z, sx, sy, sz) in enumerate(items):
+            array[index] = m25_transform(x, y, z)
+            array[index].scale[0], array[index].scale[1], array[index].scale[2] = sx, sy, sz
+        expect(lib.mr_instance_group_set_transforms(handle, out.value, array,
+                                                    len(items)) == MR_OK,
+               f"group set_transforms: {last_error(lib)}")
+        return out.value
+
+    def toggle(on):
+        toggles = _GROUP_TYPES_TIER_B[0][2]()
+        toggles.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE
+        expect(lib.mr_get_pass_toggle_params(handle, ctypes.byref(toggles)) == MR_OK,
+               "toggle readback failed")
+        toggles.occlusion_culling = 1 if on else 0
+        rc = lib.mr_set_pass_toggle_params(handle, ctypes.byref(toggles))
+        expect(rc == MR_OK and toggles.occlusion_culling == (1 if on else 0),
+               f"occlusion toggle {on}: rc={rc} {last_error(lib)}")
+        return rc
+
+    def timed(count):
+        samples = []
+        for _ in range(count):
+            start = time.perf_counter()
+            expect(lib.mr_begin_frame(handle, 1.0 / 60.0) == MR_OK, "benchmark frame failed")
+            samples.append((time.perf_counter() - start) * 1000.0)
+        samples.sort()
+        return samples
+
+    try:
+        ok, _ = wait_for_scene(lib, handle, "city")
+        if not ok:
+            return failures + 1
+        playback_cls = next(e[2] for e in _GROUP_TYPES_TIER_A if e[0] == "MrPlaybackParams")
+        playback = playback_cls()
+        playback.size = 20
+        expect(lib.mr_get_playback_params(handle, ctypes.byref(playback)) == MR_OK,
+               "playback readback failed")
+        playback.paused = 1
+        expect(lib.mr_set_playback_params(handle, ctypes.byref(playback)) == MR_OK,
+               "playback pause failed")
+        view = MrCameraView()
+        view.size = MR_CAMERA_VIEW_V0_SIZE
+        view.position = (0.0, 3.2, 16.0)
+        view.target = (0.0, 3.0, 0.0)
+        view.up = (0.0, 1.0, 0.0)
+        expect(lib.mr_set_camera_view(handle, ctypes.byref(view)) == MR_OK,
+               f"camera: {last_error(lib)}")
+
+        # A near wall of 9 x 4 plates covers the view; 24 far blocks of 1,000
+        # cubes each sit wholly behind it and within its screen footprint.
+        wall = [(-8.0 + col * 2.0, 1.0 + row * 2.0, 8.0, 2.0, 2.0, 0.4)
+                for row in range(4) for col in range(9)]
+        group(wall)
+        for gi in range(24):
+            z = -20.0 - gi * 1.25
+            items = [(-8.0 + (idx % 25) * 0.66, 0.5 + (idx // 25) * 0.5, z,
+                      0.4, 0.4, 0.4) for idx in range(1000)]
+            group(items)
+        frames(8)
+
+        if toggle(False) not in (MR_OK, MR_UNAVAILABLE):
+            return failures + 1
+        frames(6)
+        off_base = Path(args.capture) if args.capture else None
+        off_capture = None
+        if off_base is not None:
+            off_capture = off_base.with_name(f"{off_base.stem}-city-off{off_base.suffix}")
+            expect(lib.mr_capture(handle, str(off_capture).encode("utf-8")) == MR_OK,
+                   "off capture failed")
+        off_samples = timed(90)
+
+        if toggle(True) != MR_OK:
+            return failures + 1
+        frames(6)
+        on_capture = None
+        if off_base is not None:
+            on_capture = off_base.with_name(f"{off_base.stem}-city-on{off_base.suffix}")
+            expect(lib.mr_capture(handle, str(on_capture).encode("utf-8")) == MR_OK,
+                   "on capture failed")
+        on_samples = timed(90)
+        # Drain one periodic HZB readback window (every 120 frames) so the
+        # gate sees the culled counts logged by the library.
+        frames(130)
+
+        off_median = off_samples[len(off_samples) // 2]
+        on_median = on_samples[len(on_samples) // 2]
+        print(f"abi_ctypes: city: 24 hidden groups, 24000 instances / 288000 triangles "
+              f"eligible for HZB; off median {off_median:.2f} ms p95 "
+              f"{off_samples[85]:.2f} ms, on median {on_median:.2f} ms p95 "
+              f"{on_samples[85]:.2f} ms")
+        expect(on_median <= off_median * 1.10 + 1.0,
+               f"HZB regressed wall time: off {off_median:.2f} ms on {on_median:.2f} ms")
+        expect(on_samples[85] <= 33.4,
+               f"HZB p95 {on_samples[85]:.2f} ms over the two-vsync budget")
+        if off_capture is not None and on_capture is not None:
+            same = off_capture.read_bytes() == on_capture.read_bytes()
+            print(f"abi_ctypes: city: off vs on capture byte-identical: {same}")
+            expect(same, "HZB changed the rendered pixels of hidden geometry")
+    finally:
+        lib.mr_destroy(handle)
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="M7-00 S4 / M8-01 E1 ctypes FFI arms")
     parser.add_argument("--dll", default=str(ROOT / "out/build/x64-release/abi/mr.dll"))
@@ -8845,7 +8985,7 @@ def main() -> int:
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
                  "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles",
-                 "sky", "water", "taa-layers", "instances"),
+                 "sky", "water", "taa-layers", "instances", "city"),
         default="both")
     args = parser.parse_args()
 
@@ -8943,6 +9083,9 @@ def main() -> int:
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
     if args.arm == "instances":
         failures += run_instances_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "city":
+        failures += run_city_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
 
     if failures:

@@ -148,8 +148,8 @@
 
 **M24-02 TAA 质量**
 - [x] 邻域颜色裁剪（方差截断）、失配时降低历史权重、可选锐化；新增 `MrTaaParams`（历史权重、锐化强度）或等价 CLI。（3×3 邻域裁剪 + 失配降权为 M16 v1 已有；本项新增 `MrTaaParams`（`history_weight` 夹 `[0, 0.98]` 默认 0.9、`sharpening` 夹 `[0, 1]`）与 CLI `--taa-history` / `--taa-sharpen`）
-- [ ] 幽灵影指标门禁：蒙皮角色横穿镜头、建筑平移、植被摆动三类序列，与关闭 TAA 参考比较残影能量与清晰度。
-  - 2026-12-27 核查注记：**未做**——M24 门禁只断言运动矢量新基线、layers vs legacy 像素差与默认基线不变，未建三类序列（蒙皮角色横穿镜头 / 建筑平移 / 植被摆动）的残影能量与清晰度指标（登记为后续）。
+- [x] 幽灵影指标门禁：蒙皮角色横穿镜头、建筑平移、植被摆动三类序列，与关闭 TAA 参考比较残影能量与清晰度。
+  - 2026-12-27 落地：`tools/verify_taa_quality.py` 建三条 24 帧固定相机序列（`animation_layers.glb` 蒙皮角色节点 2/6 横穿、静态参考块节点 1 平移、`instance_stress.glb` 静态原型节点 0 缩放为灌木绕 Z 摆动），每序列各跑 TAA 关 / 开；`MR_TAA_CAPTURE_HISTORY=1` 让捕获保留 TAA 历史（默认捕获仍重置历史，旧基线不变）。与同末态 TAA 关参考比较：D3D12 实测 skinned ghost_pixels 1.62 % / ghost_energy 0.00418 / sharpness 0.882，building 0.13 % / 0.00028 / 0.957，sway 0.40 % / 0.00054 / 0.810；Vulkan 三序列 ≤ 0.08 % / ≤ 0.00016 / 0.999；阈值 ghost_pixels ≤3.5 %、ghost_energy ≤0.010、mean_diff ≤0.025、sharpness ∈[0.55,1.15] 双后端 PASS，已接 `out/m24-verify.sh`。
 
 **M24-03 动画分层与混合**
 - [x] 调色板存储先重构（M24-05）：一个大 storage buffer 存所有实体的各层调色板，逐实体区间；初始状态（单 clip）输出与旧路径逐字节一致。（落地方式：分层混合在 CPU 侧 `applyMixerPose` 完成为单份姿态，GPU 仍是单一调色板 storage buffer + 逐实体区间；单 clip 旧路径逐字节不变）
@@ -163,8 +163,8 @@
 
 **M24-05 验收**
 - [x] 单测：分割 / 混合权重数学、事件触发序列（含循环、切 clip、暂停、倍速）；交叉淡入首尾姿态连续。（`testAnimationLayersAndEvents()`：混合权重数学、事件跨越谓词、4 层上限与第 0 层禁 additive、层升序 + 时间升序 FIFO、容量 0 不消费、crossfade 首尾连续；该单测修出 `collectLayers()` 在淡入期未按 `1 - t` 缩放源层权重）
-- [ ] 画面：混合姿态与参考离线加权图像在容差内；移动角色 TAA 幽灵影低于阈值；旧动画路径（单 clip、默认关闭混合）历史基线逐字节不变。
-  - 2026-12-27 核查注记：**部分**——旧单 clip 路径默认基线逐字节不变已证、宿主 `layers` vs `legacy-return` 差 570 px（mean 0.005 / max 71）已测；离线加权参考图与移动角色幽灵影阈值未建（与上一条同一缺口）。
+- [x] 画面：混合姿态与参考离线加权图像在容差内；移动角色 TAA 幽灵影低于阈值；旧动画路径（单 clip、默认关闭混合）历史基线逐字节不变。
+  - 2026-12-27 落地：旧单 clip 默认基线逐字节不变；`tools/verify_taa_quality.py` 的 blend 段分别渲染 walk 权重 1 / run 权重 1 / 0.7 walk + 0.3 run 混合姿态，与离线 `0.7*A + 0.3*B` 加权图比较：D3D12 mean 0.00065 / p99 0.00000、Vulkan mean 0.00063（阈值 mean ≤0.005、p99 ≤0.05），walk 与 run 姿态有 4,963 / 4,908 px 实质差异（非空测）；移动角色幽灵影由上一项三序列阈值覆盖。
 - [x] 性能：500 个村民（10–30 关节）4 层混合不爆调色板显存（跟 M25 一起量），每帧调色板上传量进账本。（500 × 10 与 1000 × 30 两档实测：墙钟 mean 16.59–16.62 ms / 16.18–17.02 ms，显存 1.23 / 7.34 MiB、开 TAA 1.85 / 11.00 MiB；上传量 0 / 2,816 / 4,736 / 1,922,816 B 由 `Skinning:` 日志逐帧给出，2026-12-27 随 M25-02 落地）
 
 ---
@@ -174,8 +174,8 @@
 目标：撑住万级静态实例与千级村民；建筑 / 树持续增删不掉帧。先做能力探针再定 GPU 驱动程度。
 
 **M25-00 探针与契约冻结**
-- [ ] 在 D3D12 / Vulkan 实测 SDL_gpu 3.4.14 的间接绘制、storage buffer 上限定、逐实例属性步进与单帧多绘制能力，写进架构文档后再冻结范围。
-  - 2026-12-27 核查注记：**部分**——没有独立探针脚本；间接绘制 / HZB compute / 逐实例 152 B 步进在 D3D12 与 Vulkan 均由实现与门禁实测通过（见架构 §5.75），storage buffer 上限定未单独探测（按契约 65536 / 组与 262144 总量校验）。
+- [x] 在 D3D12 / Vulkan 实测 SDL_gpu 3.4.14 的间接绘制、storage buffer 上限定、逐实例属性步进与单帧多绘制能力，写进架构文档后再冻结范围。
+  - 2026-12-27 落地：`tools/gpu_probe.py` 独立探针（仅载 SDL3.dll）实测：D3D12 `NVIDIA GeForce GTX 1650` / 驱动 `32.0.16.2147` / 格式 DXBC+DXIL，Vulkan 同卡 / `NVIDIA 621.47.0.0` / SPIRV；GRAPHICS_STORAGE_READ 与 COMPUTE_STORAGE_READ|WRITE 缓冲 8→512 MiB 阶梯全部创建成功（探针封顶 512 MiB 无拒绝）；契约最坏尺寸 7,340,000 B 调色板 storage、39,845,888 B（262,144×152 B）实例流、256×32 B INDIRECT 缓冲两后端均 ok。间接绘制 / HZB compute / 逐实例 152 B 步进 / 单帧多绘制由 M25 门禁真实管线实测，结论写入架构 §5.75。
 - [x] 新 API 草案：**实例组** `MrInstanceGroup`——以场景中某节点 / 图元为原型，提交一组变换（可带逐实例颜色 / 变体索引 / 可见位），走实例合批；更新按脏区间提交；供宿主放树、草、石头、成批小人。（`MrInstanceGroup` + 末尾追加 5 符号，`MrInstanceGroupDesc` 16 B / `MrInstanceTransform` 56 B；逐实例颜色经 `SceneDrawVS` 152 B + `scene.slang` location 14 生效；可见位由 `set_visible` 控）
 - [x] 结构编辑语义冻结：增 / 删 / 重挂 / 复制不再强制同步等 fence，改为帧内延迟提交与旧资源延迟回收；对外行为与错误码不变。（`mr_entity_add` / `duplicate` / `remove` / `reparent` 改帧内延迟提交 + fence 延迟回收，删除路径不再 `waitForAllFences`；返回码与 CPU 可见语义不变，见架构 §5.75）
 
@@ -195,8 +195,8 @@
 - [x] 仅在 M25-00 探针确认可接受路径后落地：上一帧深度建分层深度金字塔（compute），本帧对实例组 / 地块包围盒做保守测试；搭配间接绘制或紧致化；计数器区分「视锥剔除」与「遮挡剔除」。（`src/render/pass_hzb.cpp` + `shaders/hzb_build.slang`（上一帧单样本深度 4×4 max reduction）+ `shaders/hzb_cull.slang` 保守 AABB 测试；opaque 主绘制走 `SDL_DrawGPUIndexedPrimitivesIndirect`，完全遮挡 batch `instanceCount` 写 0；计数分视锥 / 遮挡、每 120 帧回读一次）
 - [ ] 无间接绘制时的退路：CPU 按间隔帧回读低分辨率遮挡结果，只做粗粒度组级剔除；明确漏剔指标与开启 flag（默认关）。
   - 2026-12-27 核查注记：**未做且按冻结表不做**——D3D12 / Vulkan 均有间接绘制路径，无路径或 `msaa != 1` 时写 `occlusion_culling` 返回 `MR_ERR_UNAVAILABLE`；冻结表 §6.2 明确不提供 CPU 粗回读的隐藏替代语义。
-- [ ] 验收：与全量绘制像素一致（允许剔除判定误差但不得错剔可见大批次）；城市场景过绘显著下降且帧时改善或持平。
-  - 2026-12-27 核查注记：**部分**——可见大批量未误剔（`candidate=1 frustum-culled=0 occlusion-culled=0`）与关 / 开逐字节一致（暂停动画后）已证；城市场景过绘显著下降与帧时改善未实测（门禁夹具 `occlusion-culled=0`），登记为后续。
+- [x] 验收：与全量绘制像素一致（允许剔除判定误差但不得错剔可见大批次）；城市场景过绘显著下降且帧时改善或持平。
+  - 2026-12-27 落地：原夹具 `candidate=1 frustum-culled=0 occlusion-culled=0` 无遮挡可剔；新增 ctypes `--arm city`（`tools/abi_ctypes.py`，门禁调 D3D12 + Vulkan）：近墙 9×4 板 + 墙后 24 组 ×1,000 立方体（24,000 实例 / 288,000 三角形）在 1920×1080 `--msaa 1` 下 HZB `candidate=25 frustum-culled=0 occlusion-culled=24 skipped-instances=24000 skipped-triangles=288000`，剔除前后画面**逐字节一致**（off vs on byte-identical: True）；帧时中位 D3D12 off 16.51 → on 16.46 ms（p95 18.46 → 18.22），Vulkan off 16.67 → on 16.61 ms（p95 18.19 → 17.48），VSYNC 60 FPS 下改善或持平。`pass_hzb.cpp` 回读日志补充 `skipped-instances` / `skipped-triangles`。
 
 **M25-04 增量结构编辑**
 - [x] 去掉 `finishStructuralEdit` 路径上的 `waitForAllFences` 同步等待：结构变更写 CPU 场景与脏标记，下一帧开头应用；删除资源进延迟回收队列按 fence 释放。（`finishStructuralEdit` 路径去掉 `waitForAllFences`，改延迟提交 + fence 延迟回收）

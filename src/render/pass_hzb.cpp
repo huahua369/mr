@@ -166,6 +166,8 @@ void Renderer::recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& fram
         return;
     }
     std::vector<shader::HzbDrawCommand> initialCommands(count);
+    hzbInitialInstances_.fill(0u);
+    hzbInitialTriangles_.fill(0u);
     std::uint32_t slot = 0;
     for (const InstanceBatch& batch : opaqueBatches_) {
         if (batch.hzbSlot == 0xffffffffu || batch.hzbSlot >= count) {
@@ -177,6 +179,9 @@ void Renderer::recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& fram
         cmd.header[2] = batch.key.firstIndex;
         cmd.header[3] = 0u;
         cmd.tail[0] = batch.firstInstance;
+        hzbInitialInstances_[batch.hzbSlot] = batch.instanceCount;
+        hzbInitialTriangles_[batch.hzbSlot] =
+            batch.instanceCount * (batch.key.indexCount / 3u);
         slot = batch.hzbSlot + 1u;
     }
     std::memcpy(boxMapped, hzbBoxes_.data(), boxBytes);
@@ -285,16 +290,24 @@ void Renderer::pollHzbStats()
         return;
     }
     std::uint32_t culled = 0u;
+    std::uint32_t skippedInstances = 0u;
+    std::uint32_t skippedTriangles = 0u;
     for (std::uint32_t index = 0; index < count; ++index) {
         const auto* cmd = reinterpret_cast<const shader::HzbDrawCommand*>(
             buffer.data() + index * sizeof(shader::HzbDrawCommand));
-        if (cmd->header[1] == 0u) {
+        if (cmd->header[1] == 0u && hzbInitialInstances_[index] != 0u) {
             ++culled;
+            skippedInstances += hzbInitialInstances_[index];
+            skippedTriangles += hzbInitialTriangles_[index];
         }
     }
     hzbOcclusionCulledGroups_ = culled;
-    logInfo("M25 HZB: candidate=%u frustum-culled=%u occlusion-culled=%u",
-        hzbCandidateGroups_, hzbFrustumCulledGroups_, hzbOcclusionCulledGroups_);
+    hzbSkippedInstances_ = skippedInstances;
+    hzbSkippedTriangles_ = skippedTriangles;
+    logInfo("M25 HZB: candidate=%u frustum-culled=%u occlusion-culled=%u "
+            "skipped-instances=%u skipped-triangles=%u",
+        hzbCandidateGroups_, hzbFrustumCulledGroups_, hzbOcclusionCulledGroups_,
+        hzbSkippedInstances_, hzbSkippedTriangles_);
 }
 
 } // namespace mr

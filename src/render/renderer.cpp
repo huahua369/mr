@@ -12801,8 +12801,12 @@ bool Renderer::captureScreenshot(const std::string& path, std::string& error)
     // the previous submission's history texture differed by a few hundred
     // pixels even after a full GPU idle. The window path keeps the normal
     // accumulation; the capture path resets the history and phase, so its
-    // resolve is a deterministic single jittered frame.
-    if (taaEnabled_) {
+    // resolve is a deterministic single jittered frame. M24-02 opts out with
+    // MR_TAA_CAPTURE_HISTORY=1 to measure ghosting on the accumulated frame
+    // (thresholds, never byte equality).
+    static const bool captureKeepsHistory =
+        SDL_getenv("MR_TAA_CAPTURE_HISTORY") != nullptr;
+    if (taaEnabled_ && !captureKeepsHistory) {
         resetTaaHistory();
         logInfo("TAA capture: single frame (history reset)");
     }

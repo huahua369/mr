@@ -2542,6 +2542,13 @@ private:
     std::uint32_t hzbFrustumCulledGroups_ = 0;
     std::uint32_t hzbCandidateGroups_ = 0;
     std::uint32_t hzbOcclusionCulledGroups_ = 0;
+    // Per HZB slot, the instance / triangle counts the batch would submit
+    // without occlusion culling. pollHzbStats compares them with the zeroed
+    // indirect arguments to report how much overdraw the HZB pass removed.
+    std::array<std::uint32_t, 256u> hzbInitialInstances_{};
+    std::array<std::uint32_t, 256u> hzbInitialTriangles_{};
+    std::uint32_t hzbSkippedInstances_ = 0;
+    std::uint32_t hzbSkippedTriangles_ = 0;
     std::uint32_t hzbFramesSinceLog_ = 0;
     bool hzbDepthValid_ = false;
     void recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& frame,
