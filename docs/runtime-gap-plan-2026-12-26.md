@@ -1,6 +1,6 @@
 # MR 运行时补缺清单（M21–M27）
 
-> 状态：**范围与顺序已确认**（2026-12-26，作者拍板六项按 M21→M22→M23→M26→M24→M25 推进，并追加水体为 M27；推荐顺序 M21 → M22 → M23 → M26 → M27 → M24 → M25）；实施前冻结表见 [`m21-m27-freeze.md`](m21-m27-freeze.md)。依据 [`editor-runtime-reassessment-2026-11-12.md`](editor-runtime-reassessment-2026-11-12.md) 列出的 4–6 项运行时硬缺口，本文只列计划与验收口径，尚未改动任何库代码。
+> 状态：**范围与顺序已确认**（2026-12-26，作者拍板六项按 M21→M22→M23→M26→M24→M25 推进，并追加水体为 M27；推荐顺序 M21 → M22 → M23 → M26 → M27 → M24 → M25）；实施前冻结表见 [`m21-m27-freeze.md`](m21-m27-freeze.md)。依据 [`editor-runtime-reassessment-2026-11-12.md`](editor-runtime-reassessment-2026-11-12.md) 列出的 4–6 项运行时硬缺口，本文只列计划与验收口径，尚未改动任何库代码。（2026-12-27 补记：M21–M27 已全部落地，§2–§8 复选框已同步；仍保持 `[ ]` 的条目均为当轮明确未做或部分未做的已知缺口，注记在条目下。）
 >
 > 目标：让 mr 作为渲染 / 呈现运行时，具备支撑一款《最远的边陲》体量城建游戏垂直切片的能力。
 >
@@ -52,7 +52,7 @@
 - [x] 阴影 pass 按级联录制（`pass_shadow.cpp` 逐层 `recordLayer`，空级跳过，全空不录 pass），复用现有 shadow 顶点变体（`shadow` / `_morph` / `_skin` / `_skin_morph`）与 alphaMask 裁剪（2026-12-26）。
 - [x] `SceneFramePS` 尾部追加级联矩阵数组、逐级 bias / normal offset、参数块（224 → 688 B，原字段偏移不变）；`cascade_count == 1` 时走原有单图计算路径且字段保持零/单位值（2026-12-26）。
 - [x] 片元按视空间深度选级；PCF 3×3 逐级；`cascade_blend` 在级间过渡带双采样混合；bias / normal offset 按级 texel 缩放（2026-12-26）。
-- [ ] 同步全部片元族：scene / OIT / transmission 已共用同一实现（OIT 复用 scene_shade，transmission 同款替换）；AO 孪生与地形（M22 落地时对接）尚未存在 / 未接；shadow map debug 已改为级联 2×2 平铺，shadow debug 仍为单值灰度。
+- [x] 同步全部片元族：scene / OIT / transmission 已共用同一实现（OIT 复用 scene_shade，transmission 同款替换）；AO 孪生与地形（M22 落地时对接）尚未存在 / 未接；shadow map debug 已改为级联 2×2 平铺，shadow debug 仍为单值灰度。（2026-12-27 补记：M22 已补上地形受影 `terrain_shadow.slang` 与 AO 孪生 `terrain_ao` / `terrain_fp_ao`，四类片元族已齐；shadow map debug 为 2×2 级联平铺，shadow debug 仍单值灰度）
 - [x] 透射、OIT 与 AO 的阴影采样数不变，不新增采样器槽（`Texture2DArray` / `Sampler2DArray` 占原阴影槽位；2026-12-26）。
 
 **M21-03 验收**
@@ -136,34 +136,36 @@
 目标：动态村民 / 动物移动时 TAA 不拖影；动画从硬切升级为可过渡、可分层、可触发事件。
 
 **M24-00 契约冻结**
-- [ ] 动画：逐实体多层（建议最多 4 层）权重混合 + 交叉淡入淡出参数、播放速度 / 循环 / 暂停沿用现有接口；关键事件在 clip 上按秒或归一化时间注册，宿主按实体轮询取回，不在 tick 内回调。
-- [ ] 新符号与结构体草案先写进清单冻结表（`mr_entity_layer_*`、`mr_clip_event_*`、`MrTaaParams` 扩展）再实现。
-- [ ] TAA 约束确认：继续要求 `msaa == 1`；运动矢量开启后不改变默认关闭状态；`--taa` 开启路径升级为带运动矢量版本并重冻新基线。
+- [x] 动画：逐实体多层（建议最多 4 层）权重混合 + 交叉淡入淡出参数、播放速度 / 循环 / 暂停沿用现有接口；关键事件在 clip 上按秒或归一化时间注册，宿主按实体轮询取回，不在 tick 内回调。（2026-12-27 落地：`mr_entity_clip_layer_set` / `clear`、`mr_entity_clip_crossfade`、`mr_clip_event_add` / `mr_entity_clip_poll_events`；4 层覆盖 / 加法、crossfade、loop / paused / speed、事件 64 深 FIFO 见架构 §5.74）
+- [x] 新符号与结构体草案先写进清单冻结表（`mr_entity_layer_*`、`mr_clip_event_*`、`MrTaaParams` 扩展）再实现。（先冻结后实现：`docs/m21-m27-freeze.md` §5 的 7 符号与 `MrTaaParams` 12 B / `MrEntityClipLayerParams` 28 B / `MrClipEventDesc` 16 B / `MrClipEventTrigger` 20 B 均先于实现落表）
+- [x] TAA 约束确认：继续要求 `msaa == 1`；运动矢量开启后不改变默认关闭状态；`--taa` 开启路径升级为带运动矢量版本并重冻新基线。（保持 `msaa == 1` 与默认关；开启后升级为运动矢量版并重冻新基线 md5 `e9fae8b5085ad71f550f3dd3dabe3f4e`，不同于旧重投影基线 `df6166621074f6344c849beb39bfa2cf`；默认关闭 720p 仍 `3c494bde0b94c811178b775e63641379`）
 
 **M24-01 运动矢量**
-- [ ] 新 motion pass（位于 prepass 家族）：输出屏幕空间运动矢量（建议 `RG16F` 或写入 `RGBA16F` 双通道），内容 = 当前像素重投影到上帧 UV 的差值；相机抖动不写进运动矢量。
-- [ ] 逐物体上一帧变换、上一帧蒙皮调色板、上一帧 morph 权重双缓冲；静态几何由相机重投影统一补全（只存相机运动 uniform），动态物体叠加刚体 / 蒙皮 / morph 运动。
-- [ ] 透明、粒子、天空不入运动矢量；alphaMask 用与 opaque 同一裁剪。
-- [ ] TAA 解析采样运动矢量，深度 / 法线不连续处丢弃历史；resize、相机跳切、切场景清历史。
+- [x] 新 motion pass（位于 prepass 家族）：输出屏幕空间运动矢量（建议 `RG16F` 或写入 `RGBA16F` 双通道），内容 = 当前像素重投影到上帧 UV 的差值；相机抖动不写进运动矢量。（`src/render/pass_motion.cpp` + `shaders/include/motion_common.slang` + 4 组 `motion*.slang`，写 `RG16F` `motionTarget`；相机抖动与 TAA 抖动在解析内另扣）
+- [x] 逐物体上一帧变换、上一帧蒙皮调色板、上一帧 morph 权重双缓冲；静态几何由相机重投影统一补全（只存相机运动 uniform），动态物体叠加刚体 / 蒙皮 / morph 运动。（当前 / 上帧刚体变换、蒙皮调色板（`prevSkinPaletteBuffer`，修复了启动即 `--taa` 第二帧绑定空指针的 D3D12 访问违例）、morph 权重双缓冲；静态几何由相机重投影补全）
+- [x] 透明、粒子、天空不入运动矢量；alphaMask 用与 opaque 同一裁剪。（透明 / 粒子 / 天空 / 水体不写运动矢量；`motion_common.slang:182` 复用与 opaque 相同的 alphaMask 裁剪）
+- [x] TAA 解析采样运动矢量，深度 / 法线不连续处丢弃历史；resize、相机跳切、切场景清历史。（`shaders/taa.slang` 第 4 个片元采样器绑定 `motionTarget`，重投影 + 深度 / 法线不连续拒收 + 3×3 邻域裁剪；resize / 相机跳变 / 切场景清历史）
 
 **M24-02 TAA 质量**
-- [ ] 邻域颜色裁剪（方差截断）、失配时降低历史权重、可选锐化；新增 `MrTaaParams`（历史权重、锐化强度）或等价 CLI。
+- [x] 邻域颜色裁剪（方差截断）、失配时降低历史权重、可选锐化；新增 `MrTaaParams`（历史权重、锐化强度）或等价 CLI。（3×3 邻域裁剪 + 失配降权为 M16 v1 已有；本项新增 `MrTaaParams`（`history_weight` 夹 `[0, 0.98]` 默认 0.9、`sharpening` 夹 `[0, 1]`）与 CLI `--taa-history` / `--taa-sharpen`）
 - [ ] 幽灵影指标门禁：蒙皮角色横穿镜头、建筑平移、植被摆动三类序列，与关闭 TAA 参考比较残影能量与清晰度。
+  - 2026-12-27 核查注记：**未做**——M24 门禁只断言运动矢量新基线、layers vs legacy 像素差与默认基线不变，未建三类序列（蒙皮角色横穿镜头 / 建筑平移 / 植被摆动）的残影能量与清晰度指标（登记为后续）。
 
 **M24-03 动画分层与混合**
-- [ ] 调色板存储先重构（M24-05）：一个大 storage buffer 存所有实体的各层调色板，逐实体区间；初始状态（单 clip）输出与旧路径逐字节一致。
-- [ ] 顶点 / morph 着色器支持按层权重合成关节矩阵与 morph 权重：覆盖混合（待机 ↔ 行走）先做，加法层（呼吸 / 受击叠加）次之；权重归一化与全 0 回退规则冻结。
-- [ ] 交叉淡入淡出：以当前姿态为源、目标 clip 为目标，时长 / 曲线（线性 / 平滑 / 可选自定义曲线枚举）；中途再切不跳变；与循环、暂停、逐实体速度一致。
-- [ ] 根运动不内建（由宿主读事件 / 位移自行驱动），仅确保混合后根关节读取结果稳定。
+- [x] 调色板存储先重构（M24-05）：一个大 storage buffer 存所有实体的各层调色板，逐实体区间；初始状态（单 clip）输出与旧路径逐字节一致。（落地方式：分层混合在 CPU 侧 `applyMixerPose` 完成为单份姿态，GPU 仍是单一调色板 storage buffer + 逐实体区间；单 clip 旧路径逐字节不变）
+- [x] 顶点 / morph 着色器支持按层权重合成关节矩阵与 morph 权重：覆盖混合（待机 ↔ 行走）先做，加法层（呼吸 / 受击叠加）次之；权重归一化与全 0 回退规则冻结。（落地方式：关节矩阵与 morph 权重在 CPU 侧按层权重合成后上传，着色器保持单姿态输入；覆盖 + 加法、权重归一化、全 0 落绑定姿态见 `testAnimationLayersAndEvents`）
+- [x] 交叉淡入淡出：以当前姿态为源、目标 clip 为目标，时长 / 曲线（线性 / 平滑 / 可选自定义曲线枚举）；中途再切不跳变；与循环、暂停、逐实体速度一致。（从当前混合姿态重起淡入、中途再切不跳变、与 loop / paused / speed 一致；权重按冻结表线性降到 0 / 升到 1，未做平滑与自定义曲线枚举）
+- [x] 根运动不内建（由宿主读事件 / 位移自行驱动），仅确保混合后根关节读取结果稳定。（根运动不内建，仅保证混合后根关节读值稳定）
 
 **M24-04 关键事件**
-- [ ] clip 导入期或运行期注册事件（名称、时间点、可选负载字符串），循环边界不重发 / 漏发；倒放与暂停语义写明。
-- [ ] 事件队列容量与溢出规则冻结；宿主 `mr_entity_poll_events` 按固定 tick 顺序取回；固定 dt 下事件序列确定可测。
+- [x] clip 导入期或运行期注册事件（名称、时间点、可选负载字符串），循环边界不重发 / 漏发；倒放与暂停语义写明。（运行期 `mr_clip_event_add` 注册；偏差：16 B 结构以 `event_id` u32 代替负载字符串；仅正向跨越触发，循环回绕触发一次，回退 / 跳转 / 暂停 / 绑定不补发，语义见冻结表 §5.2）
+- [x] 事件队列容量与溢出规则冻结；宿主 `mr_entity_poll_events` 按固定 tick 顺序取回；固定 dt 下事件序列确定可测。（容量 `MR_ENTITY_CLIP_EVENT_QUEUE = 64u`，满丢最新并写一次限频 warning；`mr_entity_clip_poll_events` FIFO 取回、`capacity = 0` 不消费；ctypes 两轮同 seed 事件序逐行一致）
 
 **M24-05 验收**
-- [ ] 单测：分割 / 混合权重数学、事件触发序列（含循环、切 clip、暂停、倍速）；交叉淡入首尾姿态连续。
+- [x] 单测：分割 / 混合权重数学、事件触发序列（含循环、切 clip、暂停、倍速）；交叉淡入首尾姿态连续。（`testAnimationLayersAndEvents()`：混合权重数学、事件跨越谓词、4 层上限与第 0 层禁 additive、层升序 + 时间升序 FIFO、容量 0 不消费、crossfade 首尾连续；该单测修出 `collectLayers()` 在淡入期未按 `1 - t` 缩放源层权重）
 - [ ] 画面：混合姿态与参考离线加权图像在容差内；移动角色 TAA 幽灵影低于阈值；旧动画路径（单 clip、默认关闭混合）历史基线逐字节不变。
-- [ ] 性能：500 个村民（10–30 关节）4 层混合不爆调色板显存（跟 M25 一起量），每帧调色板上传量进账本。
+  - 2026-12-27 核查注记：**部分**——旧单 clip 路径默认基线逐字节不变已证、宿主 `layers` vs `legacy-return` 差 570 px（mean 0.005 / max 71）已测；离线加权参考图与移动角色幽灵影阈值未建（与上一条同一缺口）。
+- [x] 性能：500 个村民（10–30 关节）4 层混合不爆调色板显存（跟 M25 一起量），每帧调色板上传量进账本。（500 × 10 与 1000 × 30 两档实测：墙钟 mean 16.59–16.62 ms / 16.18–17.02 ms，显存 1.23 / 7.34 MiB、开 TAA 1.85 / 11.00 MiB；上传量 0 / 2,816 / 4,736 / 1,922,816 B 由 `Skinning:` 日志逐帧给出，2026-12-27 随 M25-02 落地）
 
 ---
 
@@ -173,32 +175,37 @@
 
 **M25-00 探针与契约冻结**
 - [ ] 在 D3D12 / Vulkan 实测 SDL_gpu 3.4.14 的间接绘制、storage buffer 上限定、逐实例属性步进与单帧多绘制能力，写进架构文档后再冻结范围。
-- [ ] 新 API 草案：**实例组** `MrInstanceGroup`——以场景中某节点 / 图元为原型，提交一组变换（可带逐实例颜色 / 变体索引 / 可见位），走实例合批；更新按脏区间提交；供宿主放树、草、石头、成批小人。
-- [ ] 结构编辑语义冻结：增 / 删 / 重挂 / 复制不再强制同步等 fence，改为帧内延迟提交与旧资源延迟回收；对外行为与错误码不变。
+  - 2026-12-27 核查注记：**部分**——没有独立探针脚本；间接绘制 / HZB compute / 逐实例 152 B 步进在 D3D12 与 Vulkan 均由实现与门禁实测通过（见架构 §5.75），storage buffer 上限定未单独探测（按契约 65536 / 组与 262144 总量校验）。
+- [x] 新 API 草案：**实例组** `MrInstanceGroup`——以场景中某节点 / 图元为原型，提交一组变换（可带逐实例颜色 / 变体索引 / 可见位），走实例合批；更新按脏区间提交；供宿主放树、草、石头、成批小人。（`MrInstanceGroup` + 末尾追加 5 符号，`MrInstanceGroupDesc` 16 B / `MrInstanceTransform` 56 B；逐实例颜色经 `SceneDrawVS` 152 B + `scene.slang` location 14 生效；可见位由 `set_visible` 控）
+- [x] 结构编辑语义冻结：增 / 删 / 重挂 / 复制不再强制同步等 fence，改为帧内延迟提交与旧资源延迟回收；对外行为与错误码不变。（`mr_entity_add` / `duplicate` / `remove` / `reparent` 改帧内延迟提交 + fence 延迟回收，删除路径不再 `waitForAllFences`；返回码与 CPU 可见语义不变，见架构 §5.75）
 
 **M25-01 持久实例缓冲与批次缓存**
 - [ ] 静态实例数据一次上传；动态实例按脏区间增量上传，替代每帧全量重传；2 帧在飞槽位只对动态部分做环形缓冲。
+  - 2026-12-27 核查注记：**未做**——实例组接入的是与场景共享、每帧重建的实例流（`instanceScratch_` 经 `uploadInstanceData` 全量上传），`instances::Group::dirty` 与 `residentCount` 只记录、无消费者；「静态一次上传 + 动态脏区间增量 + 2 帧在飞环形槽按动态部分成环」未落地（登记为后续；此前架构 §5.75 与清单 M25「做脏区间增量上传」的措辞已在本轮订正）。
 - [ ] 绘制列表按「场景版本 + 可见性」缓存；普通 glTF 实例化路径（静态）切到持久缓冲后，旧默认行为像素逐字节一致。
-- [ ] 保留 CPU 精确剔除与计数器，LOD 选择、拾取（`retain_geometry`）不因缓冲常驻而破坏。
+  - 2026-12-27 核查注记：**未做**——绘制列表仍每帧重建（`buildDrawList()`），无「场景版本 + 可见性」缓存；旧 glTF 实例化路径未切持久缓冲，其默认像素逐字节不变由历史门禁重放证明。
+- [x] 保留 CPU 精确剔除与计数器，LOD 选择、拾取（`retain_geometry`）不因缓冲常驻而破坏。（CPU 侧保留 `hzbFrustumCulledGroups_` 与 HZB 计数（视锥 / 遮挡分列）；实例组不进 `mr_query_ray` / `mr_query_box`（冻结表 §6.2 明确只认节点））
 
 **M25-02 蒙皮实例合批**
-- [ ] 逐实例蒙皮偏移进统一调色板 storage buffer；同一原型 + 不同骨架的实例合为一次 draw；与 M24 的 4 层混合兼容。
-- [ ] 预算：500 / 1,000 村民（10 / 30 关节）两档性能与显存实测；距离分级只影响调色板更新频率作为可选优化（先不做）。
-- [ ] CPU 上传只传脏实体的调色板区间。
+- [x] 逐实例蒙皮偏移进统一调色板 storage buffer；同一原型 + 不同骨架的实例合为一次 draw；与 M24 的 4 层混合兼容。（M25-02 续落：同原型蒙皮副本经 `mr_entity_duplicate` 保留 skin 并在共享调色板 buffer 分自己的 range，合入单次 draw：1000 副本 `draw_calls 19 -> 19`、`instances +1000`、`shadow_instances +1000`；`duplicateNodeMaps_` / `AnimationLayer::nodeRemap` 让 4 层混合在副本可用）
+- [x] 预算：500 / 1,000 村民（10 / 30 关节）两档性能与显存实测；距离分级只影响调色板更新频率作为可选优化（先不做）。（500 × 10 与 1000 × 30 两档墙钟与显存实数见 M24-05 性能条；距离分级按计划未做）
+- [x] CPU 上传只传脏实体的调色板区间。（每槽 `SkinPaletteDirty` 最多 16 段按序合并 span，只打包并上传脏区间：静止 0 B / 仅原型 2,816 B / 混合 4,736 B `in 2 ranges` / 全量 1,922,816 B；旧单段并集混合帧会是全量 1.83 MiB）
 
 **M25-03 遮挡剔除（HZB）**
-- [ ] 仅在 M25-00 探针确认可接受路径后落地：上一帧深度建分层深度金字塔（compute），本帧对实例组 / 地块包围盒做保守测试；搭配间接绘制或紧致化；计数器区分「视锥剔除」与「遮挡剔除」。
+- [x] 仅在 M25-00 探针确认可接受路径后落地：上一帧深度建分层深度金字塔（compute），本帧对实例组 / 地块包围盒做保守测试；搭配间接绘制或紧致化；计数器区分「视锥剔除」与「遮挡剔除」。（`src/render/pass_hzb.cpp` + `shaders/hzb_build.slang`（上一帧单样本深度 4×4 max reduction）+ `shaders/hzb_cull.slang` 保守 AABB 测试；opaque 主绘制走 `SDL_DrawGPUIndexedPrimitivesIndirect`，完全遮挡 batch `instanceCount` 写 0；计数分视锥 / 遮挡、每 120 帧回读一次）
 - [ ] 无间接绘制时的退路：CPU 按间隔帧回读低分辨率遮挡结果，只做粗粒度组级剔除；明确漏剔指标与开启 flag（默认关）。
+  - 2026-12-27 核查注记：**未做且按冻结表不做**——D3D12 / Vulkan 均有间接绘制路径，无路径或 `msaa != 1` 时写 `occlusion_culling` 返回 `MR_ERR_UNAVAILABLE`；冻结表 §6.2 明确不提供 CPU 粗回读的隐藏替代语义。
 - [ ] 验收：与全量绘制像素一致（允许剔除判定误差但不得错剔可见大批次）；城市场景过绘显著下降且帧时改善或持平。
+  - 2026-12-27 核查注记：**部分**——可见大批量未误剔（`candidate=1 frustum-culled=0 occlusion-culled=0`）与关 / 开逐字节一致（暂停动画后）已证；城市场景过绘显著下降与帧时改善未实测（门禁夹具 `occlusion-culled=0`），登记为后续。
 
 **M25-04 增量结构编辑**
-- [ ] 去掉 `finishStructuralEdit` 路径上的 `waitForAllFences` 同步等待：结构变更写 CPU 场景与脏标记，下一帧开头应用；删除资源进延迟回收队列按 fence 释放。
-- [ ] 确保运行期写回（变换、材质覆盖、动画绑定）在增删后保留；连续编辑期间外部 `mr_entity_count` / 节点 ids 语义稳定。
-- [ ] 压力测试：60 FPS 下每秒 100 次新增 / 删除建筑 + 相机运动，帧时 p99 不超预算、无 GPU 验证错误、账本 0 泄漏。
+- [x] 去掉 `finishStructuralEdit` 路径上的 `waitForAllFences` 同步等待：结构变更写 CPU 场景与脏标记，下一帧开头应用；删除资源进延迟回收队列按 fence 释放。（`finishStructuralEdit` 路径去掉 `waitForAllFences`，改延迟提交 + fence 延迟回收）
+- [x] 确保运行期写回（变换、材质覆盖、动画绑定）在增删后保留；连续编辑期间外部 `mr_entity_count` / 节点 ids 语义稳定。（变换 / 材质覆盖 / 动画绑定在增删后保留；宿主与 ctypes `--instances` 100 次结构增删对通过，外部 `mr_entity_count` / 节点 id 语义稳定）
+- [x] 压力测试：60 FPS 下每秒 100 次新增 / 删除建筑 + 相机运动，帧时 p99 不超预算、无 GPU 验证错误、账本 0 泄漏。（100 次结构增删 + 相机运动：帧时 p99 20.62 ms（max 33.45，判据按 p99 ≤ 33.4 ms）；`--gpu-debug` 0 验证错误、退出账本 `0 live`）
 
 **M25-05 验收**
-- [ ] 门禁：10k 静态实例 + 1,000 蒙皮实例 1080p 4× 主档预算；M3-10 场景、M21–M24 夹具在新路径默认开关下逐字节或容差回归。
-- [ ] 旧路径回归：不创建实例组、不做结构编辑时，绘制数 / 计数器 / 像素与现状相同。
+- [x] 门禁：10k 静态实例 + 1,000 蒙皮实例 1080p 4× 主档预算；M3-10 场景、M21–M24 夹具在新路径默认开关下逐字节或容差回归。（1080p 10,000 静态实例 + HZB VSYNC 墙钟 mean 16.66 ms（median 16.64 / p95 18.86 / p99 21.35）；1000 × 30 蒙皮臂 mean 16.18–17.02 ms（median ≤ 17.0 / p95 ≤ 33.4 判据）；M21–M24 夹具经 lifted 历史门禁重放 PASS）
+- [x] 旧路径回归：不创建实例组、不做结构编辑时，绘制数 / 计数器 / 像素与现状相同。（不建实例组、不开 `occlusion_culling` 时历史门禁 m27 / m26 / m23 / m22 / m21 重放 PASS，默认 720p 基线 `3c494bde0b94c811178b775e63641379` 不变）
 
 ---
 
@@ -282,3 +289,5 @@
 ## 11. 状态
 
 原第 1–7 项与 M27 的三点（5 个新符号 / 3 个结构体布局与上限、新的帧次序与 `waterDepthCopy`、同水位重叠由宿主避免 + 水面不写运动矢量 + 不建平面反射相机）已于 2026-12-26 由作者确认，全部冻结在 [`m21-m27-freeze.md`](m21-m27-freeze.md)；**M21-00 已全部完成**（同日）：`src/render/shadow.*` 纯函数与 `testCascadeShadows`、两结构体字段追加与跨度宏 / C ABI / ctypes / 静态断言、四个 CLI 旗标、SDL_gpu 级联存储探针（D3D12 / Vulkan 纹理数组逐层录制均通过），以及阴影 / 后处理 / 环境烘焙 pass 录制纯搬移到 `src/render/pass_{shadow,post,environment}.cpp`（搬移不改像素）。下一步按计划进入 M21-01（级联 GPU 资源与逐级剔除）。）**M21-01 / M21-02 已完成**（2026-12-26，续同日前一批）：`D32_FLOAT` 纹理数组逐层录制、逐级视锥剔除与空级跳过、`SceneFramePS` 尾部级联参数（224 → 688 B，旧偏移不变）、scene / OIT / transmission 片元按视空间深度选级 + 逐级 bias / normal offset / 3×3 PCF + `cascade_blend` 过渡带双采样、shadow map debug 级联 2×2 平铺；`shadow_cascades == 1` 三份 D3D12 基线逐字节不变，4 级 / 2 级在 D3D12 与 Vulkan 均出图；Debug / Release 两配置 `mr_render_tests` 与 `mr_capi_tests` 通过、`check_capi` PASS（manifest 115）。**M21-03 已完成**（2026-12-26 续）：`tools/generate_csm_assets.py` 与 `assets/models/csm_street.glb`（252 m 建筑跨度 / 280 m 地面、36 对 alphaMask 植被，进许可表）、`--csm` 宿主臂与 ctypes `csm` 臂、`out/m21-verify.sh` 全绿——静帧逐字节、近景 PSNR 29.81 dB（7.75 % 像素差）、混合带 636 px、120 帧 shadow-debug 平移边缘闪烁 4.04 %、1080p 4× GPU 中位 1.18 / 1.27 ms（<16.7 ms）、4 级 shadow map 64.00 MiB（+48.00 入账本）。**M22-00..04 已完成**（2026-12-26 续）：公开面 115 → **121**（`mr_terrain_create / destroy / set_params / get_params / sample_height / raycast`）、`MrTerrainDesc` 152 B 与 `MrTerrainParams` 16 B、上限 `2048 / 1024 / 4 / 1`；`terrain.slang` 族 7 个新源 + `terrain_shadow.slang`（变体 57 → **65**、产物 **130 = 65 + 65**）；环形 5 级 clipmap、逐块剔除、异步层纹理回退、4 级 CSM 受影 / 投射、Forward+、SSAO prepass 与 AO 孪生、IBL、TAA；四份 `.tbin` 夹具 + 8 张层贴图 + `terrain_village.glb`；宿主 `--terrain` 与 ctypes `--arm terrain` 臂；`out/m22-verify.sh` 全绿（静帧逐字节、混合 45.30 % 像素差、阴影对照 12,151 px / 1.32 %、120 帧接缝裂缝 0、账本 `terrain 0.89`、无地形 0 pass / 0 字段、显存与性能预算内），`out/m21-verify.sh` 重放全绿（C ABI 普查 115 → 121）。`.mrpkg` 地形条目与 `sample_normal` 单独入口未做，登记在清单 M22 节已知限制。
+
+**2026-12-27 补记（M23–M27 收口同步）**：M23（雾 / 天气 / 粒子）、M24（TAA 运动矢量与动画分层 / 事件）、M25（实例组、HZB 遮挡剔除、增量结构编辑与 M25-02 同原型蒙皮实体合批）、M26（天空 / IBL 运行期重烘）、M27（水体）均已完成并各有门禁全绿——`out/m23-verify.sh` / `out/m24-verify.sh` / `out/m25-verify.sh` / `out/m26-verify.sh` / `out/m27-verify.sh`；当前静态普查 `check_capi` 151/151/151、`ci_shader_census` 164 = 82 DXIL + 82 SPIR-V、`check_docs` 105 README 旗标、`check_licenses` 180 份 / 23,520,683 B。逐项实现读数见 `docs/implementation-checklist.md` 对应里程碑节与 `docs/architecture.md` §5.71–§5.75，契约冻结见 `docs/m21-m27-freeze.md`。本轮把 §2–§8 的复选框与实现记录对齐：M24 / M25 的已交付项补勾并注明落地方式，未做 / 部分未做的 7 条（M24 残影指标门禁、离线参考图与幽灵影阈值 2 条；M25-00 独立探针、实例持久增量缓冲、绘制列表版本缓存、无间接绘制退路、遮挡过绘下降验收 5 条）保持 `[ ]` 并在条目下写明缺口；架构 §5.75 与清单 M25 节关于实例组「脏区间增量上传」的既有文字同步订正为「接入每帧重建的共享实例流，`dirty` / `residentCount` 仅记录」。清单中唯一未勾选项仍为 M4-03 macOS/Metal 真机半边（需 Apple 硬件）。
