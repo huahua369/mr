@@ -128,6 +128,7 @@ void Renderer::resetInstanceGroupAllocator()
     groupFreeBlocks_.clear();
     lastGroupInstanceUploadBytes_ = 0;
     lastGroupInstanceUploadRanges_ = 0;
+    ++drawListVersion_;
 }
 
 void Renderer::ensureGroupAllocation(instances::Group& group)
@@ -139,6 +140,9 @@ void Renderer::ensureGroupAllocation(instances::Group& group)
     if (group.base != instances::kNoGroupBase && group.capacity >= count) {
         return;
     }
+    // A new region moves the group's absolute instance base, which the draw
+    // list bakes into its group batches (M25-01 cache key).
+    ++drawListVersion_;
     if (group.base != instances::kNoGroupBase) {
         releaseGroupAllocation(group);
     }
@@ -179,6 +183,7 @@ void Renderer::releaseGroupAllocation(instances::Group& group)
     if (group.base == instances::kNoGroupBase) {
         return;
     }
+    ++drawListVersion_;
     const std::uint32_t offset =
         group.base >= groupBufferBase_ ? group.base - groupBufferBase_ : groupHighWater_;
     const std::uint32_t capacity = group.capacity;

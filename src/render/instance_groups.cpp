@@ -44,6 +44,7 @@ void Registry::clear()
     groups_.clear();
     nextId_ = 1u;
     totalMaxInstances_ = 0;
+    ++revision_;
 }
 
 bool Registry::validateTransform(const Transform& transform, Transform& out,
@@ -102,6 +103,7 @@ bool Registry::create(const GroupDesc& desc,
     groups_.emplace(group.id, std::move(group));
     ++nextId_;
     totalMaxInstances_ += desc.maxInstances;
+    ++revision_;
     outId = group.id;
     return true;
 }
@@ -115,6 +117,7 @@ bool Registry::destroy(std::uint32_t id, std::string& error)
     }
     totalMaxInstances_ -= it->second.maxInstances;
     groups_.erase(it);
+    ++revision_;
     return true;
 }
 
@@ -157,6 +160,7 @@ bool Registry::setTransforms(std::uint32_t id, const Transform* instances,
     }
     group->transforms = std::move(clean);
     markAllSlots(*group, count);
+    ++revision_;
     return true;
 }
 
@@ -190,6 +194,9 @@ bool Registry::updateTransforms(std::uint32_t id, std::uint32_t first,
         group->transforms[first + index] = clean[index];
     }
     markSlotRange(*group, first, count);
+    if (count > 0u) {
+        ++revision_;
+    }
     return true;
 }
 
@@ -201,6 +208,7 @@ bool Registry::setVisible(std::uint32_t id, bool visible, std::string& error)
         return false;
     }
     group->visible = visible;
+    ++revision_;
     return true;
 }
 

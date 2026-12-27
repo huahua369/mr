@@ -1872,6 +1872,9 @@ void Renderer::shutdown()
     lodOverlayScratch_.clear();
     lodOverlayBoxes_.clear();
     lodOverlayVertexCount_ = 0;
+    drawListCacheValid_ = false;
+    drawListCacheWasHit_ = false;
+    ++drawListVersion_;
     skinningEnabled_ = true;
     skinPaletteRanges_.clear();
     primitivePaletteOffsets_.clear();
@@ -3166,6 +3169,10 @@ void Renderer::applyAnimationTime(float time)
 
 void Renderer::applyPoseDerivedState(bool refitShadow)
 {
+    // Only a pose that actually moves a primitive invalidates the cached draw
+    // list: skinned primitives are skipped below, so an animation that only
+    // drives joints keeps every bound, transform and payload untouched.
+    bool poseMoved = false;
     for (std::size_t index = 0; index < scene_.primitives.size(); ++index) {
         asset::Primitive& primitive = scene_.primitives[index];
         if (!primitive.enabled) {
@@ -3194,16 +3201,22 @@ void Renderer::applyPoseDerivedState(bool refitShadow)
             windingChangeWarned_ = true;
         }
 
-        primitive.worldTransform = world;
+        glm::mat4 normalTransform;
         if (!std::isfinite(determinant) || std::abs(determinant) < 1.0e-8f) {
-            primitive.normalTransform = glm::mat4(1.0f);
+            normalTransform = glm::mat4(1.0f);
             if (!singularNormalWarned_) {
                 logWarn("Node animation collapses a primitive transform; its normal matrix falls back to identity.");
                 singularNormalWarned_ = true;
             }
         } else {
-            primitive.normalTransform = glm::mat4(
+            normalTransform = glm::mat4(
                 glm::mat3(glm::transpose(glm::inverse(linear))));
+        }
+        if (std::memcmp(&primitive.worldTransform, &world, sizeof(glm::mat4)) != 0 ||
+            std::memcmp(&primitive.normalTransform, &normalTransform, sizeof(glm::mat4)) != 0) {
+            primitive.worldTransform = world;
+            primitive.normalTransform = normalTransform;
+            poseMoved = true;
         }
 
         glm::vec3 worldMin;
@@ -3214,12 +3227,19 @@ void Renderer::applyPoseDerivedState(bool refitShadow)
                 primitive.localBoundsMax,
                 worldMin,
                 worldMax)) {
-            primitive.boundsMin = worldMin;
-            primitive.boundsMax = worldMax;
+            if (std::memcmp(&primitive.boundsMin, &worldMin, sizeof(glm::vec3)) != 0 ||
+                std::memcmp(&primitive.boundsMax, &worldMax, sizeof(glm::vec3)) != 0) {
+                primitive.boundsMin = worldMin;
+                primitive.boundsMax = worldMax;
+                poseMoved = true;
+            }
         } else if (!nonFiniteBoundsWarned_) {
             logWarn("Node animation produced non-finite primitive bounds; keeping the previous bounds.");
             nonFiniteBoundsWarned_ = true;
         }
+    }
+    if (poseMoved) {
+        ++drawListVersion_;
     }
 
     refreshSkinPalettes();
@@ -4213,9 +4233,17 @@ bool Renderer::setPrimitiveMaterial(std::size_t primitive, std::size_t material)
     }
     asset::Primitive& entry = scene_.primitives[primitive];
     const asset::Material& target = scene_.materials[material];
+    if (entry.material == static_cast<std::uint32_t>(material) &&
+        entry.alphaMode == target.alphaMode &&
+        entry.doubleSided == target.doubleSided) {
+        return true;
+    }
     entry.material = static_cast<std::uint32_t>(material);
     entry.alphaMode = target.alphaMode;
     entry.doubleSided = target.doubleSided;
+    // Bucket keys, sort keys and the transmission predicate all read these
+    // fields, so the cached draw list is stale from the next frame on.
+    ++drawListVersion_;
     return true;
 }
 
@@ -4231,9 +4259,15 @@ bool Renderer::resetPrimitiveMaterial(std::size_t primitive)
     }
     asset::Primitive& entry = scene_.primitives[primitive];
     const asset::Material& source = scene_.materials[load];
+    if (entry.material == load &&
+        entry.alphaMode == source.alphaMode &&
+        entry.doubleSided == source.doubleSided) {
+        return true;
+    }
     entry.material = load;
     entry.alphaMode = source.alphaMode;
     entry.doubleSided = source.doubleSided;
+    ++drawListVersion_;
     return true;
 }
 
@@ -7010,6 +7044,9 @@ bool Renderer::rebuildInstanceStreams(std::uint32_t newCapacity, std::string& er
     }
     groupBufferBase_ = groupBase;
     instanceCapacity_ = newCapacity;
+    // The shared prefix moved every group base baked into cached batches.
+    ++drawListVersion_;
+    drawListCacheValid_ = false;
     lastStaticInstanceUploadBytes_ = 0u;
     lastStaticInstanceUploadRanges_ = 0u;
     if (!ensureMotionDrawBuffers(error)) {
@@ -9313,9 +9350,12 @@ bool Renderer::prepareSceneInstall(asset::Scene&& scene, const std::string& entr
     // must not land on the incoming pose.
     entityTransformsDirty_ = false;
     // Visibility is per node and the incoming scene starts all-visible, so the
-    // cache is dropped rather than carried across the swap.
+    // cache is dropped rather than carried across the swap. The draw list is
+    // invalidated the same way: new primitive table, new pose, new groups.
     ++visibilityStamp_;
     visibilityCache_.clear();
+    ++drawListVersion_;
+    drawListCacheValid_ = false;
     // Light writes address the incoming table's predecessors: they die with it,
     // exactly like the entity writes above.
     lightsDirty_ = false;
@@ -13425,6 +13465,91 @@ void Renderer::buildDrawList(
     const glm::mat4& viewProjection,
     const glm::vec3* cameraPositionOverride)
 {
+    const glm::vec3 cameraPosition =
+        cameraPositionOverride ? *cameraPositionOverride : camera_.position();
+
+    // M25-01: the draw list is a pure function of the scene/pose/group state,
+    // the visibility stamp, the shadow fits and the exact view matrices and
+    // pass flags. A hit is byte-identical to the rebuild below because every
+    // value those branches read is either in the key or versioned into it.
+    constexpr std::uint32_t kKeyShadows = 1u << 0;
+    constexpr std::uint32_t kKeyCascade = 1u << 1;
+    constexpr std::uint32_t kKeyTransmission = 1u << 2;
+    constexpr std::uint32_t kKeyTransmissionNeeded = 1u << 3;
+    constexpr std::uint32_t kKeyInstancing = 1u << 4;
+    constexpr std::uint32_t kKeyOit = 1u << 5;
+    constexpr std::uint32_t kKeyLod = 1u << 6;
+    constexpr std::uint32_t kKeyLodDebug = 1u << 7;
+    constexpr std::uint32_t kKeySkinning = 1u << 8;
+    constexpr std::uint32_t kKeyMorph = 1u << 9;
+    DrawListCacheKey cacheKey{};
+    cacheKey.viewProjection = viewProjection;
+    cacheKey.cameraPosition = cameraPosition;
+    cacheKey.shadowViewProjection = shadowViewProjection_;
+    for (std::size_t index = 0; index < shadow::kMaxCascades; ++index) {
+        cacheKey.cascadeViewProjections[index] = shadowCascades_[index].fit.viewProjection;
+    }
+    cacheKey.sceneVersion = drawListVersion_;
+    cacheKey.visibilityStamp = visibilityStamp_;
+    cacheKey.groupRevision = instanceGroups_.revision();
+    cacheKey.shadowCascadeCount = shadowCascadeCount_;
+    cacheKey.lodMaxLevel = lodMaxLevel_;
+    cacheKey.flags =
+        (shadowsEnabled_ ? kKeyShadows : 0u) |
+        (shadowCascadeMode_ ? kKeyCascade : 0u) |
+        (transmissionEnabled_ ? kKeyTransmission : 0u) |
+        (transmissionNeeded_ ? kKeyTransmissionNeeded : 0u) |
+        (instancingEnabled_ ? kKeyInstancing : 0u) |
+        (oitEnabled_ ? kKeyOit : 0u) |
+        (lodEnabled_ ? kKeyLod : 0u) |
+        (config_.lodDebug ? kKeyLodDebug : 0u) |
+        (skinningEnabled_ ? kKeySkinning : 0u) |
+        (morphEnabled_ ? kKeyMorph : 0u);
+
+    const auto sameMatrix = [](const glm::mat4& left, const glm::mat4& right) {
+        return std::memcmp(&left, &right, sizeof(glm::mat4)) == 0;
+    };
+    bool cacheHit = drawListCacheValid_ &&
+        drawListCacheKey_.sceneVersion == cacheKey.sceneVersion &&
+        drawListCacheKey_.visibilityStamp == cacheKey.visibilityStamp &&
+        drawListCacheKey_.groupRevision == cacheKey.groupRevision &&
+        drawListCacheKey_.shadowCascadeCount == cacheKey.shadowCascadeCount &&
+        drawListCacheKey_.lodMaxLevel == cacheKey.lodMaxLevel &&
+        drawListCacheKey_.flags == cacheKey.flags &&
+        std::memcmp(&drawListCacheKey_.cameraPosition, &cacheKey.cameraPosition,
+            sizeof(glm::vec3)) == 0 &&
+        sameMatrix(drawListCacheKey_.viewProjection, cacheKey.viewProjection) &&
+        sameMatrix(drawListCacheKey_.shadowViewProjection, cacheKey.shadowViewProjection);
+    for (std::size_t index = 0; cacheHit && index < shadow::kMaxCascades; ++index) {
+        cacheHit = sameMatrix(drawListCacheKey_.cascadeViewProjections[index],
+            cacheKey.cascadeViewProjections[index]);
+    }
+    if (cacheHit) {
+        // The frame preamble zeroes several of these counters and the cascade
+        // update rewrites the empty mask before this call, so a hit has to put
+        // back the outputs of the build the cached list came from.
+        const DrawListCacheStats& stats = drawListCacheStats_;
+        lastCulledPrimitives_ = stats.culledPrimitives;
+        lastVisiblePrimitives_ = stats.visiblePrimitives;
+        lastShadowCasters_ = stats.shadowCasters;
+        lastLodCulledPrimitives_ = stats.lodCulledPrimitives;
+        lastTrianglesDrawn_ = stats.trianglesDrawn;
+        lastTrianglesAtLod0_ = stats.trianglesAtLod0;
+        lodChoiceLevels_ = stats.lodChoiceLevels;
+        shadowCascadeEmpty_ = stats.shadowCascadeEmpty;
+        hzbFrustumCulledGroups_ = stats.hzbFrustumCulledGroups;
+        ++drawListCacheHits_;
+        if (!drawListCacheWasHit_) {
+            drawListCacheWasHit_ = true;
+            logInfo("Draw list: cache hit (scene version %llu, %u visible primitive(s))",
+                static_cast<unsigned long long>(cacheKey.sceneVersion),
+                lastVisiblePrimitives_);
+        }
+        return;
+    }
+    drawListCacheWasHit_ = false;
+    ++drawListCacheRebuilds_;
+
     opaqueDraws_.clear();
     transparentDraws_.clear();
     transmissionDraws_.clear();
@@ -13454,8 +13579,6 @@ void Renderer::buildDrawList(
             cascadeFrusta[index].fromViewProjection(shadowCascades_[index].fit.viewProjection);
         }
     }
-    const glm::vec3 cameraPosition =
-        cameraPositionOverride ? *cameraPositionOverride : camera_.position();
     updateLodChoices(cameraPosition);
 
     // Effective visibility is a property of the node chains, not of the camera,
@@ -13765,11 +13888,47 @@ void Renderer::buildDrawList(
         appendRegion(shadowDraws_, instancingEnabled_, false, shadowBatches_);
         appendInstanceGroups(shadowBatches_, &lightFrustum);
     }
+    const std::uint32_t groupBaseBefore = groupBufferBase_;
     std::string capacityError;
     if (!ensureInstanceCapacity(
             static_cast<std::uint32_t>(instanceScratch_.size()), capacityError)) {
         logError("%s", capacityError.c_str());
     }
+    if (groupBufferBase_ != groupBaseBefore) {
+        // Growing the static stream slid every group base by the same shared
+        // prefix delta after the batches above were built against the old one.
+        // Patch the batches this frame draws, and leave the cache invalid so
+        // the next build records the new bases.
+        const std::uint32_t delta = groupBufferBase_ - groupBaseBefore;
+        const auto shiftGroupBatches = [delta](std::vector<InstanceBatch>& batches) {
+            for (InstanceBatch& batch : batches) {
+                if (batch.group != 0u) {
+                    batch.firstInstance += delta;
+                }
+            }
+        };
+        shiftGroupBatches(opaqueBatches_);
+        shiftGroupBatches(shadowBatches_);
+        for (std::vector<InstanceBatch>& batches : shadowCascadeBatches_) {
+            shiftGroupBatches(batches);
+        }
+        drawListCacheValid_ = false;
+        return;
+    }
+
+    DrawListCacheStats stats;
+    stats.culledPrimitives = lastCulledPrimitives_;
+    stats.visiblePrimitives = lastVisiblePrimitives_;
+    stats.shadowCasters = lastShadowCasters_;
+    stats.lodCulledPrimitives = lastLodCulledPrimitives_;
+    stats.trianglesDrawn = lastTrianglesDrawn_;
+    stats.trianglesAtLod0 = lastTrianglesAtLod0_;
+    stats.lodChoiceLevels = lodChoiceLevels_;
+    stats.shadowCascadeEmpty = shadowCascadeEmpty_;
+    stats.hzbFrustumCulledGroups = hzbFrustumCulledGroups_;
+    drawListCacheStats_ = stats;
+    drawListCacheKey_ = cacheKey;
+    drawListCacheValid_ = true;
 }
 
 SDL_GPUGraphicsPipeline* Renderer::pipelineFor(

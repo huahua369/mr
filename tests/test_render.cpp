@@ -2801,8 +2801,12 @@ static void testInstanceGroupSlots()
     desc.maxInstances = 8u;
     std::uint32_t id = 0u;
     std::string error;
+    const std::uint64_t revisionStart = registry.revision();
     check(registry.create(desc, { 0u }, glm::vec3(0.0f), glm::vec3(1.0f), id, error),
         "instance group creation succeeds");
+    const std::uint64_t revisionCreated = registry.revision();
+    check(revisionCreated > revisionStart,
+        "creating a group advances the registry revision");
     Group* group = registry.find(id);
     check(group != nullptr && group->base == kNoGroupBase && group->capacity == 0u &&
         group->slots[0].resident == 0u && group->slots[1].resident == 0u,
@@ -2814,6 +2818,9 @@ static void testInstanceGroupSlots()
         Transform{ glm::vec3(3.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(1.0f), glm::vec4(1.0f) } };
     check(registry.setTransforms(id, full.data(), 4u, error),
         "setTransforms accepts valid transforms");
+    const std::uint64_t revisionSet = registry.revision();
+    check(revisionSet > revisionCreated,
+        "replacing group transforms advances the registry revision");
     group = registry.find(id);
     check(group != nullptr && group->transforms.size() == 4u,
         "setTransforms stores the instance transforms");
@@ -2839,11 +2846,14 @@ static void testInstanceGroupSlots()
             "updateTransforms marks only the dirty instance span in every slot");
     }
 
+    const std::uint64_t revisionBeforeRefusals = registry.revision();
     const std::array<Transform, 2> outOfRange{ full[0], full[1] };
     check(!registry.updateTransforms(id, 3u, outOfRange.data(), 2u, error),
         "an update past the instance count is refused");
     check(!registry.updateTransforms(id, 0u, full.data(), 5u, error),
         "an update larger than the group is refused");
+    check(registry.revision() == revisionBeforeRefusals,
+        "a refused transform update leaves the registry revision untouched");
     group = registry.find(id);
     for (const SlotResidency& slot : group->slots) {
         check(slot.dirty.spanCount() == 1u && slot.dirty.spanAt(0).first == 1u &&
@@ -2875,7 +2885,15 @@ static void testInstanceGroupSlots()
             "a shrunk group re-marks the full remaining range in every slot");
     }
 
+    const std::uint64_t revisionBeforeVisibility = registry.revision();
+    check(registry.setVisible(id, false, error), "setVisible accepts a hide");
+    check(registry.revision() > revisionBeforeVisibility,
+        "hiding a group advances the registry revision");
+    check(registry.setVisible(id, true, error), "setVisible accepts a show");
+    const std::uint64_t revisionAfterVisibility = registry.revision();
     check(registry.destroy(id, error), "destroy removes the group");
+    check(registry.revision() > revisionAfterVisibility,
+        "destroying a group advances the registry revision");
     check(registry.find(id) == nullptr, "a destroyed group is no longer addressable");
 }
 

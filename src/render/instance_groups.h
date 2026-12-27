@@ -90,6 +90,10 @@ public:
         return groups_;
     }
     std::uint32_t totalMaxInstances() const { return totalMaxInstances_; }
+    // Bumped by every successful state change (M25-01 draw-list cache key):
+    // visibility, membership, transforms and group visibility all feed the
+    // cached draw list, so one monotonic stamp covers the whole registry.
+    std::uint64_t revision() const { return revision_; }
 
     bool setTransforms(std::uint32_t id, const Transform* instances,
         std::uint32_t count, std::string& error);
@@ -104,6 +108,7 @@ private:
     std::unordered_map<std::uint32_t, Group> groups_;
     std::uint32_t nextId_ = 1u;
     std::uint32_t totalMaxInstances_ = 0;
+    std::uint64_t revision_ = 0;
 };
 
 } // namespace mr::instances

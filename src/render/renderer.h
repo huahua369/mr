@@ -497,7 +497,13 @@ public:
     // caller; null means the index is outside the table.
     asset::Material* materialForWrite(std::size_t material)
     {
-        return material < scene_.materials.size() ? &scene_.materials[material] : nullptr;
+        if (material >= scene_.materials.size()) {
+            return nullptr;
+        }
+        // Factor writes can flip the transmission predicates the draw list
+        // buckets on (M25-01), so every write handle invalidates the cache.
+        ++drawListVersion_;
+        return &scene_.materials[material];
     }
     // Runtime entity surface (M7-03). An entity is an index into the scene's node
     // table, which is what entityCount reports; the table is an upper bound
@@ -855,6 +861,10 @@ public:
     // --cull-probe compares against this and not lastShadowInstances(), which
     // only the shadow pass itself fills and therefore lags a probe pose behind.
     std::uint32_t lastShadowCasters() const { return lastShadowCasters_; }
+    // M25-01 draw-list cache counters: hits skip the rebuild, rebuilds count
+    // misses. Read-only, for verification logs and soak checks.
+    std::uint64_t drawListCacheHits() const { return drawListCacheHits_; }
+    std::uint64_t drawListCacheRebuilds() const { return drawListCacheRebuilds_; }
     bool lastFrameSkipped() const { return lastFrameSkipped_; }
     // Deferred-destroy groups queued but not yet released. The soak heartbeat
     // watches this for growth; steady-state rendering queues none.
@@ -2855,6 +2865,50 @@ private:
     std::uint64_t visibilityStamp_ = 1;
     mutable std::uint64_t visibilityCacheStamp_ = 0;
     mutable std::vector<std::uint8_t> visibilityCache_;
+    // M25-01 second half: the draw list is cached against the scene state that
+    // produced it. `drawListVersion_` moves on every scene-side write that can
+    // change a bucket, payload or batch (load, pose fold that moved a
+    // primitive, primitive material swap, material factor write, instance
+    // group region move); the visibility and group stamps cover node hiding and
+    // the group registry. The key also carries the exact camera / shadow-fit
+    // matrices and the pass flags, so a hit is byte-identical to a rebuild.
+    std::uint64_t drawListVersion_ = 1;
+    struct DrawListCacheKey
+    {
+        glm::mat4 viewProjection{ 1.0f };
+        glm::vec3 cameraPosition{ 0.0f };
+        glm::mat4 shadowViewProjection{ 1.0f };
+        std::array<glm::mat4, shadow::kMaxCascades> cascadeViewProjections{};
+        std::uint64_t sceneVersion = 0;
+        std::uint64_t visibilityStamp = 0;
+        std::uint64_t groupRevision = 0;
+        std::uint32_t shadowCascadeCount = 0;
+        std::uint32_t lodMaxLevel = 0;
+        // Bitmask of the pass flags buildDrawList branches on.
+        std::uint32_t flags = 0;
+    };
+    // Outputs buildDrawList stores in members that a frame preamble resets
+    // (renderFrame / beginHostFrame) or that updateShadowCascadeData rewrites
+    // each frame. A hit restores them from the build that produced the cached
+    // list so stats and cascade masks read the same values a rebuild would.
+    struct DrawListCacheStats
+    {
+        std::uint32_t culledPrimitives = 0;
+        std::uint32_t visiblePrimitives = 0;
+        std::uint32_t shadowCasters = 0;
+        std::uint32_t lodCulledPrimitives = 0;
+        std::uint64_t trianglesDrawn = 0;
+        std::uint64_t trianglesAtLod0 = 0;
+        std::array<std::uint32_t, lod::kMaxLevels> lodChoiceLevels{};
+        std::array<bool, shadow::kMaxCascades> shadowCascadeEmpty{};
+        std::uint32_t hzbFrustumCulledGroups = 0;
+    };
+    bool drawListCacheValid_ = false;
+    bool drawListCacheWasHit_ = false;
+    DrawListCacheKey drawListCacheKey_{};
+    DrawListCacheStats drawListCacheStats_{};
+    std::uint64_t drawListCacheHits_ = 0;
+    std::uint64_t drawListCacheRebuilds_ = 0;
     bool windingChangeWarned_ = false;
     bool singularNormalWarned_ = false;
     bool collapsedLightWarned_ = false;
