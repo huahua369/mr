@@ -42,7 +42,7 @@ jobs:
 
       - name: macOS arm gate
         env:
-          VCPKG_BINARY_SOURCES: clear;filesystem,${{ github.workspace }}/vcpkg-cache,readwrite
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-cache,readwrite
         run: bash tools/m4-03-macos-arm.sh --freeze --log-dir out
 
       - name: upload macOS arm artefacts
