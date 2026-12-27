@@ -4,7 +4,7 @@
 
 ## 构建与组包
 
-从含此组包实现的干净检出开始，初始化 `.gitmodules` 声明的 vgui 及其递归子模块。若以 `8509b00` 为基线，先应用包含编辑器组件、字体配置探测修补、组包脚本、固定输入清单及随包 README 的完整补丁；该提交本身不含这些改动。打开 VS x64 Native Tools 命令行。在 Ninja 下，顶层 CMake 把 `/showIncludes` 的输出语言和依赖前缀都钉在英文（编译启动器为每次编译注入 `VSLANG=1033`），命令行里不需要另设 `VSLANG`。需要仓库 [vcpkg 清单](../vcpkg.json)的 baseline、可用的 vcpkg CLI、CMake、Ninja、Python。当前项目配置全部目标时也需要 `x64-windows` 的 SDL3 导入库（见顶层 CMake 的检查）；**编辑器只链接 `x64-windows-static`，不从 SDK 拼接 DLL**。
+从含此组包实现的干净检出开始，初始化 `.gitmodules` 声明的 vgui 及其递归子模块。若以 `4dd4c81` 为基线，先应用包含编辑器组件、字体配置探测修补、组包脚本、固定输入清单及随包 README 的完整补丁；该提交本身不含这些改动。打开 VS x64 Native Tools 命令行。在 Ninja 下，顶层 CMake 把 `/showIncludes` 的输出语言和依赖前缀都钉在英文（编译启动器为每次编译注入 `VSLANG=1033`），命令行里不需要另设 `VSLANG`。需要仓库 [vcpkg 清单](../vcpkg.json)的 baseline、可用的 vcpkg CLI、CMake、Ninja、Python。当前项目配置全部目标时也需要 `x64-windows` 的 SDL3 导入库（见顶层 CMake 的检查）；**编辑器只链接 `x64-windows-static`，不从 SDK 拼接 DLL**。
 
 示例（`cmd`，将 `VCPKG_ROOT` 指到已 bootstrap 的钉定 vcpkg；新建未使用的构建和输出目录）：
 

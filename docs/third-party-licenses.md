@@ -211,7 +211,7 @@ c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566  LICENSES/ktx/B
 | `assets/terrain/terrain_flat.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/terrain/terrain_mountain.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/terrain/terrain_steep.tbin` | 423820 | `tools/generate_terrain_assets.py` | 本项目 |
-| `assets/textures/checker.bmp` | 196662 | 仓库初始提交 `e40db72` 即存在，仓库内无生成脚本、无外部下载记录 | 本项目 |
+| `assets/textures/checker.bmp` | 196662 | 仓库初始提交 `a3dbbf1` 即存在，仓库内无生成脚本、无外部下载记录 | 本项目 |
 | `assets/textures/terrain_grass_albedo.png` | 7236 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/textures/terrain_grass_normal.png` | 6419 | `tools/generate_terrain_assets.py` | 本项目 |
 | `assets/textures/terrain_rock_albedo.png` | 7200 | `tools/generate_terrain_assets.py` | 本项目 |
