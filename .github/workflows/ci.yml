@@ -59,6 +59,19 @@ jobs:
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: vcpkg-${{ runner.os }}-
 
+      - name: install SDL3 for the dynamic triplet (mr.dll links SDL3.dll)
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-cache,readwrite
+        run: |
+          # The manifest install only fills the static triplet. mr.dll is a
+          # separate module that must share one SDL runtime with its host
+          # (MrDesc.interop), so CMakeLists.txt looks for SDL3 in the dynamic
+          # x64-windows triplet next to it. Install that triplet classically;
+          # CMake finds it under $VCPKG_ROOT/installed/x64-windows.
+          mkdir -p "$RUNNER_TEMP/sdl3-dynamic"
+          cd "$RUNNER_TEMP/sdl3-dynamic"
+          "$VCPKG_ROOT/vcpkg.exe" install "sdl3[core,vulkan]:x64-windows" --disable-metrics
+
       - name: check this workflow file
         run: python tools/check_ci_workflow.py
 
