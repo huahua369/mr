@@ -121,6 +121,18 @@ echo "ci: metal=$METAL"
 echo "ci: metal version=$("$METAL" --version 2>&1 | head -1 | tr -d '\r')"
 echo "ci: vcpkg=$("$VCPKG_ROOT/vcpkg" version 2>/dev/null | head -1)"
 
+# Generated .glb fixtures are gitignored (.gitignore:365); a fresh checkout
+# needs them before ctest's mr_gltf target can pass. Output stays in --log-dir
+# so stdout keeps the ci: key=value contract.
+( CI_PYTHON=python3 MR_CI_LOG_DIR="$LOG_DIR" \
+    bash "$ROOT/tools/ci_ensure_fixtures.sh" ) > "$LOG_DIR/fixtures-step.log" 2>&1
+code=$?
+echo "ci: fixtures exit=$code $(tail -1 "$LOG_DIR/fixtures-step.log")"
+if [ $code -ne 0 ]; then
+    cat "$LOG_DIR/fixtures-step.log" >&2
+    fail "test fixture generation failed"
+fi
+
 # ---------------------------------------------------------------------------
 # One configuration: configure, build (0 warnings), ctest, census, help smoke.
 # ---------------------------------------------------------------------------
