@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string_view>
 #include <vector>
@@ -2277,6 +2278,113 @@ void testTerrainMath()
         "terrain clipmap geometry is deterministic");
 }
 
+void testTerrainPackParse()
+{
+    auto putU32 = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
+        const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&value);
+        out.insert(out.end(), bytes, bytes + sizeof(value));
+    };
+    auto putF32 = [](std::vector<std::uint8_t>& out, float value) {
+        const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&value);
+        out.insert(out.end(), bytes, bytes + sizeof(value));
+    };
+    const auto makePayload = [&]() {
+        std::vector<std::uint8_t> bytes = { 'M', 'T', 'R', '1' };
+        putU32(bytes, 2); // height width
+        putU32(bytes, 2); // height height
+        putU32(bytes, 1); // splat width
+        putU32(bytes, 1); // splat height
+        putU32(bytes, 4); // layers
+        putU32(bytes, 0); // reserved
+        putF32(bytes, 1.5f); // spacing
+        putF32(bytes, -10.0f); // origin x
+        putF32(bytes, 20.0f); // origin z
+        for (float value : { 1.0f, 2.0f, 3.0f, 4.0f }) putF32(bytes, value); // tiling
+        for (float value : { 0.9f, 0.8f, 0.7f, 0.6f }) putF32(bytes, value); // roughness
+        for (float value : { -1.0f, 0.5f, 2.0f, 3.5f }) putF32(bytes, value); // heights
+        for (std::uint32_t value : { 10u, 20u, 30u, 255u }) {
+            bytes.push_back(static_cast<std::uint8_t>(value));
+        }
+        return bytes;
+    };
+
+    const std::vector<std::uint8_t> payload = makePayload();
+    mr::terrain::Desc parsed;
+    std::string error;
+    check(mr::terrain::parseTbin(payload.data(), payload.size(), parsed, error),
+        "parseTbin accepts a well-formed MTR1 payload");
+    check(parsed.heightWidth == 2u && parsed.heightHeight == 2u &&
+            parsed.splatWidth == 1u && parsed.splatHeight == 1u &&
+            parsed.layerCount == 4u, "parseTbin recovers the grid shape");
+    check(parsed.spacing == 1.5f && parsed.originX == -10.0f && parsed.originZ == 20.0f,
+        "parseTbin recovers spacing and origin");
+    check(parsed.tiling[0] == 1.0f && parsed.tiling[3] == 4.0f &&
+            parsed.roughness[0] == 0.9f && parsed.roughness[3] == 0.6f,
+        "parseTbin recovers tiling and roughness");
+    check(parsed.heights.size() == 4u && parsed.heights[0] == -1.0f &&
+            parsed.heights[3] == 3.5f && parsed.splat.size() == 4u &&
+            parsed.splat[0] == 10u && parsed.splat[3] == 255u,
+        "parseTbin copies the height grid and splat weights");
+    check(parsed.albedoPaths[0].empty() && parsed.normalPaths[0].empty(),
+        "parseTbin leaves the layer paths empty");
+
+    mr::terrain::Desc badMagic;
+    badMagic.heightWidth = 77u;
+    error.clear();
+    std::vector<std::uint8_t> wrongMagic = payload;
+    wrongMagic[0] = 'X';
+    check(!mr::terrain::parseTbin(wrongMagic.data(), wrongMagic.size(), badMagic, error) &&
+            !error.empty() && badMagic.heightWidth == 77u,
+        "parseTbin refuses a bad magic without touching the output");
+
+    mr::terrain::Desc shortOut;
+    check(!mr::terrain::parseTbin(payload.data(), 71u, shortOut, error),
+        "parseTbin refuses a truncated header");
+
+    std::vector<std::uint8_t> shortBody = payload;
+    shortBody.pop_back();
+    check(!mr::terrain::parseTbin(shortBody.data(), shortBody.size(), shortOut, error),
+        "parseTbin refuses a payload shorter than its header declares");
+
+    std::vector<std::uint8_t> extra = payload;
+    extra.push_back(0u);
+    check(!mr::terrain::parseTbin(extra.data(), extra.size(), shortOut, error),
+        "parseTbin refuses trailing bytes after the declared payload");
+
+    std::vector<std::uint8_t> reserved = payload;
+    reserved[24] = 1u;
+    reserved[25] = 0u;
+    reserved[26] = 0u;
+    reserved[27] = 0u;
+    check(!mr::terrain::parseTbin(reserved.data(), reserved.size(), shortOut, error),
+        "parseTbin refuses a non-zero reserved word");
+
+    std::vector<std::uint8_t> badDims = payload;
+    badDims[4] = 1u;
+    badDims[5] = 0u;
+    badDims[6] = 0u;
+    badDims[7] = 0u;
+    check(!mr::terrain::parseTbin(badDims.data(), badDims.size(), shortOut, error),
+        "parseTbin refuses a height width below two");
+
+    std::vector<std::uint8_t> noLayers = payload;
+    noLayers[20] = 0u;
+    check(!mr::terrain::parseTbin(noLayers.data(), noLayers.size(), shortOut, error),
+        "parseTbin refuses layer_count zero");
+
+    std::vector<std::uint8_t> zeroSpacing = payload;
+    const float zero = 0.0f;
+    std::memcpy(zeroSpacing.data() + 28, &zero, sizeof(zero));
+    check(!mr::terrain::parseTbin(zeroSpacing.data(), zeroSpacing.size(), shortOut, error),
+        "parseTbin refuses a non-positive spacing");
+
+    std::vector<std::uint8_t> nanHeight = payload;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(nanHeight.data() + 72, &nan, sizeof(nan));
+    check(!mr::terrain::parseTbin(nanHeight.data(), nanHeight.size(), shortOut, error),
+        "parseTbin refuses a non-finite height sample");
+}
+
 void testParticleSimulation()
 {
     mr::particle::EmitterDesc desc;
@@ -2908,6 +3016,7 @@ int main()
     testOitResolve();
     testTextureTransformMath();
     testPunctualLightMath();
+    testTerrainPackParse();
     testClusterMath();
     testForwardPlusActivation();
     testAnimationTime();

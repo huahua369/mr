@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace mr::terrain {
@@ -289,6 +290,111 @@ bool Data::raycast(const glm::vec3& origin, const glm::vec3& normalizedDirection
             break;
     }
     return false;
+}
+
+namespace {
+
+std::uint32_t readU32(const std::uint8_t* data)
+{
+    std::uint32_t value = 0;
+    std::memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+float readF32(const std::uint8_t* data)
+{
+    float value = 0.0f;
+    std::memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+} // namespace
+
+bool parseTbin(const std::uint8_t* data, std::size_t size, Desc& out,
+    std::string& error)
+{
+    constexpr std::size_t kHeaderBytes = 72;
+    if (!data || size < kHeaderBytes) {
+        error = "truncated MTR1 header.";
+        return false;
+    }
+    if (std::memcmp(data, "MTR1", 4) != 0) {
+        error = "bad MTR1 magic.";
+        return false;
+    }
+    Desc parsed;
+    parsed.heightWidth = readU32(data + 4);
+    parsed.heightHeight = readU32(data + 8);
+    parsed.splatWidth = readU32(data + 12);
+    parsed.splatHeight = readU32(data + 16);
+    parsed.layerCount = readU32(data + 20);
+    const std::uint32_t reserved = readU32(data + 24);
+    parsed.spacing = readF32(data + 28);
+    parsed.originX = readF32(data + 32);
+    parsed.originZ = readF32(data + 36);
+    for (std::uint32_t layer = 0; layer < kMaxLayers; ++layer) {
+        parsed.tiling[layer] = readF32(data + 40 + 4 * layer);
+        parsed.roughness[layer] = readF32(data + 56 + 4 * layer);
+    }
+    if (reserved != 0u) {
+        error = "MTR1 reserved field must be zero.";
+        return false;
+    }
+    if (parsed.heightWidth < 2u || parsed.heightWidth > kMaxHeight ||
+        parsed.heightHeight < 2u || parsed.heightHeight > kMaxHeight ||
+        static_cast<std::uint64_t>(parsed.heightWidth) * parsed.heightHeight >
+            static_cast<std::uint64_t>(kMaxHeight) * kMaxHeight) {
+        error = "MTR1 height dimensions must be 2..2048 with at most 2048*2048 samples.";
+        return false;
+    }
+    if (parsed.splatWidth < 1u || parsed.splatWidth > kMaxSplat ||
+        parsed.splatHeight < 1u || parsed.splatHeight > kMaxSplat) {
+        error = "MTR1 splat dimensions must be 1..1024.";
+        return false;
+    }
+    if (parsed.layerCount < 1u || parsed.layerCount > kMaxLayers) {
+        error = "MTR1 layer_count must be 1..4.";
+        return false;
+    }
+    if (!std::isfinite(parsed.spacing) || parsed.spacing <= 0.0f) {
+        error = "MTR1 spacing must be finite and positive.";
+        return false;
+    }
+    if (!std::isfinite(parsed.originX) || !std::isfinite(parsed.originZ)) {
+        error = "MTR1 origin must be finite.";
+        return false;
+    }
+    for (std::uint32_t layer = 0; layer < kMaxLayers; ++layer) {
+        if (!std::isfinite(parsed.tiling[layer]) || parsed.tiling[layer] <= 0.0f) {
+            error = "MTR1 layer_tiling must be finite and positive.";
+            return false;
+        }
+        if (!std::isfinite(parsed.roughness[layer])) {
+            error = "MTR1 layer_roughness must be finite.";
+            return false;
+        }
+    }
+    const std::size_t heightSamples =
+        static_cast<std::size_t>(parsed.heightWidth) * parsed.heightHeight;
+    const std::size_t splatBytes =
+        static_cast<std::size_t>(parsed.splatWidth) * parsed.splatHeight * 4u;
+    if (size != kHeaderBytes + heightSamples * sizeof(float) + splatBytes) {
+        error = "MTR1 payload size does not match its header.";
+        return false;
+    }
+    const std::uint8_t* heightBytes = data + kHeaderBytes;
+    parsed.heights.resize(heightSamples);
+    std::memcpy(parsed.heights.data(), heightBytes, heightSamples * sizeof(float));
+    for (std::size_t index = 0; index < heightSamples; ++index) {
+        if (!std::isfinite(parsed.heights[index])) {
+            error = "MTR1 heights must be finite.";
+            return false;
+        }
+    }
+    parsed.splat.assign(heightBytes + heightSamples * sizeof(float),
+        heightBytes + heightSamples * sizeof(float) + splatBytes);
+    out = std::move(parsed);
+    return true;
 }
 
 } // namespace mr::terrain

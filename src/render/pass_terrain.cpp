@@ -384,6 +384,101 @@ void Renderer::releaseRetiredTerrainResources()
     });
 }
 
+bool Renderer::createTerrainFromPack(
+    std::uint32_t packId,
+    const std::string& entryName,
+    const std::array<std::string, terrain::kMaxLayers>& albedoEntries,
+    const std::array<std::string, terrain::kMaxLayers>& normalEntries,
+    std::uint32_t& outId,
+    std::string& error)
+{
+    outId = 0;
+    MountedPack* pack = nullptr;
+    for (MountedPack& candidate : packs_) {
+        if (candidate.id == packId) {
+            pack = &candidate;
+            break;
+        }
+    }
+    if (!pack) {
+        error = "no mounted pack with id " + std::to_string(packId);
+        return false;
+    }
+    std::uint32_t entryIndex = 0;
+    if (!pack->reader.findEntry(entryName, entryIndex, error)) {
+        error = "terrain pack entry: " + error;
+        return false;
+    }
+    asset::PackEntryDesc entry;
+    pack->reader.info(entryIndex, entry);
+    if (entry.type != asset::PackEntryType::other) {
+        error = "terrain pack entry '" + entryName + "' must be a data entry (type other).";
+        return false;
+    }
+    std::vector<std::uint8_t> payload;
+    if (!pack->reader.entryBytes(entryIndex, payload, error)) {
+        error = "terrain pack entry: " + error;
+        return false;
+    }
+    terrain::Desc desc;
+    std::string parseError;
+    if (!terrain::parseTbin(payload.data(), payload.size(), desc, parseError)) {
+        error = "terrain pack entry '" + entryName + "': " + parseError;
+        return false;
+    }
+    const auto validateLayerEntry = [&](const std::string& name,
+                                        const std::string& label,
+                                        bool required) -> bool {
+        if (name.empty()) {
+            if (required) {
+                error = "layer_albedo entries for active layers must be non-empty.";
+                return false;
+            }
+            return true;
+        }
+        std::uint32_t layerIndex = 0;
+        std::string findError;
+        if (!pack->reader.findEntry(name, layerIndex, findError)) {
+            error = label + " entry '" + name + "' is not in the package.";
+            return false;
+        }
+        asset::PackEntryDesc layerEntry;
+        pack->reader.info(layerIndex, layerEntry);
+        if (layerEntry.type != asset::PackEntryType::other) {
+            error = label + " entry '" + name + "' must be a data entry (type other).";
+            return false;
+        }
+        return true;
+    };
+    for (std::uint32_t layer = 0; layer < terrain::kMaxLayers; ++layer) {
+        desc.albedoPaths[layer].clear();
+        desc.normalPaths[layer].clear();
+    }
+    for (std::uint32_t layer = 0; layer < desc.layerCount; ++layer) {
+        if (!validateLayerEntry(albedoEntries[layer],
+                "layer_albedo[" + std::to_string(layer) + "]", true)) {
+            return false;
+        }
+        if (!validateLayerEntry(normalEntries[layer],
+                "layer_normal[" + std::to_string(layer) + "]", false)) {
+            return false;
+        }
+        desc.albedoPaths[layer] = albedoEntries[layer];
+        desc.normalPaths[layer] = normalEntries[layer];
+    }
+    std::string directory;
+    if (!ensurePackExtracted(packId, directory, error)) {
+        return false;
+    }
+    for (std::uint32_t layer = 0; layer < desc.layerCount; ++layer) {
+        desc.albedoPaths[layer] = directory + "/" + desc.albedoPaths[layer];
+        if (!desc.normalPaths[layer].empty()) {
+            desc.normalPaths[layer] = directory + "/" + desc.normalPaths[layer];
+        }
+    }
+    return createTerrain(desc, outId, error);
+}
+
 bool Renderer::createTerrain(
     const terrain::Desc& desc,
     std::uint32_t& outId,

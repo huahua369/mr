@@ -2264,7 +2264,9 @@ extern "C"
 
     /* Height grid, splat weight map and layer paths passed to
      * mr_terrain_create. Every field through layer_roughness is covered by the
-     * v0 span (152 bytes on the 64-bit ABI). */
+     * v0 span (152 bytes on the 64-bit ABI). The M22-04 fields through
+     * pack_entry extend the span to 168 bytes on the 64-bit ABI; a v0-sized
+     * descriptor leaves them absent and keeps the host-memory path. */
     typedef struct MrTerrainDesc
     {
         uint32_t size;
@@ -2300,15 +2302,32 @@ extern "C"
         /* Scalar layer roughness when no roughness map exists, clamped to
          * [0, 1]. */
         float layer_roughness[4];
+        /* M22-04 package source. When pack_entry is non-null (and size covers
+         * the fields through pack_entry), the terrain reads its MTR1 payload
+         * from the entry name on the mounted package pack_id instead of the
+         * host arrays above: height/splat dimensions, layer_count, spacing,
+         * origin, tiling, roughness, heights and splat_rgba all come from the
+         * entry. layer_albedo / layer_normal then name data entries in the
+         * same package (first layer_count albedo names required; a null or
+         * empty normal name uses the geometric normal). */
+        uint32_t pack_id;
+        /* Must be zero when the package source is used. */
+        uint32_t pack_reserved;
+        /* Entry name in pack_id, or null for the host-memory path. */
+        const char* pack_entry;
     } MrTerrainDesc;
 
 /* Span of the layout first published: every field through layer_roughness. */
 #define MR_TERRAIN_DESC_V0_SIZE MR_FIELD_SPAN(MrTerrainDesc, layer_roughness)
 
+/* Span including the M22-04 package-source fields through pack_entry. */
+#define MR_TERRAIN_DESC_PACK_SIZE MR_FIELD_SPAN(MrTerrainDesc, pack_entry)
+
 #define MR_TERRAIN_DESC_INIT                                                   \
     { (uint32_t)sizeof(MrTerrainDesc), 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f,     \
       NULL, NULL, { NULL, NULL, NULL, NULL }, { NULL, NULL, NULL, NULL },      \
-      { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } }
+      { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f },                  \
+      0u, 0u, NULL }
 
     /* Per-frame terrain switches. visible and cast_shadows default to 1 at
      * creation; lod_bias is finite and clamped to [-4, 4], positive finer. */
@@ -2337,7 +2356,12 @@ extern "C"
      * until they arrive the terrain draws with neutral fallbacks. Returns the
      * terrain id in out_terrain. Refused with MR_ERR_INVALID_ARGUMENT for a
      * null or malformed descriptor, an unsupported count (second terrain) or
-     * an invalid out pointer. */
+     * an invalid out pointer. With pack_entry set (M22-04) the descriptor is a
+     * package source: pack_id must name a package mounted through
+     * mr_pack_mount, pack_reserved must be zero and pack_entry must name a
+     * data entry holding an MTR1 payload in that package; the layer names must
+     * resolve to data entries of the same package. A missing, corrupt or
+     * wrongly typed entry is refused with MR_ERR_INVALID_ARGUMENT. */
     MR_API MrResult mr_terrain_create(
         MrRenderer* renderer,
         const MrTerrainDesc* desc,

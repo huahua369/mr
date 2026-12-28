@@ -28,6 +28,7 @@ static void usage(void)
         "                   [--lights] [--lights-force-forward-plus] [--lights-disabled] [--lights-runtime]\n"
         "                   [--world-sources]\n"
         "                   [--sprites] [--ticks] [--structure] [--csm] [--terrain]\n"
+        "                   [--terrain-pack PATH]\n"
         "                   [--fog-particles] [--sky] [--water] [--taa-layers] [--instances]\n",
         stderr);
 }
@@ -5959,6 +5960,193 @@ static int terrain_arm(MrRenderer* renderer, const char* model, int32_t scene_in
     return 0;
 }
 
+/* M22-04 package-source arm: creates the blended terrain from a .mrpkg mounted
+ * through mr_pack_mount (an MTR1 data entry plus four albedo / normal entries),
+ * checks the refusals for malformed pack references, and with --capture renders
+ * the packed terrain and a host-memory terrain at the same view so the gate can
+ * compare them byte for byte. */
+#define TERRAIN_PACK_EXPECT(condition, text) ARM_EXPECT("terrain-pack", condition, text)
+#define TERRAIN_PACK_REFUSE(entry, call) ARM_REFUSE("terrain-pack", entry, call, refusals)
+
+static int terrain_pack_arm(
+    MrRenderer* renderer,
+    const char* model,
+    int32_t scene_index,
+    const char* capture,
+    const char* pack_path)
+{
+    TerrainFixture blended;
+    MrTerrainDesc desc = MR_TERRAIN_DESC_INIT;
+    MrTerrainDesc bad = MR_TERRAIN_DESC_INIT;
+    MrSceneResourceParams resource = MR_SCENE_RESOURCE_PARAMS_INIT;
+    MrShadowParams shadow = MR_SHADOW_PARAMS_INIT;
+    const char* albedo_names[4];
+    const char* normal_names[4];
+    const char* albedo_entries[4];
+    const char* normal_entries[4];
+    uint32_t pack_id = 0u;
+    uint32_t terrain_id = 0u;
+    int failures = 0;
+    int refusals = 0;
+    int waited = 0;
+    int layer;
+
+    if (!wait_for_scene(renderer, "terrain-pack", &waited)) {
+        return 1;
+    }
+    printf("mr_api_host: terrain-pack: the village arrived after %d frame(s)\n", waited);
+    memset(&blended, 0, sizeof(blended));
+    if (!terrain_read_fixture("blended", &blended)) {
+        return 1;
+    }
+    /* The host path resolves the same texture files; the packed path names the
+     * entries the gate put in the package from those files. */
+    albedo_names[0] = "assets/textures/terrain_grass_albedo.png";
+    albedo_names[1] = "assets/textures/terrain_rock_albedo.png";
+    albedo_names[2] = "assets/textures/terrain_sand_albedo.png";
+    albedo_names[3] = "assets/textures/terrain_snow_albedo.png";
+    normal_names[0] = "assets/textures/terrain_grass_normal.png";
+    normal_names[1] = "assets/textures/terrain_rock_normal.png";
+    normal_names[2] = "assets/textures/terrain_sand_normal.png";
+    normal_names[3] = "assets/textures/terrain_snow_normal.png";
+    albedo_entries[0] = "terrain/grass_albedo.png";
+    albedo_entries[1] = "terrain/rock_albedo.png";
+    albedo_entries[2] = "terrain/sand_albedo.png";
+    albedo_entries[3] = "terrain/snow_albedo.png";
+    normal_entries[0] = "terrain/grass_normal.png";
+    normal_entries[1] = "terrain/rock_normal.png";
+    normal_entries[2] = "terrain/sand_normal.png";
+    normal_entries[3] = "terrain/snow_normal.png";
+
+    resource.size = (uint32_t)sizeof(resource);
+    TERRAIN_PACK_EXPECT(mr_get_scene_resource_params(renderer, &resource) == MR_OK,
+        "the scene resource get failed");
+    resource.shadow_cascades = 4u;
+    TERRAIN_PACK_EXPECT(mr_set_scene_resource_params(renderer, &resource) == MR_OK,
+        "the four-cascade request failed");
+    if (!swap_and_wait(renderer, model, scene_index, "terrain-pack", &waited)) {
+        terrain_release_fixture(&blended);
+        return 1;
+    }
+    shadow.size = (uint32_t)sizeof(shadow);
+    TERRAIN_PACK_EXPECT(mr_get_shadow_params(renderer, &shadow) == MR_OK,
+        "the terrain-pack shadow get failed");
+    shadow.cascade_max_distance = 120.0f;
+    shadow.cascade_blend = 0.25f;
+    TERRAIN_PACK_EXPECT(mr_set_shadow_params(renderer, &shadow) == MR_OK,
+        "the terrain-pack cascade range failed");
+
+    if (mr_pack_mount(renderer, pack_path, &pack_id) != MR_OK) {
+        report("mr_pack_mount");
+        terrain_release_fixture(&blended);
+        fprintf(stderr, "mr_api_host: terrain-pack: FAIL (%d problem(s))\n", failures + 1);
+        return 1;
+    }
+    printf("mr_api_host: terrain-pack: package mounted id=%u\n", pack_id);
+
+    desc.size = (uint32_t)sizeof(desc);
+    desc.pack_id = pack_id;
+    desc.pack_reserved = 0u;
+    desc.pack_entry = "terrain/blended.tbin";
+    for (layer = 0; layer < 4; ++layer) {
+        desc.layer_albedo[layer] = albedo_entries[layer];
+        desc.layer_normal[layer] = normal_entries[layer];
+    }
+
+    bad = desc;
+    bad.pack_reserved = 1u;
+    TERRAIN_PACK_REFUSE("mr_terrain_create (pack_reserved)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.pack_id = 0u;
+    TERRAIN_PACK_REFUSE("mr_terrain_create (pack_id)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.pack_id = pack_id + 100u;
+    TERRAIN_PACK_REFUSE("mr_terrain_create (mounted pack)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.pack_entry = "terrain/missing.tbin";
+    TERRAIN_PACK_REFUSE("mr_terrain_create (missing entry)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.pack_entry = "terrain/grass_albedo.png";
+    TERRAIN_PACK_REFUSE("mr_terrain_create (non-tbin entry)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.layer_albedo[1] = "terrain/missing_albedo.png";
+    TERRAIN_PACK_REFUSE("mr_terrain_create (missing layer)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.layer_albedo[1] = NULL;
+    TERRAIN_PACK_REFUSE("mr_terrain_create (empty layer)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    bad = desc;
+    bad.size = (uint32_t)MR_TERRAIN_DESC_V0_SIZE;
+    TERRAIN_PACK_REFUSE("mr_terrain_create (v0 span)",
+        mr_terrain_create(renderer, &bad, &terrain_id));
+    TERRAIN_PACK_EXPECT(terrain_id == 0u, "a refused pack create wrote out_terrain");
+
+    if (mr_terrain_create(renderer, &desc, &terrain_id) != MR_OK) {
+        report("mr_terrain_create pack");
+        terrain_release_fixture(&blended);
+        fprintf(stderr, "mr_api_host: terrain-pack: FAIL (%d problem(s))\n", failures + 1);
+        return 1;
+    }
+    /* The package data was copied and its entries extracted during create;
+     * unmounting the pack must not move the terrain or its ongoing decode. */
+    TERRAIN_PACK_EXPECT(mr_pack_unmount(renderer, pack_id) == MR_OK,
+        "unmounting the pack after create failed");
+    {
+        const uint32_t width = blended.height_width;
+        const float expected = blended.heights[100u * width + 100u];
+        float sample = -999.0f;
+        TERRAIN_PACK_EXPECT(mr_terrain_sample_height(renderer, terrain_id,
+                blended.origin_x + 100.0f * blended.spacing,
+                blended.origin_z + 100.0f * blended.spacing, &sample) == MR_OK &&
+                terrain_near(sample, expected, 1e-3f),
+            "the packed terrain height copy does not match the fixture");
+    }
+    printf("mr_api_host: terrain-pack: pack source accepted, %d refusal(s)\n", refusals);
+
+    if (capture) {
+        TERRAIN_PACK_EXPECT(csm_set_view(renderer, 38.0f, 16.0f, 78.0f, 0.0f, 3.0f, -8.0f) &&
+                run_frames(renderer, 16, "terrain-pack") &&
+                terrain_shoot(renderer, capture, "packed"),
+            "the packed terrain capture failed");
+        TERRAIN_PACK_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+            "the packed terrain destroy failed");
+        terrain_id = 0u;
+
+        terrain_fill_desc(&blended, &bad);
+        if (mr_terrain_create(renderer, &bad, &terrain_id) != MR_OK) {
+            report("mr_terrain_create host path");
+            ++failures;
+        } else {
+            TERRAIN_PACK_EXPECT(
+                csm_set_view(renderer, 38.0f, 16.0f, 78.0f, 0.0f, 3.0f, -8.0f) &&
+                    run_frames(renderer, 16, "terrain-pack") &&
+                    terrain_shoot(renderer, capture, "path"),
+                "the host-path terrain capture failed");
+            TERRAIN_PACK_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+                "the host-path terrain destroy failed");
+        }
+        printf("mr_api_host: terrain-pack: packed and host-path captures ready\n");
+    } else {
+        TERRAIN_PACK_EXPECT(mr_terrain_destroy(renderer, terrain_id) == MR_OK,
+            "the packed terrain destroy failed");
+        printf("mr_api_host: terrain-pack: no --capture, the capture legs were skipped\n");
+    }
+
+    terrain_release_fixture(&blended);
+    if (failures != 0) {
+        fprintf(stderr, "mr_api_host: terrain-pack: FAIL (%d problem(s))\n", failures);
+        return 1;
+    }
+    printf("mr_api_host: terrain-pack: PASS\n");
+    return 0;
+}
+
 /* M23 fog / weather / particle acceptance arm (C host). */
 #define M23_EXPECT(condition, text) ARM_EXPECT("fog-particles", condition, text)
 #define M23_REFUSE(entry, call) ARM_REFUSE("fog-particles", entry, call, refusals)
@@ -7252,6 +7440,8 @@ int main(int argc, char** argv)
     int want_structure = 0;
     int want_csm = 0;
     int want_terrain = 0;
+    int want_terrain_pack = 0;
+    const char* terrain_pack = NULL;
     int want_fog_particles = 0;
     int want_sky = 0;
     int want_water = 0;
@@ -7425,6 +7615,9 @@ int main(int argc, char** argv)
             desc.shader_dir = value;
         } else if (strcmp(argument, "--declare") == 0 && parse_int(value, &number)) {
             declare_bytes = number;
+        } else if (strcmp(argument, "--terrain-pack") == 0) {
+            want_terrain_pack = 1;
+            terrain_pack = value;
         } else if (strcmp(argument, "--capture") == 0) {
             capture = value;
         } else {
@@ -7496,6 +7689,10 @@ int main(int argc, char** argv)
      * so it takes the village path by name like the cascade arm. */
     if (want_terrain && !model) {
         fputs("mr_api_host: --terrain needs --model PATH\n", stderr);
+        return 1;
+    }
+    if (want_terrain_pack && (!model || !terrain_pack)) {
+        fputs("mr_api_host: --terrain-pack needs --model PATH and a package path\n", stderr);
         return 1;
     }
     if (want_fog_particles && !model) {
@@ -7707,6 +7904,12 @@ int main(int argc, char** argv)
     }
 
     if (want_terrain && terrain_arm(renderer, model, desc.scene_index, capture) != 0) {
+        mr_destroy(renderer);
+        return 1;
+    }
+
+    if (want_terrain_pack &&
+        terrain_pack_arm(renderer, model, desc.scene_index, capture, terrain_pack) != 0) {
         mr_destroy(renderer);
         return 1;
     }

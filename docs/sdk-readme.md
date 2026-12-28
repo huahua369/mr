@@ -59,6 +59,8 @@ README.md                  本文件
 
 包不是可直接传给 `MrDesc.model_path` 的模型，也不提供通用条目字节读取。FNV-1a 用于发现内容损坏，不验证发布者身份。`sample/interop/host.c --pack PATH --model BOOTSTRAP --capture PATH` 是可编译的完整宿主示例。
 
+地形资产同样可以编入包：`mr_pack_mount` 后把 `MrTerrainDesc.size` 置为 `MR_TERRAIN_DESC_PACK_SIZE`（168），`pack_id` 填包 id、`pack_entry` 填包内 `MTR1` 数据条目（`.tbin` 原样，type `other`）名，`layer_albedo` / `layer_normal` 填同包图层 PNG 数据条目名，再调 `mr_terrain_create`；首次创建会把整包抽取到临时目录并走既有异步贴图解码，之后 `mr_pack_unmount` 不影响已建地形与在飞解码。`size` 仍为 152 的旧描述符忽略包字段、按宿主数组 / 路径解析。
+
 ## 版本与许可
 
 `MR_ABI_VERSION` 为 0，语义是只加函数、只加结构体尾部字段；`api-manifest.txt` 是导出面的冻结记录。`LICENSES/` 与 `third-party-licenses.md` 是本包所用第三方组件的逐字许可与声明。

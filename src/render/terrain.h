@@ -109,4 +109,14 @@ struct Data
 
 void buildGeometry(const Desc& desc, Geometry& geometry);
 
+// Parses one MTR1 terrain payload (the .tbin fixture stream: a 72-byte header
+// with dimensions, spacing, origin, layer count, tiling and roughness, then
+// the row-major height grid and RGBA8 splat weights). Layer paths and the
+// vector storage are not touched on failure; out is overwritten only when the
+// whole payload validates. Refuses a bad magic, a shape outside the terrain
+// limits, non-finite values and a payload whose size is not exactly the one
+// the header implies.
+bool parseTbin(const std::uint8_t* data, std::size_t size, Desc& out,
+    std::string& error);
+
 } // namespace mr::terrain

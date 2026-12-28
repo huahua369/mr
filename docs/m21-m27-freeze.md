@@ -111,6 +111,8 @@
 
 `MR_TERRAIN_MAX_HEIGHT = 2048u`、`MR_TERRAIN_MAX_SPLAT = 1024u`、`MR_TERRAIN_MAX_LAYERS = 4u`、`MR_TERRAIN_MAX_COUNT = 1u`（v1 每 renderer 同时至多 1 个地形，第二次 create 拒绝）。高度 CPU 副本保留用于采样与射线；GPU 高度纹理 R32F、splat RGBA8。
 
+> M22-04 落地注（2026-12-28）：冻结表以 152 B `_V0` 为基线；`MrTerrainDesc` 在不移动 v0 字段的前提下于尾部追加 `pack_id` / `pack_reserved` / `pack_entry`（`MR_TERRAIN_DESC_PACK_SIZE = 168`）作为可选 `.mrpkg` 包源（`pack_entry` 指向包内 `MTR1` 数据条目，`layer_albedo` / `layer_normal` 给同包数据条目名）。符号仍 6 个（总计 151 不变），不新增 CLI 旗标，结构体仍 17 个。详见架构 §5.70 与清单 M22 节。
+
 **`MrTerrainParams`（16 B，档 A）**：`size` 0、`visible` 4（非 0 真，创建默认 1）、`cast_shadows` 8（非 0 真，创建默认 1）、`lod_bias` 12（float，有限，夹取 `[-4, 4]`，正值偏细）。`MR_TERRAIN_PARAMS_V0_SIZE = 16`。
 
 ### 3.2 行为与资源冻结

@@ -620,6 +620,14 @@ public:
     // id by returning false without touching the output.
     bool createTerrain(const terrain::Desc& desc, std::uint32_t& outId,
         std::string& error);
+    // M22-04: creates the terrain from a mounted package. entryName names a
+    // data entry holding an MTR1 payload; albedoEntries / normalEntries name
+    // data entries of the same package for the active layers (see
+    // createTerrainFromPack in pass_terrain.cpp).
+    bool createTerrainFromPack(std::uint32_t packId, const std::string& entryName,
+        const std::array<std::string, terrain::kMaxLayers>& albedoEntries,
+        const std::array<std::string, terrain::kMaxLayers>& normalEntries,
+        std::uint32_t& outId, std::string& error);
     bool destroyTerrain(std::uint32_t id);
     bool terrainExists(std::uint32_t id) const;
     bool terrainSetParams(std::uint32_t id, std::uint32_t visible,
@@ -1818,6 +1826,8 @@ private:
     void drawTerrainShadow(SDL_GPUCommandBuffer* command,
         SDL_GPURenderPass* renderPass, const glm::mat4& lightViewProjection);
     std::string resolveTerrainAssetPath(const std::string& path);
+    bool ensurePackExtracted(std::uint32_t id, std::string& outDirectory,
+        std::string& error);
     // M27 water resource and pass helpers (pass_water.cpp).
     bool setWaterSingleSample(bool active, std::string& error);
     bool ensureWaterResources(std::string& error);

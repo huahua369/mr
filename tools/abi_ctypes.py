@@ -1308,16 +1308,18 @@ class MrSpriteInstance(ctypes.Structure):
     ]
 
 
-# M22-00: the terrain descriptor and per-frame parameters. Every field through
-# layer_roughness is inside the 152-byte v0 span; the layer arrays are fixed
-# four-wide C arrays, matching the header.
+# M22: the terrain descriptor and per-frame parameters. Every field through
+# layer_roughness is inside the 152-byte v0 span; the M22-04 package source
+# (pack_id / pack_reserved / pack_entry) extends the descriptor to 168 bytes.
+# The layer arrays are fixed four-wide C arrays, matching the header.
 MR_TERRAIN_DESC_V0_SIZE = 152
+MR_TERRAIN_DESC_PACK_SIZE = 168
 MR_TERRAIN_PARAMS_V0_SIZE = 16
 MR_TERRAIN_MAX_HEIGHT = 2048
 MR_TERRAIN_MAX_SPLAT = 1024
 MR_TERRAIN_MAX_LAYERS = 4
 MR_TERRAIN_MAX_COUNT = 1
-MR_TERRAIN_DESC_INIT = 152
+MR_TERRAIN_DESC_INIT = 168
 MR_TERRAIN_PARAMS_INIT = 16
 
 
@@ -1339,6 +1341,9 @@ class MrTerrainDesc(ctypes.Structure):
         ("layer_normal", ctypes.c_char_p * 4),
         ("layer_tiling", ctypes.c_float * 4),
         ("layer_roughness", ctypes.c_float * 4),
+        ("pack_id", ctypes.c_uint32),
+        ("pack_reserved", ctypes.c_uint32),
+        ("pack_entry", ctypes.c_char_p),
     ]
 
 
@@ -6571,7 +6576,9 @@ def run_terrain_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     failures = 0
     refused = 0
     for label, got, want in (
-        ("MrTerrainDesc sizeof", ctypes.sizeof(MrTerrainDesc), MR_TERRAIN_DESC_V0_SIZE),
+        ("MrTerrainDesc sizeof", ctypes.sizeof(MrTerrainDesc), MR_TERRAIN_DESC_PACK_SIZE),
+        ("MR_TERRAIN_DESC_V0_SIZE", MR_TERRAIN_DESC_V0_SIZE, 152),
+        ("MR_TERRAIN_DESC_PACK_SIZE", MR_TERRAIN_DESC_PACK_SIZE, 168),
         ("MrTerrainDesc.size offset", MrTerrainDesc.size.offset, 0),
         ("MrTerrainDesc.height_width offset", MrTerrainDesc.height_width.offset, 4),
         ("MrTerrainDesc.height_height offset", MrTerrainDesc.height_height.offset, 8),
@@ -6589,6 +6596,9 @@ def run_terrain_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         ("MrTerrainDesc.layer_tiling offset", MrTerrainDesc.layer_tiling.offset, 120),
         ("MrTerrainDesc.layer_roughness offset",
          MrTerrainDesc.layer_roughness.offset, 136),
+        ("MrTerrainDesc.pack_id offset", MrTerrainDesc.pack_id.offset, 152),
+        ("MrTerrainDesc.pack_reserved offset", MrTerrainDesc.pack_reserved.offset, 156),
+        ("MrTerrainDesc.pack_entry offset", MrTerrainDesc.pack_entry.offset, 160),
         ("MrTerrainParams sizeof", ctypes.sizeof(MrTerrainParams), MR_TERRAIN_PARAMS_V0_SIZE),
         ("MrTerrainParams.size offset", MrTerrainParams.size.offset, 0),
         ("MrTerrainParams.visible offset", MrTerrainParams.visible.offset, 4),

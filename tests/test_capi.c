@@ -343,10 +343,12 @@ _Static_assert(
 /* Version numbers are derived from project(mr VERSION ...) at configure time;
  * a bump of the major to 1 is the deliberate edit that changes MR_ABI_VERSION. */
 /* M22 terrain. MrTerrainDesc is 152 bytes through layer_roughness, with four
- * pointers behind the scalar head and three float arrays after them; the params
- * record is the 16-byte size/visible/cast_shadows/lod_bias layout. */
+ * pointers behind the scalar head and three float arrays after them; the M22-04
+ * package-source fields through pack_entry append 16 bytes for a 168-byte
+ * descriptor. The params record is the 16-byte
+ * size/visible/cast_shadows/lod_bias layout. */
 _Static_assert(
-    sizeof(MrTerrainDesc) == 152u &&
+    sizeof(MrTerrainDesc) == 168u &&
         offsetof(MrTerrainDesc, size) == 0u &&
         offsetof(MrTerrainDesc, height_width) == 4u &&
         offsetof(MrTerrainDesc, height_height) == 8u &&
@@ -363,8 +365,12 @@ _Static_assert(
         offsetof(MrTerrainDesc, layer_normal) == 88u &&
         offsetof(MrTerrainDesc, layer_tiling) == 120u &&
         offsetof(MrTerrainDesc, layer_roughness) == 136u &&
-        MR_TERRAIN_DESC_V0_SIZE == 152u,
-    "MrTerrainDesc is the frozen 152-byte v0 layout");
+        offsetof(MrTerrainDesc, pack_id) == 152u &&
+        offsetof(MrTerrainDesc, pack_reserved) == 156u &&
+        offsetof(MrTerrainDesc, pack_entry) == 160u &&
+        MR_TERRAIN_DESC_V0_SIZE == 152u &&
+        MR_TERRAIN_DESC_PACK_SIZE == 168u,
+    "MrTerrainDesc keeps the 152-byte v0 layout and appends the package source through pack_entry");
 _Static_assert(
     sizeof(MrTerrainParams) == 16u &&
         offsetof(MrTerrainParams, size) == 0u &&
@@ -698,7 +704,9 @@ static void testTerrainInitialisers(void)
     MrTerrainDesc desc = MR_TERRAIN_DESC_INIT;
     MrTerrainParams params = MR_TERRAIN_PARAMS_INIT;
     CHECK(desc.size == (uint32_t)sizeof(MrTerrainDesc));
-    CHECK(desc.size == MR_TERRAIN_DESC_V0_SIZE);
+    CHECK(desc.size == MR_TERRAIN_DESC_PACK_SIZE);
+    CHECK(MR_TERRAIN_DESC_V0_SIZE == 152u);
+    CHECK(MR_TERRAIN_DESC_PACK_SIZE == 168u);
     CHECK(desc.height_width == 0u);
     CHECK(desc.height_height == 0u);
     CHECK(desc.splat_width == 0u);
@@ -714,6 +722,9 @@ static void testTerrainInitialisers(void)
     CHECK(desc.layer_normal[0] == 0 && desc.layer_normal[3] == 0);
     CHECK(desc.layer_tiling[0] == 0.0f && desc.layer_tiling[3] == 0.0f);
     CHECK(desc.layer_roughness[0] == 0.0f && desc.layer_roughness[3] == 0.0f);
+    CHECK(desc.pack_id == 0u);
+    CHECK(desc.pack_reserved == 0u);
+    CHECK(desc.pack_entry == 0);
     CHECK(params.size == (uint32_t)sizeof(MrTerrainParams));
     CHECK(params.size == MR_TERRAIN_PARAMS_V0_SIZE);
     CHECK(params.visible == 0u);

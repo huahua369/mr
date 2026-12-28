@@ -8413,6 +8413,39 @@ bool Renderer::packEntryInfo(std::uint32_t id, std::uint32_t index,
     return true;
 }
 
+bool Renderer::ensurePackExtracted(std::uint32_t id, std::string& outDirectory,
+    std::string& error)
+{
+    MountedPack* found = nullptr;
+    for (MountedPack& pack : packs_) {
+        if (pack.id == id)
+            found = &pack;
+    }
+    if (!found) {
+        error = "no mounted pack with id " + std::to_string(id);
+        return false;
+    }
+    if (!found->extractDir.empty()) {
+        outDirectory = found->extractDir;
+        return true;
+    }
+    PackExtraction extraction(packDirectories_);
+    if (!createPackDirectory(extraction, error) ||
+        !extractPack(found->reader, extraction, error)) {
+        return false;
+    }
+    auto directory = packPathUtf8(extraction.directory);
+    extraction.retain();
+    found->extractDir.swap(directory);
+    try {
+        logInfo("pack %u extracted to %s", unsigned(id), found->extractDir.c_str());
+    } catch (...) {
+        // The worker already owns this path; logging is only diagnostic.
+    }
+    outDirectory = found->extractDir;
+    return true;
+}
+
 bool Renderer::packSourceAdd(std::uint32_t id, const std::string& entryName,
     std::uint32_t& outSourceId, std::string& error)
 {

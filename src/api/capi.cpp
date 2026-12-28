@@ -10,6 +10,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <climits>
@@ -4276,8 +4277,54 @@ MR_API MrResult mr_terrain_create(
         mr::logError("%s", g_lastError.c_str());
         return MR_ERR_INVALID_ARGUMENT;
     };
+    const bool packSource = desc->size >= MR_TERRAIN_DESC_PACK_SIZE &&
+        desc->pack_entry != NULL && desc->pack_entry[0] != '\0';
     if (desc->reserved != 0u) {
         return reject("reserved must be zero.");
+    }
+    if (packSource) {
+        if (desc->pack_reserved != 0u) {
+            return reject("pack_reserved must be zero.");
+        }
+        if (desc->pack_id == 0u) {
+            return reject("pack_id must be a mounted package id.");
+        }
+        try {
+            std::array<std::string, MR_TERRAIN_MAX_LAYERS> albedo;
+            std::array<std::string, MR_TERRAIN_MAX_LAYERS> normal;
+            for (uint32_t layer = 0; layer < MR_TERRAIN_MAX_LAYERS; ++layer) {
+                if (desc->layer_albedo[layer] != NULL) {
+                    albedo[layer] = desc->layer_albedo[layer];
+                }
+                if (desc->layer_normal[layer] != NULL) {
+                    normal[layer] = desc->layer_normal[layer];
+                }
+            }
+            uint32_t created = 0;
+            std::string error;
+            if (!session->renderer.createTerrainFromPack(desc->pack_id, desc->pack_entry,
+                    albedo, normal, created, error)) {
+                remember("mr_terrain_create: " + error);
+                mr::logError("%s", g_lastError.c_str());
+                return error.rfind("SDL_", 0) == 0
+                    ? resultForFailure(error)
+                    : MR_ERR_INVALID_ARGUMENT;
+            }
+            *out_terrain = created;
+            return MR_OK;
+        } catch (const std::bad_alloc&) {
+            remember("mr_terrain_create: out of memory.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_OUT_OF_MEMORY;
+        } catch (const std::exception& exception) {
+            remember(std::string("mr_terrain_create: ") + exception.what());
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INTERNAL;
+        } catch (...) {
+            remember("mr_terrain_create: unknown exception at the ABI boundary.");
+            mr::logError("%s", g_lastError.c_str());
+            return MR_ERR_INTERNAL;
+        }
     }
     if (desc->height_width < 2u || desc->height_width > MR_TERRAIN_MAX_HEIGHT ||
         desc->height_height < 2u || desc->height_height > MR_TERRAIN_MAX_HEIGHT ||

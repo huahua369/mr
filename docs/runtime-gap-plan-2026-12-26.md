@@ -87,7 +87,7 @@
 **M22-03 拾取、物理交接与资源**
 - [x] `mr_terrain_raycast` 与地表高度采样通过 C ABI 单测（`test_capi.c` 含命中位置 / 法线 / uv / t、未命中清零哨兵、零方向与 NULL 拒绝；宿主 `--terrain` 与 ctypes `--arm terrain` 两臂各 24 条拒绝与往返）；`mr_terrain_sample_height` 原点 / 半格中点 / 越界 / NULL。
 - [x] 库内不建碰撞体：宿主持有高度数组或经 `sample_height` 生成物理高度场；配方写入架构 §5.70 与清单 M22 节（本清单 §2 的渲染边界不变）。
-- [ ] 资产包：地形数据（高度、splat、图层贴图）编入 `.mrpkg` 走 `mr_pack_*` 装载——**未做**（v1 由宿主直接传数组与路径；登记为后续）。
+- [x] 资产包：地形数据（高度、splat、图层贴图）编入 `.mrpkg` 走 `mr_pack_*` 装载（2026-12-28 落地）：`MrTerrainDesc` 在 152 B v0 跨度后追加 `pack_id` / `pack_reserved` / `pack_entry`（偏移 152 / 156 / 160，`MR_TERRAIN_DESC_PACK_SIZE = 168`；公开符号仍 151、CLI 仍 105）；宿主先 `mr_pack_mount`，再令 `pack_entry` 指向包内 `MTR1` 数据条目（`.tbin` 原样，type `other`），`layer_albedo` / `layer_normal` 给同包数据条目名；`terrain::parseTbin` 校验魔数 / 维度 / 有限性 / 精确长度，`Renderer::createTerrainFromPack` 复用 `ensurePackExtracted` 抽取到临时目录后走原 `createTerrain` 路径（解码失败仍中性回退）；create 复制数据且抽取目录保留到 renderer 销毁，创建后 `mr_pack_unmount` 不影响已建地形与在飞解码；缺包 / 坏包 / 缺条目 / 错类型 / 缺层 / `pack_reserved != 0` / `pack_id = 0` 均 `MR_ERR_INVALID_ARGUMENT` 且不写 `out_terrain`；`size` 截回 152 的旧描述符忽略包字段、按宿主内存路径校验。验证：`mr_render_tests` 新增 `parseTbin` 正 / 负向单测；宿主 `--terrain-pack PATH` 臂 8 条拒绝 + 包源高度采样 + 卸载后渲染 + 包路径与宿主内存路径同视角 16 帧截图逐字节一致（`md5 e5e0c7487a572edab691aa9a87539511`，且与原 `out/m22-verify` 的 `host-terrain-blended.bmp` 同哈希），D3D12 / Vulkan 双后端 PASS、资源账本 `0 live`；`out/m22-04-verify.sh` 全绿。
 - [x] 植被 / 树 / 石头不内建：`terrain_village.glb` 的树与村民由宿主按 `smooth_height("blended", x, z)` 落地，实例走现有批处理（M25 实例组以后台替换）。
 
 **M22-04 验收**
