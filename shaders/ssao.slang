@@ -55,6 +55,11 @@ ConstantBuffer<AoParams> params : register(b0, space2);
 #if defined(MR_VULKAN)
 [[vk::binding(0, 1)]]
 RWStructuredBuffer<float> destinationBuffer;
+#elif defined(MR_METAL)
+// SDL's Metal layout puts the uniform buffer at buffer(0), so the read-write
+// storage buffer follows at buffer(1); RWBuffer would lower to texture_buffer.
+[[vk::binding(0, 1)]]
+RWStructuredBuffer<float> destinationBuffer : register(u1, space1);
 #else
 [[vk::binding(0, 1)]]
 RWBuffer<float> destinationBuffer : register(u0, space1);

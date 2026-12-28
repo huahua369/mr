@@ -33,20 +33,36 @@ struct ClusterView
     float4 viewport;
 };
 
+// On Metal the uniform buffer comes first in SDL's [[buffer]] order, so the
+// two read-only storage buffers shift up by one and the read-write ones start
+// after them at buffer(3)/buffer(4).
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<ClusterLightGPU> lights : register(t1, space0);
+
+[[vk::binding(1, 0)]]
+StructuredBuffer<ClusterParams> params : register(t2, space0);
+#else
 [[vk::binding(0, 0)]]
 StructuredBuffer<ClusterLightGPU> lights : register(t0, space0);
 
 [[vk::binding(1, 0)]]
 StructuredBuffer<ClusterParams> params : register(t1, space0);
+#endif
 
 // Slang lowers RWBuffer to an OpTypeImage with Dim=Buffer on Vulkan while SDL
 // binds the slot as a storage buffer, so the Vulkan form is RWStructuredBuffer
-// (same split as cull.slang).
+// (same split as cull.slang). Metal binds the slot as a storage buffer too.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 1)]]
 RWStructuredBuffer<uint> counts;
 [[vk::binding(1, 1)]]
 RWStructuredBuffer<uint> indices;
+#elif defined(MR_METAL)
+[[vk::binding(0, 1)]]
+RWStructuredBuffer<uint> counts : register(u3, space1);
+[[vk::binding(1, 1)]]
+RWStructuredBuffer<uint> indices : register(u4, space1);
 #else
 [[vk::binding(0, 1)]]
 RWBuffer<uint> counts : register(u0, space1);

@@ -46,8 +46,15 @@ struct HzbCullParams
 
 [[vk::binding(1, 0)]]
 StructuredBuffer<HzbBox> boxes : register(t1, space0);
+// SDL's Metal layout puts the uniform buffer first and the one read-only
+// storage buffer right after it, so the read-write buffer lands at buffer(2).
+#if defined(MR_METAL)
+[[vk::binding(0, 1)]]
+RWStructuredBuffer<HzbDrawCommand> commands : register(u2, space1);
+#else
 [[vk::binding(0, 1)]]
 RWStructuredBuffer<HzbDrawCommand> commands : register(u0, space1);
+#endif
 [[vk::binding(0, 2)]]
 ConstantBuffer<HzbCullParams> cullParams : register(b0, space2);
 

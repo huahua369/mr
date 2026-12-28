@@ -311,7 +311,15 @@ SamplerState brdfLutSampler : register(s15, space2);
 // four uniform slots and none of them carries the target resolution.
 static const uint kAoHeaderElements = 4u;
 
+#if defined(MR_METAL)
 #if MR_FORWARD_PLUS
+[[vk::binding(20, 2)]]
+StructuredBuffer<float> screenAOBuffer : MR_METAL_PS_REG4;
+#else
+[[vk::binding(16, 2)]]
+StructuredBuffer<float> screenAOBuffer : MR_METAL_PS_REG0;
+#endif
+#elif MR_FORWARD_PLUS
 [[vk::binding(20, 2)]]
 StructuredBuffer<float> screenAOBuffer : register(t20, space2);
 #else

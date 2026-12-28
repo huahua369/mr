@@ -20,17 +20,29 @@ struct AoBlurParams
     float4 blurParams;
 };
 
+// SDL's Metal layout charges the uniform buffer first, so the read-only storage
+// buffer follows it at buffer(1) instead of sharing t0's index.
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<float> sourceBuffer : register(t1, space0);
+#else
 [[vk::binding(0, 0)]]
 StructuredBuffer<float> sourceBuffer : register(t0, space0);
+#endif
 
 [[vk::binding(0, 2)]]
 ConstantBuffer<AoBlurParams> params : register(b0, space2);
 
 // RWBuffer lowers to an image on Vulkan while SDL binds the slot as a storage
 // buffer, so the Vulkan form is RWStructuredBuffer (same split as ssao.slang).
+// Metal binds the same slot as a storage buffer too, so RWBuffer's
+// texture_buffer lowering would target the wrong argument table there as well.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 1)]]
 RWStructuredBuffer<float> destinationBuffer;
+#elif defined(MR_METAL)
+[[vk::binding(0, 1)]]
+RWStructuredBuffer<float> destinationBuffer : register(u2, space1);
 #else
 [[vk::binding(0, 1)]]
 RWBuffer<float> destinationBuffer : register(u0, space1);

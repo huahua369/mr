@@ -182,3 +182,50 @@ struct IblFilterPSUniforms
 #define MR_SAMPLE(texture, sampler, coords) (texture).Sample(sampler, coords)
 #define MR_SAMPLE_LEVEL(texture, sampler, coords, lod) (texture).SampleLevel(sampler, coords, lod)
 #endif
+
+// SDL's Metal layout places fragment storage buffers immediately after the
+// fragment uniform buffers, while D3D12/Vulkan keep them at t14..t20 to avoid
+// the sampler slots. The number of fragment uniform buffers differs per family
+// (terrain 2, scene/oit/water 3, transmission 4), so MR_METAL_PS_SB_BASE picks
+// the right compact register aliases for the Metal-only declarations below;
+// non-Metal targets never expand these macros and keep their exact bytecode.
+#if defined(MR_METAL)
+#ifndef MR_METAL_PS_SB_BASE
+#define MR_METAL_PS_SB_BASE 3
+#endif
+#if MR_METAL_PS_SB_BASE == 2
+#define MR_METAL_PS_REG0 register(t2, space2)
+#define MR_METAL_PS_REG1 register(t3, space2)
+#define MR_METAL_PS_REG2 register(t4, space2)
+#define MR_METAL_PS_REG3 register(t5, space2)
+#define MR_METAL_PS_REG4 register(t6, space2)
+#define MR_METAL_PS_REG5 register(t7, space2)
+#elif MR_METAL_PS_SB_BASE == 4
+#define MR_METAL_PS_REG0 register(t4, space2)
+#define MR_METAL_PS_REG1 register(t5, space2)
+#define MR_METAL_PS_REG2 register(t6, space2)
+#define MR_METAL_PS_REG3 register(t7, space2)
+#define MR_METAL_PS_REG4 register(t8, space2)
+#define MR_METAL_PS_REG5 register(t9, space2)
+#else
+#define MR_METAL_PS_REG0 register(t3, space2)
+#define MR_METAL_PS_REG1 register(t4, space2)
+#define MR_METAL_PS_REG2 register(t5, space2)
+#define MR_METAL_PS_REG3 register(t6, space2)
+#define MR_METAL_PS_REG4 register(t7, space2)
+#define MR_METAL_PS_REG5 register(t8, space2)
+#endif
+#endif
+
+// Slang's Metal backend aborts on a matrix element type in a StructuredBuffer
+// ("Unknown addressspace encountered"), so the Metal branch declares the
+// skinning palettes as float4 columns. A column-major float4x4 in memory holds
+// one float4 per column, so the matrix comes back with a transpose; the other
+// targets keep the matrix element and read it directly.
+#if defined(MR_METAL)
+#define MR_SKIN_MATRIX(buffer, index) \
+    transpose(float4x4((buffer)[(index) * 4u], (buffer)[(index) * 4u + 1u], \
+        (buffer)[(index) * 4u + 2u], (buffer)[(index) * 4u + 3u]))
+#else
+#define MR_SKIN_MATRIX(buffer, index) (buffer)[(index)]
+#endif

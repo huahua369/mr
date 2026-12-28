@@ -5,26 +5,48 @@
 //   space1 = vertex uniform buffers, space2 = pixel textures/samplers,
 //   space3 = pixel uniform buffers. The pixel-side declarations live in
 //   scene_shade.slang so oit.slang shades identically.
+// SDL's Metal layout charges the uniform buffer at buffer(0) first, so every
+// vertex storage buffer below moves up one register there; the palette also
+// switches to float4 columns for the Metal matrix workaround (MR_SKIN_MATRIX).
 #if MR_SKINNING
 // World-space joint palette for linear blend skinning. Each matrix is
 // world(joint) * inverseBind, so the mesh node transform is not applied.
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<float4> skinPalette : register(t1, space0);
+#else
 [[vk::binding(0, 0)]]
 StructuredBuffer<float4x4> skinPalette : register(t0, space0);
+#endif
 #endif
 #if MR_MORPH
 // Additive morph deltas and the per-draw weight block. The renderer binds
 // vertex storage buffers densely from slot 0, so the morph registers follow
 // the palette when skinning is enabled and shift down by one when it is not.
 #if MR_SKINNING
+#if defined(MR_METAL)
+[[vk::binding(1, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t2, space0);
+[[vk::binding(2, 0)]]
+StructuredBuffer<float4> morphState : register(t3, space0);
+#else
 [[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphDeltas : register(t1, space0);
 [[vk::binding(2, 0)]]
+StructuredBuffer<float4> morphState : register(t2, space0);
+#endif
+#else
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t1, space0);
+[[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphState : register(t2, space0);
 #else
 [[vk::binding(0, 0)]]
 StructuredBuffer<float4> morphDeltas : register(t0, space0);
 [[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphState : register(t1, space0);
+#endif
 #endif
 #endif
 
@@ -158,7 +180,7 @@ VSOutput VSMain(VSInput input)
         if (input.weights[influence] > 0.0)
         {
             skin += input.weights[influence] *
-                skinPalette[skinOffset + input.joints[influence]];
+                MR_SKIN_MATRIX(skinPalette, skinOffset + input.joints[influence]);
         }
     }
 

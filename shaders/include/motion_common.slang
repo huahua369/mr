@@ -30,15 +30,38 @@ struct MotionDrawVS
 [[vk::binding(0, 1)]]
 ConstantBuffer<MotionFrameVS> motionFrameVS : register(b0, space1);
 
+// SDL's Metal layout charges the uniform buffer at buffer(0) first, so every
+// vertex storage buffer here moves up one register; the palette buffers also
+// switch to float4 columns for the Metal matrix workaround (MR_SKIN_MATRIX).
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<MotionDrawVS> motionDraws : register(t1, space0);
+#else
 [[vk::binding(0, 0)]]
 StructuredBuffer<MotionDrawVS> motionDraws : register(t0, space0);
+#endif
 
 #if MR_SKINNING
+#if defined(MR_METAL)
+[[vk::binding(1, 0)]]
+StructuredBuffer<float4> skinPalette : register(t2, space0);
+[[vk::binding(2, 0)]]
+StructuredBuffer<float4> prevSkinPalette : register(t3, space0);
+#else
 [[vk::binding(1, 0)]]
 StructuredBuffer<float4x4> skinPalette : register(t1, space0);
 [[vk::binding(2, 0)]]
 StructuredBuffer<float4x4> prevSkinPalette : register(t2, space0);
+#endif
 #if MR_MORPH
+#if defined(MR_METAL)
+[[vk::binding(3, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t4, space0);
+[[vk::binding(4, 0)]]
+StructuredBuffer<float4> morphState : register(t5, space0);
+[[vk::binding(5, 0)]]
+StructuredBuffer<float4> prevMorphState : register(t6, space0);
+#else
 [[vk::binding(3, 0)]]
 StructuredBuffer<float4> morphDeltas : register(t3, space0);
 [[vk::binding(4, 0)]]
@@ -46,13 +69,23 @@ StructuredBuffer<float4> morphState : register(t4, space0);
 [[vk::binding(5, 0)]]
 StructuredBuffer<float4> prevMorphState : register(t5, space0);
 #endif
+#endif
 #elif MR_MORPH
+#if defined(MR_METAL)
+[[vk::binding(1, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t2, space0);
+[[vk::binding(2, 0)]]
+StructuredBuffer<float4> morphState : register(t3, space0);
+[[vk::binding(3, 0)]]
+StructuredBuffer<float4> prevMorphState : register(t4, space0);
+#else
 [[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphDeltas : register(t1, space0);
 [[vk::binding(2, 0)]]
 StructuredBuffer<float4> morphState : register(t2, space0);
 [[vk::binding(3, 0)]]
 StructuredBuffer<float4> prevMorphState : register(t3, space0);
+#endif
 #endif
 
 [[vk::binding(0, 3)]]
@@ -158,9 +191,9 @@ VSOutput VSMain(VSInput input, uint instanceId : SV_InstanceID)
         if (input.weights[influence] > 0.0)
         {
             skin += input.weights[influence] *
-                skinPalette[draw.offsets.x + input.joints[influence]];
+                MR_SKIN_MATRIX(skinPalette, draw.offsets.x + input.joints[influence]);
             prevSkin += input.weights[influence] *
-                prevSkinPalette[draw.offsets.y + input.joints[influence]];
+                MR_SKIN_MATRIX(prevSkinPalette, draw.offsets.y + input.joints[influence]);
         }
     }
     current = mul(skin, float4(localPosition, 1.0));

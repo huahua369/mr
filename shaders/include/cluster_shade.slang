@@ -28,7 +28,16 @@ struct ClusterParams
     uint tileSize;
 };
 
-#if defined(MR_VULKAN)
+#if defined(MR_METAL)
+[[vk::binding(16, 2)]]
+StructuredBuffer<ClusterLightGPU> clusterLights : MR_METAL_PS_REG0;
+[[vk::binding(17, 2)]]
+StructuredBuffer<uint> clusterCounts : MR_METAL_PS_REG1;
+[[vk::binding(18, 2)]]
+StructuredBuffer<uint> clusterIndices : MR_METAL_PS_REG2;
+[[vk::binding(19, 2)]]
+StructuredBuffer<ClusterParams> clusterParams : MR_METAL_PS_REG3;
+#elif defined(MR_VULKAN)
 [[vk::binding(16, 2)]]
 StructuredBuffer<ClusterLightGPU> clusterLights;
 [[vk::binding(17, 2)]]
