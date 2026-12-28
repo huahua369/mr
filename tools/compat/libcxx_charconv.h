@@ -4,7 +4,9 @@
 // std::from_chars(..., double&) in gradient_editor.cpp. Force-include this
 // shim only when CMake detects that overload is missing, so the vendored
 // submodule stays untouched and toolchains with native support are unaffected.
-#if defined(__APPLE__) && defined(_LIBCPP_VERSION)
+// _LIBCPP_VERSION is not defined yet when this header is force-included, so
+// the CMake probe is the sole gate for whether the shim is needed.
+#if defined(__APPLE__)
 #include <charconv>
 #include <cerrno>
 #include <cstddef>

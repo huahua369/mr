@@ -20,6 +20,7 @@ jobs:
         shell: bash
     env:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/vcpkg-downloads
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -43,9 +44,20 @@ jobs:
       - name: restore the vcpkg binary cache
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}/vcpkg-cache
+          path: |
+            ${{ github.workspace }}/vcpkg-cache
+            ${{ github.workspace }}/vcpkg-downloads
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: prefetch freetype source from the GitHub mirror
+        run: |
+          # gitlab.freedesktop.org returns HTTP 429 to hosted runners; the GitHub
+          # tag archive has the exact SHA512 pinned in vcpkg's freetype portfile,
+          # which vcpkg verifies before use.
+          mkdir -p "$VCPKG_DOWNLOADS"
+          curl -fsSL --retry 3 -o "$VCPKG_DOWNLOADS/freetype-freetype-VER-2-14-3.tar.gz" \
+            https://github.com/freetype/freetype/archive/refs/tags/VER-2-14-3.tar.gz
 
       - name: macOS arm gate
         env:
