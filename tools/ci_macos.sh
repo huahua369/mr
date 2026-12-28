@@ -1,12 +1,12 @@
 #!/bin/bash
 # M4-03 macOS CI entry point. One script, called unchanged by the hosted macOS
 # runner (.github/workflows/ci.yml) and by the real-Mac arm
-# (out/m4-03-macos-arm.sh), so "CI is green" and "the gate ran the same thing"
+# (tools/m4-03-macos-arm.sh), so "CI is green" and "the gate ran the same thing"
 # mean the same commands.
 #
 # The contract is the GPU-free half of the project on Apple Silicon: configure +
-# build both presets with zero warnings, ctest 6/6 in both (M7-00 S2 added
-# mr_capi), the metallib product
+# build both presets with zero warnings, ctest 8/8 in both (M7-00 S2 added
+# mr_capi, M7-00 S4 added the two pack tests), the metallib product
 # census against the configure-time manifest (82 product variants, no DXIL and no
 # validator stamp, so --no-stamp), and the `mr --help` smoke. No render smoke:
 # a hosted runner does not guarantee a WindowServer session, and the pixel

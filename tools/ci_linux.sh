@@ -5,7 +5,8 @@
 # mean the same commands.
 #
 # The contract is the GPU-free half of the project on Linux: configure + build
-# both presets with zero warnings, ctest 6/6 in both (M7-00 S2 added mr_capi),
+# both presets with zero warnings, ctest 8/8 in both (M7-00 S2 added mr_capi,
+# S4 added the two pack tests),
 # the SPIR-V product census
 # against the configure-time manifest (82 product variants; Linux has no DXIL and no
 # validator, so --no-stamp), the `mr --help` smoke, and one headless render
