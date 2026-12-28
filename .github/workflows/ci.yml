@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: resolve the vcpkg baseline from vcpkg.json
         run: |
@@ -87,12 +89,15 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: install the build and headless-render libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config python3 git curl zip unzip tar patchelf \
+            autoconf autoconf-archive automake libtool \
             libx11-dev libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev \
             libxss-dev libxfixes-dev libxkbcommon-dev libwayland-dev wayland-protocols \
             libdecor-0-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
@@ -145,6 +150,8 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: resolve the vcpkg baseline from vcpkg.json
         run: |
@@ -156,6 +163,9 @@ jobs:
           git clone --no-checkout https://github.com/microsoft/vcpkg.git vcpkg
           git -C vcpkg checkout "$VCPKG_BASELINE"
           ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: install autotools for the vcpkg gperf host port
+        run: brew install autoconf autoconf-archive automake libtool
 
       - name: restore the vcpkg binary cache
         uses: actions/cache@v4
