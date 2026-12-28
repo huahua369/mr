@@ -344,6 +344,7 @@ std::vector<unsigned char> viewportReadback(
     return pixels;
 }
 
+#if defined(_WIN32)
 // v1.6.2：fontconfig 探针需要 windows API（GetModuleFileNameA 等）。放在
 // 全部头之后以避免宏泄漏进 kit 头；NOMINMAX 防 min/max 污染 main 体。
 #ifndef WIN32_LEAN_AND_MEAN
@@ -353,6 +354,7 @@ std::vector<unsigned char> viewportReadback(
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 int main(int argc, char** argv)
 {
@@ -361,6 +363,7 @@ int main(int argc, char** argv)
     // 属性网格 UAF，见台账「子模块更新尝试」节）。
     mr::installIncidentHandlers(argc, argv);
 
+#if defined(_WIN32)
     // v1.6.2：fontconfig 在首次字体枚举时需要一个配置文件；vcpkg 端口不烙
     // 内置路径，缺失时报 "Cannot load default config file: (null)" 并降级为
     // 无系统字体。按 exe 相对路径探测；指定 FONTCONFIG_PATH 让 fonts.conf
@@ -393,6 +396,7 @@ int main(int argc, char** argv)
             }
         }
     }
+#endif
 
     Options options;
     if (!parseOptions(argc, argv, options))
