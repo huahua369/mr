@@ -3,5 +3,4 @@
 // bindings this stage already occupies.
 #define MR_FORWARD_PLUS 1
 #define MR_SCREEN_AO 1
-#define MR_METAL_PS_SB_BASE 4
 #include "transmission.slang"
