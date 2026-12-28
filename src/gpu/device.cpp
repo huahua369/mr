@@ -278,6 +278,13 @@ bool Device::configure(SDL_Window* window, const DeviceConfig& config, std::stri
     if (!supportsBc7_) {
         logWarn("KTX2: BC7 is not supported on this device; decoding to RGBA8.");
     }
+#if defined(__APPLE__)
+    else {
+        // Apple's paravirtual Metal driver can report BC7 support even though
+        // physical Apple Silicon GPUs do not; make the probed branch visible.
+        logInfo("KTX2: BC7 supported on this device; native BC7 path.");
+    }
+#endif
 
     if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
         error = lastError("SDL_ClaimWindowForGPUDevice failed");

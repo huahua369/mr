@@ -165,9 +165,13 @@ code=$?
 [ -s "$BMP_A" ] || { show_tail "$SHOT_A"; fail "metal --screenshot wrote no bitmap"; }
 grep -aqF "GPU driver: metal" "$SHOT_A" || fail "log lacks 'GPU driver: metal'"
 grep -aqF "Shader format: METALLIB" "$SHOT_A" || fail "log lacks 'Shader format: METALLIB'"
-grep -aqF "KTX2: BC7 is not supported on this device; decoding to RGBA8." "$SHOT_A" \
-    || fail "log lacks the BC7 fallback line (Apple Silicon has no BC formats)"
-say "macos arm: BC7 fallback line present"
+if grep -aqF "KTX2: BC7 is not supported on this device; decoding to RGBA8." "$SHOT_A"; then
+    say "macos arm: BC7 fallback line present (physical Apple Silicon has no BC formats)"
+elif grep -aqF "KTX2: BC7 supported on this device; native BC7 path." "$SHOT_A"; then
+    say "macos arm: BC7 capability probed; paravirtual Metal device reports BC7 support"
+else
+    fail "log lacks a BC7 capability result"
+fi
 
 GPU_LINE=$(grep -a -m1 '^GPU: ' "$SHOT_A" | tr -d '\r')
 say "macos arm: $GPU_LINE"
@@ -179,7 +183,14 @@ cmp -s "$BMP_A" "$BMP_B" || fail "two same-session Metal screenshots differ"
 MD5_A=$(md5_of "$BMP_A")
 SIZE_A=$(size_of "$BMP_A")
 DIMS_A=$(dims_of "$BMP_A")
-[ "$DIMS_A" = "1280x720" ] || fail "baseline resolution drifted: $DIMS_A (expected 1280x720)"
+# A hosted paravirtual Metal display can clamp the window below the requested
+# 1280x720 logical size; the Mac-only baseline pins the actual pixel dimensions.
+case "$DIMS_A" in
+    [1-9]*x[1-9]*) ;;
+    *) fail "invalid screenshot dimensions: $DIMS_A" ;;
+esac
+WIDTH_A=${DIMS_A%x*}
+HEIGHT_A=${DIMS_A#*x}
 say "macos arm: same-session two runs byte-identical (md5 $MD5_A, $SIZE_A B, $DIMS_A)"
 
 if [ "$FREEZE" -eq 1 ]; then
@@ -187,8 +198,8 @@ if [ "$FREEZE" -eq 1 ]; then
         printf '# M4-03 macOS/Metal pixel baseline (Mac-only; never compared with Windows/Linux)\n'
         printf 'md5=%s\n' "$MD5_A"
         printf 'bytes=%s\n' "$SIZE_A"
-        printf 'width=1280\n'
-        printf 'height=720\n'
+        printf 'width=%s\n' "$WIDTH_A"
+        printf 'height=%s\n' "$HEIGHT_A"
         printf 'gpu=%s\n' "${GPU_LINE#GPU: }"
         printf 'driver=metal\n'
         printf 'shader_format=METALLIB\n'
