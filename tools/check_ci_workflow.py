@@ -3,7 +3,7 @@
 
 Proves the frozen shape of .github/workflows/ci.yml and the line-ending rules
 in .gitattributes: three jobs (windows on windows-latest, linux on the pinned
-ubuntu-24.04, macos on the pinned macos-14), every required piece of each job
+ubuntu-24.04, macos on the pinned macos-15), every required piece of each job
 present exactly where the designs put it, and the GPU-only arms that a hosted
 runner cannot run absent. This is not a YAML parser -- a green run means "the
 file still says exactly what the design tables froze", not "GitHub will accept
@@ -119,7 +119,7 @@ def check_workflow(path):
         return body
 
     bodies = {name: job_body(name) for name in ("windows", "linux", "macos")}
-    runners = {"windows": "windows-latest", "linux": "ubuntu-24.04", "macos": "macos-14"}
+    runners = {"windows": "windows-latest", "linux": "ubuntu-24.04", "macos": "macos-15"}
     scripts = {
         "windows": "bash tools/ci_windows.sh",
         "linux": "bash tools/ci_linux.sh",
