@@ -520,6 +520,23 @@ elseif(APPLE OR UNIX)
     "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/mapView.cpp"
     TARGET_DIRECTORY libvgui
     PROPERTIES HEADER_FILE_ONLY TRUE)
+  # Apple libc++ lacks floating-point std::from_chars, which the pinned vgui
+  # editor kit uses to round-trip a to_chars-formatted offset. Probe the
+  # toolchain and inject the shim only for that target when needed (M4-03).
+  if(APPLE AND TARGET vgui_editor_kit)
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("
+      #include <charconv>
+      int main() {
+        double value = 0.0;
+        const char text[] = \"0.5\";
+        return std::from_chars(text, text + 3, value).ec != std::errc{};
+      }" MR_LIBCPP_HAS_FLOAT_FROM_CHARS)
+    if(NOT MR_LIBCPP_HAS_FLOAT_FROM_CHARS)
+      target_compile_options(vgui_editor_kit PRIVATE
+        "-include" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compat/libcxx_charconv.h")
+    endif()
+  endif()
 endif()
 
 # Temporary diagnostics (2026-11-22, MR_EDITOR_RTC_DIAG): ASAN instrumentation
