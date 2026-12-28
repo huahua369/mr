@@ -101,7 +101,12 @@ struct WaterClusterParams
     uint tileSize;
 };
 
-#if defined(MR_VULKAN)
+#if defined(MR_METAL)
+[[vk::binding(7, 2)]] StructuredBuffer<WaterClusterLight> clusterLights : MR_METAL_PS_REG0;
+[[vk::binding(8, 2)]] StructuredBuffer<uint> clusterCounts : MR_METAL_PS_REG1;
+[[vk::binding(9, 2)]] StructuredBuffer<uint> clusterIndices : MR_METAL_PS_REG2;
+[[vk::binding(10, 2)]] StructuredBuffer<WaterClusterParams> clusterParams : MR_METAL_PS_REG3;
+#elif defined(MR_VULKAN)
 [[vk::binding(7, 2)]] StructuredBuffer<WaterClusterLight> clusterLights;
 [[vk::binding(8, 2)]] StructuredBuffer<uint> clusterCounts;
 [[vk::binding(9, 2)]] StructuredBuffer<uint> clusterIndices;

@@ -8194,8 +8194,13 @@ bool Renderer::requestModelLoadInternal(
     }
     request.queuedAt = std::chrono::steady_clock::now();
     const std::uint64_t oldId = loadRequest_ ? loadRequest_->workerId : 0;
-    static_assert(std::is_nothrow_assignable_v<decltype(loadRequest_)&, LoadRequest&&>);
-    loadRequest_ = std::move(request);
+    // Publishing the request must not be able to fail once the loader accepted
+    // it. The optional is rebuilt in place because libc++'s value-assignment
+    // overload is not noexcept, so the guarantee rests on moving and destroying
+    // a LoadRequest alone.
+    static_assert(std::is_nothrow_move_constructible_v<LoadRequest>);
+    static_assert(std::is_nothrow_destructible_v<LoadRequest>);
+    loadRequest_.emplace(std::move(request));
     if (oldId != 0) {
         // Cancellation saves work; identity checks on the frame path are what
         // prevent a result that already arrived from ever installing.

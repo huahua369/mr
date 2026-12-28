@@ -3,7 +3,7 @@
 #
 # Runs on an Apple Silicon Mac (or an Apple-silicon hosted macOS runner):
 #   1. the hosted contract through tools/ci_macos.sh (both presets configure +
-#      build with zero warning lines, ctest, the 65 .metallib census, --help);
+#      build with zero warning lines, ctest, the 82 .metallib census, --help);
 #   2. Metal rendering: an offscreen --screenshot run twice in the same session
 #      (byte-identical), asserting `GPU driver: metal`, `Shader format:
 #      METALLIB` and the BC7 fallback line, against the Mac-only baseline

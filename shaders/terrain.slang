@@ -1,3 +1,7 @@
+// Terrain shades with two fragment uniform buffers, one fewer than the scene
+// family, so its Metal storage buffers start at buffer(2). Must precede the
+// mr_shared.slang include that expands the Metal register aliases.
+#define MR_METAL_PS_SB_BASE 2
 #include "terrain_common.slang"
 
 // M22 terrain stage. The vertex stage samples the R32F height map, displaces
@@ -28,7 +32,16 @@ struct TerrainClusterParams
     uint tileSize;
 };
 
-#if defined(MR_VULKAN)
+#if defined(MR_METAL)
+[[vk::binding(14, 2)]]
+StructuredBuffer<TerrainClusterLight> clusterLights : MR_METAL_PS_REG0;
+[[vk::binding(15, 2)]]
+StructuredBuffer<uint> clusterCounts : MR_METAL_PS_REG1;
+[[vk::binding(16, 2)]]
+StructuredBuffer<uint> clusterIndices : MR_METAL_PS_REG2;
+[[vk::binding(17, 2)]]
+StructuredBuffer<TerrainClusterParams> clusterParams : MR_METAL_PS_REG3;
+#elif defined(MR_VULKAN)
 [[vk::binding(14, 2)]]
 StructuredBuffer<TerrainClusterLight> clusterLights;
 [[vk::binding(15, 2)]]
@@ -67,7 +80,10 @@ uint terrainClusterTileIndex(float2 position, TerrainClusterParams params)
 // the Forward+ family follows the four cluster buffers at t18 (slot 4).
 #if defined(MR_TERRAIN_AO)
 #if defined(MR_TERRAIN_FP)
-#if defined(MR_VULKAN)
+#if defined(MR_METAL)
+[[vk::binding(18, 2)]]
+StructuredBuffer<float> screenAOBuffer : MR_METAL_PS_REG4;
+#elif defined(MR_VULKAN)
 [[vk::binding(18, 2)]]
 StructuredBuffer<float> screenAOBuffer;
 #else
@@ -75,7 +91,10 @@ StructuredBuffer<float> screenAOBuffer;
 StructuredBuffer<float> screenAOBuffer : register(t18, space2);
 #endif
 #else
-#if defined(MR_VULKAN)
+#if defined(MR_METAL)
+[[vk::binding(14, 2)]]
+StructuredBuffer<float> screenAOBuffer : MR_METAL_PS_REG0;
+#elif defined(MR_VULKAN)
 [[vk::binding(14, 2)]]
 StructuredBuffer<float> screenAOBuffer;
 #else

@@ -47,11 +47,21 @@ struct CullUniform
     uint shadowEnabled;
 };
 
+// SDL's Metal layout puts the one uniform buffer at buffer(0), so the two
+// read-only storage buffers shift up by one there (same registers as t1/t2).
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<CullPrimitive> primitives : register(t1, space0);
+
+[[vk::binding(1, 0)]]
+StructuredBuffer<CullChain> chains : register(t2, space0);
+#else
 [[vk::binding(0, 0)]]
 StructuredBuffer<CullPrimitive> primitives : register(t0, space0);
 
 [[vk::binding(1, 0)]]
 StructuredBuffer<CullChain> chains : register(t1, space0);
+#endif
 
 // Words 0-7 are the counters, one per primitive result follows at 8 + index.
 // On Vulkan the results slot is a storage buffer: Slang lowers RWBuffer to an
@@ -59,9 +69,14 @@ StructuredBuffer<CullChain> chains : register(t1, space0);
 // slot as a storage buffer, so the descriptor types disagree
 // (VUID-VkComputePipelineCreateInfo-layout-07990). The RWBuffer form is kept for
 // DXIL, whose bytes the pixel gates froze and whose UAV views SDL creates raw.
+// Metal also binds the slot as a storage buffer, after the uniform and the two
+// read-only buffers.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 1)]]
 RWStructuredBuffer<uint> results;
+#elif defined(MR_METAL)
+[[vk::binding(0, 1)]]
+RWStructuredBuffer<uint> results : register(u3, space1);
 #else
 [[vk::binding(0, 1)]]
 RWBuffer<uint> results : register(u0, space1);

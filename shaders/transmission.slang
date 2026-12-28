@@ -1,3 +1,7 @@
+// transmission needs four fragment uniform buffers, one more than the scene
+// family that shares cluster_shade.slang and screenAOBuffer; MR_METAL_PS_SB_BASE
+// must be defined before mr_shared.slang expands the Metal register aliases.
+#define MR_METAL_PS_SB_BASE 4
 #include "mr_shared.slang"
 #if MR_FORWARD_PLUS
 #include "cluster_shade.slang"
@@ -184,7 +188,15 @@ SamplerState brdfLutSampler : register(s15, space2);
 #if defined(MR_SCREEN_AO)
 static const uint kAoHeaderElements = 4u;
 
+#if defined(MR_METAL)
 #if MR_FORWARD_PLUS
+[[vk::binding(20, 2)]]
+StructuredBuffer<float> screenAOBuffer : MR_METAL_PS_REG4;
+#else
+[[vk::binding(16, 2)]]
+StructuredBuffer<float> screenAOBuffer : MR_METAL_PS_REG0;
+#endif
+#elif MR_FORWARD_PLUS
 [[vk::binding(20, 2)]]
 StructuredBuffer<float> screenAOBuffer : register(t20, space2);
 #else

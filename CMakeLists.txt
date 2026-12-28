@@ -202,10 +202,13 @@ function(mr_add_shader_variant shader_name stage entry)
     # SPIR-V products have to keep the source name. __HLSL__ is defined for both
     # targets, so the combined-sampler branch needs its own define. Metal keeps
     # the source entry name and uses separate [[texture]]/[[sampler]] bindings
-    # by default, so neither flag applies there (M4-03).
+    # by default; MR_METAL only renumbers the declarations whose Slang Metal
+    # register index would otherwise collide with SDL's buffer/texture order.
     set(format_flags "")
     if(target_format STREQUAL "spv")
       set(format_flags -fvk-use-entrypoint-name -DMR_VULKAN)
+    elseif(target_format STREQUAL "metallib")
+      set(format_flags -DMR_METAL)
     endif()
 
     add_custom_command(

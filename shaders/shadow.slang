@@ -2,23 +2,45 @@
 
 // Depth-only directional shadow pass. Alpha-masked casters discard against the
 // base color texture so their cutout silhouette is preserved.
+// SDL's Metal layout charges the uniform buffer at buffer(0) first, so every
+// vertex storage buffer below moves up one register there; the palette also
+// switches to float4 columns for the Metal matrix workaround (MR_SKIN_MATRIX).
 #if MR_SKINNING
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<float4> skinPalette : register(t1, space0);
+#else
 [[vk::binding(0, 0)]]
 StructuredBuffer<float4x4> skinPalette : register(t0, space0);
+#endif
 #endif
 #if MR_MORPH
 // Vertex storage buffers bind densely from slot 0, so the morph registers move
 // up one slot when the palette is present.
 #if MR_SKINNING
+#if defined(MR_METAL)
+[[vk::binding(1, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t2, space0);
+[[vk::binding(2, 0)]]
+StructuredBuffer<float4> morphState : register(t3, space0);
+#else
 [[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphDeltas : register(t1, space0);
 [[vk::binding(2, 0)]]
+StructuredBuffer<float4> morphState : register(t2, space0);
+#endif
+#else
+#if defined(MR_METAL)
+[[vk::binding(0, 0)]]
+StructuredBuffer<float4> morphDeltas : register(t1, space0);
+[[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphState : register(t2, space0);
 #else
 [[vk::binding(0, 0)]]
 StructuredBuffer<float4> morphDeltas : register(t0, space0);
 [[vk::binding(1, 0)]]
 StructuredBuffer<float4> morphState : register(t1, space0);
+#endif
 #endif
 #endif
 
@@ -118,7 +140,7 @@ VSOutput VSMain(VSInput input)
         if (input.weights[influence] > 0.0)
         {
             skin += input.weights[influence] *
-                skinPalette[skinOffset + input.joints[influence]];
+                MR_SKIN_MATRIX(skinPalette, skinOffset + input.joints[influence]);
         }
     }
     float4 worldPosition = mul(skin, float4(localPosition, 1.0));
