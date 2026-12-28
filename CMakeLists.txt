@@ -497,6 +497,20 @@ endif()
 if(MSVC)
   target_compile_options(libovg PRIVATE /wd4267 /wd4838)
   target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
+elseif(APPLE OR UNIX)
+  # The pinned vgui submodule omits <dlfcn.h> on non-Windows (ovg_fonts.cpp)
+  # and carries Clang diagnostics that MSVC accepts as warnings. Scope the
+  # compatibility flags to those two targets so the vendored tree stays intact
+  # and mr's own targets keep the full warning set (M4-03).
+  foreach(_vgui_target libovg libvgui)
+    target_compile_options(${_vgui_target} PRIVATE
+      -include dlfcn.h
+      -Wno-c++11-narrowing
+      -Wno-braced-scalar-init
+      -Wno-unused-value
+      -Wno-absolute-value
+      -Wno-nonportable-include-path)
+  endforeach()
 endif()
 
 # Temporary diagnostics (2026-11-22, MR_EDITOR_RTC_DIAG): ASAN instrumentation
