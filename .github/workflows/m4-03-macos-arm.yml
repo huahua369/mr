@@ -1,0 +1,62 @@
+# M4-03 macOS/Metal real-device gate on an Apple Silicon hosted runner.
+# Kept separate from ci.yml: the three-job CI contract forbids --driver and
+# --screenshot in hosted CI, while the real-device arm needs both to prove
+# Metal, METALLIB, the BC7 fallback and the Mac-only pixel baseline.
+name: M4-03 macos arm gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm:
+    name: macos-arm
+    runs-on: macos-15
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: resolve the vcpkg baseline from vcpkg.json
+        run: |
+          baseline=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['builtin-baseline'])" vcpkg.json)
+          echo "VCPKG_BASELINE=$baseline" >> "$GITHUB_ENV"
+
+      - name: clone vcpkg at the baseline and bootstrap
+        run: |
+          git clone --no-checkout https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg checkout "$VCPKG_BASELINE"
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: install autotools for the vcpkg gperf host port
+        run: brew install autoconf autoconf-archive automake libtool
+
+      - name: restore the vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: macOS arm gate
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-cache,readwrite
+        run: bash tools/m4-03-macos-arm.sh --freeze --log-dir out
+
+      - name: upload macOS arm artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m4-03-macos-arm
+          path: |
+            out/m4-03-macos*
+          if-no-files-found: warn
