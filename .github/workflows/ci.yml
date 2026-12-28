@@ -161,6 +161,7 @@ jobs:
 
       - name: clone vcpkg at the baseline and bootstrap
         run: |
+          mkdir -p "$VCPKG_DOWNLOADS"
           git clone --no-checkout https://github.com/microsoft/vcpkg.git vcpkg
           git -C vcpkg checkout "$VCPKG_BASELINE"
           ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
