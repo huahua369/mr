@@ -509,8 +509,16 @@ elseif(APPLE OR UNIX)
       -Wno-braced-scalar-init
       -Wno-unused-value
       -Wno-absolute-value
-      -Wno-nonportable-include-path)
+      -Wno-nonportable-include-path
+      -Wno-switch)
   endforeach()
+  # The pinned vgui backend CMake lists two Windows-only TUs unconditionally:
+  # win_core.cpp has trailing Win32 code outside _WIN32 and mapView.cpp
+  # includes <io.h>. Skip them here so the SDL3 backend still links on macOS.
+  set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/win_core.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/mapView.cpp"
+    PROPERTIES HEADER_FILE_ONLY TRUE)
 endif()
 
 # Temporary diagnostics (2026-11-22, MR_EDITOR_RTC_DIAG): ASAN instrumentation
