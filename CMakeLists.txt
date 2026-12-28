@@ -494,8 +494,10 @@ endif()
 # and libvgui) emits two narrowing-warning families (C4267/C4838) under the
 # SDL3 backend; the submodule ships as-is, so quiet those two IDs on its two
 # targets only -- mr's own targets keep the full warning set.
-target_compile_options(libovg PRIVATE /wd4267 /wd4838)
-target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
+if(MSVC)
+  target_compile_options(libovg PRIVATE /wd4267 /wd4838)
+  target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
+endif()
 
 # Temporary diagnostics (2026-11-22, MR_EDITOR_RTC_DIAG): ASAN instrumentation
 # for the vgui 0c36451 property-grid UAF hunt. Build a separate tree with
