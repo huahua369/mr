@@ -131,8 +131,14 @@ if [ "${MR_VSDEV_READY:-0}" != "1" ]; then
     BAT=$LOG_DIR/vsdevcmd.bat
     {
         echo '@echo off'
+        # VsDevCmd.bat points VCPKG_ROOT at the Visual Studio-bundled vcpkg on
+        # runners that ship that workload. Keep the workflow's clone (the one at
+        # vcpkg.json's builtin-baseline, with the binary cache and the dynamic
+        # SDL3 triplet next to it) as VCPKG_ROOT for every configuration step.
+        echo 'if defined VCPKG_ROOT set "MR_WORKFLOW_VCPKG_ROOT=%VCPKG_ROOT%"'
         echo "call \"$(cygpath -w "$VSDEVCMD")\" -arch=x64 -host_arch=x64 >nul"
         echo 'if errorlevel 1 exit /b 1'
+        echo 'if defined MR_WORKFLOW_VCPKG_ROOT set "VCPKG_ROOT=%MR_WORKFLOW_VCPKG_ROOT%"'
         echo 'set MR_VSDEV_READY=1'
         echo "cd /d \"$(cygpath -w "$ROOT")\""
         echo "\"$BASH_EXE\" \"$VS_SCRIPT\" --config $CONFIG --log-dir \"$VS_LOG\""
