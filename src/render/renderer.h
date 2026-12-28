@@ -988,10 +988,17 @@ public:
     bool setInstanceGroupVisible(std::uint32_t group, bool visible,
         std::string& error);
     bool setOcclusionCulling(bool enabled, std::string& error);
+    // M25-03: explicit opt-in CPU coarse occlusion fallback that never uses an
+    // indirect draw. Off by default; requires MrDesc.msaa == 1.
+    bool setOcclusionCullingCpu(bool enabled, std::string& error);
     bool ensureInstanceCapacity(std::uint32_t needed, std::string& error);
     bool ensureHzbResources(std::string& error);
     void pollHzbStats();
     bool occlusionCullingRequested() const { return occlusionCullingRequested_; }
+    bool occlusionCullingCpuRequested() const
+    {
+        return occlusionCullingCpuRequested_;
+    }
 
     // Fixed-step fold (M9-01): consumes the entity and light write flags the
     // same way the top of renderContent does, so a step that wrote either table
@@ -2594,6 +2601,50 @@ private:
     bool hzbDepthValid_ = false;
     void recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& frame,
         const glm::mat4& viewProjection);
+    // M25-03 CPU coarse occlusion fallback. The CPU reads the 1/4-resolution HZB
+    // snapshot back every kCpuOcclusionInterval frames, tests each candidate
+    // group AABB conservatively against it and skips whole groups in
+    // drawBatches while the view and scene state stay unchanged. `hzbCpuCulled_`
+    // is indexed by the same `hzbSlot` the opaque batches already carry.
+    struct HzbCpuKey
+    {
+        glm::mat4 viewProjection{ 1.0f };
+        glm::vec3 cameraPosition{ 0.0f };
+        std::uint64_t sceneVersion = 0;
+        std::uint64_t visibilityStamp = 0;
+        std::uint64_t groupRevision = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t boxCount = 0;
+    };
+    bool hzbCpuKeyValid_ = false;
+    HzbCpuKey hzbCpuKey_{};
+    std::uint32_t hzbCpuStableFrames_ = 0;
+    std::uint32_t hzbCpuFramesSinceReadback_ = 0;
+    bool hzbCpuResultsValid_ = false;
+    std::vector<std::uint8_t> hzbCpuCulled_;
+    std::uint32_t hzbCpuCandidateGroups_ = 0;
+    std::uint32_t hzbCpuCulledGroups_ = 0;
+    std::uint32_t hzbCpuInconclusiveGroups_ = 0;
+    std::uint32_t hzbCpuSkippedInstances_ = 0;
+    std::uint32_t hzbCpuSkippedTriangles_ = 0;
+    // Window counters since the last "M25 HZB CPU" log line. stale-frames are
+    // frames that drew without a valid cached result; missed-groups is the sum
+    // of candidate groups those frames left untested (the explicit missed-cull
+    // metric the plan asks for).
+    std::uint32_t hzbCpuStaleFrames_ = 0;
+    std::uint32_t hzbCpuMissedGroups_ = 0;
+    std::uint32_t hzbCpuAppliedFrames_ = 0;
+    std::uint32_t hzbCpuReadbacks_ = 0;
+    std::uint32_t hzbCpuLogFrames_ = 0;
+    bool occlusionCullingCpuRequested_ = false;
+    bool occlusionCullingActive() const
+    {
+        return occlusionCullingRequested_ || occlusionCullingCpuRequested_;
+    }
+    void clearCpuOcclusionResults();
+    void updateCpuOcclusion(FrameResources& frame,
+        const glm::mat4& viewProjection, const glm::vec3& cameraPosition);
 
     EnvironmentSet activeEnv_;
     EnvironmentSet legacyEnv_;

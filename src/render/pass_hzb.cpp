@@ -5,6 +5,7 @@
 #include "render/pass_common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -15,7 +16,105 @@ namespace {
 constexpr std::uint32_t kHzbDivisor = 4u;
 constexpr std::uint32_t kMaxHzbBoxes = 256u;
 constexpr float kHzbDepthBias = 0.002f;
+// M25-03 CPU fallback cadence. The HZB snapshot for this frame slot was built
+// from depth rendered two frames earlier, and that depth from the slot's
+// previous use four frames earlier, so the readback only runs once the state
+// key has been stable long enough for all of those frames to share it.
+constexpr std::uint32_t kCpuOcclusionInterval = 30u;
+constexpr std::uint32_t kCpuOcclusionStableFrames = 5u;
+constexpr std::uint32_t kCpuOcclusionLogFrames = 120u;
+
+struct CpuCullOutcome
+{
+    std::uint32_t culled = 0;
+    std::uint32_t inconclusive = 0;
+};
+
+// Mirrors shaders/hzb_cull.slang on the CPU: projects all eight corners of a
+// group AABB, expands the covered UV rect by one HZB texel and culls the group
+// only when its nearest depth is strictly behind the farthest depth across the
+// whole covered footprint. Anything the projection cannot bound (near-plane
+// crossing, degenerate footprint) stays drawn so a missed cull never hides
+// visible geometry.
+CpuCullOutcome cpuCullBoxes(
+    const shader::HzbBox* boxes,
+    std::uint32_t count,
+    const glm::mat4& viewProjection,
+    const float* hzb,
+    std::uint32_t hzbWidth,
+    std::uint32_t hzbHeight,
+    std::uint8_t* culled)
+{
+    CpuCullOutcome outcome;
+    const float hzbW = static_cast<float>(hzbWidth);
+    const float hzbH = static_cast<float>(hzbHeight);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const shader::HzbBox& box = boxes[index];
+        float minX = 1.0e30f;
+        float minY = 1.0e30f;
+        float minZ = 1.0e30f;
+        float maxX = -1.0e30f;
+        float maxY = -1.0e30f;
+        bool behindCamera = false;
+        for (std::uint32_t corner = 0u; corner < 8u; ++corner) {
+            const glm::vec3 point(
+                (corner & 1u) != 0u ? box.boundsMax.x : box.boundsMin.x,
+                (corner & 2u) != 0u ? box.boundsMax.y : box.boundsMin.y,
+                (corner & 4u) != 0u ? box.boundsMax.z : box.boundsMin.z);
+            const glm::vec4 clip = viewProjection * glm::vec4(point, 1.0f);
+            if (clip.w <= 1.0e-5f) {
+                behindCamera = true;
+                break;
+            }
+            const float ndcX = clip.x / clip.w;
+            const float ndcY = clip.y / clip.w;
+            minX = std::min(minX, ndcX);
+            maxX = std::max(maxX, ndcX);
+            minY = std::min(minY, ndcY);
+            maxY = std::max(maxY, ndcY);
+            minZ = std::min(minZ, clip.z / clip.w);
+        }
+        if (behindCamera) {
+            ++outcome.inconclusive;
+            continue;
+        }
+        if (minX > 1.0f || minY > 1.0f || maxX < -1.0f || maxY < -1.0f) {
+            // Entirely outside the view; the GPU path zeroes these as well.
+            culled[index] = 1u;
+            ++outcome.culled;
+            continue;
+        }
+        const float uvMinX = minX * 0.5f + 0.5f;
+        const float uvMaxX = maxX * 0.5f + 0.5f;
+        const float uvMinY = 0.5f - maxY * 0.5f;
+        const float uvMaxY = 0.5f - minY * 0.5f;
+        const int lowX = static_cast<int>(
+            std::max(std::floor(uvMinX * hzbW) - 1.0f, 0.0f));
+        const int lowY = static_cast<int>(
+            std::max(std::floor(uvMinY * hzbH) - 1.0f, 0.0f));
+        const int highX = static_cast<int>(
+            std::min(std::ceil(uvMaxX * hzbW) + 1.0f, hzbW - 1.0f));
+        const int highY = static_cast<int>(
+            std::min(std::ceil(uvMaxY * hzbH) + 1.0f, hzbH - 1.0f));
+        if (lowX > highX || lowY > highY) {
+            ++outcome.inconclusive;
+            continue;
+        }
+        float farthest = 0.0f;
+        for (int y = lowY; y <= highY; ++y) {
+            const float* row = hzb + static_cast<std::size_t>(y) * hzbWidth;
+            for (int x = lowX; x <= highX; ++x) {
+                farthest = std::max(farthest, row[x]);
+            }
+        }
+        if (minZ > farthest + kHzbDepthBias) {
+            culled[index] = 1u;
+            ++outcome.culled;
+        }
+    }
+    return outcome;
 }
+} // namespace
 
 bool Renderer::setOcclusionCulling(bool enabled, std::string& error)
 {
@@ -29,7 +128,7 @@ bool Renderer::setOcclusionCulling(bool enabled, std::string& error)
     }
     occlusionCullingRequested_ = enabled;
     hzbDepthValid_ = false;
-    if (!enabled) {
+    if (!enabled && !occlusionCullingCpuRequested_) {
         for (FrameResources& frame : frames_) {
             frame.hzbTexture.reset();
         }
@@ -40,12 +139,168 @@ bool Renderer::setOcclusionCulling(bool enabled, std::string& error)
     return true;
 }
 
-bool Renderer::ensureHzbResources(std::string& error)
+bool Renderer::setOcclusionCullingCpu(bool enabled, std::string& error)
 {
-    if (!occlusionCullingRequested_ || !device_) {
+    if (enabled && msaaSamples_ != 1) {
+        error = "occlusion culling CPU fallback requires MrDesc.msaa 1 "
+            "(single-sample depth for the HZB snapshot).";
+        return false;
+    }
+    if (occlusionCullingCpuRequested_ == enabled) {
         return true;
     }
-    if (hzbBuildPipeline_ && hzbCullPipeline_ && hzbSampler_) {
+    occlusionCullingCpuRequested_ = enabled;
+    hzbDepthValid_ = false;
+    hzbCpuKeyValid_ = false;
+    hzbCpuStableFrames_ = 0u;
+    hzbCpuFramesSinceReadback_ = 0u;
+    clearCpuOcclusionResults();
+    if (!enabled && !occlusionCullingRequested_) {
+        for (FrameResources& frame : frames_) {
+            frame.hzbTexture.reset();
+        }
+    }
+    logInfo("Knob: occlusion culling CPU fallback request %s "
+            "(no indirect draw, coarse group cull every %u frames)",
+        enabled ? "on" : "off", kCpuOcclusionInterval);
+    return true;
+}
+
+void Renderer::clearCpuOcclusionResults()
+{
+    hzbCpuResultsValid_ = false;
+    hzbCpuCulled_.clear();
+    hzbCpuCandidateGroups_ = 0u;
+    hzbCpuCulledGroups_ = 0u;
+    hzbCpuInconclusiveGroups_ = 0u;
+    hzbCpuSkippedInstances_ = 0u;
+    hzbCpuSkippedTriangles_ = 0u;
+}
+
+void Renderer::updateCpuOcclusion(FrameResources& frame,
+    const glm::mat4& viewProjection, const glm::vec3& cameraPosition)
+{
+    if (!occlusionCullingCpuRequested_) {
+        return;
+    }
+    const std::uint32_t boxCount = static_cast<std::uint32_t>(
+        std::min<std::size_t>(hzbBoxes_.size(), kMaxHzbBoxes));
+    HzbCpuKey key{};
+    key.viewProjection = viewProjection;
+    key.cameraPosition = cameraPosition;
+    key.sceneVersion = drawListVersion_;
+    key.visibilityStamp = visibilityStamp_;
+    key.groupRevision = instanceGroups_.revision();
+    key.width = static_cast<std::uint32_t>(std::max(targetWidth_, 0));
+    key.height = static_cast<std::uint32_t>(std::max(targetHeight_, 0));
+    key.boxCount = boxCount;
+
+    bool sameKey = false;
+    if (hzbCpuKeyValid_) {
+        sameKey = hzbCpuKey_.sceneVersion == key.sceneVersion &&
+            hzbCpuKey_.visibilityStamp == key.visibilityStamp &&
+            hzbCpuKey_.groupRevision == key.groupRevision &&
+            hzbCpuKey_.width == key.width &&
+            hzbCpuKey_.height == key.height &&
+            hzbCpuKey_.boxCount == key.boxCount &&
+            std::memcmp(&hzbCpuKey_.viewProjection, &key.viewProjection,
+                sizeof(glm::mat4)) == 0 &&
+            std::memcmp(&hzbCpuKey_.cameraPosition, &key.cameraPosition,
+                sizeof(glm::vec3)) == 0;
+    }
+    if (!sameKey) {
+        hzbCpuKey_ = key;
+        hzbCpuKeyValid_ = true;
+        hzbCpuStableFrames_ = 1u;
+        hzbCpuFramesSinceReadback_ = 0u;
+        clearCpuOcclusionResults();
+    } else if (hzbCpuStableFrames_ < 0xffffffffu) {
+        ++hzbCpuStableFrames_;
+    }
+
+    const bool depthReady = hzbDepthValid_ && frame.depth && frame.hzbTexture &&
+        boxCount > 0u;
+    if (!depthReady) {
+        clearCpuOcclusionResults();
+    } else if (hzbCpuStableFrames_ >= kCpuOcclusionStableFrames &&
+        hzbCpuFramesSinceReadback_ >= kCpuOcclusionInterval) {
+        const std::uint32_t hzbWidth =
+            (key.width + kHzbDivisor - 1u) / kHzbDivisor;
+        const std::uint32_t hzbHeight =
+            (key.height + kHzbDivisor - 1u) / kHzbDivisor;
+        std::vector<std::uint8_t> pixels;
+        std::string error;
+        bool readbackOk = device_ && hzbWidth > 0u && hzbHeight > 0u &&
+            device_->downloadTextureLevel(frame.hzbTexture, 0u, hzbWidth,
+                hzbHeight, pixels, error) &&
+            pixels.size() >=
+                static_cast<std::size_t>(hzbWidth) * hzbHeight * sizeof(float);
+        if (!readbackOk) {
+            logWarn("M25 HZB CPU readback skipped: %s",
+                error.empty() ? "empty snapshot" : error.c_str());
+            clearCpuOcclusionResults();
+        } else {
+            hzbCpuCulled_.assign(boxCount, 0u);
+            const auto outcome = cpuCullBoxes(hzbBoxes_.data(), boxCount,
+                viewProjection,
+                reinterpret_cast<const float*>(pixels.data()),
+                hzbWidth, hzbHeight, hzbCpuCulled_.data());
+            hzbCpuCandidateGroups_ = boxCount;
+            hzbCpuCulledGroups_ = outcome.culled;
+            hzbCpuInconclusiveGroups_ = outcome.inconclusive;
+            hzbCpuSkippedInstances_ = 0u;
+            hzbCpuSkippedTriangles_ = 0u;
+            for (const InstanceBatch& batch : opaqueBatches_) {
+                if (batch.hzbSlot < boxCount && hzbCpuCulled_[batch.hzbSlot] != 0u) {
+                    hzbCpuSkippedInstances_ += batch.instanceCount;
+                    hzbCpuSkippedTriangles_ +=
+                        batch.instanceCount * (batch.key.indexCount / 3u);
+                }
+            }
+            hzbCpuResultsValid_ = true;
+            ++hzbCpuReadbacks_;
+        }
+        hzbCpuFramesSinceReadback_ = 0u;
+    }
+
+    if (hzbCpuResultsValid_) {
+        ++hzbCpuAppliedFrames_;
+    } else {
+        // Every candidate group is drawn untested on this frame; that sum is the
+        // explicit missed-cull metric the log reports.
+        hzbCpuStaleFrames_ += 1u;
+        hzbCpuMissedGroups_ += boxCount;
+    }
+    ++hzbCpuFramesSinceReadback_;
+    if (boxCount > 0u || hzbCpuResultsValid_) {
+        ++hzbCpuLogFrames_;
+    }
+    if (hzbCpuLogFrames_ >= kCpuOcclusionLogFrames) {
+        hzbCpuLogFrames_ = 0u;
+        logInfo("M25 HZB CPU: candidate=%u culled=%u skipped-instances=%u "
+                "skipped-triangles=%u inconclusive=%u stale-frames=%u "
+                "missed-groups=%u applied-frames=%u readbacks=%u",
+            hzbCpuCandidateGroups_, hzbCpuCulledGroups_,
+            hzbCpuSkippedInstances_, hzbCpuSkippedTriangles_,
+            hzbCpuInconclusiveGroups_, hzbCpuStaleFrames_,
+            hzbCpuMissedGroups_, hzbCpuAppliedFrames_, hzbCpuReadbacks_);
+        hzbCpuStaleFrames_ = 0u;
+        hzbCpuMissedGroups_ = 0u;
+        hzbCpuAppliedFrames_ = 0u;
+        hzbCpuReadbacks_ = 0u;
+    }
+}
+
+bool Renderer::ensureHzbResources(std::string& error)
+{
+    if (!occlusionCullingActive() || !device_) {
+        return true;
+    }
+    const bool needCull = occlusionCullingRequested_;
+    if (hzbBuildPipeline_ && hzbSampler_ &&
+        (!needCull ||
+            (hzbCullPipeline_ && hzbBoxBuffer_ && hzbCommandBuffer_ &&
+                hzbBoxTransfer_ && hzbCommandTransfer_))) {
         return true;
     }
     const std::string extension = device_->shaderExtension();
@@ -88,7 +343,10 @@ bool Renderer::ensureHzbResources(std::string& error)
             error)) {
         return false;
     }
-    if (!hzbCullPipeline_ && !device_->createComputePipeline(
+    // The GPU cull stage is only created for the indirect-draw path; the CPU
+    // fallback never dispatches it and never allocates the indirect buffer.
+    if (needCull && !hzbCullPipeline_ &&
+        !device_->createComputePipeline(
             joinPath(config_.shaderDir, "hzb_cull.compute." + extension),
             "CSMain",
             1u, 1u, 0u, 1u, 1u,
@@ -97,7 +355,7 @@ bool Renderer::ensureHzbResources(std::string& error)
             error)) {
         return false;
     }
-    if (!hzbBoxBuffer_) {
+    if (needCull && !hzbBoxBuffer_) {
         const Uint32 bytes = kMaxHzbBoxes * static_cast<Uint32>(sizeof(shader::HzbBox));
         if (!device_->createBuffer(
                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, bytes, hzbBoxBuffer_, error) ||
@@ -136,7 +394,8 @@ bool Renderer::ensureHzbResources(std::string& error)
 void Renderer::recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& frame,
     const glm::mat4& viewProjection)
 {
-    if (!occlusionCullingRequested_ || !hzbDepthValid_ ||
+    const bool gpuCull = occlusionCullingRequested_;
+    if (!occlusionCullingActive() || !hzbDepthValid_ ||
         !frame.depth || !frame.hzbTexture || hzbBoxes_.empty()) {
         hzbCandidateGroups_ = static_cast<std::uint32_t>(hzbBoxes_.size());
         hzbOcclusionCulledGroups_ = 0u;
@@ -150,60 +409,66 @@ void Renderer::recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& fram
     }
     const std::uint32_t count =
         std::min<std::uint32_t>(static_cast<std::uint32_t>(hzbBoxes_.size()), kMaxHzbBoxes);
-    const Uint32 boxBytes = count * static_cast<Uint32>(sizeof(shader::HzbBox));
-    const Uint32 commandBytes =
-        count * static_cast<Uint32>(sizeof(shader::HzbDrawCommand));
-    void* boxMapped =
-        SDL_MapGPUTransferBuffer(device_->handle(), hzbBoxTransfer_.get(), false);
-    void* commandMapped =
-        SDL_MapGPUTransferBuffer(device_->handle(), hzbCommandTransfer_.get(), false);
-    if (!boxMapped || !commandMapped) {
-        if (boxMapped) {
-            SDL_UnmapGPUTransferBuffer(device_->handle(), hzbBoxTransfer_.get());
-        }
-        logError("SDL_MapGPUTransferBuffer failed for HZB uploads: %s", SDL_GetError());
-        hzbDepthValid_ = false;
-        return;
-    }
-    std::vector<shader::HzbDrawCommand> initialCommands(count);
-    hzbInitialInstances_.fill(0u);
-    hzbInitialTriangles_.fill(0u);
-    std::uint32_t slot = 0;
-    for (const InstanceBatch& batch : opaqueBatches_) {
-        if (batch.hzbSlot == 0xffffffffu || batch.hzbSlot >= count) {
-            continue;
-        }
-        shader::HzbDrawCommand& cmd = initialCommands[batch.hzbSlot];
-        cmd.header[0] = batch.key.indexCount;
-        cmd.header[1] = batch.instanceCount;
-        cmd.header[2] = batch.key.firstIndex;
-        cmd.header[3] = 0u;
-        cmd.tail[0] = batch.firstInstance;
-        hzbInitialInstances_[batch.hzbSlot] = batch.instanceCount;
-        hzbInitialTriangles_[batch.hzbSlot] =
-            batch.instanceCount * (batch.key.indexCount / 3u);
-        slot = batch.hzbSlot + 1u;
-    }
-    std::memcpy(boxMapped, hzbBoxes_.data(), boxBytes);
-    std::memcpy(commandMapped, initialCommands.data(), commandBytes);
-    SDL_UnmapGPUTransferBuffer(device_->handle(), hzbBoxTransfer_.get());
-    SDL_UnmapGPUTransferBuffer(device_->handle(), hzbCommandTransfer_.get());
 
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
-    if (!copyPass) {
-        logError("SDL_BeginGPUCopyPass failed for HZB: %s", SDL_GetError());
-        hzbDepthValid_ = false;
-        return;
+    if (gpuCull) {
+        const Uint32 boxBytes = count * static_cast<Uint32>(sizeof(shader::HzbBox));
+        const Uint32 commandBytes =
+            count * static_cast<Uint32>(sizeof(shader::HzbDrawCommand));
+        void* boxMapped =
+            SDL_MapGPUTransferBuffer(device_->handle(), hzbBoxTransfer_.get(), false);
+        void* commandMapped =
+            SDL_MapGPUTransferBuffer(device_->handle(), hzbCommandTransfer_.get(), false);
+        if (!boxMapped || !commandMapped) {
+            if (boxMapped) {
+                SDL_UnmapGPUTransferBuffer(device_->handle(), hzbBoxTransfer_.get());
+            }
+            if (commandMapped) {
+                SDL_UnmapGPUTransferBuffer(device_->handle(), hzbCommandTransfer_.get());
+            }
+            logError("SDL_MapGPUTransferBuffer failed for HZB uploads: %s",
+                SDL_GetError());
+            hzbDepthValid_ = false;
+            return;
+        }
+        std::vector<shader::HzbDrawCommand> initialCommands(count);
+        hzbInitialInstances_.fill(0u);
+        hzbInitialTriangles_.fill(0u);
+        for (const InstanceBatch& batch : opaqueBatches_) {
+            if (batch.hzbSlot == 0xffffffffu || batch.hzbSlot >= count) {
+                continue;
+            }
+            shader::HzbDrawCommand& cmd = initialCommands[batch.hzbSlot];
+            cmd.header[0] = batch.key.indexCount;
+            cmd.header[1] = batch.instanceCount;
+            cmd.header[2] = batch.key.firstIndex;
+            cmd.header[3] = 0u;
+            cmd.tail[0] = batch.firstInstance;
+            hzbInitialInstances_[batch.hzbSlot] = batch.instanceCount;
+            hzbInitialTriangles_[batch.hzbSlot] =
+                batch.instanceCount * (batch.key.indexCount / 3u);
+        }
+        std::memcpy(boxMapped, hzbBoxes_.data(), boxBytes);
+        std::memcpy(commandMapped, initialCommands.data(), commandBytes);
+        SDL_UnmapGPUTransferBuffer(device_->handle(), hzbBoxTransfer_.get());
+        SDL_UnmapGPUTransferBuffer(device_->handle(), hzbCommandTransfer_.get());
+
+        SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(command);
+        if (!copyPass) {
+            logError("SDL_BeginGPUCopyPass failed for HZB: %s", SDL_GetError());
+            hzbDepthValid_ = false;
+            return;
+        }
+        SDL_GPUTransferBufferLocation boxSource{ hzbBoxTransfer_.get(), 0u };
+        SDL_GPUBufferRegion boxDestination{ hzbBoxBuffer_.get(), 0u, boxBytes };
+        SDL_UploadToGPUBuffer(copyPass, &boxSource, &boxDestination, false);
+        SDL_GPUTransferBufferLocation commandSource{ hzbCommandTransfer_.get(), 0u };
+        SDL_GPUBufferRegion commandDestination{ hzbCommandBuffer_.get(), 0u, commandBytes };
+        SDL_UploadToGPUBuffer(copyPass, &commandSource, &commandDestination, false);
+        SDL_EndGPUCopyPass(copyPass);
     }
-    SDL_GPUTransferBufferLocation boxSource{ hzbBoxTransfer_.get(), 0u };
-    SDL_GPUBufferRegion boxDestination{ hzbBoxBuffer_.get(), 0u, boxBytes };
-    SDL_UploadToGPUBuffer(copyPass, &boxSource, &boxDestination, false);
-    SDL_GPUTransferBufferLocation commandSource{ hzbCommandTransfer_.get(), 0u };
-    SDL_GPUBufferRegion commandDestination{ hzbCommandBuffer_.get(), 0u, commandBytes };
-    SDL_UploadToGPUBuffer(copyPass, &commandSource, &commandDestination, false);
-    SDL_EndGPUCopyPass(copyPass);
 
     // Stage 1: 4x4 max reduction of this slot's previous-frame depth into HZB.
+    // Both the indirect path and the CPU snapshot fallback need this level.
     const std::uint32_t hzbWidth =
         (static_cast<std::uint32_t>(targetWidth_) + kHzbDivisor - 1u) / kHzbDivisor;
     const std::uint32_t hzbHeight =
@@ -232,6 +497,11 @@ void Renderer::recordHzbPass(SDL_GPUCommandBuffer* command, FrameResources& fram
             (hzbHeight + 7u) / 8u,
             1u);
         SDL_EndGPUComputePass(pass);
+    }
+
+    if (!gpuCull) {
+        // CPU fallback only: the snapshot is read back by updateCpuOcclusion.
+        return;
     }
 
     // Stage 2: conservative occlusion test, writing zero instanceCount into

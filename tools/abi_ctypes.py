@@ -368,9 +368,12 @@ _GROUPS_TIER_B = [
             # M25 instances arm's territory.
             ("taa", ctypes.c_uint32),
             ("occlusion_culling", ctypes.c_uint32),
+            # M25-03 appended occlusion_culling_cpu: explicit opt-in CPU coarse
+            # fallback (sizeof 32 > span 20), 0 means the legacy behaviour.
+            ("occlusion_culling_cpu", ctypes.c_uint32),
         ],
         {"bloom": 0, "fxaa": 0, "oit": 0, "transmission": 0, "taa": 0,
-         "occlusion_culling": 0},
+         "occlusion_culling": 0, "occlusion_culling_cpu": 0},
         "pass_toggle",
         (),
     ),
@@ -720,6 +723,7 @@ MR_INSTANCE_GROUP_MAX_INSTANCES = 65536
 MR_INSTANCE_GROUP_MAX_GROUPS = 64
 MR_INSTANCE_GROUP_TOTAL_MAX = 262144
 MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE = 28
+MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE = 32
 
 
 class MrTaaParams(ctypes.Structure):
@@ -8573,6 +8577,9 @@ def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         ("MR_INSTANCE_GROUP_TOTAL_MAX", MR_INSTANCE_GROUP_TOTAL_MAX, 262144),
         ("MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE",
          MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE, 28),
+        ("MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE",
+         MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE, 32),
+        ("MrPassToggleParams sizeof", ctypes.sizeof(_GROUP_TYPES_TIER_B[0][2]), 32),
     )
     for label, got, want in layout:
         if got != want:
@@ -8719,6 +8726,33 @@ def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
                 or readback.occlusion_culling != (1 if rc == MR_OK else 0):
             print("abi_ctypes: FAIL instances occlusion readback")
             failures += 1
+        # M25-03 CPU coarse fallback: explicit opt-in field round trip, restored
+        # to 0 before the frames below so the GPU path stays the one exercised.
+        cpu_toggle = _GROUP_TYPES_TIER_B[0][2]()
+        cpu_toggle.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE
+        if lib.mr_get_pass_toggle_params(handle, ctypes.byref(cpu_toggle)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances cpu toggle readback: {last_error(lib)}")
+            failures += 1
+        cpu_toggle.occlusion_culling_cpu = 1
+        if lib.mr_set_pass_toggle_params(handle, ctypes.byref(cpu_toggle)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances cpu occlusion enable: {last_error(lib)}")
+            failures += 1
+        readback = _GROUP_TYPES_TIER_B[0][2]()
+        readback.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE
+        if lib.mr_get_pass_toggle_params(handle, ctypes.byref(readback)) != MR_OK \
+                or readback.occlusion_culling_cpu != 1:
+            print("abi_ctypes: FAIL instances cpu occlusion readback")
+            failures += 1
+        cpu_toggle.occlusion_culling_cpu = 0
+        if lib.mr_set_pass_toggle_params(handle, ctypes.byref(cpu_toggle)) != MR_OK:
+            print(f"abi_ctypes: FAIL instances cpu occlusion disable: {last_error(lib)}")
+            failures += 1
+        readback = _GROUP_TYPES_TIER_B[0][2]()
+        readback.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE
+        if lib.mr_get_pass_toggle_params(handle, ctypes.byref(readback)) != MR_OK \
+                or readback.occlusion_culling_cpu != 0:
+            print("abi_ctypes: FAIL instances cpu occlusion disable readback")
+            failures += 1
         frames(handle, 6)
         if args.capture:
             shoot(handle, base, "on")
@@ -8820,10 +8854,15 @@ def run_instances_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
     return failures
 
 
-def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
+def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes,
+                 cpu_mode: bool = False) -> int:
     """M25-03 acceptance: a block of 24 hidden groups behind a near wall, so
     the HZB pyramid removes overdraw while the frame and bit-identical pixels
-    stay. The gate greps the periodic `M25 HZB:` line for the culled counts."""
+    stay. The gate greps the periodic `M25 HZB:` line for the culled counts.
+
+    cpu_mode runs the same scene through the explicit CPU coarse fallback
+    (occlusion_culling_cpu, no indirect draw) instead of the GPU indirect cull;
+    the periodic `M25 HZB CPU:` line carries its counts and missed-cull metric."""
     import time
 
     failures = 0
@@ -8867,13 +8906,27 @@ def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
 
     def toggle(on):
         toggles = _GROUP_TYPES_TIER_B[0][2]()
-        toggles.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE
+        toggles.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE
         expect(lib.mr_get_pass_toggle_params(handle, ctypes.byref(toggles)) == MR_OK,
                "toggle readback failed")
-        toggles.occlusion_culling = 1 if on else 0
+        if cpu_mode:
+            toggles.occlusion_culling = 0
+            toggles.occlusion_culling_cpu = 1 if on else 0
+        else:
+            toggles.occlusion_culling = 1 if on else 0
         rc = lib.mr_set_pass_toggle_params(handle, ctypes.byref(toggles))
-        expect(rc == MR_OK and toggles.occlusion_culling == (1 if on else 0),
-               f"occlusion toggle {on}: rc={rc} {last_error(lib)}")
+        readback = _GROUP_TYPES_TIER_B[0][2]()
+        readback.size = MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE
+        expect(lib.mr_get_pass_toggle_params(handle, ctypes.byref(readback)) == MR_OK,
+               "toggle re-read failed")
+        if cpu_mode:
+            expect(rc == MR_OK and readback.occlusion_culling_cpu == (1 if on else 0)
+                   and readback.occlusion_culling == 0,
+                   f"cpu occlusion toggle {on}: rc={rc} {last_error(lib)}")
+        else:
+            expect(rc == MR_OK and readback.occlusion_culling == (1 if on else 0)
+                   and readback.occlusion_culling_cpu == 0,
+                   f"occlusion toggle {on}: rc={rc} {last_error(lib)}")
         return rc
 
     def timed(count):
@@ -8921,9 +8974,10 @@ def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
             return failures + 1
         frames(6)
         off_base = Path(args.capture) if args.capture else None
+        tag = "citycpu" if cpu_mode else "city"
         off_capture = None
         if off_base is not None:
-            off_capture = off_base.with_name(f"{off_base.stem}-city-off{off_base.suffix}")
+            off_capture = off_base.with_name(f"{off_base.stem}-{tag}-off{off_base.suffix}")
             expect(lib.mr_capture(handle, str(off_capture).encode("utf-8")) == MR_OK,
                    "off capture failed")
         off_samples = timed(90)
@@ -8933,7 +8987,7 @@ def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
         frames(6)
         on_capture = None
         if off_base is not None:
-            on_capture = off_base.with_name(f"{off_base.stem}-city-on{off_base.suffix}")
+            on_capture = off_base.with_name(f"{off_base.stem}-{tag}-on{off_base.suffix}")
             expect(lib.mr_capture(handle, str(on_capture).encode("utf-8")) == MR_OK,
                    "on capture failed")
         on_samples = timed(90)
@@ -8943,7 +8997,7 @@ def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
 
         off_median = off_samples[len(off_samples) // 2]
         on_median = on_samples[len(on_samples) // 2]
-        print(f"abi_ctypes: city: 24 hidden groups, 24000 instances / 288000 triangles "
+        print(f"abi_ctypes: {tag}: 24 hidden groups, 24000 instances / 288000 triangles "
               f"eligible for HZB; off median {off_median:.2f} ms p95 "
               f"{off_samples[85]:.2f} ms, on median {on_median:.2f} ms p95 "
               f"{on_samples[85]:.2f} ms")
@@ -8953,7 +9007,7 @@ def run_city_arm(lib, args, asset_root: bytes, shader_dir: bytes) -> int:
                f"HZB p95 {on_samples[85]:.2f} ms over the two-vsync budget")
         if off_capture is not None and on_capture is not None:
             same = off_capture.read_bytes() == on_capture.read_bytes()
-            print(f"abi_ctypes: city: off vs on capture byte-identical: {same}")
+            print(f"abi_ctypes: {tag}: off vs on capture byte-identical: {same}")
             expect(same, "HZB changed the rendered pixels of hidden geometry")
     finally:
         lib.mr_destroy(handle)
@@ -8985,7 +9039,7 @@ def main() -> int:
                  "entities", "viewport", "introspect", "material", "material-override", "pick",
                  "lines", "camera", "visibility", "lights", "sprites",
                  "world-sources", "ticks", "structure", "csm", "terrain", "fog-particles",
-                 "sky", "water", "taa-layers", "instances", "city"),
+                 "sky", "water", "taa-layers", "instances", "city", "city-cpu"),
         default="both")
     args = parser.parse_args()
 
@@ -9087,6 +9141,10 @@ def main() -> int:
     if args.arm == "city":
         failures += run_city_arm(
             lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"))
+    if args.arm == "city-cpu":
+        failures += run_city_arm(
+            lib, args, str(asset_root).encode("utf-8"), str(shader_dir).encode("utf-8"),
+            cpu_mode=True)
 
     if failures:
         print(f"abi_ctypes: FAIL ({failures} problem(s))")

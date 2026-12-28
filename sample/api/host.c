@@ -6976,6 +6976,8 @@ static int instances_arm(MrRenderer* renderer, const char* capture)
     _Static_assert(MR_INSTANCE_TRANSFORM_STRIDE == 56, "MrInstanceTransform stride");
     _Static_assert(MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28,
         "MrPassToggleParams occlusion span");
+    _Static_assert(MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE == 32,
+        "MrPassToggleParams CPU occlusion span");
 
     if (!wait_for_scene(renderer, "instances", &waited)) {
         return 1;
@@ -7041,6 +7043,19 @@ static int instances_arm(MrRenderer* renderer, const char* capture)
     M25_EXPECT(mr_get_pass_toggle_params(renderer, &readback) == MR_OK &&
         readback.occlusion_culling == 1u,
         "occlusion culling readback failed");
+    toggles.occlusion_culling_cpu = 1u;
+    M25_EXPECT(mr_set_pass_toggle_params(renderer, &toggles) == MR_OK,
+        "CPU occlusion culling enable failed");
+    M25_EXPECT(mr_get_pass_toggle_params(renderer, &readback) == MR_OK &&
+        readback.occlusion_culling == 1u &&
+        readback.occlusion_culling_cpu == 1u,
+        "CPU occlusion culling readback failed");
+    toggles.occlusion_culling_cpu = 0u;
+    M25_EXPECT(mr_set_pass_toggle_params(renderer, &toggles) == MR_OK,
+        "CPU occlusion culling disable failed");
+    M25_EXPECT(mr_get_pass_toggle_params(renderer, &readback) == MR_OK &&
+        readback.occlusion_culling_cpu == 0u,
+        "CPU occlusion culling disable readback failed");
     M25_EXPECT(run_frames(renderer, 6, "instances"), "HZB frames failed");
     if (capture) {
         M25_EXPECT(m25_shoot(renderer, capture, "on"), "on capture failed");

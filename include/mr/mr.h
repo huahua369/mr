@@ -501,6 +501,14 @@ extern "C"
          * conservatively culls instance groups. Backends without a usable
          * indirect path refuse non-zero with MR_ERR_UNAVAILABLE. */
         uint32_t occlusion_culling;
+        /* M25 CPU coarse occlusion fallback. Non-zero explicitly selects the
+         * path that does not use indirect draw: the CPU periodically reads
+         * back a low-resolution HZB snapshot and culls whole instance groups
+         * conservatively while the view, scene state and pose clock are
+         * unchanged. Default 0; requires MrDesc.msaa == 1; missed culls are
+         * reported in the library log. This is not a hidden substitute for
+         * occlusion_culling: when 0, behaviour is unchanged. */
+        uint32_t occlusion_culling_cpu;
     } MrPassToggleParams;
 
 /* Span of the layout first published: every field through transmission. */
@@ -514,8 +522,12 @@ extern "C"
 #define MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE \
     MR_FIELD_SPAN(MrPassToggleParams, occlusion_culling)
 
+/* Span after the M25 CPU coarse occlusion fallback field. */
+#define MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE \
+    MR_FIELD_SPAN(MrPassToggleParams, occlusion_culling_cpu)
+
 #define MR_PASS_TOGGLE_PARAMS_INIT \
-    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0, 0, 0 }
+    { (uint32_t)sizeof(MrPassToggleParams), 0, 0, 0, 0, 0, 0, 0 }
 
     /* Group 11: the two skinned-animation channels and the two device objects
      * sized by a request. skinning and morph are read by the load of the next

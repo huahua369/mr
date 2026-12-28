@@ -510,8 +510,10 @@ _Static_assert(
     "MrWater constants drifted");
 _Static_assert(
     offsetof(MrPassToggleParams, occlusion_culling) == 24u &&
-        sizeof(MrPassToggleParams) == 28u &&
-        MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28u,
+        offsetof(MrPassToggleParams, occlusion_culling_cpu) == 28u &&
+        sizeof(MrPassToggleParams) == 32u &&
+        MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28u &&
+        MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE == 32u,
     "MrPassToggleParams occlusion tail drifted");
 _Static_assert(
     sizeof(MrTaaParams) == 12u &&
@@ -632,14 +634,16 @@ static void testPassToggleInitialiser(void)
     CHECK(MR_PASS_TOGGLE_PARAMS_V0_SIZE == 20u);
     CHECK(MR_PASS_TOGGLE_PARAMS_TAA_SIZE == 24u);
     CHECK(MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE == 28u);
+    CHECK(MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE == 32u);
     CHECK(toggles.size == (uint32_t)sizeof(MrPassToggleParams));
-    CHECK(toggles.size == MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE);
+    CHECK(toggles.size == MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE);
     CHECK(toggles.bloom == 0u);
     CHECK(toggles.fxaa == 0u);
     CHECK(toggles.oit == 0u);
     CHECK(toggles.transmission == 0u);
     CHECK(toggles.taa == 0u);
     CHECK(toggles.occlusion_culling == 0u);
+    CHECK(toggles.occlusion_culling_cpu == 0u);
 }
 
 /* M21-00: the shadow and scene-resource initialisers declare the enlarged

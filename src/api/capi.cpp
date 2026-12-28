@@ -1305,6 +1305,15 @@ MR_API MrResult mr_set_pass_toggle_params(
                 mr::logError("%s", g_lastError.c_str());
             }
         }
+        if (params->size >= MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE) {
+            std::string cpuCullError;
+            if (!session->renderer.setOcclusionCullingCpu(
+                    params->occlusion_culling_cpu != 0u, cpuCullError)) {
+                cullError = cpuCullError;
+                remember(std::string("mr_set_pass_toggle_params: ") + cpuCullError);
+                mr::logError("%s", g_lastError.c_str());
+            }
+        }
     });
     if (result == MR_OK && !cullError.empty()) {
         return MR_ERR_UNAVAILABLE;
@@ -1336,6 +1345,10 @@ MR_API MrResult mr_get_pass_toggle_params(MrRenderer* renderer, MrPassTogglePara
         }
         if (params->size >= MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE) {
             params->occlusion_culling = value.occlusionCullingRequested() ? 1u : 0u;
+        }
+        if (params->size >= MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE) {
+            params->occlusion_culling_cpu =
+                value.occlusionCullingCpuRequested() ? 1u : 0u;
         }
     });
 }

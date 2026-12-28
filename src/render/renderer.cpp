@@ -1715,6 +1715,15 @@ void Renderer::shutdown()
     hzbBoxTransfer_.reset();
     hzbCommandTransfer_.reset();
     hzbBoxes_.clear();
+    hzbCpuKeyValid_ = false;
+    hzbCpuStableFrames_ = 0u;
+    hzbCpuFramesSinceReadback_ = 0u;
+    clearCpuOcclusionResults();
+    hzbCpuStaleFrames_ = 0u;
+    hzbCpuMissedGroups_ = 0u;
+    hzbCpuAppliedFrames_ = 0u;
+    hzbCpuReadbacks_ = 0u;
+    hzbCpuLogFrames_ = 0u;
     oitPlaceholderWeights_.reset();
     oitPlaceholderAccum_.reset();
     bloomPlaceholder_.reset();
@@ -11585,7 +11594,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
                 frame.motionTarget && frame.motionDrawBuffer &&
                 frame.motionDrawTransfer;
         }
-        if (occlusionCullingRequested_) {
+        if (occlusionCullingActive()) {
             targetsReady = targetsReady && frame.hzbTexture;
         }
         if (config_.screenAo) {
@@ -11735,7 +11744,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
             // added only in that mode so the default targets keep the exact
             // usage set the historical gates measured.
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                ((taaEnabled_ || waterCopyActive_ || occlusionCullingRequested_ ||
+                ((taaEnabled_ || waterCopyActive_ || occlusionCullingActive() ||
                      (wantParticleTargets && !msaaEnabled()))
                     ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0u),
             targetWidth,
@@ -11747,7 +11756,7 @@ bool Renderer::ensureTargets(int width, int height, std::string& error)
         if (!frame.depth) {
             return false;
         }
-        if (occlusionCullingRequested_) {
+        if (occlusionCullingActive()) {
             const std::uint32_t hzbWidth =
                 (static_cast<std::uint32_t>(targetWidth) + 3u) / 4u;
             const std::uint32_t hzbHeight =
@@ -12912,7 +12921,7 @@ bool Renderer::renderFrame(std::string& error)
     ++frameSubmits_;
     // This slot now carries a single-sample depth buffer from the submitted
     // frame; the next frame can build its HZB from it.
-    if (occlusionCullingRequested_) {
+    if (occlusionCullingActive()) {
         hzbDepthValid_ = true;
     }
     if (submitInjected) {
@@ -13388,7 +13397,7 @@ bool Renderer::renderViewport(Viewport& viewport, std::string& error)
     ++frameSubmits_;
     // This slot now carries a single-sample depth buffer written by the frame
     // just submitted; the next frame can conservatively build its HZB from it.
-    if (occlusionCullingRequested_) {
+    if (occlusionCullingActive()) {
         hzbDepthValid_ = true;
     }
     return true;
@@ -14328,6 +14337,10 @@ void Renderer::renderContent(
         frameVS.viewProjection = viewProjection;
     }
 
+    // M25-03: CPU coarse occlusion fallback reads the previous-frame HZB of this
+    // slot back at an interval and keeps a cached per-group decision.
+    updateCpuOcclusion(frame, viewProjection, cameraPosition);
+
     // M25: build the previous-frame HZB and conservatively cull opaque
     // instance-group batches before the main pass clears this slot's depth.
     recordHzbPass(command, frame, viewProjection);
@@ -14644,6 +14657,16 @@ void Renderer::drawBatches(
     // switches it back.
     SDL_GPUBuffer* boundInstances = sceneInstances_.buffer.get();
     for (const InstanceBatch& batch : batches) {
+        // M25-03 CPU coarse fallback: a group the last readback marked fully
+        // occluded is skipped whole; no indirect draw is involved. The cached
+        // decision is only valid while the state key that produced it holds, so
+        // updateCpuOcclusion clears it on any view/scene change.
+        if (occlusionCullingCpuRequested_ && hzbCpuResultsValid_ &&
+            batch.hzbSlot != 0xffffffffu &&
+            batch.hzbSlot < hzbCpuCulled_.size() &&
+            hzbCpuCulled_[batch.hzbSlot] != 0u) {
+            continue;
+        }
         SDL_GPUBuffer* wanted = batch.group != 0u
             ? frame.groupInstanceBuffer.get()
             : sceneInstances_.buffer.get();

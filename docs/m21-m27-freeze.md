@@ -243,7 +243,7 @@
 
 **`MrInstanceTransform`（56 B，数组元素，无 size 前缀）**：`translation[3]` 0、`rotation[4]` 12（四元数 xyzw，有限且模长 `> 1e-6`，内部归一化）、`scale[3]` 28（有限，允许负值）、`color[4]` 40（线性 RGBA 乘色，有限；负值夹 0）。`MR_INSTANCE_TRANSFORM_STRIDE = 56u`。
 
-**`MrPassToggleParams`（档 B-1）**：旧 `V0_SIZE`（止于 `transmission`，20 B）与 `_TAA_SIZE`（止于 `taa`，24 B）均不动；追加 `uint32_t occlusion_culling`（偏移 24，`sizeof == 28`），新跨度 `MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE`。默认 0。该字段受 M25-00 探针结果约束：后端没有可用间接绘制 / 遮挡路径时，写非 0 返回 `MR_ERR_UNAVAILABLE` 并保持原值，写 0 始终合法。
+**`MrPassToggleParams`（档 B-1）**：旧 `V0_SIZE`（止于 `transmission`，20 B）与 `_TAA_SIZE`（止于 `taa`，24 B）均不动；追加 `uint32_t occlusion_culling`（偏移 24，`sizeof == 28`），新跨度 `MR_PASS_TOGGLE_PARAMS_OCCLUSION_SIZE`。默认 0。该字段受 M25-00 探针结果约束：后端没有可用间接绘制 / 遮挡路径时，写非 0 返回 `MR_ERR_UNAVAILABLE` 并保持原值，写 0 始终合法。2026-12-27 续：尾部追加 `uint32_t occlusion_culling_cpu`（偏移 28，`sizeof == 32`，新跨度 `MR_PASS_TOGGLE_PARAMS_OCCLUSION_CPU_SIZE`），默认 0 —— 显式 opt-in 的无间接绘制 CPU 粗粒度回退，不改变 `occlusion_culling` 语义（其为 0 时旧行为不变），同样仅 `msaa == 1` 可用，不满足时写非 0 返回 `MR_ERR_UNAVAILABLE` 并保持原值。
 
 | 符号 | 签名 |
 |---|---|
@@ -259,7 +259,7 @@
 - 渲染：实例组走内置的实例化 / 持久实例缓冲路径，只支持静态原型；实例逐帧变换与整组可见性由库处理；参与 CSM 投影 / 受影、Forward+、雾、天气表面响应、遮挡剔除（若开启）、TAA 相机重投影（不离开相机运动，不写逐物体运动矢量）。不进拾取 / CPU 包围盒查询（`mr_query_ray` / `mr_query_box` 只认节点）。
 - 蒙皮实例合批（M25-02）**不新增公开符号**：村民等继续用 `mr_entity_*` + 动画层，渲染器内部把同原型蒙皮实体合入统一调色板 storage buffer 与单次 draw；`MrSceneStats` 的既有计数语义保持（`draw_calls` 下降、`instances` 按实际实例计），不新增字段。
 - 实例缓冲：静态数据一次上传，动态数据只上传脏区间；两帧在飞槽位只对动态部分成环。所有新实例路径默认关闭时（不创建实例组、不开启 `occlusion_culling`）旧绘制路径不动。
-- 遮挡剔除：只有 `occlusion_culling != 0` 才建 HZB 并做遮挡测试；失败不误剔可见组（宁少剔不错剔），漏剔不影响正确性；计数器只写日志与统计，不新增 ABI 结构。
+- 遮挡剔除：只有 `occlusion_culling != 0` 才建 HZB 并做遮挡测试；失败不误剔可见组（宁少剔不错剔），漏剔不影响正确性；计数器只写日志与统计，不新增 ABI 结构。`occlusion_culling_cpu != 0` 是显式选择的 CPU 粗粒度回退（不依赖 indirect draw）：仍构建 HZB 快照，但按间隔帧回读后在 CPU 侧按组保守判定并整组跳过；状态变更立即失效并回退全量绘制，漏剔写日志（`M25 HZB CPU:`，含 `stale-frames` / `missed-groups` / `inconclusive`），不新增 ABI 结构。
 - 结构编辑：`mr_entity_add/duplicate/remove/reparent` 的索引 / id / 返回码 / CPU 可见结果不变；GPU 侧改为帧内延迟提交与 fence 延迟回收（删除路径不再 `waitForAllFences`），运行期写回（变换、可见性、材质覆盖、动画绑定）在增删后保留。
 - 场景 adopt 时实例组与原型快照全部清空；失败装载不清。
 
@@ -417,7 +417,7 @@
 ## 10. 风险、未承诺与待确认
 
 1. **M21 级联存储探针**：先确认 SDL_gpu 3.4.14 在 D3D12 / Vulkan 下按层渲染纹理数组或图集填充的可行路径；探针结论写入架构文档后再定实现细节。级联数 4 时默认显存约 64 MiB 起，若参考机预算吃紧，可按级别降分辨率（不影响冻结 API）。
-2. **M25 遮挡剔除**：字段与符号按上表冻结，但实际 GPU 路径以 M25-00 探针为准；无路径的后端写非 0 返回 `MR_ERR_UNAVAILABLE`，不提供 CPU 粗回读的隐藏替代语义。
+2. **M25 遮挡剔除**：字段与符号按上表冻结，但实际 GPU 路径以 M25-00 探针为准；无路径的后端写非 0 返回 `MR_ERR_UNAVAILABLE`，不提供 CPU 粗回读的隐藏替代语义（2026-12-27：CPU 粗回读以独立显式字段 `occlusion_culling_cpu` 落地，`occlusion_culling` 语义一字不变，故不属于「隐藏替代」）。
 3. **粒子与 tick 顺序**：M23 把粒子推进插在「系统 step 之后、动画推进之前」；这是对 M9-00 四步次序的增量扩展，无发射器时零行为变化，但会写进架构文档与 M9 回归说明。
 4. **对象随 adopt 清空**：新对象（地形 / 水体 / 实例组 / 发射器 / clip 事件）在每次成功 adopt 全部失效，id 不复用；宿主需要按 `mr_world_generation` 重建。全局参数旋钮跨装载保留。
 5. **TAA 行为切换**：`--taa` 开启后的旧 TAA 基线被运动矢量新版替代（opt-in 功能，默认关闭仍保持旧像素）；新基线存入独立文件，不覆盖历史 12 臂。
