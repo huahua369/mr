@@ -518,6 +518,7 @@ elseif(APPLE OR UNIX)
   set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/win_core.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/mapView.cpp"
+    TARGET_DIRECTORY libvgui
     PROPERTIES HEADER_FILE_ONLY TRUE)
 endif()
 
