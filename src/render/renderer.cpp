@@ -3099,7 +3099,7 @@ void Renderer::applyMixerPose(float globalTime, bool editedPose)
         const float layerTime = editedPose && slotIndex < editedSlotTimes_.size()
             ? editedSlotTimes_[slotIndex] : slot.time;
         ++slotIndex;
-        if (animationLayers_.hasLayers(slot.node)) {
+        if (animationLayers_.hasLayers(static_cast<std::uint32_t>(slot.node))) {
             continue;
         }
         if (slot.node >= scene_.nodes.size() || !scene_.nodes[slot.node].inScene
@@ -4637,7 +4637,7 @@ void Renderer::advanceAnimation(float deltaSeconds)
         if (deltaSeconds > 0.0f && animationLayers_.eventCount() > 0u) {
             for (const AnimationSlot& slot : animationSlots_) {
                 if (slot.paused || slot.speed <= 0.0f ||
-                    animationLayers_.hasLayers(slot.node) ||
+                    animationLayers_.hasLayers(static_cast<std::uint32_t>(slot.node)) ||
                     slot.clip >= clipDurations.size()) {
                     continue;
                 }

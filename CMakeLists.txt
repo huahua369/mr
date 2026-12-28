@@ -834,7 +834,7 @@ target_compile_definitions(libmr PRIVATE MR_BUILD_SHARED)
 # must not reach a host that only includes mr.h. MR_LIBMR_CORE is the archive
 # compiled against the dynamic SDL triplet on Windows (M15-02), so the module
 # imports SDL3.dll instead of carrying its own copy and a host handle can cross.
-target_link_libraries(libmr PRIVATE ${MR_LIBMR_CORE})
+target_link_libraries(libmr PRIVATE ${MR_LIBMR_CORE} glm::glm)
 if(WIN32)
   # The DLL loads SDL3.dll by name; the test hosts and the smoke runs live in
   # abi/ too, so the module is copied next door rather than onto PATH.
@@ -890,7 +890,7 @@ target_include_directories(libmr_static PUBLIC
 # No MR_BUILD_SHARED: the declarations land as plain names in this archive.
 # mr_core is PUBLIC here, unlike the DLL above, because the host has to link
 # the very SDL that owns the handles it is about to pass in.
-target_link_libraries(libmr_static PUBLIC mr_core)
+target_link_libraries(libmr_static PUBLIC mr_core PRIVATE glm::glm)
 
 if(MR_EDITOR_RTC_DIAG)
     target_compile_options(libmr_static PRIVATE /fsanitize=address)

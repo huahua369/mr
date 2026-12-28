@@ -660,7 +660,7 @@ M1 的 CPU mip 链已消除 checker/showcase 的掠射面摩尔纹；M3-05 起�
 
 ## 11. Linux 构建、运行与 CI（M4-02）
 
-**前置**（本机实测环境：WSL2 Ubuntu 24.04，无 root）：GCC 13 的 C++23、CMake ≥ 3.31、Ninja、Python 3、pkg-config；无头渲染另需 Xvfb 与 Mesa lavapipe（ICD `/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`）。依赖仍由 vcpkg 提供，baseline 与 Windows 同为 `45f9f393…`，Linux 安装闭包 13 包（Windows 14 包减 `directx-dxc`，版本逐个相同）。
+**前置**（本机实测环境：WSL2 Ubuntu 24.04，无 root）：GCC 13 的 C++23、CMake ≥ 3.31、Ninja、Python 3、pkg-config；无头渲染另需 Xvfb 与 Mesa lavapipe（ICD `/usr/share/vulkan/icd.d/lvp_icd.json`；Ubuntu 22.04 的旧名是 `lvp_icd.x86_64.json`，`tools/ci_linux.sh` 两种都探测）。依赖仍由 vcpkg 提供，baseline 与 Windows 同为 `45f9f393…`，Linux 安装闭包 13 包（Windows 14 包减 `directx-dxc`，版本逐个相同）。
 
 **构建**：`CMakePresets.json` 的 `linux-base` 派生 `x64-linux-debug` / `x64-linux-release`，toolchain 仍取 `$env{VCPKG_ROOT}` 下的 `vcpkg.cmake`；native 构建的主机/目标三元组相同（本机 WSL 臂用 `VCPKG_HOST_TRIPLET`/`VCPKG_OVERLAY_TRIPLETS` 指 `x64-linux-mr` overlay）。Linux **不生成 DXIL**：`slangc -target dxil` 在非 Windows 上退出 0 但不写文件，所以构建图只有 38 份 `.spv`，普查口径是 `manifest=38 dxil=0 spv=38`。（**2026-11-02 口径注（M6-04）**：这两个 38 是 M4-02 落笔时的登记数，就地保留不重写；现役 `CMakeLists.txt` 的 `mr_add_shader_variant(` 是 44 条，`tools/ci_linux.sh:198` 的期望已随 M6-04 改成 `--expect-products 44 --expect-dxil 0 --expect-spv 44`。Linux 侧仍**没有 runner 实测**——44 是改后的期望值，不是真机读数，见下面 CI 段那条 2026-11-01 注的同一理由。**同日 M6-03 又抬一格（本轮 b-3 阶段一重钉覆盖的三份 CI 入口脚本之一，`out/m6-03-b/prepin-m603/inventory.txt` 存着它改前的字节数与 md5）**：现役登记是 `mr_add_shader_variant(` **53** 条，`tools/ci_linux.sh:198` 的期望今天是 `--expect-products 53 --expect-dxil 0 --expect-spv 53`；Linux 侧的处境一个字没变，那 53 仍然只是期望值、不是真机读数。）
 

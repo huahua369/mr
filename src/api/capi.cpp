@@ -632,7 +632,7 @@ MR_API MrRenderer* mr_create(const MrDesc* desc)
         deviceConfig.driver = desc->driver;
         // Diagnostic opt-in for C ABI hosts: enables the SDL GPU validation
         // layer without changing the published MrDesc layout or default path.
-        const char* gpuDebug = std::getenv("MR_GPU_DEBUG");
+        const char* gpuDebug = SDL_getenv("MR_GPU_DEBUG");
         deviceConfig.debug = gpuDebug && *gpuDebug && std::strcmp(gpuDebug, "0") != 0;
         if (hostDevice) {
             if (!session->device.adopt(
