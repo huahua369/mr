@@ -159,7 +159,7 @@ SHOT_B="$LOG_DIR/m4-03-macos-shot-b.log"
 BMP_A="$LOG_DIR/m4-03-macos.bmp"
 BMP_B="$LOG_DIR/m4-03-macos-run2.bmp"
 
-"$BIN" --driver metal --model "$MODEL" --frames 120 --screenshot "$BMP_A" --gpu-debug > "$SHOT_A" 2>&1
+"$BIN" --driver metal --model "$MODEL" --frames 120 --hidden --screenshot "$BMP_A" --gpu-debug > "$SHOT_A" 2>&1
 code=$?
 [ "$code" -eq 0 ] || { show_tail "$SHOT_A"; fail "metal --screenshot exited $code"; }
 [ -s "$BMP_A" ] || { show_tail "$SHOT_A"; fail "metal --screenshot wrote no bitmap"; }
@@ -176,7 +176,7 @@ fi
 GPU_LINE=$(grep -a -m1 '^GPU: ' "$SHOT_A" | tr -d '\r')
 say "macos arm: $GPU_LINE"
 
-"$BIN" --driver metal --model "$MODEL" --frames 120 --screenshot "$BMP_B" --gpu-debug > "$SHOT_B" 2>&1
+"$BIN" --driver metal --model "$MODEL" --frames 120 --hidden --screenshot "$BMP_B" --gpu-debug > "$SHOT_B" 2>&1
 code=$?
 [ "$code" -eq 0 ] || { show_tail "$SHOT_B"; fail "second metal --screenshot exited $code"; }
 cmp -s "$BMP_A" "$BMP_B" || fail "two same-session Metal screenshots differ"
@@ -204,7 +204,7 @@ if [ "$FREEZE" -eq 1 ]; then
         printf 'driver=metal\n'
         printf 'shader_format=METALLIB\n'
         printf 'bmp=out/m4-03-macos.bmp\n'
-        printf 'command=%s\n' "$BIN --driver metal --model $MODEL --frames 120 --screenshot $BMP_A --gpu-debug"
+        printf 'command=%s\n' "$BIN --driver metal --model $MODEL --frames 120 --hidden --screenshot $BMP_A --gpu-debug"
     } > "$BASELINE" || fail "could not write baseline $BASELINE"
     say "macos arm: baseline frozen at $BASELINE (md5 $MD5_A)"
 else
