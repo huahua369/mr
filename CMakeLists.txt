@@ -498,28 +498,19 @@ if(MSVC)
   target_compile_options(libovg PRIVATE /wd4267 /wd4838)
   target_compile_options(libvgui PRIVATE /wd4267 /wd4838)
 elseif(APPLE OR UNIX)
-  # The pinned vgui submodule omits <dlfcn.h> on non-Windows (ovg_fonts.cpp)
-  # and carries Clang diagnostics that MSVC accepts as warnings. Scope the
-  # compatibility flags to those two targets so the vendored tree stays intact
-  # and mr's own targets keep the full warning set (M4-03).
+  # vgui/OVG upstream (071bf1e / c617885, synced 2026-12-28) now carries the
+  # non-Windows guards (<dlfcn.h>, portable win_core/mapView, tess2 include
+  # case and std::isnan qualification), so the old pinned-tree shims are gone.
+  # Keep only the benign suppression flags that both GCC and Clang accept;
+  # -Wno-absolute-value is dropped because GCC warns on it for C++ TUs.
   foreach(_vgui_target libovg libvgui)
     target_compile_options(${_vgui_target} PRIVATE
-      -include dlfcn.h
       -Wno-c++11-narrowing
       -Wno-braced-scalar-init
       -Wno-unused-value
-      -Wno-absolute-value
       -Wno-nonportable-include-path
       -Wno-switch)
   endforeach()
-  # The pinned vgui backend CMake lists two Windows-only TUs unconditionally:
-  # win_core.cpp has trailing Win32 code outside _WIN32 and mapView.cpp
-  # includes <io.h>. Skip them here so the SDL3 backend still links on macOS.
-  set_source_files_properties(
-    "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/win_core.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/external/vgui/backends/mapView.cpp"
-    TARGET_DIRECTORY libvgui
-    PROPERTIES HEADER_FILE_ONLY TRUE)
   # Apple libc++ lacks floating-point std::from_chars, which the pinned vgui
   # editor kit uses to round-trip a to_chars-formatted offset. Probe the
   # toolchain and inject the shim only for that target when needed (M4-03).

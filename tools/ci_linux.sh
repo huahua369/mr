@@ -142,8 +142,21 @@ fi
 # only needs an X connection; pixel bytes are compared by the local gate.
 # ---------------------------------------------------------------------------
 export SDL_VIDEODRIVER=x11
-LV_ICD=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f "$LV_ICD" ]; then
+# Mesa renamed the lavapipe manifest: Ubuntu 22.04 shipped lvp_icd.x86_64.json,
+# Ubuntu 24.04 (mesa 25.x) ships lvp_icd.json. Pick whichever exists and never
+# leave VK_ICD_FILENAMES pointing at a missing file (the loader would find no
+# ICD at all and SDL's Vulkan PrepareDriver would report "driver unsupported").
+LV_ICD=
+for _cand in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json; do
+    if [ -f "$_cand" ]; then
+        LV_ICD=$_cand
+        break
+    fi
+done
+if [ -n "${VK_ICD_FILENAMES:-}" ] && [ ! -f "$VK_ICD_FILENAMES" ]; then
+    fail "VK_ICD_FILENAMES points at a missing file: $VK_ICD_FILENAMES"
+fi
+if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -n "$LV_ICD" ]; then
     export VK_ICD_FILENAMES=$LV_ICD
 fi
 echo "ci: vulkan icd=${VK_ICD_FILENAMES:-driver default}"
