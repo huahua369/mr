@@ -608,6 +608,13 @@ target_link_libraries(mr_editor
     vgui::editor_kit
     nlohmann_json::nlohmann_json
 )
+if(APPLE)
+  # The vendored ovg link interface carries both harfbuzz::harfbuzz and
+  # PkgConfig::HARFBUZZ_RASTER, so Apple's linker repeats several static
+  # archives on mr_editor's link line. ld keeps the first copy; silence that
+  # duplicate-library diagnostic without changing the link interface (M4-03).
+  target_link_options(mr_editor PRIVATE -Wl,-no_warn_duplicate_libraries)
+endif()
 if(MR_EDITOR_RTC_DIAG)
     target_compile_options(mr_editor PRIVATE /fsanitize=address)
     target_link_options(mr_editor PRIVATE /INFERASANLIBS)

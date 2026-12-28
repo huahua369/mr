@@ -3959,8 +3959,8 @@ static int wait_for_world_generation(MrRenderer* renderer, uint64_t before)
     int frame;
     for (frame = 0; frame < 600; ++frame) {
         uint64_t now = 0u;
-        int ready = 0;
-        int pending = 0;
+        uint32_t ready = 0;
+        uint32_t pending = 0;
         if (mr_begin_frame(renderer, 1.0f / 60.0f) != MR_OK) {
             return 0;
         }
