@@ -171,6 +171,14 @@ run_config() {
         status=1
     fi
 
+    python3 "$ROOT/tools/verify_metal_bindings.py" > "$base-bindings.log" 2>&1
+    code=$?
+    echo "ci: metal bindings $cfg exit=$code $(tail -1 "$base-bindings.log")"
+    if [ $code -ne 0 ]; then
+        cat "$base-bindings.log" >&2
+        status=1
+    fi
+
     "$build/bin/mr" --help > "$base-help.log" 2>&1
     code=$?
     local usage=no
