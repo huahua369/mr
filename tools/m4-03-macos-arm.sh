@@ -173,7 +173,9 @@ else
     fail "log lacks a BC7 capability result"
 fi
 
-GPU_LINE=$(grep -a -m1 '^GPU: ' "$SHOT_A" | tr -d '\r')
+# Log lines carry a timestamp and [pid] prefix, so match the GPU field after
+# the closing bracket rather than the start of the line.
+GPU_LINE=$(grep -a -m1 'GPU: ' "$SHOT_A" | sed -n 's/.*] GPU: //p' | tr -d '\r')
 say "macos arm: $GPU_LINE"
 
 "$BIN" --driver metal --model "$MODEL" --frames 120 --hidden --screenshot "$BMP_B" --gpu-debug > "$SHOT_B" 2>&1
