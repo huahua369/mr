@@ -16,6 +16,7 @@ find_package(nlohmann_json CONFIG REQUIRED)
 # 算法核心、导出器与编辑器全部链接进单一可执行文件；字体按名称从系统加载
 add_executable(TreeGenStudio
     src/TreeGen.cpp
+    src/PlantGen.cpp
     src/TreeExport.cpp
     src/main.cpp
 )

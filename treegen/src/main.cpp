@@ -1,5 +1,6 @@
 // TreeGen C++ —— 树模型编辑器与游戏预览示例
 // 基于 TreeGen.html 算法移植，使用 SDL3 + OpenGL 3.3 Core + stb_truetype。
+#include "treegen/PlantGen.h"
 #include "treegen/TreeGen.h"
 
 #include <SDL3/SDL.h>
@@ -902,6 +903,11 @@ struct AppState {
     GLsizei lineCount = 0;
     GLuint groundVao = 0, groundVbo = 0;
 
+    // 植株模式（第一期：叶莲座构建器，库面板"植株"分类）
+    bool plantMode = false;
+    PlantModel plant;
+    GpuMesh plantWood, plantFoliage;
+
     bool showUi = true;
     bool panelLeft = true;
     bool panelRight = true;
@@ -1170,7 +1176,33 @@ static void rebuildColliderLines(AppState& app) {
     app.lineCount = static_cast<GLsizei>(lines.size() / 5);
 }
 
+// 植株重建（第一期：通用花构建器 + 叶莲座，对应原版 _ie/Pf/Tf）
+static void rebuildPlant(AppState& app) {
+    auto t0 = std::chrono::steady_clock::now();
+    for (auto& g : app.gpuLod) g.release();
+    app.gpuLod.clear();
+    app.lod.levels.clear();
+    app.plantWood.release();
+    app.plantFoliage.release();
+    app.plant = generatePlant(app.plant.recipe);
+    app.plantWood.upload(app.plant.wood);
+    app.plantFoliage.upload(app.plant.foliage);
+    rebuildColliderLines(app);
+    app.dirty = false;
+    app.lodDirty = true;
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("植株生成完成: %s | 三角形 %zu | 叶 %zu | 花 %zu | %.1f ms\n",
+                app.plant.recipe.name.c_str(), app.plant.triangleCount(), app.plant.leafCount,
+                app.plant.flowerCount, ms);
+    std::fflush(stdout);
+}
+
 static void rebuildTree(AppState& app) {
+    if (app.plantMode) {
+        rebuildPlant(app);
+        return;
+    }
     auto t0 = std::chrono::steady_clock::now();
     for (auto& g : app.gpuLod) g.release();
     app.gpuLod.clear();
@@ -1283,12 +1315,14 @@ static void renderScene(AppState& app, int width, int height, GlProgram& treePro
     struct Instance { Vec3 pos; float yaw; float scale; };
     std::vector<Instance> instances;
     instances.push_back({Vec3(0, 0, 0), 0.0f, 1.0f});
-    Rng frng(app.recipe.seed + 991u);
-    for (int i = 1; i < app.forestCount; ++i) {
-        float ang = static_cast<float>(i) * 2.39996323f;
-        float dist = app.recipe.height * (0.55f + 0.42f * std::sqrt(static_cast<float>(i)));
-        instances.push_back({Vec3(std::cos(ang) * dist, 0.0f, std::sin(ang) * dist),
-                             frng.next() * 6.28318f, 0.72f + frng.next() * 0.55f});
+    if (!app.plantMode) {
+        Rng frng(app.recipe.seed + 991u);
+        for (int i = 1; i < app.forestCount; ++i) {
+            float ang = static_cast<float>(i) * 2.39996323f;
+            float dist = app.recipe.height * (0.55f + 0.42f * std::sqrt(static_cast<float>(i)));
+            instances.push_back({Vec3(std::cos(ang) * dist, 0.0f, std::sin(ang) * dist),
+                                 frng.next() * 6.28318f, 0.72f + frng.next() * 0.55f});
+        }
     }
 
     float windDirRad = app.windDir * 3.14159265f / 180.0f;
@@ -1297,6 +1331,39 @@ static void renderScene(AppState& app, int width, int height, GlProgram& treePro
     size_t tris = 0;
     int chosenLod = 0;
     for (const auto& inst : instances) {
+        if (app.plantMode) {
+            // 植株模式：仅中心植株，无 LOD/impostor/森林
+            if (inst.pos.x != 0.0f || inst.pos.z != 0.0f) continue;
+            treeProg.use();
+            glUniformMatrix4fv(treeProg.u("uViewProj"), 1, GL_FALSE, glm::value_ptr(vp));
+            glUniformMatrix4fv(treeProg.u("uModel"), 1, GL_FALSE,
+                               glm::value_ptr(glm::rotate(glm::mat4(1.0f), inst.yaw, Vec3(0, 1, 0))));
+            glUniform1f(treeProg.u("uTime"), app.time);
+            glUniform1f(treeProg.u("uWindStrength"), wStr);
+            glUniform2f(treeProg.u("uBreeze"), breeze.x, breeze.y);
+            glUniform1f(treeProg.u("uHeight"), std::max(app.plant.recipe.height, 0.05f));
+            glUniform3fv(treeProg.u("uSunDir"), 1, glm::value_ptr(sunDir));
+            glUniform3fv(treeProg.u("uSunColor"), 1, glm::value_ptr(sunColor));
+            glUniform3fv(treeProg.u("uSkyColor"), 1, glm::value_ptr(skyColor));
+            glUniform3fv(treeProg.u("uGroundColor"), 1, glm::value_ptr(groundColor));
+            glUniform3fv(treeProg.u("uFogColor"), 1, glm::value_ptr(fogColor));
+            glUniform3fv(treeProg.u("uCamPos"), 1, glm::value_ptr(eye));
+            glUniform1f(treeProg.u("uFogDensity"), fogDensity);
+            if (app.wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            glUniform1f(treeProg.u("uIsLeaf"), 0.0f);
+            glUniform1f(treeProg.u("uUseBark"), 0.0f);
+            glBindVertexArray(app.plantWood.vao);
+            if (app.plantWood.indexCount) glDrawElements(GL_TRIANGLES, app.plantWood.indexCount, GL_UNSIGNED_INT, nullptr);
+            if (app.showLeaves) {
+                glUniform1f(treeProg.u("uIsLeaf"), 1.0f);
+                glBindVertexArray(app.plantFoliage.vao);
+                if (app.plantFoliage.indexCount) glDrawElements(GL_TRIANGLES, app.plantFoliage.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            tris += app.plant.triangleCount();
+            chosenLod = 0;
+            continue;
+        }
         glm::mat4 model = glm::translate(glm::mat4(1.0f), inst.pos) *
                           glm::rotate(glm::mat4(1.0f), inst.yaw, Vec3(0, 1, 0)) *
                           glm::scale(glm::mat4(1.0f), Vec3(inst.scale));
@@ -1399,6 +1466,11 @@ static const char* presetZhName(const std::string& name) {
     if (name == "Weeping Willow") return "垂柳";
     if (name == "Common Hazel") return "欧榛";
     if (name == "Giant Sequoia") return "巨杉";
+    if (name == "Early Crocus") return "早春番红花";
+    if (name == "Russian Comfrey (Bocking 14)") return "俄国聚合草";
+    if (name == "Wood Forget-Me-Not") return "林地勿忘我";
+    if (name == "Snake's-Head Fritillary") return "蛇头贝母";
+    if (name == "Harebell") return "圆叶风铃草";
     return name.c_str();
 }
 
@@ -1424,6 +1496,14 @@ static const char* habitLabel(TreeHabit h) {
 }
 
 static void frameTree(AppState& app) {
+    if (app.plantMode) {
+        float h = std::max(app.plant.recipe.height, 0.05f);
+        app.orbitTarget = Vec3(0.0f, h * 0.45f, 0.0f);
+        app.orbitDistance = std::max(0.35f, h * 4.5f);
+        app.orbitPitch = 0.32f;
+        app.orbitYaw = 0.62f;
+        return;
+    }
     app.orbitTarget = Vec3(0.0f, app.recipe.height * 0.5f, 0.0f);
     app.orbitDistance = std::max(4.0f, app.recipe.height * 1.55f);
     app.orbitPitch = 0.14f;
@@ -1607,19 +1687,31 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
     app.searchRect[0] = lx; app.searchRect[1] = searchY; app.searchRect[2] = lw; app.searchRect[3] = 30;
     ui.addHit(lx, searchY, lw, 30, [&app]() { app.searchFocused = true; });
 
-    // 分类筛选
-    static const char* kFilters[] = {"全部", "阔叶", "针叶", "灌木"};
-    int chipW = (lw - 3 * 6) / 4;
+    // 分类筛选（4 = 植株：第一期叶莲座构建器物种）
+    static const char* kFilters[] = {"全部", "阔叶", "针叶", "灌木", "植株"};
+    int chipW = (lw - 4 * 6) / 5;
     int filterY = searchY + 38;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         ui.chip(lx + i * (chipW + 6), filterY, chipW, 26, kFilters[i], app.libraryFilter == i, [&app, i]() {
             app.libraryFilter = i;
             app.libraryScroll = 0;
         });
     }
 
-    // 过滤物种
+    // 过滤物种（植株分类走 PlantGen 预设表）
     std::vector<std::string> visibleNames;
+    const bool plantFilter = app.libraryFilter == 4;
+    if (plantFilter) {
+        for (const auto& name : plantPresetNames()) {
+            if (!app.searchQuery.empty()) {
+                PlantRecipe pr = plantPreset(name);
+                std::string q = lowerAscii(app.searchQuery);
+                std::string hay = lowerAscii(name + " " + pr.name);
+                if (hay.find(q) == std::string::npos) continue;
+            }
+            visibleNames.push_back(name);
+        }
+    } else {
     for (const auto& name : presetNames()) {
         Recipe pr = preset(name);
         bool isConifer = pr.form == TreeForm::Conifer || pr.crown.spire;
@@ -1635,9 +1727,11 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
         }
         visibleNames.push_back(name);
     }
+    }
     char countBuf[96];
-    std::snprintf(countBuf, sizeof(countBuf), "%d / %d 个物种", static_cast<int>(visibleNames.size()),
-                  static_cast<int>(presetNames().size()));
+    std::snprintf(countBuf, sizeof(countBuf), "%d / %d 个%s", static_cast<int>(visibleNames.size()),
+                  plantFilter ? static_cast<int>(plantPresetNames().size()) : static_cast<int>(presetNames().size()),
+                  plantFilter ? "植株" : "物种");
     ui.offsetY = 0;
     ov.text(countBuf, lx, filterY + 34, kMuted[0], kMuted[1], kMuted[2]);
 
@@ -1663,8 +1757,9 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
         int cy0 = listStartY + row * (cardH + gap);
         if (cy0 + cardH <= listClipTop || cy0 >= panelBottom - 6) continue;
         Recipe pr = preset(name);
-        bool selected = (app.recipe.name == name) ||
-                        (name == "White Oak" && app.recipe.name == "European Oak");
+        bool selected = plantFilter ? (app.plantMode && app.plant.recipe.name == name)
+                                    : ((app.recipe.name == name && !app.plantMode) ||
+                                       (name == "White Oak" && app.recipe.name == "European Oak" && !app.plantMode));
         bool hov = UiDraw::inside(app.mouseX, app.mouseY, cx0, cy0, cardW, cardH) &&
                    app.mouseY >= listClipTop && app.mouseY < panelBottom - 6;
         if (selected) {
@@ -1675,21 +1770,61 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
             ov.outline(cx0, cy0, cardW, cardH, hov ? static_cast<uint8_t>(74) : kBorder[0],
                        hov ? static_cast<uint8_t>(96) : kBorder[1], hov ? static_cast<uint8_t>(84) : kBorder[2], 255);
         }
-        drawTreeThumb(ov, pr, cx0 + 7, cy0 + 7, cardW - 14, 58);
+        if (plantFilter) {
+            // 植株卡片：基生叶莲座缩略（中心花头 + 放射叶瓣）
+            PlantRecipe pr2 = plantPreset(name);
+            auto toByte = [](float v) { return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+            ov.rect(cx0 + 7, cy0 + 7, cardW - 14, 58, 16, 23, 20, 255);
+            float fx = static_cast<float>(cx0 + cardW / 2), fy = static_cast<float>(cy0 + 36);
+            uint8_t tr = toByte(pr2.tips.r), tg = toByte(pr2.tips.g), tb = toByte(pr2.tips.b);
+            for (int k = 0; k < 6; ++k) {
+                float a = k * 1.0472f + 0.35f;
+                ov.ellipse(fx + std::cos(a) * 12.0f, fy + std::sin(a) * 12.0f, 7.5f, 4.5f, tr, tg, tb, 255);
+            }
+            uint8_t cr = toByte(pr2.core.r), cg = toByte(pr2.core.g), cb = toByte(pr2.core.b);
+            ov.ellipse(fx, fy, 6.0f, 6.0f, cr, cg, cb, 255);
+            uint8_t lr = toByte(pr2.leaf.r * 1.1f), lg = toByte(pr2.leaf.g * 1.1f), lb = toByte(pr2.leaf.b * 1.1f);
+            for (int k = 0; k < 8; ++k) {
+                float a = k * 0.7854f + 0.15f;
+                ov.ellipse(fx + std::cos(a) * 25.0f, fy + std::sin(a) * 22.0f, 8.0f, 3.0f, lr, lg, lb, 235);
+            }
+        } else {
+            drawTreeThumb(ov, pr, cx0 + 7, cy0 + 7, cardW - 14, 58);
+        }
         std::string zh = presetZhName(name);
         ov.text(zh, cx0 + 8, cy0 + 68, selected ? kAccent[0] : kText[0], selected ? kAccent[1] : kText[1],
                 selected ? kAccent[2] : kText[2]);
-        ov.text(pr.species, cx0 + 8, cy0 + 87, kMuted[0], kMuted[1], kMuted[2]);
+        ov.text(plantFilter ? plantPreset(name).latin : pr.species, cx0 + 8, cy0 + 87, kMuted[0], kMuted[1], kMuted[2]);
         int hitY = std::max(cy0, listClipTop);
         int hitH = std::min(cy0 + cardH, panelBottom - 6) - hitY;
         if (hitH > 0) {
+            if (plantFilter) {
+                ui.addButtonHit(cx0, hitY, cardW, hitH, [&app, name]() {
+                    app.plantMode = true;
+                    app.plant.recipe = plantPreset(name);
+                    // 信息胶囊/检查器标题桥接字段
+                    app.recipe.name = app.plant.recipe.name;
+                    app.recipe.species = app.plant.recipe.latin;
+                    app.recipe.height = app.plant.recipe.height;
+                    app.plantWood.release();
+                    app.plantFoliage.release();
+                    frameTree(app);
+                    app.dirty = true;
+                    app.inspectorScroll = 0;
+                    notify(app, "已切换植株: " + std::string(presetZhName(name)));
+                });
+            } else {
             ui.addButtonHit(cx0, hitY, cardW, hitH, [&app, name]() {
+                app.plantMode = false;
+                app.plantWood.release();
+                app.plantFoliage.release();
                 app.recipe = preset(name);
                 frameTree(app);
                 app.dirty = true;
                 app.inspectorScroll = 0;
                 notify(app, "已切换物种: " + std::string(presetZhName(name)));
             });
+            }
         }
     }
     if (visibleNames.empty()) {
@@ -1705,6 +1840,57 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
     ui.offsetY = 0;
     ui.panelBar(rx, top, kRightW, 34, "属性", "Inspector");
 
+    int sbViewH = 0, sbContentTop = 0; // 检查器滚动条几何（植株模式保持 0）
+    if (app.plantMode) {
+        // 植株检查器（第一期：只读信息 + 统计；配方控件后续期接入）
+        const int pix = rx + 16;
+        const int piw = kRightW - 32;
+        int py = top + 44;
+        ov.circle(static_cast<float>(pix + 4), static_cast<float>(py + 9), 4.0f, kAccent[0], kAccent[1],
+                  kAccent[2], 255);
+        ov.text(presetZhName(app.plant.recipe.name), pix + 16, py, kText[0], kText[1], kText[2]);
+        ov.text(app.plant.recipe.latin, pix + 16, py + 21, kMuted[0], kMuted[1], kMuted[2]);
+        py += 46;
+        const PlantRecipe& pl = app.plant.recipe;
+        const char* formZh = pl.form == PlantForm::Goblet      ? "杯状 goblet"
+                             : pl.form == PlantForm::Comfrey   ? "卷聚伞 comfrey"
+                             : pl.form == PlantForm::Forget    ? "勿忘我 forget"
+                             : pl.form == PlantForm::Fritillary ? "垂钟 fritillary"
+                                                                : "铃铛 harebell";
+        const char* varZh = pl.variant == PlantVariant::Fresh  ? "盛放"
+                            : pl.variant == PlantVariant::Dry  ? "干枯"
+                            : pl.variant == PlantVariant::Buds ? "含苞"
+                            : pl.variant == PlantVariant::Faded ? "凋谢"
+                            : pl.variant == PlantVariant::Peak  ? "盛花期"
+                                                                : "稀疏";
+        auto prow = [&](const char* k, const std::string& v) {
+            ov.text(k, pix, py, kMuted[0], kMuted[1], kMuted[2]);
+            int vx2 = pix + piw - static_cast<int>(ov.font.width(v));
+            ov.text(v, vx2, py, kText[0], kText[1], kText[2]);
+            py += 24;
+        };
+        char pbuf[96];
+        ui.section(pix, py, piw, "配方"); py += 34;
+        prow("花型 form", formZh);
+        std::snprintf(pbuf, sizeof(pbuf), "%.3f m", pl.height); prow("株高 height", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%d", pl.stems); prow("花茎数 stems", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%d", pl.count); prow("花被数 count", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%.3f / %.3f", pl.bladeLength, pl.bladeWidth);
+        prow("莲座叶长/宽", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%.3f", pl.stature); prow("茎高 stature", pbuf);
+        prow("变体 variant", varZh);
+        ui.section(pix, py, piw, "结构"); py += 34;
+        std::snprintf(pbuf, sizeof(pbuf), "%zu", app.plant.leafCount); prow("基生叶（莲座）", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%zu", app.plant.flowerCount); prow("花头", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%zu (%zu+%zu)", app.plant.triangleCount(),
+                      app.plant.wood.triangleCount(), app.plant.foliage.triangleCount());
+        prow("三角形", pbuf);
+        std::snprintf(pbuf, sizeof(pbuf), "%u = 420000+id*193", pl.seed); prow("种子 seed", pbuf);
+        app.inspectorContentHeight = static_cast<float>(py - top + 16);
+        app.inspectorMaxScroll = 0;
+        app.inspectorScroll = 0;
+        ui.offsetY = 0;
+    } else {
     const int ix = rx + 16;
     const int iw = kRightW - 32;
     int iy = top + 44;
@@ -1751,6 +1937,7 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
     int contentTop = tabsY + 36;
     int resetBarH = 42;
     int contentBottom = panelBottom - resetBarH;
+    sbContentTop = contentTop;
     ov.clipTop = contentTop; ov.clipBottom = contentBottom;
     ui.offsetY = app.inspectorScroll;
     int y = contentTop + 8;
@@ -1950,6 +2137,7 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
     // 计算滚动范围并钳制
     int contentHeight = (y - contentTop) + 8;
     int viewH = contentBottom - contentTop;
+    sbViewH = viewH;
     app.inspectorContentHeight = static_cast<float>(contentHeight);
     app.inspectorMaxScroll = std::max(0, contentHeight - viewH);
     app.inspectorScroll = std::clamp(app.inspectorScroll, 0, app.inspectorMaxScroll);
@@ -1973,6 +2161,7 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
         app.recipe.seed = static_cast<uint32_t>((SDL_GetTicks() * 2654435761u) % 999983u + 1u);
         app.dirty = true;
     });
+    } // else: 树体检查器（植株模式跳过）
 
     // ======================= 视口叠加层 =======================
     const int vx = kLeftW;
@@ -2086,10 +2275,10 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
         int barY = listClipTop + (trackH - barH) * app.libraryScroll / std::max(1, maxScroll);
         ov.rect(kLeftW - 5, barY, 3, barH, 70, 96, 84, 200);
     }
-    if (app.inspectorMaxScroll > 0) {
-        int trackH = viewH;
+    if (!app.plantMode && app.inspectorMaxScroll > 0) {
+        int trackH = sbViewH;
         int barH = std::max(24, trackH * trackH / std::max(1, static_cast<int>(app.inspectorContentHeight)));
-        int barY = contentTop + (trackH - barH) * app.inspectorScroll / std::max(1, app.inspectorMaxScroll);
+        int barY = sbContentTop + (trackH - barH) * app.inspectorScroll / std::max(1, app.inspectorMaxScroll);
         ov.rect(W - 5, barY, 3, barH, 70, 96, 84, 200);
     }
 
@@ -2102,7 +2291,7 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
     {
         char mid[160];
         std::snprintf(mid, sizeof(mid), "%s · %s · 种子 %u", presetZhName(app.recipe.name),
-                      app.recipe.species.c_str(), app.recipe.seed);
+                      app.recipe.species.c_str(), app.plantMode ? app.plant.recipe.seed : app.recipe.seed);
         int tw = static_cast<int>(ov.font.width(mid));
         ov.text(mid, std::max(kLeftW, (W - tw) / 2), sbY + 4, kText[0], kText[1], kText[2]);
     }
@@ -2143,8 +2332,9 @@ static void updateGame(AppState& app, float dt) {
         if (app.playerPos.y <= 1.7f) { app.playerPos.y = 1.7f; app.playerVy = 0.0f; }
         if (key(SDL_SCANCODE_SPACE) && app.playerPos.y <= 1.71f) app.playerVy = 5.2f;
     }
-    // 与树干/粗枝胶囊的简易水平碰撞
-    for (const auto& c : app.lod.levels[0].model.colliders) {
+    // 与树干/粗枝胶囊的简易水平碰撞（植株模式无碰撞体）
+    for (const auto& c : app.plantMode ? std::vector<Capsule>{}
+                          : app.lod.levels.empty() ? std::vector<Capsule>{} : app.lod.levels[0].model.colliders) {
         Vec3 ab = c.b - c.a;
         float t = glm::clamp(glm::dot(app.playerPos - c.a, ab) / std::max(1e-5f, glm::dot(ab, ab)), 0.0f, 1.0f);
         Vec3 p = c.a + ab * t;
@@ -2249,6 +2439,42 @@ int main(int argc, char** argv) {
         std::printf("生长模拟: stage=%s height=%.2f radius=%.3f mature=%.2f | 习性=%d\n",
                     g.stage.c_str(), g.height, g.radius, g.mature, habitOk);
         ok = ok && habitOk;
+        // 植株系统（第一期：叶莲座构建器 + 通用花构建器，5 物种）
+        {
+            auto allFinitePlant = [](const Mesh& m) {
+                for (const auto& v : m.vertices) {
+                    auto fin = [](float x) { return std::isfinite(x); };
+                    if (!fin(v.pos.x) || !fin(v.pos.y) || !fin(v.pos.z) || !fin(v.color.x) ||
+                        !fin(v.color.y) || !fin(v.color.z) || !fin(v.uv.x) || !fin(v.uv.y) ||
+                        !fin(v.hang.x) || !fin(v.hang.y) || !fin(v.wind.x) || !fin(v.wind.w))
+                        return false;
+                }
+                return true;
+            };
+            bool plantOk = true;
+            for (const auto& name : plantPresetNames()) {
+                PlantRecipe pr = plantPreset(name);
+                PlantModel a = generatePlant(pr);
+                PlantModel b2 = generatePlant(pr);
+                bool det = a.triangleCount() == b2.triangleCount() &&
+                           a.wood.vertices.size() == b2.wood.vertices.size();
+                bool fin = allFinitePlant(a.wood) && allFinitePlant(a.foliage);
+                bool geo = a.triangleCount() > 50 && a.leafCount > 0 && a.flowerCount > 0;
+                bool sizeOk = a.bounds.max.y > pr.height * 0.25f && a.bounds.max.y < pr.height * 2.5f &&
+                              a.bounds.max.x > 0.0f;
+                std::printf("[植株 %s] tri=%zu woodV=%zu leafV=%zu 叶=%zu 花=%zu | det=%d finite=%d geo=%d size=%d\n",
+                            name.c_str(), a.triangleCount(), a.wood.vertices.size(),
+                            a.foliage.vertices.size(), a.leafCount, a.flowerCount, det, fin, geo, sizeOk);
+                if (!sizeOk || !geo) {
+                    std::printf("  -> bounds min=(%.3f %.3f %.3f) max=(%.3f %.3f %.3f) h=%.3f\n",
+                                a.bounds.min.x, a.bounds.min.y, a.bounds.min.z, a.bounds.max.x,
+                                a.bounds.max.y, a.bounds.max.z, pr.height);
+                }
+                plantOk = plantOk && det && fin && geo && sizeOk;
+            }
+            std::printf("植株系统: %s\n", plantOk ? "OK" : "FAIL");
+            ok = ok && plantOk;
+        }
         UiText uiFont;
         uiFont.loadFromNames(fontSpec, 15.0f);
         const std::string sample = "TreeGen C++ 程序化树模型编辑器 物种预设 随机种子 树干与结构 枝叶与冠形 生长模拟 习性 运行统计 游戏预览 风力 风向 时间 森林树数量 自由飞行 显示碰撞体 显示地面网格 自动 线框 导出 保存配方 加载配方 操作提示 左键拖动 旋转 平移视角 滚轮 缩放 滚动 切换 重新 椭圆 栎叶 枫叶 针叶 鳞叶 披针 圆叶 复叶 自然 幼树 古树 风蚀 截顶 修剪 风暴 焦木 已导出 失败 找不到 解析";
@@ -2432,12 +2658,20 @@ int main(int argc, char** argv) {
                         app.inspectorScroll = std::clamp(app.inspectorScroll - static_cast<int>(std::round(ev.wheel.y * 46)),
                                                          0, app.inspectorMaxScroll);
                     } else {
+                        float minD = app.plantMode ? std::max(0.08f, app.plant.recipe.height * 0.6f)
+                                                   : app.recipe.height * 0.25f;
+                        float maxD = app.plantMode ? app.plant.recipe.height * 14.0f
+                                                   : app.recipe.height * 8.0f;
                         app.orbitDistance = std::clamp(app.orbitDistance * (1.0f - ev.wheel.y * 0.1f),
-                                                       app.recipe.height * 0.25f, app.recipe.height * 8.0f);
+                                                       minD, maxD);
                     }
                 } else if (!app.gameMode) {
+                    float minD = app.plantMode ? std::max(0.08f, app.plant.recipe.height * 0.6f)
+                                               : app.recipe.height * 0.25f;
+                    float maxD = app.plantMode ? app.plant.recipe.height * 14.0f
+                                               : app.recipe.height * 8.0f;
                     app.orbitDistance = std::clamp(app.orbitDistance * (1.0f - ev.wheel.y * 0.1f),
-                                                   app.recipe.height * 0.25f, app.recipe.height * 8.0f);
+                                                   minD, maxD);
                 }
             }
         }
