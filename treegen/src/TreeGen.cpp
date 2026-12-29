@@ -162,6 +162,28 @@ float leafProfile(LeafShape shape, float p) noexcept {
     return s;
 }
 
+// 叶缘锯齿位移，对应原版 PD(margin, t, toothDepth)：加在叶半宽上的齿形偏移
+// t 为沿叶长的齿相位（p*齿数 + .19*噪声），depth 为相对叶半宽的齿深
+float leafMarginTooth(LeafMargin m, float t, float depth) noexcept {
+    if (depth <= 0.0f) return 0.0f;
+    float r = t - std::floor(t);
+    switch (m) {
+        case LeafMargin::Serrate:
+            return depth * (r - 0.72f);
+        case LeafMargin::Double:
+            return depth * (0.66f * r + 0.34f * std::fmod(r * 3.0f, 1.0f) - 0.66f);
+        case LeafMargin::Scalloped:
+            return depth * (std::cos(r * kPi) - 0.84f);
+        case LeafMargin::Spiny:
+            return depth * (std::pow(std::fabs(2.0f * r - 1.0f), 0.62f) - 0.64f +
+                            std::pow(std::fabs(2.0f * r - 1.0f), 14.0f) * 0.41f);
+        case LeafMargin::Wavy:
+            return depth * std::cos(t * kPi * 2.0f);
+        default: // Native / Entire
+            return 0.0f;
+    }
+}
+
 // 针叶类叶长校准系数（原版通过枝梢卡片模拟针叶束）
 float leafLengthScale(LeafShape shape) noexcept {
     switch (shape) {
@@ -437,10 +459,13 @@ struct BuildContext {
     // 注：原版 kr=2 依赖 4 象限贴图图集呈现叶形；无贴图时加密一行保留程序化剪影
     void leafCard(const Vec3& base, const Vec3& dir, const Vec3& side, float length,
                   float widthFactor, LeafShape shape, float tint) {
-        int rows = detail >= 1.25f ? 4 : 3;
+        // 有锯齿时加密行数以呈现齿形轮廓；其余维持 LOD 行数
+        int rows = r.margin != LeafMargin::Native ? 6 : (detail >= 1.25f ? 4 : 3);
         Vec3 n = safeNormalize(glm::cross(side, dir));
         // 每叶随机下垂系数 l=(2rand-1)*.12+.085（原版 ti() 与 droop 无关）
         float l = 0.085f + 0.12f * b();
+        // 齿相位噪声偏移：原版 s += PD(margin, p*teeth + .19*r, toothDepth)
+        float toothJitter = b();
         // 颜色（§7.1）：lerp(leaf, tips, (v*.63+.06)*variation)，亮度 .945±.22
         float mixT = std::clamp((rng2.next() * 0.63f + 0.06f) * std::clamp(r.variation, 0.0f, 1.0f), 0.0f, 1.0f);
         float h = 0.945f + b() * 0.22f;
@@ -449,10 +474,26 @@ struct BuildContext {
             float lum = (col.r + col.g + col.b) / 3.0f;
             col = Vec3(lum, lum, lum) * 0.27f + col * 0.73f;
         }
+        // 叶背色（原版背面着色器）：under = underColour * pow(luma, .5-.24*mix²)，mix(col, under, mix)
+        Vec3 backCol = col;
+        if (r.undersideMix > 0.0f) {
+            float lum = glm::dot(col, Vec3(0.2126f, 0.7152f, 0.0722f));
+            Vec3 under = r.underside * std::pow(std::max(0.0f, lum),
+                                                0.5f - 0.24f * r.undersideMix * r.undersideMix);
+            backCol = glm::mix(col, under, std::clamp(r.undersideMix, 0.0f, 1.0f));
+        }
+        // 背面层沿 -n 偏移，与正面分离（渲染端双面渲染无剔除，避免 z 冲突）
+        float backOffset = r.undersideMix > 0.0f ? length * 0.012f : 0.0f;
         uint32_t baseVertex = static_cast<uint32_t>(foliage.mesh.vertices.size());
         for (int i = 0; i <= rows; ++i) {
             float p = static_cast<float>(i) / static_cast<float>(rows);
             float prof = leafProfile(shape, p);
+            // 叶缘锯齿（原版 PD）：齿相位 p*teeth + .19*噪声
+            if (r.margin != LeafMargin::Native) {
+                prof = std::max(0.0f,
+                                prof + leafMarginTooth(r.margin, p * static_cast<float>(r.teeth) + 0.19f * toothJitter,
+                                                       r.toothDepth));
+            }
             for (int j = 0; j <= 2; ++j) {
                 float mm = static_cast<float>(j) - 1.0f; // -1, 0, 1
                 Vec3 pos = base + dir * (length * p) + side * (length * widthFactor * prof * mm);
@@ -466,10 +507,23 @@ struct BuildContext {
                 float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * l +
                             std::sin(kPi * p) * (0.087f + 0.22f * l);
                 pos.y += length * sag;
+                // 斑点（原版 spots）：we=smoothstep01(12*(.47n1+.38n2+.15n3-.69))*spots
+                // 颜色向暗红棕 (0.47,.25,.106) 以 we*.84 混合，亮度 -0.25*we
+                Vec3 c = col;
+                if (r.spots > 0.0f) {
+                    float uu = 0.5f + 0.5f * mm, vv = p;
+                    float n1 = smoothNoise(uu * 6.0f, vv * 6.0f, noiseSeed + 101);
+                    float n2 = smoothNoise(uu * 6.0f + 17.3f, vv * 6.0f + 9.1f, noiseSeed + 102);
+                    float n3 = smoothNoise(uu * 6.0f + 31.7f, vv * 6.0f + 23.9f, noiseSeed + 103);
+                    float x = std::clamp((0.47f * n1 + 0.38f * n2 + 0.15f * n3 - 0.69f) * 12.0f, 0.0f, 1.0f);
+                    float we = x * x * (3.0f - 2.0f * x) * r.spots;
+                    c = glm::mix(c, Vec3(0.47f, 0.25f, 0.106f), we * 0.84f);
+                    c *= 1.0f - 0.25f * we;
+                }
                 Vertex v;
                 v.pos = pos;
                 v.normal = safeNormalize(n + side * (mm * (0.41f + 0.2f * p)) + dir * 0.12f, n);
-                v.color = col;
+                v.color = c;
                 v.uv = Vec2(0.5f + 0.5f * mm, p);
                 v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
                 foliage.pushVertex(v);
@@ -482,6 +536,48 @@ struct BuildContext {
                 uint32_t d = baseVertex + static_cast<uint32_t>((i + 1) * 3 + j);
                 uint32_t c = d + 1;
                 foliage.quad(a, b, c, d);
+            }
+        }
+        // 叶背层：同一网格沿 -n 偏移，用背面公式颜色，wind 与正面逐顶点一致以保证同步摆动
+        if (r.undersideMix > 0.0f) {
+            uint32_t backBase = static_cast<uint32_t>(foliage.mesh.vertices.size());
+            for (int i = 0; i <= rows; ++i) {
+                float p = static_cast<float>(i) / static_cast<float>(rows);
+                float prof = leafProfile(shape, p);
+                if (r.margin != LeafMargin::Native) {
+                    prof = std::max(0.0f,
+                                    prof + leafMarginTooth(r.margin, p * static_cast<float>(r.teeth) + 0.19f * toothJitter,
+                                                           r.toothDepth));
+                }
+                for (int j = 0; j <= 2; ++j) {
+                    float mm = static_cast<float>(j) - 1.0f;
+                    Vec3 pos = base + dir * (length * p) + side * (length * widthFactor * prof * mm);
+                    float deform = length * (widthFactor * (r.leafFold * std::fabs(mm) +
+                                                            r.leafCup * mm * mm * (0.5f + p) +
+                                                            r.leafTwist * mm * p) -
+                                             r.leafCurl * p * p);
+                    pos += n * deform;
+                    float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * l +
+                                std::sin(kPi * p) * (0.087f + 0.22f * l);
+                    pos.y += length * sag;
+                    pos -= n * backOffset;
+                    Vertex v;
+                    v.pos = pos;
+                    v.normal = -n;
+                    v.color = backCol;
+                    v.uv = Vec2(0.5f + 0.5f * mm, p);
+                    v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
+                    foliage.pushVertex(v);
+                }
+            }
+            for (int i = 0; i < rows; ++i) {
+                for (int j = 0; j < 2; ++j) {
+                    uint32_t a = backBase + static_cast<uint32_t>(i * 3 + j);
+                    uint32_t b = a + 1;
+                    uint32_t d = backBase + static_cast<uint32_t>((i + 1) * 3 + j);
+                    uint32_t c = d + 1;
+                    foliage.quad(a, b, c, d);
+                }
             }
         }
         ++leafCount;
@@ -630,6 +726,9 @@ Recipe preset(const std::string& name) {
         r.barkStyle = BarkStyle::Reticulate;
         r.grooveScale = 0.88f; r.grooveDepth = 1.32f; r.lichen = 0.16f; r.scars = 0.37f; // Iy
         r.leafTwist = 0.29f;                                                            // ti 扭转
+        r.margin = LeafMargin::Serrate; r.toothDepth = 0.031f;                          // 叶缘细锯齿（PD）
+        r.spots = 0.082f;                                                               // 叶面斑点
+        r.underside = hexColor("#c3ce98"); r.undersideMix = 0.5f;                       // zy 叶背
         r.crownLower = 1.08f; r.crownUpper = 1.05f; r.crownFork = 0.92f; r.crownTip = -0.1f; // Dy
     } else if (name == "Common Hazel") {
         r.seed = 81590u;
@@ -662,7 +761,7 @@ Recipe preset(const std::string& name) {
         r.crown = CrownProfile{0.69f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.0f};
         r.barkStyle = BarkStyle::Furrowed;
         r.grooveScale = 1.21f; r.grooveDepth = 1.19f; r.scars = 0.38f; // Iy
-        r.leafFold = 0.07f; r.leafCurl = 0.06f;                        // ti
+        r.leafFold = 0.07f; r.leafCurl = 0.06f; r.spots = 0.17f; // ti（Vy["English Oak"] 等效，White Oak 无独立条目）
     }
     return r;
 }
@@ -1114,6 +1213,12 @@ std::string recipeToJson(const Recipe& r) {
     j["leafFold"] = r.leafFold; j["leafCurl"] = r.leafCurl;
     j["curtain"] = r.curtain;
     j["barkStyle"] = static_cast<int>(r.barkStyle);
+    j["margin"] = static_cast<int>(r.margin);
+    j["toothDepth"] = r.toothDepth;
+    j["teeth"] = r.teeth;
+    j["spots"] = r.spots;
+    j["underside"] = vec3ToJson(r.underside);
+    j["undersideMix"] = r.undersideMix;
     j["crownLower"] = r.crownLower; j["crownUpper"] = r.crownUpper;
     j["crownFork"] = r.crownFork; j["crownTip"] = r.crownTip;
     j["crown"]["stem"] = r.crown.stem;
@@ -1164,6 +1269,12 @@ bool recipeFromJson(const std::string& text, Recipe& out, std::string& error) {
         num("crownFork", r.crownFork); num("crownTip", r.crownTip);
         if (j.contains("curtain")) r.curtain = j["curtain"].get<bool>();
         if (j.contains("barkStyle")) r.barkStyle = static_cast<BarkStyle>(j["barkStyle"].get<int>());
+        if (j.contains("margin")) r.margin = static_cast<LeafMargin>(j["margin"].get<int>());
+        if (j.contains("toothDepth")) r.toothDepth = j["toothDepth"].get<float>();
+        if (j.contains("teeth")) r.teeth = j["teeth"].get<int>();
+        if (j.contains("spots")) r.spots = j["spots"].get<float>();
+        if (j.contains("underside")) r.underside = jsonToVec3(j["underside"], r.underside);
+        if (j.contains("undersideMix")) r.undersideMix = j["undersideMix"].get<float>();
         if (j.contains("crown")) {
             const auto& c = j["crown"];
             if (c.contains("stem")) r.crown.stem = c["stem"].get<float>();

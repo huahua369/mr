@@ -35,6 +35,8 @@ enum class LeafShape { Oval, Oak, Maple, Needle, Scale, Lance, Round, Compound }
 enum class TreeHabit { Natural, Sapling, Old, Windswept, Pollarded, Pruned, Storm, Charred };
 // 树皮纹理样式，对应原版 Gk()→Lk 样式表（reticulate 网状 / furrowed 沟壑）
 enum class BarkStyle { Plain, Reticulate, Furrowed };
+// 叶缘形态，对应原版 margin 枚举（native/entire/serrate/double/scalloped/spiny/wavy）
+enum class LeafMargin { Native, Entire, Serrate, Double, Scalloped, Spiny, Wavy };
 
 struct CrownProfile {
     float stem = 0.97f;                       // 主干占树高比例
@@ -102,6 +104,15 @@ struct Recipe {
     float leafCup = 0.0f;
     float leafFold = 0.0f;
     float leafCurl = 0.0f;
+    // 叶缘锯齿，对应原版 margin/toothDepth + 齿数 a.teeth||12
+    LeafMargin margin = LeafMargin::Native;
+    float toothDepth = 0.0f;
+    int teeth = 12;
+    // 叶面斑点，对应原版 spots（暗红棕色斑点的噪声强度）
+    float spots = 0.0f;
+    // 叶背色，对应原版 underside/undersideMix（zy(色, mix) 展开项）
+    Vec3 underside{1.0f, 1.0f, 1.0f};
+    float undersideMix = 0.0f;
     // 垂枝形态（Weeping Willow / w.curtain，原版主循环 qt 分支）
     bool curtain = false;
     // 冠形三作用点修正，对应原版 Vy Dy(lower, upper, fork, tip)
