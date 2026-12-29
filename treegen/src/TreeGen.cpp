@@ -13,7 +13,8 @@ namespace {
 
 using json = nlohmann::json;
 constexpr float kPi = 3.14159265358979323846f;
-constexpr float kGoldenAngle = 2.39996322972865332f; // 137.508°，TreeGen.html 主枝/叶序角
+constexpr float kTau = 6.28318530717958647692f;
+constexpr float kGoldenAngle = 2.39996322972865332f; // 137.508°，TreeGen.html 叶序角
 
 json vec3ToJson(const Vec3& v) { return json::array({v.x, v.y, v.z}); }
 Vec3 jsonToVec3(const json& j, const Vec3& fallback) {
@@ -23,7 +24,7 @@ Vec3 jsonToVec3(const json& j, const Vec3& fallback) {
 
 float fract(float x) noexcept { return x - std::floor(x); }
 
-// 与 TreeGen.html h6/g6 一致的双线性值噪声
+// 与 TreeGen.html 一致的双线性值噪声
 float hashNoise(float x, float y, int seed) noexcept {
     float v = std::sin(x * 127.1f + y * 311.7f + seed * 74.7f) * 43758.5453f;
     return fract(v);
@@ -33,7 +34,7 @@ float smoothNoise(float x, float y, int seed) noexcept {
     int xi = static_cast<int>(std::floor(x));
     int yi = static_cast<int>(std::floor(y));
     float fx = x - static_cast<float>(xi);
-    float fy = y - static_cast<int>(std::floor(y));
+    float fy = y - static_cast<float>(yi);
     float sx = fx * fx * (3.0f - 2.0f * fx);
     float sy = fy * fy * (3.0f - 2.0f * fy);
     float a = hashNoise(static_cast<float>(xi), static_cast<float>(yi), seed);
@@ -43,6 +44,12 @@ float smoothNoise(float x, float y, int seed) noexcept {
     float l0 = a + (b - a) * sx;
     float l1 = c + (d - c) * sx;
     return l0 + (l1 - l0) * sy;
+}
+
+Vec3 safeNormalize(const Vec3& v, const Vec3& fallback = Vec3(0.0f, 1.0f, 0.0f)) noexcept {
+    float len2 = glm::dot(v, v);
+    if (!(len2 > 1e-12f)) return fallback;
+    return v / std::sqrt(len2);
 }
 
 Vec3 samplePath(const std::vector<Vec3>& path, float t) noexcept {
@@ -63,6 +70,12 @@ Vec3 pathTangent(const std::vector<Vec3>& path, float t) noexcept {
     return len > 1e-6f ? d / len : Vec3(0.0f, 1.0f, 0.0f);
 }
 
+float pathLength(const std::vector<Vec3>& path) noexcept {
+    float total = 0.0f;
+    for (size_t i = 1; i < path.size(); ++i) total += glm::length(path[i] - path[i - 1]);
+    return total;
+}
+
 std::vector<Vec3> catmullRomResample(const std::vector<Vec3>& src, int count) noexcept {
     if (src.size() < 2 || count <= 0) return src;
     std::vector<Vec3> out;
@@ -72,11 +85,10 @@ std::vector<Vec3> catmullRomResample(const std::vector<Vec3>& src, int count) no
         float u = static_cast<float>(i) / static_cast<float>(count) * static_cast<float>(n);
         int seg = std::min(static_cast<int>(u), n - 1);
         float t = u - static_cast<float>(seg);
-        Vec3 p0 = src[std::max(0, seg - 1)];
-        Vec3 p1 = src[seg];
-        Vec3 p2 = src[seg + 1];
-        Vec3 p3 = src[std::min(n, seg + 2)];
-        // 向心 Catmull-Rom 的均匀张力近似，与 TreeGen 的 Fc(V).getPoints(m) 等价用途
+        Vec3 p0 = src[static_cast<size_t>(std::max(0, seg - 1))];
+        Vec3 p1 = src[static_cast<size_t>(seg)];
+        Vec3 p2 = src[static_cast<size_t>(seg + 1)];
+        Vec3 p3 = src[static_cast<size_t>(std::min(n, seg + 2))];
         Vec3 p = 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
                          (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t * t +
                          (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t * t * t);
@@ -104,12 +116,70 @@ struct MeshBuilder {
     }
 };
 
+// 叶片最大半宽比例，对应 TreeGen.html 中 gr[shape]
+float leafWidthFactor(LeafShape shape) noexcept {
+    switch (shape) {
+        case LeafShape::Oval: return 0.33f;
+        case LeafShape::Oak: return 0.345f;
+        case LeafShape::Maple: return 0.54f;
+        case LeafShape::Needle: return 0.095f;
+        case LeafShape::Scale: return 0.14f;
+        case LeafShape::Lance: return 0.16f;
+        case LeafShape::Round: return 0.44f;
+        case LeafShape::Compound: return 0.36f;
+    }
+    return 0.33f;
+}
+
+// 叶片轮廓宽度函数（0..1 沿叶长），程序化模拟原版叶片贴图剪影
+float leafProfile(LeafShape shape, float p) noexcept {
+    p = std::clamp(p, 0.0f, 1.0f);
+    float s = std::sin(kPi * p);
+    if (s < 0.0f) s = 0.0f;
+    switch (shape) {
+        case LeafShape::Oval:
+            return std::pow(s, 0.62f);
+        case LeafShape::Oak: {
+            float lobes = 0.72f + 0.28f * std::cos(9.0f * kPi * p + 0.6f);
+            return std::pow(s, 0.52f) * lobes;
+        }
+        case LeafShape::Maple: {
+            float lobes = 0.64f + 0.36f * std::cos(7.0f * kPi * p - 0.9f);
+            return std::pow(s, 0.42f) * lobes;
+        }
+        case LeafShape::Needle:
+        case LeafShape::Scale:
+            return std::pow(s, 0.35f);
+        case LeafShape::Lance:
+            return std::pow(s, 0.85f);
+        case LeafShape::Round:
+            return std::sqrt(s);
+        case LeafShape::Compound: {
+            float pinnae = 0.60f + 0.40f * std::fabs(std::sin(9.0f * kPi * p));
+            return std::pow(s, 0.5f) * pinnae;
+        }
+    }
+    return s;
+}
+
+// 针叶类叶长校准系数（原版通过枝梢卡片模拟针叶束）
+float leafLengthScale(LeafShape shape) noexcept {
+    switch (shape) {
+        case LeafShape::Needle: return 0.58f;
+        case LeafShape::Scale: return 0.34f;
+        case LeafShape::Lance: return 0.80f;
+        default: return 1.0f;
+    }
+}
+
 struct BuildContext {
     const Recipe& r;
     Rng& rng;
     Rng& rng2;
-    float detail;
+    float detail;   // 几何细节倍率（1=完整，<1 为 LOD）
+    int level;      // 2 常规，3 特写
     int noiseSeed;
+    float height;
     MeshBuilder wood;
     MeshBuilder foliage;
     std::vector<Capsule>& colliders;
@@ -120,114 +190,155 @@ struct BuildContext {
     float y() noexcept { return rng.signedNext(); }
     float b() noexcept { return rng2.signedNext(); }
 
-    // 主干/枝条/分叉的管状挤出，对应 TreeGen.html 的 Me()
+    // 半径曲线：对应 Me() 中 $e+(1-$e)*pow(1-n, exp)
+    float profileRadius(float baseRadius, float n, int depth) const noexcept {
+        if (depth >= 3) {
+            float tip = std::clamp(r.tipRadius, 0.01f, 0.5f);
+            return baseRadius * (tip + (1.0f - tip) * std::pow(std::max(0.0f, 1.0f - n), 0.86f));
+        }
+        float tip = std::clamp(r.tipRadius, 0.01f, 0.5f);
+        float collar = depth > 0 ? 1.0f + 0.28f * std::exp(-15.0f * n) : 1.0f;
+        float taper = depth > 0 ? tip + (1.0f - tip) * std::pow(std::max(0.0f, 1.0f - n), 0.86f)
+                                : 0.027f + (1.0f - 0.027f) * std::pow(std::max(0.0f, 1.0f - n), 0.76f);
+        return baseRadius * collar * taper;
+    }
+
+    // 管状网格，对应 TreeGen.html 的 Me()
+    // 返回路径点；depth: 0 主干，1 主枝，2 分叉，3 末梢小枝
     std::vector<Vec3> tube(const Vec3& start, const Vec3& dir, float baseRadius, int segments,
                            int sides, int depth, float arch, float collar, float phase) {
-        segments = std::max(3, static_cast<int>(std::round(segments * detail)));
-        sides = std::clamp(static_cast<int>(std::round(sides * detail)), 4, 48);
+        segments = std::max(2, segments);
+        sides = std::max(3, sides);
         float len = glm::length(dir);
         if (len < 1e-4f) return {start, start + Vec3(0.0f, 0.01f, 0.0f)};
         Vec3 unitDir = dir / len;
-        Vec3 ref = std::abs(unitDir.y) > 0.95f ? Vec3(0.0f, 0.0f, 1.0f) : Vec3(0.0f, 1.0f, 0.0f);
-        Vec3 sideVec = glm::normalize(glm::cross(unitDir, ref));
+        Vec3 sideRef = safeNormalize(glm::cross(unitDir, Vec3(0.0f, 1.0f, 0.0f)), Vec3(1.0f, 0.0f, 0.0f));
         float tw = r.twist * (depth == 0 ? 0.017f : 0.075f);
         float bend = r.bend;
 
-        std::vector<Vec3> path;
-        path.reserve(static_cast<size_t>(segments) + 1);
-        path.push_back(start);
+        std::vector<Vec3> raw;
+        raw.reserve(static_cast<size_t>(segments) + 1);
+        raw.push_back(start);
         for (int n = 1; n <= segments; ++n) {
-            float t = static_cast<float>(n) / static_cast<float>(segments);
-            Vec3 p = start + dir * t;
-            p.y += len * arch * std::sin(kPi * t);
-            p += sideVec * (len * tw * (std::sin(5.0f * t + phase) - std::sin(phase)) * 0.65f);
+            float i = static_cast<float>(n) / static_cast<float>(segments);
+            Vec3 p = start + dir * i;
+            p.y += len * arch * std::sin(kPi * i);
+            p += sideRef * (len * tw * (std::sin(5.0f * i + phase) - std::sin(phase)) * 0.65f);
             if (depth == 0) {
-                p += radial(phase + 6.0f * t) * (len * bend * 0.098f * t);
-                p += radial(phase + 8.0f * t) * (len * bend * 0.022f *
-                           (std::sin(8.0f * t + phase) - std::sin(phase)));
+                p += radial(phase + 6.0f * i) * (len * bend * 0.098f * i);
             }
-            p += Vec3(y(), y() * 0.6f, y()) * (len * tw * 0.32f * (depth == 0 ? bend : 1.0f));
-            path.push_back(p);
+            float lateral = (depth ? 1.0f : bend) * len * tw * 0.32f;
+            p += Vec3(y(), y() * 0.6f, y()) * lateral;
+            if (depth == 0) {
+                p.x += len * (std::sin(8.0f * i + phase) - std::sin(phase)) * 0.022f * bend;
+            }
+            raw.push_back(p);
         }
 
-        // 拉普拉斯平滑，对应 Me() 中的 0.48/0.26/0.26
+        // 拉普拉斯平滑（主干/主枝/分叉），对应 Me() 中 0.48/0.26/0.26
         if (depth < 3) {
-            std::vector<Vec3> copy = path;
+            std::vector<Vec3> copy = raw;
             for (int t = 1; t < segments; ++t) {
-                Vec3 sm = copy[t] * 0.48f + copy[t - 1] * 0.26f + copy[t + 1] * 0.26f;
-                path[t] = sm;
+                raw[static_cast<size_t>(t)] = copy[static_cast<size_t>(t)] * 0.48f +
+                                              copy[static_cast<size_t>(t - 1)] * 0.26f +
+                                              copy[static_cast<size_t>(t + 1)] * 0.26f;
             }
         }
-        if (depth == 0) {
-            int target = std::min(160, std::max(segments, static_cast<int>(segments * 2 * detail)));
-            path = catmullRomResample(path, target);
-        }
-        segments = static_cast<int>(path.size()) - 1;
 
-        std::vector<float> arc(static_cast<size_t>(segments) + 1, 0.0f);
-        for (int i = 1; i <= segments; ++i) {
+        // 主干额外 Catmull-Rom 重采样，对应 Me() 中 !_ 分支
+        std::vector<Vec3> path;
+        if (depth == 0) {
+            int target = std::max(8, static_cast<int>(std::round(static_cast<float>(segments) *
+                                                                 (level == 3 ? 4.0f : 2.0f) *
+                                                                 std::clamp(detail, 0.35f, 1.0f))));
+            path = catmullRomResample(raw, target);
+        } else {
+            path = std::move(raw);
+        }
+        int m = static_cast<int>(path.size()) - 1;
+        if (m < 1) return path;
+
+        std::vector<float> arc(static_cast<size_t>(m) + 1, 0.0f);
+        for (int i = 1; i <= m; ++i) {
             arc[static_cast<size_t>(i)] = arc[static_cast<size_t>(i - 1)] +
                                           glm::length(path[static_cast<size_t>(i)] - path[static_cast<size_t>(i - 1)]);
         }
 
-        float tip = std::clamp(r.tipRadius, 0.01f, 0.5f);
-        float loops = std::clamp(2.0f * kPi * baseRadius / (0.9f * r.barkScale), 1.0f, 12.0f);
-        float tileHeight = std::max(0.25f, baseRadius * 6.0f * r.barkScale);
-        float phaseNorm = fract(phase / (2.0f * kPi));
+        float loops = std::clamp(std::round(kTau * baseRadius / (0.91f * std::max(0.05f, r.barkScale))), 1.0f, 16.0f);
+        float tileHeight = std::max(0.15f, std::min(1.14f * r.barkScale, kTau * baseRadius * 1.6f));
+        float phaseNorm = fract(phase / kTau);
         uint32_t baseVertex = static_cast<uint32_t>(wood.mesh.vertices.size());
 
-        Vec3 prevU = glm::normalize(glm::cross(pathTangent(path, 0.0f),
-                                               std::abs(pathTangent(path, 0.0f).y) > 0.95f
-                                                   ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f)));
-        for (int i = 0; i <= segments; ++i) {
-            float n = static_cast<float>(i) / static_cast<float>(segments);
+        Vec3 t0 = pathTangent(path, 0.0f);
+        Vec3 prevU = safeNormalize(glm::cross(t0, std::abs(t0.y) > 0.95f ? Vec3(1.0f, 0.0f, 0.0f)
+                                                                        : Vec3(0.0f, 1.0f, 0.0f)),
+                                   Vec3(1.0f, 0.0f, 0.0f));
+        int collarExtra2 = 0;
+        (void)collarExtra2;
+
+        for (int e = 0; e <= m; ++e) {
+            float n = static_cast<float>(e) / static_cast<float>(m);
             Vec3 tangent = pathTangent(path, n);
-            // 平行输运截面基，避免沿弯曲枝条发生扭转翻转
             Vec3 U = prevU - tangent * glm::dot(prevU, tangent);
             if (glm::length(U) < 1e-4f) {
-                U = glm::cross(tangent, std::abs(tangent.y) > 0.95f
-                                            ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f));
+                U = glm::cross(tangent, std::abs(tangent.y) > 0.95f ? Vec3(1.0f, 0.0f, 0.0f)
+                                                                    : Vec3(0.0f, 1.0f, 0.0f));
             }
-            U = glm::normalize(U);
-            Vec3 V = glm::normalize(glm::cross(tangent, U));
+            if (glm::length(U) < 1e-4f) U = Vec3(1.0f, 0.0f, 0.0f);
+            U = safeNormalize(U, Vec3(1.0f, 0.0f, 0.0f));
+            Vec3 V = safeNormalize(glm::cross(tangent, U), Vec3(0.0f, 0.0f, 1.0f));
             prevU = U;
 
-            float profile = tip + (1.0f - tip) * std::pow(std::max(0.0f, 1.0f - n), 0.76f);
-            float collarFactor = collar > 0.0f ? 1.0f + 0.28f * std::exp(-15.0f * n) : 1.0f;
-            float flareFactor = depth == 0 ? r.flare * std::exp(-20.0f * n) : 0.0f;
+            float o = profileRadius(baseRadius, n, depth);
+            if (collar > 0.0f) o = baseRadius * collar + o * (1.0f - collar);
+            float flare = depth == 0 ? r.flare * std::exp(-20.0f * n) : 0.0f;
 
             for (int j = 0; j <= sides; ++j) {
-                float s = static_cast<float>(j) / static_cast<float>(sides) * 2.0f * kPi;
+                float s = static_cast<float>(j) / static_cast<float>(sides) * kTau;
                 Vec3 radialDir = U * std::cos(s) + V * std::sin(s);
-                float barkRidge = 0.029f * std::sin(13.0f * s + 5.0f * n + phase) +
-                                  0.019f * std::sin(9.0f * s - 6.0f * n + phase) +
-                                  r.ridges * 0.045f * (smoothNoise(s * 2.0f, n * 8.0f, noiseSeed) - 0.5f);
-                float buttress = flareFactor * (0.65f + 0.35f * std::cos(5.0f * s + phase));
-                float rad = baseRadius * profile * collarFactor * std::max(0.25f, 1.0f + barkRidge + buttress);
-                Vec3 pos = path[static_cast<size_t>(i)] + radialDir * rad;
-                pos.y = std::max(-0.08f * r.radius, pos.y);
+
+                float barkFold = 0.029f * std::sin(13.0f * s + 5.0f * n + phase) +
+                                 0.019f * std::sin(9.0f * s - 6.0f * n + phase);
+                float smallNoise = 0.0f;
+                if (depth == 0) {
+                    smallNoise = 0.012f * std::sin(23.0f * s + std::sin(9.0f * n + phase) * 2.0f +
+                                                   std::sin(41.0f * n)) +
+                                 0.007f * std::sin(29.0f * s + n * 25.0f + phase) +
+                                 0.003f * std::cos(s * 44.0f + 12.0f * n);
+                }
+                smallNoise += r.ridges * 0.022f * (smoothNoise(s * 2.0f, n * 7.0f, noiseSeed) - 0.5f);
+                float mul = 1.0f + 0.056f * std::sin(5.0f * s + 3.0f * n) +
+                            0.035f * std::cos(3.0f * s - 2.0f * n) + barkFold + smallNoise;
+                if (flare > 0.0f) mul += flare * (1.0f + 0.56f * std::cos(9.0f * s + 2.0f * n));
+                mul = std::max(0.25f, mul);
+
+                Vec3 pos = path[static_cast<size_t>(e)] + radialDir * (o * mul);
+                if (depth == 0) pos.y = std::max(pos.y, -0.02f * r.radius);
 
                 float youngMix = depth >= 2 ? smoothstep(0.2f, 0.95f, n) * 0.62f
                                             : smoothstep(0.35f, 1.0f, n) * 0.12f;
                 Vec3 col = glm::mix(r.bark, r.youngBark, youngMix);
-                float lichenNoise = smoothNoise(s * 1.7f + 3.0f, n * 14.0f, noiseSeed + 17);
-                float lichen = depth == 0 ? r.lichen * std::exp(-3.2f * n) * smoothstep(0.35f, 0.75f, lichenNoise) : 0.0f;
-                col = glm::mix(col, Vec3(0.49f, 0.54f, 0.42f), lichen * 0.65f);
-                float shade = 0.88f + 0.18f * smoothNoise(s * 3.0f, n * 11.0f, noiseSeed + 5);
+                if (depth == 0) {
+                    float lichenNoise = smoothNoise(s * 1.7f + 3.0f, n * 14.0f, noiseSeed + 17);
+                    float lichen = r.lichen * std::exp(-3.2f * n) * smoothstep(0.35f, 0.75f, lichenNoise);
+                    col = glm::mix(col, Vec3(0.49f, 0.54f, 0.42f), lichen * 0.55f);
+                }
+                float shade = (0.62f + 0.38f * std::min(1.0f, n * 7.0f)) *
+                              (0.88f + 0.16f * smoothNoise(s * 3.0f, n * 11.0f, noiseSeed + 5));
                 col *= shade;
 
                 Vertex v;
                 v.pos = pos;
-                v.normal = glm::normalize(radialDir + tangent * (0.02f * barkRidge));
+                v.normal = safeNormalize(radialDir + tangent * (0.02f * barkFold), radialDir);
                 v.color = col;
                 v.uv = Vec2(static_cast<float>(j) / static_cast<float>(sides) * loops,
-                            arc[static_cast<size_t>(i)] / tileHeight + phaseNorm);
+                            arc[static_cast<size_t>(e)] / tileHeight + phaseNorm);
                 v.wind = Vec4(std::clamp(pos.y / std::max(1.0f, r.height), 0.0f, 1.0f), phaseNorm,
                               r.windFlex * (depth == 0 ? 0.45f : 1.0f), r.height);
                 wood.pushVertex(v);
             }
         }
-        for (int i = 0; i < segments; ++i) {
+        for (int i = 0; i < m; ++i) {
             for (int j = 0; j < sides; ++j) {
                 uint32_t a = baseVertex + static_cast<uint32_t>(i * (sides + 1) + j);
                 uint32_t b = a + 1;
@@ -238,46 +349,51 @@ struct BuildContext {
         }
         ++branchCount;
         skeleton.push_back(SkeletonNode{start, path.back(), baseRadius, depth});
-        if (depth <= 1 && baseRadius > 0.035f) {
+        if (depth <= 1 && baseRadius > 0.03f) {
             colliders.push_back(Capsule{start, path.back(), baseRadius * 0.85f});
         }
         return path;
     }
 
-    // 参数化叶片卡片，对应 TreeGen.html ei()/Nr() 的叶形曲面
+    // 叶片卡片，对应 TreeGen.html ti()/Nr() 的叶片几何与倾垂
     void leafCard(const Vec3& base, const Vec3& dir, const Vec3& side, float length,
-                  float shapeWidth, float fingers, float phase, float tint) {
-        int rows = std::clamp(static_cast<int>(std::round(4 * detail)), 2, 6);
-        int cols = std::clamp(static_cast<int>(std::round(3 * detail)), 2, 5);
-        Vec3 n = glm::normalize(glm::cross(side, dir));
-        Vec3 tipCol = glm::mix(r.tips, r.leaf, 0.25f);
-        Vec3 leafCol = glm::mix(r.leaf, tipCol, 0.25f + 0.35f * tint) * (0.86f + 0.26f * tint);
+                  float widthFactor, LeafShape shape, float tint) {
+        // 3 行 × 3 列，程序化剪影；比原版 2 行卡片多一圈以形成叶形轮廓
+        int rows = detail >= 1.25f ? 4 : 3;
+        Vec3 n = safeNormalize(glm::cross(side, dir));
+        float h = 0.945f + (tint * 2.0f - 1.0f) * 0.20f;
+        float variation = r.variation;
+        float mixT = std::clamp((0.06f + std::fabs(tint) * 0.63f) * variation * 1.15f, 0.0f, 0.85f);
+        Vec3 col = glm::mix(r.leaf, r.tips, mixT) * h;
+        if (shape == LeafShape::Needle || shape == LeafShape::Scale) {
+            float l = (col.r + col.g + col.b) / 3.0f;
+            col = Vec3(l, l, l) * 0.27f + col * 0.73f;
+        }
         uint32_t baseVertex = static_cast<uint32_t>(foliage.mesh.vertices.size());
         for (int i = 0; i <= rows; ++i) {
-            float u = static_cast<float>(i) / static_cast<float>(rows);
-            float profile = std::sin(kPi * std::pow(u, 0.72f)) *
-                            (1.0f + 0.13f * std::sin(fingers * kPi * u + phase));
-            for (int j = 0; j <= cols; ++j) {
-                float f = (static_cast<float>(j) / static_cast<float>(cols) - 0.5f) * 2.0f; // -1..1
-                float lateral = f * shapeWidth * length * profile;
-                float fold = 0.085f * length * std::sin(kPi * u) * (1.0f - std::abs(f));
-                Vec3 pos = base + dir * (u * length) + side * lateral + n * fold;
-                pos.y -= length * (u * u * (0.16f + r.droop * 0.28f) + 0.045f * std::abs(f) * u);
+            float p = static_cast<float>(i) / static_cast<float>(rows);
+            float prof = leafProfile(shape, p);
+            for (int j = 0; j <= 2; ++j) {
+                float mm = static_cast<float>(j) - 1.0f; // -1, 0, 1
+                Vec3 pos = base + dir * (length * p) + side * (length * widthFactor * prof * mm);
+                // 与 ti() 一致的叶面下垂/中拱/两侧上翘
+                float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * r.droop * 0.85f +
+                            std::sin(kPi * p) * (0.087f + r.droop * 0.20f);
+                pos.y += length * sag;
                 Vertex v;
                 v.pos = pos;
-                v.normal = glm::normalize(n + side * (f * 0.24f));
-                v.color = glm::mix(leafCol, tipCol, u * 0.42f + 0.12f * std::abs(f));
-                v.uv = Vec2(0.5f + 0.5f * f, u);
-                v.wind = Vec4(0.28f + 0.72f * u, fract(phase * 0.15915f + u * 0.15f),
-                              r.windFlex, length);
+                v.normal = safeNormalize(n + side * (mm * (0.41f + 0.2f * p)) + dir * 0.12f, n);
+                v.color = col;
+                v.uv = Vec2(0.5f + 0.5f * mm, p);
+                v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
                 foliage.pushVertex(v);
             }
         }
         for (int i = 0; i < rows; ++i) {
-            for (int j = 0; j < cols; ++j) {
-                uint32_t a = baseVertex + static_cast<uint32_t>(i * (cols + 1) + j);
+            for (int j = 0; j < 2; ++j) {
+                uint32_t a = baseVertex + static_cast<uint32_t>(i * 3 + j);
                 uint32_t b = a + 1;
-                uint32_t d = baseVertex + static_cast<uint32_t>((i + 1) * (cols + 1) + j);
+                uint32_t d = baseVertex + static_cast<uint32_t>((i + 1) * 3 + j);
                 uint32_t c = d + 1;
                 foliage.quad(a, b, c, d);
             }
@@ -285,67 +401,36 @@ struct BuildContext {
         ++leafCount;
     }
 
-    // 沿枝条喷布叶片，对应 TreeGen.html gi()/ui()/si()
-    void leafSpray(const std::vector<Vec3>& branch, float startT, int count, float sizeScale,
-                   bool coniferSpray, float phaseOffset) {
-        count = std::max(0, static_cast<int>(std::round(count * detail)));
-        float o = r.height / 10.0f;
-        float width = coniferSpray ? 0.14f : 0.34f;
-        float fingers = coniferSpray ? 3.0f : 9.0f;
+    // 沿末梢小枝喷布叶片，对应 TreeGen.html 的 ui()
+    void leafSpray(const std::vector<Vec3>& twig, int count, float leafScale, bool conifer) {
+        if (count <= 0 || twig.size() < 2) return;
+        Vec3 shootDir = twig.back() - twig.front();
+        float shootLen = glm::length(shootDir);
+        if (shootLen < 1e-4f) return;
+        Vec3 li = shootDir / shootLen;
+        float O = height / 10.0f;
+        float wf = leafWidthFactor(r.leafShape);
+        float lscale = leafLengthScale(r.leafShape);
+        float startF = 0.045f;
+        float baseSize = O * r.leafSize * (conifer ? 1.36f : 1.0f) * lscale;
         for (int i = 0; i < count; ++i) {
-            float a = startT + (1.0f - startT) * (static_cast<float>(i) + rng.next()) / std::max(1, count);
-            Vec3 pos = samplePath(branch, std::clamp(a, 0.0f, 1.0f));
-            Vec3 tangent = pathTangent(branch, std::clamp(a, 0.0f, 1.0f));
-            Vec3 ref = std::abs(tangent.y) > 0.95f ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f);
-            Vec3 side = glm::normalize(glm::cross(tangent, ref));
-            float rot = static_cast<float>(i) * kGoldenAngle + 0.15f * b() + phaseOffset;
-            Vec3 rotated = side * std::cos(rot) + glm::cross(tangent, side) * std::sin(rot);
-            Vec3 normal = glm::cross(tangent, rotated);
-            Vec3 leafDir = glm::normalize(tangent * 0.58f + rotated * 0.84f + normal * (0.12f * b()));
-            Vec3 leafSide = glm::normalize(glm::cross(leafDir, normal));
-            float c = static_cast<float>(i) / std::max(1, count - 1);
-            float curve = coniferSpray ? (0.55f + 0.45f * std::sin(kPi * c))
-                                       : (0.62f + 2.05f * std::pow(std::sin(kPi * c), 0.62f));
-            float length = o * r.leafSize * curve * (1.0f + 0.13f * b()) * sizeScale;
-            if (coniferSpray) {
-                // 针叶/鳞叶更窄且更长，呈羽状喷簇
-                length *= 1.65f;
-                width = 0.11f;
-                fingers = 1.0f;
-            }
-            leafCard(pos, leafDir, leafSide, length, width, fingers,
-                     phaseOffset + static_cast<float>(i) * 0.77f, b() * 0.5f + 0.5f);
+            float t = startF + (1.0f - startF) * (static_cast<float>(i) + rng.next()) / static_cast<float>(count);
+            t = std::clamp(t, 0.0f, 1.0f);
+            Vec3 pos = samplePath(twig, t);
+            float ang = static_cast<float>(i) * kGoldenAngle + b() * 0.46f;
+            Vec3 leafDir = safeNormalize(Vec3(std::sin(ang), b() * 0.74f + 0.39f - r.droop, std::cos(ang)) +
+                                         li * 0.47f);
+            Vec3 leafSide = Vec3(-std::sin(ang), 0.0f, std::cos(ang));
+            // 绕叶轴随机旋转，对应 Qn.applyAxisAngle(Zn, b()*.97)
+            float spin = b() * 0.97f;
+            leafSide = safeNormalize(leafSide * std::cos(spin) +
+                                     glm::cross(leafDir, leafSide) * std::sin(spin), Vec3(1.0f, 0.0f, 0.0f));
+            float len = baseSize * (1.0f + b() * 0.31f);
+            float tint = std::clamp(leafScale * 0.62f + (b() * 0.5f + 0.5f) * 0.38f, 0.0f, 1.0f);
+            leafCard(pos, leafDir, leafSide, std::max(0.02f, len), wf, r.leafShape, tint);
         }
     }
 };
-
-float leafShapeWidth(LeafShape shape) noexcept {
-    switch (shape) {
-        case LeafShape::Oval: return 0.35f;
-        case LeafShape::Oak: return 0.38f;
-        case LeafShape::Maple: return 0.52f;
-        case LeafShape::Needle: return 0.11f;
-        case LeafShape::Scale: return 0.18f;
-        case LeafShape::Lance: return 0.14f;
-        case LeafShape::Round: return 0.44f;
-        case LeafShape::Compound: return 0.40f;
-    }
-    return 0.35f;
-}
-
-float leafShapeFingers(LeafShape shape) noexcept {
-    switch (shape) {
-        case LeafShape::Oval: return 5.0f;
-        case LeafShape::Oak: return 9.0f;
-        case LeafShape::Maple: return 7.0f;
-        case LeafShape::Needle: return 1.0f;
-        case LeafShape::Scale: return 2.0f;
-        case LeafShape::Lance: return 3.0f;
-        case LeafShape::Round: return 5.0f;
-        case LeafShape::Compound: return 11.0f;
-    }
-    return 5.0f;
-}
 
 } // namespace
 
@@ -369,62 +454,80 @@ float smoothstep(float a, float b, float x) noexcept {
 }
 
 std::vector<std::string> presetNames() {
-    return {"European Oak", "Sitka Spruce", "Silver Birch", "Sycamore Maple",
+    return {"White Oak", "Sitka Spruce", "Downy Birch", "Sycamore Maple",
             "Aleppo Pine", "Japanese Cedar", "Weeping Willow", "Common Hazel", "Giant Sequoia"};
 }
 
 Recipe preset(const std::string& name) {
     Recipe r;
     r.name = name;
-    if (name == "Sitka Spruce") { // TreeGen Ct["Sitka Spruce"] / xt
+    if (name == "European Oak") {
+        return preset("White Oak");
+    }
+    if (name == "Silver Birch") {
+        return preset("Downy Birch");
+    }
+    if (name == "Sitka Spruce") { // Ct["Sitka Spruce"] St(81512,...)
+        r.seed = 81512u;
         r.species = "Picea sitchensis"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
         r.height = 29.0f; r.radius = 0.68f; r.start = 0.115f; r.spread = 0.226f; r.lift = 0.31f;
         r.branches = 52; r.forks = 7; r.bend = 0.082f; r.twist = 0.17f; r.droop = 0.19f;
-        r.density = 1.12f; r.leafSize = 0.182f; r.lean = 0.02f; r.flare = 0.28f;
-        r.bark = Vec3(0.36f, 0.27f, 0.22f); r.youngBark = Vec3(0.45f, 0.36f, 0.28f);
-        r.leaf = Vec3(0.12f, 0.28f, 0.20f); r.tips = Vec3(0.36f, 0.55f, 0.40f);
-        r.crown = CrownProfile{1.0f, {0.89f, 0.96f, 0.66f, 0.35f, 0.052f}, -0.21f, 1.14f, true, 8, 0.0f};
-    } else if (name == "Silver Birch") {
-        r.species = "Betula pendula"; r.leafShape = LeafShape::Oval;
+        r.density = 1.12f; r.leafSize = 0.182f; r.lean = 0.0f; r.flare = 0.28f;
+        r.bark = Vec3(0.420f, 0.333f, 0.286f); r.youngBark = Vec3(0.52f, 0.42f, 0.34f);
+        r.leaf = Vec3(0.157f, 0.325f, 0.259f); r.tips = Vec3(0.478f, 0.651f, 0.541f);
+        r.ridges = 1.42f; r.barkScale = 0.94f; r.lichen = 0.25f; r.variation = 0.28f;
+        r.crown = CrownProfile{1.0f, {0.89f, 0.96f, 0.66f, 0.35f, 0.052f}, -0.21f, 1.14f, true, 0, 0.0f};
+    } else if (name == "Downy Birch") { // St(81576,...)
+        r.seed = 81576u;
+        r.species = "Betula pubescens"; r.leafShape = LeafShape::Oval;
         r.height = 14.0f; r.radius = 0.245f; r.start = 0.23f; r.spread = 0.338f; r.lift = 0.73f;
         r.branches = 18; r.forks = 8; r.bend = 0.44f; r.twist = 0.49f; r.droop = 0.42f;
-        r.density = 1.30f; r.leafSize = 0.148f; r.flare = 0.22f; r.ridges = 0.75f; r.lichen = 0.12f;
-        r.bark = Vec3(0.78f, 0.76f, 0.70f); r.youngBark = Vec3(0.86f, 0.85f, 0.78f);
-        r.leaf = Vec3(0.24f, 0.44f, 0.14f); r.tips = Vec3(0.66f, 0.76f, 0.28f);
+        r.density = 1.30f; r.leafSize = 0.148f; r.flare = 0.22f;
+        r.ridges = 0.75f; r.barkScale = 0.97f; r.lichen = 0.12f; r.variation = 0.30f;
+        r.bark = Vec3(0.831f, 0.808f, 0.761f); r.youngBark = Vec3(0.88f, 0.86f, 0.80f);
+        r.leaf = Vec3(0.322f, 0.459f, 0.180f); r.tips = Vec3(0.710f, 0.776f, 0.333f);
         r.crown = CrownProfile{0.86f, {0.88f, 0.99f, 0.78f, 0.57f, 0.21f}, 0.09f, 0.79f, false, 0, 0.0f};
-    } else if (name == "Sycamore Maple") {
+    } else if (name == "Sycamore Maple") { // St(81596,...)
+        r.seed = 81596u;
         r.species = "Acer pseudoplatanus"; r.leafShape = LeafShape::Maple;
         r.height = 19.0f; r.radius = 0.57f; r.start = 0.25f; r.spread = 0.495f; r.lift = 0.70f;
         r.branches = 19; r.forks = 8; r.bend = 0.31f; r.twist = 0.52f; r.droop = 0.26f;
         r.density = 1.32f; r.leafSize = 0.21f; r.flare = 0.36f;
-        r.bark = Vec3(0.44f, 0.42f, 0.40f); r.youngBark = Vec3(0.58f, 0.56f, 0.50f);
-        r.leaf = Vec3(0.20f, 0.39f, 0.16f); r.tips = Vec3(0.62f, 0.72f, 0.30f);
+        r.ridges = 1.25f; r.barkScale = 0.82f; r.lichen = 0.46f; r.variation = 0.31f;
+        r.bark = Vec3(0.518f, 0.498f, 0.482f); r.youngBark = Vec3(0.62f, 0.60f, 0.55f);
+        r.leaf = Vec3(0.271f, 0.427f, 0.204f); r.tips = Vec3(0.694f, 0.773f, 0.361f);
         r.crown = CrownProfile{0.72f, {0.81f, 1.0f, 0.91f, 0.68f, 0.32f}, 0.07f, 0.86f, false, 0, 0.0f};
-    } else if (name == "Aleppo Pine") {
+    } else if (name == "Aleppo Pine") { // St(81623,...)
+        r.seed = 81623u;
         r.species = "Pinus halepensis"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
         r.height = 15.0f; r.radius = 0.41f; r.start = 0.60f; r.spread = 0.42f; r.lift = 0.42f;
         r.branches = 17; r.forks = 8; r.bend = 0.42f; r.twist = 0.72f; r.droop = 0.20f;
         r.density = 1.10f; r.leafSize = 0.27f; r.flare = 0.32f;
-        r.bark = Vec3(0.55f, 0.44f, 0.34f); r.youngBark = Vec3(0.64f, 0.52f, 0.40f);
-        r.leaf = Vec3(0.26f, 0.43f, 0.18f); r.tips = Vec3(0.58f, 0.68f, 0.32f);
+        r.ridges = 1.54f; r.barkScale = 1.29f; r.lichen = 0.14f; r.variation = 0.32f;
+        r.bark = Vec3(0.627f, 0.545f, 0.451f); r.youngBark = Vec3(0.70f, 0.58f, 0.44f);
+        r.leaf = Vec3(0.357f, 0.478f, 0.216f); r.tips = Vec3(0.663f, 0.753f, 0.388f);
         r.crown = CrownProfile{0.88f, {0.66f, 0.92f, 1.0f, 0.88f, 0.52f}, 0.04f, 0.78f, false, 6, 0.8f};
-    } else if (name == "Japanese Cedar") {
+    } else if (name == "Japanese Cedar") { // St(81631,...)
+        r.seed = 81631u;
         r.species = "Cryptomeria japonica"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Scale;
         r.height = 27.0f; r.radius = 0.56f; r.start = 0.13f; r.spread = 0.194f; r.lift = 0.43f;
         r.branches = 49; r.forks = 7; r.bend = 0.071f; r.twist = 0.13f; r.droop = 0.11f;
         r.density = 1.24f; r.leafSize = 0.213f; r.flare = 0.30f;
-        r.bark = Vec3(0.38f, 0.23f, 0.17f); r.youngBark = Vec3(0.48f, 0.33f, 0.24f);
-        r.leaf = Vec3(0.10f, 0.26f, 0.16f); r.tips = Vec3(0.30f, 0.48f, 0.26f);
+        r.ridges = 1.80f; r.barkScale = 1.18f; r.lichen = 0.20f; r.variation = 0.30f;
+        r.bark = Vec3(0.482f, 0.298f, 0.224f); r.youngBark = Vec3(0.56f, 0.38f, 0.28f);
+        r.leaf = Vec3(0.141f, 0.278f, 0.192f); r.tips = Vec3(0.376f, 0.518f, 0.286f);
         r.crown = CrownProfile{1.0f, {0.99f, 0.82f, 0.56f, 0.32f, 0.045f}, -0.08f, 1.35f, true, 0, 0.0f};
     } else if (name == "Weeping Willow") {
+        r.seed = 81560u;
         r.species = "Salix babylonica"; r.leafShape = LeafShape::Lance;
-        r.height = 16.0f; r.radius = 0.58f; r.start = 0.18f; r.spread = 0.82f; r.lift = 0.35f;
-        r.branches = 24; r.forks = 8; r.bend = 0.48f; r.twist = 0.44f; r.droop = 0.78f;
-        r.density = 1.42f; r.leafSize = 0.13f; r.flare = 0.45f;
+        r.height = 16.0f; r.radius = 0.58f; r.start = 0.18f; r.spread = 0.72f; r.lift = 0.35f;
+        r.branches = 24; r.forks = 7; r.bend = 0.48f; r.twist = 0.44f; r.droop = 0.78f;
+        r.density = 1.42f; r.leafSize = 0.13f; r.flare = 0.45f; r.droop = 0.78f;
         r.bark = Vec3(0.35f, 0.28f, 0.22f); r.youngBark = Vec3(0.46f, 0.39f, 0.28f);
         r.leaf = Vec3(0.28f, 0.45f, 0.17f); r.tips = Vec3(0.55f, 0.66f, 0.29f);
         r.crown = CrownProfile{0.68f, {0.92f, 1.0f, 0.95f, 0.78f, 0.42f}, -0.28f, 0.55f, false, 0, 0.9f};
     } else if (name == "Common Hazel") {
+        r.seed = 81590u;
         r.species = "Corylus avellana"; r.form = TreeForm::Shrub; r.leafShape = LeafShape::Round;
         r.height = 5.2f; r.radius = 0.14f; r.start = 0.08f; r.spread = 0.68f; r.lift = 0.62f;
         r.branches = 14; r.forks = 6; r.bend = 0.34f; r.twist = 0.52f; r.droop = 0.18f;
@@ -433,6 +536,7 @@ Recipe preset(const std::string& name) {
         r.leaf = Vec3(0.22f, 0.42f, 0.15f); r.tips = Vec3(0.55f, 0.68f, 0.28f);
         r.crown = CrownProfile{0.28f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.3f};
     } else if (name == "Giant Sequoia") {
+        r.seed = 81605u;
         r.species = "Sequoiadendron giganteum"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Scale;
         r.height = 42.0f; r.radius = 1.35f; r.start = 0.22f; r.spread = 0.19f; r.lift = 0.20f;
         r.branches = 46; r.forks = 6; r.bend = 0.045f; r.twist = 0.09f; r.droop = 0.28f;
@@ -440,13 +544,16 @@ Recipe preset(const std::string& name) {
         r.bark = Vec3(0.40f, 0.20f, 0.13f); r.youngBark = Vec3(0.50f, 0.29f, 0.19f);
         r.leaf = Vec3(0.11f, 0.25f, 0.14f); r.tips = Vec3(0.28f, 0.42f, 0.22f);
         r.crown = CrownProfile{1.0f, {0.70f, 0.92f, 0.96f, 0.68f, 0.20f}, -0.12f, 0.72f, true, 10, 0.0f};
-    } else { // European Oak —— 对应 TreeGen Ct["White Oak"]
+    } else { // White Oak —— Ct["White Oak"] St(81535,...)
+        r.name = "White Oak";
+        r.seed = 81535u;
         r.species = "Quercus robur"; r.leafShape = LeafShape::Oak;
         r.height = 21.0f; r.radius = 0.72f; r.start = 0.25f; r.spread = 0.59f; r.lift = 0.64f;
         r.branches = 17; r.forks = 9; r.bend = 0.27f; r.twist = 0.68f; r.droop = 0.22f;
-        r.density = 1.32f; r.leafSize = 0.201f; r.flare = 0.42f; r.ridges = 1.31f;
-        r.bark = Vec3(0.42f, 0.40f, 0.35f); r.youngBark = Vec3(0.52f, 0.50f, 0.42f);
-        r.leaf = Vec3(0.24f, 0.40f, 0.14f); r.tips = Vec3(0.58f, 0.70f, 0.28f);
+        r.density = 1.32f; r.leafSize = 0.201f; r.flare = 0.42f;
+        r.ridges = 1.31f; r.barkScale = 1.09f; r.lichen = 0.32f; r.variation = 0.31f;
+        r.bark = Vec3(0.557f, 0.533f, 0.478f); r.youngBark = Vec3(0.64f, 0.62f, 0.52f);
+        r.leaf = Vec3(0.302f, 0.435f, 0.184f); r.tips = Vec3(0.643f, 0.729f, 0.333f);
         r.crown = CrownProfile{0.69f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.0f};
     }
     return r;
@@ -509,7 +616,6 @@ GrowthResult simulateGrowth(const Recipe& recipe) {
     Rng rng(recipe.seed ^ 3755985u);
     auto heightAt = [&](float gy) { return recipe.height * (0.035f + 1.065f * (1.0f - std::exp(-2.7f * gy))); };
     for (int year = 1; year <= std::max(1, g.age); ++year) {
-        float before = heightAt(growthYears);
         float supply = water * (0.76f + rng.next() * 0.48f);
         float capacity = 0.34f + 0.66f * soil;
         float vigour = 0.42f;
@@ -534,7 +640,6 @@ GrowthResult simulateGrowth(const Recipe& recipe) {
         float rate = 1.02f * increment / maturity;
         growthYears += rate * (1.0f - 0.36f * wind) * (1.0f + 0.19f * (1.0f - light));
         out.vigour = increment;
-        (void)before;
     }
     float mature = 1.0f - std::exp(-2.3f * std::max(0.0f, growthYears));
     float old = std::clamp((static_cast<float>(g.age) / maturity - 1.6f) / 3.5f, 0.0f, 1.0f);
@@ -578,127 +683,171 @@ TreeModel generateTree(const Recipe& input, float detail) {
     if (r.growth.enabled) r = modulateByGrowth(r, simulateGrowth(input));
     TreeModel model;
     model.recipe = r;
-    model.bounds = Bounds{Vec3(std::numeric_limits<float>::max()), Vec3(-std::numeric_limits<float>::max())};
+    model.bounds = Bounds{Vec3(1e9f), Vec3(-1e9f)};
 
+    const int level = detail >= 1.25f ? 3 : 2;
+    const float lod = std::clamp(detail, 0.2f, 1.15f);
     Rng rng(r.seed);
     Rng rng2(r.seed + 893u);
     int noiseSeed = static_cast<int>(r.seed % 10007u);
-    BuildContext ctx{r, rng, rng2, detail, noiseSeed,
+    BuildContext ctx{r, rng, rng2, detail, level, noiseSeed, r.height,
                      MeshBuilder{model.wood, model.bounds}, MeshBuilder{model.foliage, model.bounds},
                      model.colliders, model.skeleton, model.branchCount, model.leafCount};
     const bool conifer = r.form == TreeForm::Conifer || r.crown.spire;
-    const float width = leafShapeWidth(r.leafShape);
-    const float fingers = leafShapeFingers(r.leafShape);
+    const float O = r.height / 10.0f;
+    const float h = r.height;
 
-    // 主干，对应 TreeGen.html On = Me(Dn, En, t.radius, 36, 32, 0, ...)
+    // 主干，对应 On = Me(Dn, En, radius, 36, 32, 0, 0, collar)
     float stem = r.crown.stem;
     if (r.form == TreeForm::Shrub) stem = std::min(stem, 0.42f);
-    Vec3 trunkDir(r.height * r.lean, r.height * stem, r.height * r.leanZ);
-    float trunkPhase = 2.0f * kPi * rng.next();
-    std::vector<Vec3> trunk = ctx.tube(Vec3(0.0f), trunkDir, r.radius, 36, 24, 0, 0.0f, 0.28f, trunkPhase);
+    Vec3 trunkDir(h * r.lean, h * stem, h * r.leanZ);
+    float trunkPhase = rng.signedNext() * kPi;
+    int trunkSides = std::max(8, static_cast<int>(std::round(64.0f * lod)));
+    std::vector<Vec3> trunk = ctx.tube(Vec3(0.0f), trunkDir, r.radius, 36, trunkSides, 0, 0.0f,
+                                       r.habit == TreeHabit::Pollarded ? 0.62f : 0.0f, trunkPhase);
 
-    // 表面根系，对应 r1e 中 jn=9 的根循环
-    int rootCount = std::clamp(static_cast<int>(std::round(9 * detail)), 3, 12);
+    // 表面根系，对应 r1e 中 jn=9 根循环
+    int rootCount = std::max(3, static_cast<int>(std::round(9.0f * std::sqrt(lod))));
     for (int e = 0; e < rootCount; ++e) {
-        float ang = 2.0f * kPi * static_cast<float>(e) / static_cast<float>(rootCount) + 0.16f * ctx.y();
+        float ang = (static_cast<float>(e) + 0.16f * ctx.y()) * kTau / static_cast<float>(rootCount);
         float attach = 0.015f + 0.026f * rng.next();
         Vec3 start = samplePath(trunk, attach);
-        float reach = r.radius * (1.72f + r.flare + rng.next() * 0.48f);
-        Vec3 dir = radial(ang) * reach + Vec3(0.0f, -r.radius * 0.63f, 0.0f);
-        ctx.tube(start, dir, r.radius * (0.24f + r.flare * 0.21f), 8, 8, 1, -0.06f, 0.42f, ang);
+        float reach = r.radius * (1.72f + r.flare + ctx.y() * 0.48f);
+        Vec3 dir = radial(ang) * reach + Vec3(0.0f, -r.radius * O * 0.63f, 0.0f);
+        int rsides = std::max(4, static_cast<int>(std::round(10.0f * lod)));
+        int rsegs = std::max(3, static_cast<int>(std::round(8.0f * lod)));
+        ctx.tube(start, dir, r.radius * (0.24f + r.flare * 0.21f), rsegs, rsides, 1, -0.06f, 0.0f, ang);
     }
 
-    // 主枝循环，对应 r1e 中 for(e=0; e<t.branches; e++)
-    int branchCount = std::max(1, static_cast<int>(std::round(r.branches * std::sqrt(detail))));
-    float azOffset = 2.0f * kPi * rng.next();
+    // 主枝，对应 r1e 主循环 for(e=0; e<t.branches; e++)
+    int branchCount = std::max(1, r.branches);
+    float azOffset = rng.signedNext() * kPi;
+    float tipR = std::clamp(r.tipRadius, 0.01f, 0.5f);
+    int branchSides = std::max(4, static_cast<int>(std::round(16.0f * lod)));
+    int branchSegs = std::max(4, static_cast<int>(std::round(12.0f * std::clamp(detail, 0.45f, 1.0f))));
+    int forkSides = std::max(3, static_cast<int>(std::round(7.0f * lod)));
+    int forkSegs = std::max(3, static_cast<int>(std::round(6.0f * std::clamp(detail, 0.5f, 1.0f))));
+    int twigCount = conifer ? (r.form == TreeForm::Conifer ? 4 : 6) : 6;
+    float leafLod = std::clamp(detail, 0.12f, 1.0f);
+    float forkExtra = std::clamp(detail, 0.35f, 1.0f);
+
     for (int e = 0; e < branchCount; ++e) {
         float i = (static_cast<float>(e) + 0.5f + 0.32f * ctx.y()) / static_cast<float>(branchCount);
+        i = std::clamp(i, 0.0f, 0.999f);
         float a = static_cast<float>(e) * kGoldenAngle + azOffset + 0.44f * ctx.y();
         float f = i;
         if (r.crown.tiers > 0) {
-            f = (std::floor(i * static_cast<float>(r.crown.tiers)) + 0.45f + 0.17f * ctx.y())
-                / static_cast<float>(r.crown.tiers);
+            f = (std::floor(i * static_cast<float>(r.crown.tiers)) + 0.45f + 0.17f * ctx.y()) /
+                static_cast<float>(r.crown.tiers);
+            f = std::clamp(f, 0.0f, 0.985f);
         }
         float attachT = r.start + (0.986f - r.start) * f;
         Vec3 F = samplePath(trunk, std::clamp(attachT, 0.0f, 1.0f));
 
-        // 树冠包络宽度（由 CrownProfile.widths 插值 + 幂律衰减）
-        float wpos = std::clamp(f, 0.0f, 1.0f) * 4.0f;
-        int wi = std::min(3, static_cast<int>(wpos));
-        float crownWidth = glm::mix(r.crown.widths[static_cast<size_t>(wi)],
-                                    r.crown.widths[static_cast<size_t>(wi + 1)], wpos - static_cast<float>(wi));
+        // 树冠宽度：pow(1-i, .47) * (.84 + .27*sin(pi*i))，并按树冠轮廓归一化修正
         float I = std::pow(std::max(0.0f, 1.0f - i), conifer ? 0.82f : 0.47f) *
-                  (0.84f + 0.27f * std::sin(kPi * i)) * (0.6f + 0.4f * crownWidth);
-        float L = r.height * r.spread * I * (0.87f + (0.11f + 0.28f * r.irregularity) * ctx.y());
-        float R = (r.height - F.y) * std::max(0.06f,
-                  r.lift * (0.71f + 0.27f * i) + 0.15f * i + 0.115f * ctx.y());
-        float z = std::clamp(0.33f + 0.67f * (1.0f - std::clamp(i * 1.8f - 0.54f, 0.0f, 1.0f)), 0.3f, 1.0f);
-        float rb = r.radius * std::sqrt(z) * std::max(0.16f, 0.48f - 0.405f * i) * (conifer ? 0.75f : 1.0f);
-        float arch = r.crown.arch * (1.0f - 0.55f * i) + 0.027f * ctx.y() - r.droop * 0.18f * i;
+                  (0.84f + 0.27f * std::sin(kPi * i));
+        {
+            auto wAt = [&](float t) {
+                float pos = std::clamp(t, 0.0f, 1.0f) * 4.0f;
+                int wi = std::min(3, static_cast<int>(pos));
+                return glm::mix(r.crown.widths[static_cast<size_t>(wi)],
+                                r.crown.widths[static_cast<size_t>(wi + 1)], pos - static_cast<float>(wi));
+            };
+            float w = wAt(f);
+            float wmax = 1e-4f;
+            for (float wv : r.crown.widths) wmax = std::max(wmax, wv);
+            float norm = std::clamp(w / wmax, 0.0f, 1.0f);
+            I *= 0.72f + 0.34f * norm;
+        }
+        float L = h * r.spread * I * (0.87f + (0.11f + 0.28f * r.irregularity) * ctx.y());
+        float R = 0.0f;
+        if (conifer && r.crown.spire) {
+            R = h * (0.025f + (r.lift - 0.14f) * 0.16f + 0.022f * ctx.y());
+        } else {
+            R = (h - F.y) * (r.lift * (0.71f + 0.27f * i) + 0.15f * i + 0.115f * ctx.y());
+        }
         Vec3 dir = radial(a) * (L * 0.77f) + Vec3(0.0f, R * 0.83f, 0.0f);
-        std::vector<Vec3> primary = ctx.tube(F, dir, rb, 12, 14, 1, arch, 0.1f, a + ctx.y());
+        float rb = r.radius * std::sqrt(1.0f) * (conifer && r.crown.spire ? (0.48f - 0.20f * i) * 0.44f
+                                                                          : (0.48f - 0.405f * i));
+        rb = std::max(rb, 0.004f);
+        float arch = 0.0f;
+        if (conifer && r.crown.spire) arch = -0.09f;
+        else if (conifer) arch = -0.10f;
+        else arch = r.crown.arch * (1.0f - 0.55f * i) + 0.027f * ctx.y();
+        std::vector<Vec3> primary = ctx.tube(F, dir, rb, branchSegs, branchSides, 1, arch, 0.0f,
+                                             a + ctx.y() * kPi);
         float B = std::hypot(L, R);
 
-        // 分叉循环，对应 r1e 中 for(n=0; n<oe; n++)
-        int forks = std::max(1, static_cast<int>(std::round(r.forks * std::sqrt(detail))));
-        float forkStart = conifer ? 0.30f : 0.36f;
+        // 分叉，对应 r1e 中 for(n=0; n<oe; n++)
+        int forks = std::max(1, r.forks);
+        float forkStart = 0.17f;
+        if (r.form == TreeForm::Broadleaf && r.leafShape == LeafShape::Lance) forkStart = 0.5f;
         for (int n = 0; n < forks; ++n) {
             float l = (static_cast<float>(n) + 0.6f + 0.31f * ctx.y()) / static_cast<float>(forks);
+            l = std::clamp(l, 0.0f, 1.0f);
             float S = forkStart + (1.0f - forkStart) * l;
             Vec3 C = samplePath(primary, S);
-            float D = a + (n % 2 == 0 ? -1.0f : 1.0f) * (0.52f + (1.0f - l) * 0.9f + 0.37f * ctx.y());
-            float baseK = std::clamp(r.height * r.spread * 0.009f + 0.047f * (1.0f - i),
-                                     0.02f * r.height, B * (0.21f + 0.17f * (1.0f - l)));
-            float k = baseK * (0.98f + 0.28f * ctx.y()) * (conifer ? 0.72f : 1.0f);
-            Vec3 M = radial(D) * (k * 0.87f) +
-                     Vec3(0.0f, k * (0.47f + r.lift * 0.55f + 0.52f * ctx.y()) * r.crown.forkLift, 0.0f);
-            float P = std::min(rb * (0.46f - 0.26f * l), rb * 0.92f);
-            P = std::max(0.006f, P);
-            std::vector<Vec3> fork = ctx.tube(C, M, P, 6, 7, 2,
-                                              conifer ? -0.10f : (-0.047f + 0.13f * ctx.y()),
-                                              0.0f, D + ctx.y());
+            float D = a + (n % 2 == 0 ? -1.0f : 1.0f) * (0.32f + (1.0f - l) * 1.19f + 0.35f * ctx.y());
+            // 分叉长度：原版为 max(0.782*detail, 主枝长度*亲和比例)
+            float te = (level == 3 ? 33.0f : 17.0f) * 0.046f * forkExtra;
+            float k = std::max(te, B * (0.21f + 0.17f * (1.0f - l))) * (0.98f + 0.28f * ctx.y());
+            Vec3 Mvec;
+            if (conifer && r.crown.spire) {
+                Mvec = radial(D) * k + Vec3(0.0f, k * (0.10f + 0.18f * ctx.y()), 0.0f);
+            } else {
+                Mvec = radial(D) * (k * 0.87f) +
+                       Vec3(0.0f, k * (0.47f + r.lift * 0.55f + 0.52f * ctx.y()) * r.crown.forkLift, 0.0f);
+            }
+            float N = rb * (0.46f - 0.26f * l);
+            float along = glm::mix(rb, tipR, S);
+            float P = std::max(0.0015f, std::min(N, along));
+            float fArch = (conifer && r.crown.spire) ? -0.055f : (-0.047f + 0.13f * ctx.y());
+            std::vector<Vec3> fork = ctx.tube(C, Mvec, P, forkSegs, forkSides, 2, fArch, 0.0f, D + ctx.y() * kPi);
 
-            // 分叉上的叶喷簇，对应 r1e 末段 gn 循环
-            int gn = std::max(1, static_cast<int>(std::round(r.density * (conifer ? 18.0f : 13.0f))));
-            for (int q = 0; q < gn; ++q) {
-                float s = (static_cast<float>(q) + 0.88f + 0.115f * ctx.y()) / static_cast<float>(gn);
-                Vec3 pos = samplePath(fork, std::clamp(s, 0.0f, 1.0f));
-                Vec3 tan = pathTangent(fork, std::clamp(s, 0.0f, 1.0f));
-                Vec3 ref = std::abs(tan.y) > 0.95f ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f);
-                Vec3 side = glm::normalize(glm::cross(tan, ref));
-                float angle = D + (q % 2 == 0 ? -1.0f : 1.0f) * (1.2f + 0.95f * ctx.y());
-                Vec3 leafDir = glm::normalize(radial(angle) + Vec3(0.0f, 0.35f - r.droop * 0.5f, 0.0f));
-                Vec3 leafSide = glm::normalize(glm::cross(leafDir, side));
-                float A = (0.029f * r.height * r.spread + 0.28f * k) * (1.0f + 0.42f * ctx.y()) *
-                          (0.18f + 0.69f * (1.0f - i));
-                float leafLen = (r.height / 10.0f) * r.leafSize *
-                                (conifer ? (0.85f + 0.4f * ctx.y()) : (1.35f + 0.45f * ctx.y())) *
-                                (A / std::max(0.05f, 0.29f * r.height * r.spread + 0.28f * k));
-                leafLen = std::clamp(leafLen, 0.05f, 0.9f);
-                ctx.leafCard(pos, leafDir, leafSide, leafLen, width, fingers,
-                             angle + 0.5f * q, ctx.b() * 0.5f + 0.5f);
+            // 每个分叉上 gn 根末梢小枝，小枝上喷叶（对应 gn 循环与 ui()）
+            float Lf = 0.68f + 0.39f * ctx.y() + 0.27f * i;
+            for (int q = 0; q < twigCount; ++q) {
+                float fr = (static_cast<float>(q) + 0.88f + 0.115f * ctx.y()) / static_cast<float>(twigCount);
+                fr = std::clamp(fr, 0.0f, 1.0f);
+                Vec3 Sp = samplePath(fork, fr);
+                float Cangle = D + ((q % 2 == 0) ? -1.0f : 1.0f) * (1.2f + 0.95f * ctx.y());
+                float A = (0.029f * h + 0.28f * k) * (1.0f + 0.42f * ctx.y());
+                if (conifer && r.crown.spire) A *= 0.18f + 0.69f * (1.0f - i);
+                float horiz = r.spread < 0.2f ? 0.56f : 1.0f;
+                Vec3 jdir = radial(Cangle) * (A * horiz) +
+                            Vec3(0.0f, A * (0.48f + 0.8f * ctx.y() - r.droop * 1.8f), 0.0f);
+                float twigMax = std::max(0.0011f * O, rb * 0.061f);
+                float twigR = std::max(0.0012f, std::min(twigMax, ctx.profileRadius(P, fr, 2)));
+                std::vector<Vec3> twig = ctx.tube(Sp, jdir, twigR,
+                                                  std::max(2, static_cast<int>(std::round(3.0f * std::clamp(detail, 0.5f, 1.0f)))),
+                                                  3, 3, conifer && r.crown.spire ? -0.055f : 0.16f, 0.0f, Cangle);
+
+                float density = r.density; // leafSpacing 默认 1
+                float baseCount = 17.0f;
+                if (conifer) {
+                    baseCount = (r.leafShape == LeafShape::Scale) ? 20.0f : 18.0f;
+                }
+                int leafCount = static_cast<int>(std::lround(density * baseCount * Lf * (1.0f + 0.25f * ctx.y()) *
+                                                             leafLod));
+                ctx.leafSpray(twig, leafCount, Lf, conifer);
             }
         }
-
-        // 主枝中段与枝梢的辅助叶喷，对应 gi()/ui()
-        int sprayCount = std::max(0, static_cast<int>(std::round(r.density *
-                          (conifer ? (r.height / 10.0f) * 14.0f : 11.0f) * (1.0f - 0.4f * i))));
-        ctx.leafSpray(primary, std::min(0.85f, r.start * 0.6f), sprayCount,
-                      conifer ? 0.9f : 1.15f, conifer, a);
     }
 
     // 树顶冠叶，避免秃顶
     if (r.density > 0.0f) {
-        Vec3 apex = samplePath(trunk, 0.96f);
-        int topLeaves = std::max(6, static_cast<int>(std::round(r.density * (conifer ? 36.0f : 22.0f) * detail)));
+        Vec3 apex = samplePath(trunk, 0.965f);
+        int topLeaves = std::max(4, static_cast<int>(std::round(r.density * (conifer ? 26.0f : 14.0f) *
+                                                                      leafLod)));
         for (int i = 0; i < topLeaves; ++i) {
             float ang = static_cast<float>(i) * kGoldenAngle;
-            float tilt = conifer ? (0.35f + 0.6f * rng.next()) : (0.6f + 0.6f * rng.next());
-            Vec3 dir = glm::normalize(radial(ang) * tilt + Vec3(0.0f, conifer ? 1.0f : 0.7f, 0.0f));
-            Vec3 side = glm::normalize(glm::cross(dir, Vec3(0.0f, 1.0f, 0.0f)));
-            float len = (r.height / 10.0f) * r.leafSize * (conifer ? 1.5f : 1.9f);
-            ctx.leafCard(apex + radial(ang) * (r.radius * 0.6f * rng.next()),
-                         dir, side, std::clamp(len, 0.06f, 0.7f), width, fingers, ang, rng.next());
+            float tilt = conifer ? (0.32f + 0.55f * rng.next()) : (0.55f + 0.55f * rng.next());
+            Vec3 dir = safeNormalize(radial(ang) * tilt + Vec3(0.0f, conifer ? 1.0f : 0.7f, 0.0f));
+            Vec3 side = safeNormalize(glm::cross(dir, Vec3(0.0f, 1.0f, 0.0f)), Vec3(1.0f, 0.0f, 0.0f));
+            float len = O * r.leafSize * (conifer ? 1.2f : 1.5f) * leafLengthScale(r.leafShape);
+            ctx.leafCard(apex + radial(ang) * (r.radius * 0.5f * rng.next()), dir, side,
+                         std::clamp(len, 0.02f, 0.8f), leafWidthFactor(r.leafShape), r.leafShape, rng.next());
         }
     }
 
@@ -743,25 +892,54 @@ Impostor bakeImpostor(const TreeModel& model, int size) {
     img.rgba.assign(static_cast<size_t>(size * size * 4), 0);
     float height = std::max(1.0f, model.recipe.height);
     float halfW = std::max(height * model.recipe.spread * 1.15f, model.recipe.radius * 4.0f);
-    auto splat = [&](const Vec3& p, const Vec3& col, float alpha) {
-        int px = static_cast<int>((p.x / (2.0f * halfW) + 0.5f) * static_cast<float>(size));
-        int py = static_cast<int>((1.0f - p.y / height) * static_cast<float>(size));
-        if (px < 0 || px >= size || py < 0 || py >= size) return;
-        size_t idx = (static_cast<size_t>(py) * static_cast<size_t>(size) + static_cast<size_t>(px)) * 4;
-        float a = img.rgba[idx + 3] / 255.0f;
-        float na = std::clamp(a + alpha * (1.0f - a), 0.0f, 1.0f);
-        if (na > 1e-4f) {
-            for (int c = 0; c < 3; ++c) {
-                float old = img.rgba[idx + static_cast<size_t>(c)] / 255.0f;
-                img.rgba[idx + static_cast<size_t>(c)] = static_cast<uint8_t>(
-                    std::clamp((col[c] * alpha * (1.0f - a) + old * a) / na, 0.0f, 1.0f) * 255.0f);
+    auto proj = [&](const Vec3& p, float& sx, float& sy) {
+        sx = (p.x / (2.0f * halfW) + 0.5f) * static_cast<float>(size);
+        sy = (1.0f - p.y / height) * static_cast<float>(size);
+    };
+    // 三角形光栅化烘焙：木不透明、叶半透明叠加，比顶点散点保真得多
+    auto raster = [&](const Mesh& mesh, float opacity) {
+        for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+            const Vertex& va = mesh.vertices[mesh.indices[t]];
+            const Vertex& vb = mesh.vertices[mesh.indices[t + 1]];
+            const Vertex& vc = mesh.vertices[mesh.indices[t + 2]];
+            float ax, ay, bx, by, cx, cy;
+            proj(va.pos, ax, ay); proj(vb.pos, bx, by); proj(vc.pos, cx, cy);
+            float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+            if (std::abs(area) < 1e-6f) continue;
+            int x0 = std::max(0, static_cast<int>(std::floor(std::min({ax, bx, cx}))));
+            int x1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({ax, bx, cx}))));
+            int y0 = std::max(0, static_cast<int>(std::floor(std::min({ay, by, cy}))));
+            int y1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({ay, by, cy}))));
+            if (x0 > x1 || y0 > y1) continue;
+            float inv = 1.0f / area;
+            Vec3 col = (va.color + vb.color + vc.color) / 3.0f;
+            Vec3 n = safeNormalize(va.normal + vb.normal + vc.normal, Vec3(0.0f, 1.0f, 0.0f));
+            float light = 0.80f + 0.20f * std::max(0.0f, glm::dot(n, Vec3(0.35f, 0.86f, 0.36f)));
+            col *= light;
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
+                    float w0 = ((bx - px) * (cy - py) - (cx - px) * (by - py)) * inv;
+                    float w1 = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv;
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 < -0.002f || w1 < -0.002f || w2 < -0.002f) continue;
+                    size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(size) + static_cast<size_t>(x)) * 4;
+                    float oldA = img.rgba[idx + 3] / 255.0f;
+                    float a = opacity;
+                    float outA = a + oldA * (1.0f - a);
+                    if (outA < 1e-4f) continue;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        float old = img.rgba[idx + static_cast<size_t>(ch)] / 255.0f;
+                        float mixed = (col[ch] * a + old * oldA * (1.0f - a)) / outA;
+                        img.rgba[idx + static_cast<size_t>(ch)] = static_cast<uint8_t>(std::clamp(mixed, 0.0f, 1.0f) * 255.0f);
+                    }
+                    img.rgba[idx + 3] = static_cast<uint8_t>(std::clamp(outA, 0.0f, 1.0f) * 255.0f);
+                }
             }
-            img.rgba[idx + 3] = static_cast<uint8_t>(na * 255.0f);
         }
     };
-    for (const auto& v : model.wood.vertices) splat(v.pos, v.color, 0.9f);
-    for (const auto& v : model.foliage.vertices) splat(v.pos, v.color, 0.45f);
-    // 填补 3x3 邻域避免剪影出现针孔
+    raster(model.wood, 1.0f);
+    raster(model.foliage, 0.82f);
     std::vector<uint8_t> copy = img.rgba;
     for (int y = 1; y < size - 1; ++y) {
         for (int x = 1; x < size - 1; ++x) {

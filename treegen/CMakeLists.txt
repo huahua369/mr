@@ -13,33 +13,11 @@ find_package(SDL3 CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 
-# 内嵌中文字体资源，保证单个可执行文件不依赖外部字体文件
-set(TG_RC_SOURCES)
-if(WIN32)
-    enable_language(RC)
-    set(TG_FONT_FILE "")
-    foreach(cand "$ENV{WINDIR}/Fonts/simhei.ttf" "C:/Windows/Fonts/simhei.ttf"
-                 "$ENV{WINDIR}/Fonts/msyh.ttc" "C:/Windows/Fonts/msyh.ttc")
-        if(EXISTS "${cand}")
-            set(TG_FONT_FILE "${cand}")
-            break()
-        endif()
-    endforeach()
-    if(TG_FONT_FILE)
-        string(REPLACE "/" "\\" TG_RC_FONT "${TG_FONT_FILE}")
-        configure_file(treegen.rc.in "${CMAKE_CURRENT_BINARY_DIR}/treegen.rc" @ONLY)
-        list(APPEND TG_RC_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/treegen.rc")
-    else()
-        message(WARNING "未找到可内嵌的中文字体，将回退到运行时系统字体")
-    endif()
-endif()
-
-# 算法核心、导出器与编辑器全部链接进单一可执行文件
+# 算法核心、导出器与编辑器全部链接进单一可执行文件；字体按名称从系统加载
 add_executable(TreeGenStudio
     src/TreeGen.cpp
     src/TreeExport.cpp
     src/main.cpp
-    ${TG_RC_SOURCES}
 )
 target_include_directories(TreeGenStudio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(TreeGenStudio PRIVATE glm::glm nlohmann_json::nlohmann_json SDL3::SDL3)
