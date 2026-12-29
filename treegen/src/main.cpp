@@ -143,8 +143,14 @@ void main() {
         float weight = clamp(aPos.y / max(0.001, uHeight), 0.0, 1.0);
         // 整树摆动幅度按树高（米）标定：树梢约 3.5% 树高
         float sway = uWindStrength * weight * weight * uHeight * 0.035;
-        transformed.xz += uBreeze * sway * (0.084 + 0.112 * gust +
-                          0.047 * sin(2.45 * uTime + aPos.y + offset));
+        // 树干弯曲：慢阵风包络（~16s 周期）调制树的自振往复摆动 + 侧向椭圆分量。
+        // 平衡点顺风偏移 0.32，往复 ±0.52×osc（阵风时略过中线回摆），基频随树高降低（大树更迟缓）
+        float gustEnv = 0.55 + 0.45 * sin(0.37 * uTime + offset * 1.31);
+        float fund = 2.6 - 1.1 * clamp(uHeight / 40.0, 0.0, 1.0); // rad/s：11m≈0.38Hz，30m≈0.24Hz
+        float osc = sin(fund * uTime + offset) + 0.38 * sin(1.63 * fund * uTime + 2.17 * offset);
+        vec2 perp = vec2(-uBreeze.y, uBreeze.x);
+        transformed.xz += (uBreeze * (0.32 + 0.52 * osc * gustEnv) +
+                           perp * (0.18 * sin(0.71 * fund * uTime + 1.3 * offset) * gustEnv)) * sway;
         float phase = 6.283185 * aWind.y + offset;
         float rate = 8.0 + aWind.z * 7.0;
         float t = uTime * rate + phase;
