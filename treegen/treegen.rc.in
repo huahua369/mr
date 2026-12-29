@@ -1,0 +1,2 @@
+// 内嵌中文字体资源，使 TreeGenStudio.exe 成为零外部资源的单文件程序
+1 TTF "@TG_RC_FONT@"

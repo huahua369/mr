@@ -1,0 +1,195 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <glm/glm.hpp>
+
+namespace treegen {
+
+using Vec2 = glm::vec2;
+using Vec3 = glm::vec3;
+using Vec4 = glm::vec4;
+
+// mulberry32 —— 与 TreeGen.html 中 fr() 完全一致的确定性伪随机数发生器
+class Rng {
+public:
+    explicit Rng(uint32_t seed = 734) noexcept : state_(seed) {}
+    float next() noexcept;
+    float signedNext() noexcept { return next() * 2.0f - 1.0f; }
+    int rangeInt(int lo, int hi) noexcept;
+    void reseed(uint32_t seed) noexcept { state_ = seed; }
+    uint32_t state() const noexcept { return state_; }
+private:
+    uint32_t state_;
+};
+
+// 与 TreeGen.html g6() 一致的 2D 值噪声
+float valueNoise2D(float x, float y, int seed = 0) noexcept;
+float smoothstep(float a, float b, float x) noexcept;
+inline Vec3 radial(float angle) noexcept { return Vec3(std::cos(angle), 0.0f, std::sin(angle)); }
+
+enum class TreeForm { Broadleaf, Conifer, Shrub };
+enum class LeafShape { Oval, Oak, Maple, Needle, Scale, Lance, Round, Compound };
+enum class TreeHabit { Natural, Sapling, Old, Windswept, Pollarded, Pruned, Storm, Charred };
+
+struct CrownProfile {
+    float stem = 0.97f;                       // 主干占树高比例
+    std::array<float, 5> widths{0.85f, 1.0f, 0.94f, 0.76f, 0.34f}; // 沿高度的树冠相对宽度
+    float arch = 0.08f;                       // 主枝拱形（正上扬 / 负下垂）
+    float forkLift = 0.85f;                   // 分叉上扬倍率
+    bool spire = false;                       // 尖塔针叶
+    int tiers = 0;                            // 主枝层化数量（0 为连续）
+    float dome = 0.0f;                        // 圆顶冠形强度
+};
+
+struct GrowthParams {
+    bool enabled = false;
+    int age = 45;
+    float sunlight = 72.0f;
+    float water = 62.0f;
+    float fertility = 60.0f;
+    float wind = 18.0f;
+    float sunAngle = 180.0f;
+};
+
+// 与 TreeGen.html St() 的物种参数一一对应，并补齐通用形态参数
+struct Recipe {
+    uint32_t seed = 734;
+    std::string name = "European Oak";
+    std::string species = "Quercus robur";
+    TreeForm form = TreeForm::Broadleaf;
+    TreeHabit habit = TreeHabit::Natural;
+    LeafShape leafShape = LeafShape::Oak;
+
+    float height = 18.0f;        // m
+    float radius = 0.56f;        // 主干基部半径 m
+    float start = 0.25f;         // 冠层起始高度比例
+    float spread = 0.56f;        // 冠幅 / 树高
+    float lift = 0.64f;          // 主枝上扬
+    int branches = 22;           // 主枝数
+    int forks = 7;               // 每根主枝的分叉数
+    float bend = 0.25f;          // 主干弯曲
+    float twist = 0.55f;         // 枝条扭转
+    float droop = 0.22f;         // 枝梢/叶片下垂
+    float irregularity = 0.35f;  // 形态不规则度
+    float lean = 0.0f;           // 主干倾斜
+    float leanZ = 0.0f;
+    float flare = 0.38f;         // 根颈外扩 / 板根
+    float density = 1.25f;       // 叶密度
+    float leafSize = 0.20f;      // 叶片基准长度 m
+    float tipRadius = 0.027f;    // 末梢最小半径比例
+    float barkScale = 1.0f;      // 树皮纹理尺度
+    float ridges = 1.3f;         // 树皮沟壑强度
+    float lichen = 0.28f;        // 地衣覆盖
+    float variation = 0.22f;     // 颜色/尺寸随机变化
+    float windFlex = 0.65f;      // 风柔韧度
+
+    Vec3 bark{0.36f, 0.30f, 0.24f};
+    Vec3 youngBark{0.52f, 0.50f, 0.38f};
+    Vec3 leaf{0.24f, 0.42f, 0.16f};
+    Vec3 tips{0.62f, 0.72f, 0.30f};
+
+    CrownProfile crown;
+    GrowthParams growth;
+};
+
+struct Vertex {
+    Vec3 pos{0.0f};
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    Vec3 color{1.0f};
+    Vec2 uv{0.0f};
+    Vec4 wind{0.0f}; // x=高度权重 y=相位 z=柔韧度 w=跨度(m)，对应 TreeGen _WIND
+};
+
+struct Mesh {
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    void clear() { vertices.clear(); indices.clear(); }
+    size_t triangleCount() const noexcept { return indices.size() / 3; }
+};
+
+struct Capsule {
+    Vec3 a{0.0f};
+    Vec3 b{0.0f};
+    float radius = 0.0f;
+};
+
+struct SkeletonNode {
+    Vec3 start{0.0f};
+    Vec3 end{0.0f};
+    float radius = 0.0f;
+    int depth = 0;
+};
+
+struct Bounds {
+    Vec3 min{0.0f};
+    Vec3 max{0.0f};
+    void expand(const Vec3& p) noexcept {
+        min = glm::min(min, p);
+        max = glm::max(max, p);
+    }
+    Vec3 center() const noexcept { return (min + max) * 0.5f; }
+    Vec3 size() const noexcept { return max - min; }
+};
+
+struct TreeModel {
+    Recipe recipe;
+    Mesh wood;
+    Mesh foliage;
+    std::vector<Capsule> colliders;
+    std::vector<SkeletonNode> skeleton;
+    Bounds bounds;
+    size_t branchCount = 0;
+    size_t leafCount = 0;
+    size_t triangleCount() const noexcept { return wood.triangleCount() + foliage.triangleCount(); }
+};
+
+struct LodLevel {
+    float factor = 1.0f;      // 几何密度系数
+    float distance = 0.0f;    // 进入下一级的距离阈值（m）
+    TreeModel model;
+};
+
+struct LodChain {
+    Recipe recipe;
+    float hysteresis = 0.08f;
+    std::vector<LodLevel> levels;
+    int select(float distance, int current = 0) const noexcept;
+};
+
+struct Impostor {
+    int width = 128;
+    int height = 128;
+    std::vector<uint8_t> rgba; // 树冠剪影 + 树干颜色的交叉面片贴图
+};
+
+struct GrowthResult {
+    float height = 0.0f;
+    float radius = 0.0f;
+    float mature = 0.0f;
+    float old = 0.0f;
+    float stress = 0.0f;
+    float vigour = 0.0f;
+    float leanX = 0.0f;
+    float leanZ = 0.0f;
+    std::string stage;
+};
+
+std::vector<std::string> presetNames();
+Recipe preset(const std::string& name);
+Recipe applyHabit(const Recipe& base, TreeHabit habit);
+GrowthResult simulateGrowth(const Recipe& recipe);
+Recipe modulateByGrowth(const Recipe& base, const GrowthResult& growth);
+TreeModel generateTree(const Recipe& recipe, float detail = 1.0f);
+LodChain buildLodChain(const Recipe& recipe, int levelCount = 3, float detail = 1.0f);
+Impostor bakeImpostor(const TreeModel& model, int size = 128);
+
+std::string recipeToJson(const Recipe& recipe);
+bool recipeFromJson(const std::string& text, Recipe& out, std::string& error);
+
+bool exportGLB(const TreeModel& model, const std::string& path, std::string& error);
+bool exportOBJ(const TreeModel& model, const std::string& path, std::string& error);
+
+} // namespace treegen
