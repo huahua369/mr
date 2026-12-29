@@ -116,17 +116,17 @@ struct MeshBuilder {
     }
 };
 
-// 叶片最大半宽比例，对应 TreeGen.html 中 gr[shape]
+// 叶片最大半宽比例，对应 TreeGen.html 主循环 gr 表（原版精确值）
 float leafWidthFactor(LeafShape shape) noexcept {
     switch (shape) {
         case LeafShape::Oval: return 0.33f;
         case LeafShape::Oak: return 0.345f;
         case LeafShape::Maple: return 0.54f;
-        case LeafShape::Needle: return 0.095f;
-        case LeafShape::Scale: return 0.14f;
-        case LeafShape::Lance: return 0.16f;
-        case LeafShape::Round: return 0.44f;
-        case LeafShape::Compound: return 0.36f;
+        case LeafShape::Needle: return 0.42f;   // needle:.42（针叶卡片经 leafLengthScale 校准）
+        case LeafShape::Scale: return 0.35f;    // scale:.35
+        case LeafShape::Lance: return 0.153f;   // lance:.153 —— 垂柳细长披针形
+        case LeafShape::Round: return 0.42f;    // round:.42
+        case LeafShape::Compound: return 0.41f; // compound:.41
     }
     return 0.33f;
 }
@@ -170,6 +170,54 @@ float leafLengthScale(LeafShape shape) noexcept {
         case LeafShape::Lance: return 0.80f;
         default: return 1.0f;
     }
+}
+
+// —— 树皮纹理系统，对应原版 Gk()→Lk 样式表→o_e() 主纹理函数（§9）——
+struct BarkSample {
+    float relief = 0.0f;  // 几何位移量
+    float groove = 0.0f;  // 沟槽明暗
+    float stain = 0.0f;   // 色斑
+};
+
+// 三角衰减，对应原版 Ik(a,b)=clamp01(1-|a-round(a)|/b)
+float triFall(float a, float b) noexcept {
+    if (b <= 1e-4f) return 0.0f;
+    return std::clamp(1.0f - std::fabs(a - std::round(a)) / b, 0.0f, 1.0f);
+}
+
+// reticulate/furrowed 树皮采样（Lk 样式表：across/along/forks/width/checks/rough）
+BarkSample barkSample(float u, float v, BarkStyle style, float grooveScale, float grooveDepth, int seed) {
+    float across = 16.0f, along = 6.0f, forks = 23.0f, width = 0.245f, checks = 0.28f, rough = 0.93f, netD = 2.0f;
+    if (style == BarkStyle::Furrowed) {
+        across = 18.0f; along = 5.0f; forks = 32.0f; width = 0.235f; checks = 0.24f; rough = 0.83f; netD = 0.0f;
+    }
+    float gs = std::max(0.2f, grooveScale);
+    across = std::round(across / gs);
+    along = std::round(along / gs);
+    forks = std::round(forks / gs);
+    float grain = smoothNoise(u * 7.0f, v * 7.0f, seed + 31);
+    float face = smoothNoise(u * 3.0f, v * 3.0f, seed + 47);
+    float w = smoothNoise(u * 83.0f, v * 14.0f, seed + 5) - 0.5f;
+    float T = rough * 0.16f * w;
+    float E = smoothNoise(u * across, v * along, seed + 11) - 0.5f;
+    float D = netD * v;                                        // reticulate 网状纵向偏移
+    float Ov = u * across + 0.94f * E + T + D + 0.33f * grain;
+    float k = std::fabs(Ov - std::round(Ov));                  // 到最近环沟距离
+    float A = width * (1.13f + 0.78f * grain + 0.6f * w);
+    float jf = std::clamp(0.78f + 1.55f * (face - 0.5f), 0.0f, 1.0f);
+    float Mg = triFall(k, A) * jf;                             // 主沟
+    float Ng = triFall(k - A, A) * jf;                         // 次沟
+    float Pc = triFall(fract(u * forks - D + 1.54f * grain - 0.83f * E), 0.41f) *
+               std::clamp(0.8f - 1.23f * (face - 0.5f), 0.0f, 1.0f);  // 纵向网状交叉
+    float F = smoothNoise(u * across, (v + 0.016f * E) * 32.0f, seed + 19) + 0.09f * w;
+    float Ic = triFall(F - 0.48f, 0.105f) * std::clamp(0.64f - 0.63f * grain, 0.0f, 1.0f);  // checks 龟裂
+    float L = std::max({Mg, 0.97f * Pc, checks * Ic});
+    float ee = triFall(w, 0.127f) * std::clamp(0.5f + grain, 0.0f, 1.0f);
+    float groove = std::clamp(L + 0.2f * ee, 0.0f, 1.0f);
+    float zp = 0.18f * Ng + 0.23f * w + 0.19f * E;
+    float relief = grooveDepth * (zp + 0.18f * (face - 0.5f) - 0.64f * groove);
+    float stain = 0.17f * grain + 0.12f * w + 0.23f * (F - 0.5f);
+    return BarkSample{relief, groove, stain};
 }
 
 struct BuildContext {
@@ -231,6 +279,9 @@ struct BuildContext {
             p += Vec3(y(), y() * 0.6f, y()) * lateral;
             if (depth == 0) {
                 p.x += len * (std::sin(8.0f * i + phase) - std::sin(phase)) * 0.022f * bend;
+            }
+            if (depth == 3 && r.curtain) {
+                p.x += std::sin(10.0f * i + phase) * len * 0.015f; // 垂柳末梢轻微摆动
             }
             raw.push_back(p);
         }
@@ -312,27 +363,54 @@ struct BuildContext {
                 if (flare > 0.0f) mul += flare * (1.0f + 0.56f * std::cos(9.0f * s + 2.0f * n));
                 mul = std::max(0.25f, mul);
 
+                // 树皮 UV（§4.5：u 带 .12 噪声 + .14*sin(9t+me) 微扰）
+                float bu = static_cast<float>(j) / static_cast<float>(sides) * loops + phaseNorm +
+                           0.12f * smoothNoise(static_cast<float>(j) * 1.3f, n * 5.0f, noiseSeed + 3) +
+                           0.14f * std::sin(9.0f * n + phase);
+                float bv = arc[static_cast<size_t>(e)] / tileHeight + phaseNorm;
+
                 Vec3 pos = path[static_cast<size_t>(e)] + radialDir * (o * mul);
                 if (depth == 0) pos.y = std::max(pos.y, -0.02f * r.radius);
 
-                float youngMix = depth >= 2 ? smoothstep(0.2f, 0.95f, n) * 0.62f
-                                            : smoothstep(0.35f, 1.0f, n) * 0.12f;
-                Vec3 col = glm::mix(r.bark, r.youngBark, youngMix);
+                // 树皮 relief 径向位移（§9.4：min(.019*bs, r*.065)*relief）
+                BarkSample bark;
+                if (r.barkStyle != BarkStyle::Plain) {
+                    bark = barkSample(bu, bv, r.barkStyle, r.grooveScale, r.grooveDepth, noiseSeed);
+                    pos += radialDir * (std::min(0.019f * r.barkScale, o * 0.065f) * bark.relief);
+                    if (depth == 0) pos.y = std::max(pos.y, -0.02f * r.radius);
+                }
+
+                // 顶点色（§4.5）：se 亮度 × 风化 oe 发黄 × 幼枝 youngRatio 逐通道混合
+                float aboveGround = std::max(0.0f, pos.y);
+                float Bn = smoothNoise(static_cast<float>(j) * 2.1f, n * 9.0f, noiseSeed + 7) - 0.5f;
+                float se = (0.6f + 0.4f * std::min(1.0f, n * 7.0f)) *
+                           (0.68f + 0.32f * std::min(1.0f, aboveGround / std::max(0.05f, 0.06f * r.height))) *
+                           (1.0f + Bn * 0.49f);
+                float weather = 0.5f * std::max(0.0f, 1.0f - aboveGround / (0.21f * r.height)) *
+                                (0.6f + 0.4f * std::sin(4.0f * s + phase + 15.0f * n));
+                Vec3 col = r.bark * se * Vec3(1.0f - 0.52f * weather, 1.0f + 0.09f * weather, 1.0f - 0.45f * weather);
+                Vec3 youngRatio = glm::clamp(r.youngBark / glm::max(r.bark, Vec3(0.025f)), Vec3(0.0f), Vec3(5.0f));
+                float ne = depth >= 2 ? std::min(1.0f, (static_cast<float>(depth) + n) * 0.44f) * 0.85f
+                                      : smoothstep(0.35f, 1.0f, n) * 0.12f;
+                col = glm::mix(col, col * youngRatio, std::clamp(ne, 0.0f, 1.0f));
                 if (depth == 0) {
                     float lichenNoise = smoothNoise(s * 1.7f + 3.0f, n * 14.0f, noiseSeed + 17);
                     float lichen = r.lichen * std::exp(-3.2f * n) * smoothstep(0.35f, 0.75f, lichenNoise);
                     col = glm::mix(col, Vec3(0.49f, 0.54f, 0.42f), lichen * 0.55f);
                 }
-                float shade = (0.62f + 0.38f * std::min(1.0f, n * 7.0f)) *
-                              (0.88f + 0.16f * smoothNoise(s * 3.0f, n * 11.0f, noiseSeed + 5));
-                col *= shade;
+                col *= 1.0f - 0.38f * bark.groove;   // 沟槽明暗
+                col *= 1.0f + 0.35f * bark.stain;    // 色斑
+
+                // 法线（§4.5）：ce 径向扰动 + 上倾
+                float ce = 0.12f * std::sin(5.0f * s + 3.0f * n) + 0.10f * std::cos(13.0f * s + 5.0f * n + phase);
+                float upLean = depth == 0 ? 0.065f + flare * 0.38f : 0.05f;
+                Vec3 nrm = safeNormalize(radialDir * (1.0f + 0.35f * ce) + Vec3(0.0f, upLean, 0.0f), radialDir);
 
                 Vertex v;
                 v.pos = pos;
-                v.normal = safeNormalize(radialDir + tangent * (0.02f * barkFold), radialDir);
+                v.normal = nrm;
                 v.color = col;
-                v.uv = Vec2(static_cast<float>(j) / static_cast<float>(sides) * loops,
-                            arc[static_cast<size_t>(e)] / tileHeight + phaseNorm);
+                v.uv = Vec2(bu, bv);
                 v.wind = Vec4(std::clamp(pos.y / std::max(1.0f, r.height), 0.0f, 1.0f), phaseNorm,
                               r.windFlex * (depth == 0 ? 0.45f : 1.0f), r.height);
                 wood.pushVertex(v);
@@ -355,19 +433,21 @@ struct BuildContext {
         return path;
     }
 
-    // 叶片卡片，对应 TreeGen.html ti()/Nr() 的叶片几何与倾垂
+    // 叶片卡片，对应 TreeGen.html ti()：kr×(Ar+1) 网格 + 形变/下垂公式（§7.2）
+    // 注：原版 kr=2 依赖 4 象限贴图图集呈现叶形；无贴图时加密一行保留程序化剪影
     void leafCard(const Vec3& base, const Vec3& dir, const Vec3& side, float length,
                   float widthFactor, LeafShape shape, float tint) {
-        // 3 行 × 3 列，程序化剪影；比原版 2 行卡片多一圈以形成叶形轮廓
         int rows = detail >= 1.25f ? 4 : 3;
         Vec3 n = safeNormalize(glm::cross(side, dir));
-        float h = 0.945f + (tint * 2.0f - 1.0f) * 0.20f;
-        float variation = r.variation;
-        float mixT = std::clamp((0.06f + std::fabs(tint) * 0.63f) * variation * 1.15f, 0.0f, 0.85f);
+        // 每叶随机下垂系数 l=(2rand-1)*.12+.085（原版 ti() 与 droop 无关）
+        float l = 0.085f + 0.12f * b();
+        // 颜色（§7.1）：lerp(leaf, tips, (v*.63+.06)*variation)，亮度 .945±.22
+        float mixT = std::clamp((rng2.next() * 0.63f + 0.06f) * std::clamp(r.variation, 0.0f, 1.0f), 0.0f, 1.0f);
+        float h = 0.945f + b() * 0.22f;
         Vec3 col = glm::mix(r.leaf, r.tips, mixT) * h;
         if (shape == LeafShape::Needle || shape == LeafShape::Scale) {
-            float l = (col.r + col.g + col.b) / 3.0f;
-            col = Vec3(l, l, l) * 0.27f + col * 0.73f;
+            float lum = (col.r + col.g + col.b) / 3.0f;
+            col = Vec3(lum, lum, lum) * 0.27f + col * 0.73f;
         }
         uint32_t baseVertex = static_cast<uint32_t>(foliage.mesh.vertices.size());
         for (int i = 0; i <= rows; ++i) {
@@ -376,9 +456,15 @@ struct BuildContext {
             for (int j = 0; j <= 2; ++j) {
                 float mm = static_cast<float>(j) - 1.0f; // -1, 0, 1
                 Vec3 pos = base + dir * (length * p) + side * (length * widthFactor * prof * mm);
-                // 与 ti() 一致的叶面下垂/中拱/两侧上翘
-                float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * r.droop * 0.85f +
-                            std::sin(kPi * p) * (0.087f + r.droop * 0.20f);
+                // ti() 形变：leafFold/leafCup/leafTwist/leafCurl 沿叶法向
+                float deform = length * (widthFactor * (r.leafFold * std::fabs(mm) +
+                                                        r.leafCup * mm * mm * (0.5f + p) +
+                                                        r.leafTwist * mm * p) -
+                                         r.leafCurl * p * p);
+                pos += n * deform;
+                // ti() 下垂：|m|*c*(.21+.1p) - p*l + sin(πp)*(.087+.22l)
+                float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * l +
+                            std::sin(kPi * p) * (0.087f + 0.22f * l);
                 pos.y += length * sag;
                 Vertex v;
                 v.pos = pos;
@@ -417,9 +503,11 @@ struct BuildContext {
             float t = startF + (1.0f - startF) * (static_cast<float>(i) + rng.next()) / static_cast<float>(count);
             t = std::clamp(t, 0.0f, 1.0f);
             Vec3 pos = samplePath(twig, t);
-            float ang = static_cast<float>(i) * kGoldenAngle + b() * 0.46f;
+            // 排列方位角（§6）：垂枝互生 r*π；默认黄金角 r*2.39996 + .072b()
+            float ang = r.curtain ? static_cast<float>(i) * kPi
+                                  : static_cast<float>(i) * kGoldenAngle + b() * 0.072f;
             Vec3 leafDir = safeNormalize(Vec3(std::sin(ang), b() * 0.74f + 0.39f - r.droop, std::cos(ang)) +
-                                         li * 0.47f);
+                                         li * (r.curtain ? 1.15f : 0.47f));
             Vec3 leafSide = Vec3(-std::sin(ang), 0.0f, std::cos(ang));
             // 绕叶轴随机旋转，对应 Qn.applyAxisAngle(Zn, b()*.97)
             float spin = b() * 0.97f;
@@ -461,6 +549,19 @@ std::vector<std::string> presetNames() {
 Recipe preset(const std::string& name) {
     Recipe r;
     r.name = name;
+    // #rrggbb → 线性 RGB（原版配方色为 sRGB 十六进制）
+    auto hexColor = [](const char* hex) {
+        auto nib = [](char c) -> float {
+            if (c >= '0' && c <= '9') return static_cast<float>(c - '0');
+            if (c >= 'a' && c <= 'f') return static_cast<float>(c - 'a' + 10);
+            if (c >= 'A' && c <= 'F') return static_cast<float>(c - 'A' + 10);
+            return 0.0f;
+        };
+        float r = (nib(hex[1]) * 16.0f + nib(hex[2])) / 255.0f;
+        float g = (nib(hex[3]) * 16.0f + nib(hex[4])) / 255.0f;
+        float b = (nib(hex[5]) * 16.0f + nib(hex[6])) / 255.0f;
+        return Vec3(r, g, b);
+    };
     if (name == "European Oak") {
         return preset("White Oak");
     }
@@ -517,15 +618,19 @@ Recipe preset(const std::string& name) {
         r.bark = Vec3(0.482f, 0.298f, 0.224f); r.youngBark = Vec3(0.56f, 0.38f, 0.28f);
         r.leaf = Vec3(0.141f, 0.278f, 0.192f); r.tips = Vec3(0.376f, 0.518f, 0.286f);
         r.crown = CrownProfile{1.0f, {0.99f, 0.82f, 0.56f, 0.32f, 0.045f}, -0.08f, 1.35f, true, 0, 0.0f};
-    } else if (name == "Weeping Willow") {
-        r.seed = 81560u;
+    } else if (name == "Weeping Willow") { // 原版内置资产 l3["Weeping Willow"] + Vy["Weeping Willow"]
+        r.seed = 137u;
         r.species = "Salix babylonica"; r.leafShape = LeafShape::Lance;
-        r.height = 16.0f; r.radius = 0.58f; r.start = 0.18f; r.spread = 0.72f; r.lift = 0.35f;
-        r.branches = 24; r.forks = 7; r.bend = 0.48f; r.twist = 0.44f; r.droop = 0.78f;
-        r.density = 1.42f; r.leafSize = 0.13f; r.flare = 0.45f; r.droop = 0.78f;
-        r.bark = Vec3(0.35f, 0.28f, 0.22f); r.youngBark = Vec3(0.46f, 0.39f, 0.28f);
-        r.leaf = Vec3(0.28f, 0.45f, 0.17f); r.tips = Vec3(0.55f, 0.66f, 0.29f);
-        r.crown = CrownProfile{0.68f, {0.92f, 1.0f, 0.95f, 0.78f, 0.42f}, -0.28f, 0.55f, false, 0, 0.9f};
+        r.height = 11.0f; r.radius = 0.44f; r.start = 0.21f; r.spread = 0.58f; r.lift = 0.62f;
+        r.branches = 19; r.forks = 8; r.droop = 0.92f;
+        r.density = 1.12f; r.leafSize = 0.21f;
+        r.bark = hexColor("#735741"); r.youngBark = hexColor("#8a715a");
+        r.leaf = hexColor("#658438"); r.tips = hexColor("#c7d46d");
+        r.curtain = true;
+        r.barkStyle = BarkStyle::Reticulate;
+        r.grooveScale = 0.88f; r.grooveDepth = 1.32f; r.lichen = 0.16f; r.scars = 0.37f; // Iy
+        r.leafTwist = 0.29f;                                                            // ti 扭转
+        r.crownLower = 1.08f; r.crownUpper = 1.05f; r.crownFork = 0.92f; r.crownTip = -0.1f; // Dy
     } else if (name == "Common Hazel") {
         r.seed = 81590u;
         r.species = "Corylus avellana"; r.form = TreeForm::Shrub; r.leafShape = LeafShape::Round;
@@ -544,7 +649,7 @@ Recipe preset(const std::string& name) {
         r.bark = Vec3(0.40f, 0.20f, 0.13f); r.youngBark = Vec3(0.50f, 0.29f, 0.19f);
         r.leaf = Vec3(0.11f, 0.25f, 0.14f); r.tips = Vec3(0.28f, 0.42f, 0.22f);
         r.crown = CrownProfile{1.0f, {0.70f, 0.92f, 0.96f, 0.68f, 0.20f}, -0.12f, 0.72f, true, 10, 0.0f};
-    } else { // White Oak —— Ct["White Oak"] St(81535,...)
+    } else { // White Oak —— Ct["White Oak"] St(81535,...) + Vy["White Oak"]
         r.name = "White Oak";
         r.seed = 81535u;
         r.species = "Quercus robur"; r.leafShape = LeafShape::Oak;
@@ -552,9 +657,12 @@ Recipe preset(const std::string& name) {
         r.branches = 17; r.forks = 9; r.bend = 0.27f; r.twist = 0.68f; r.droop = 0.22f;
         r.density = 1.32f; r.leafSize = 0.201f; r.flare = 0.42f;
         r.ridges = 1.31f; r.barkScale = 1.09f; r.lichen = 0.32f; r.variation = 0.31f;
-        r.bark = Vec3(0.557f, 0.533f, 0.478f); r.youngBark = Vec3(0.64f, 0.62f, 0.52f);
+        r.bark = Vec3(0.557f, 0.533f, 0.478f); r.youngBark = hexColor("#776854");
         r.leaf = Vec3(0.302f, 0.435f, 0.184f); r.tips = Vec3(0.643f, 0.729f, 0.333f);
         r.crown = CrownProfile{0.69f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.0f};
+        r.barkStyle = BarkStyle::Furrowed;
+        r.grooveScale = 1.21f; r.grooveDepth = 1.19f; r.scars = 0.38f; // Iy
+        r.leafFold = 0.07f; r.leafCurl = 0.06f;                        // ti
     }
     return r;
 }
@@ -727,9 +835,10 @@ TreeModel generateTree(const Recipe& input, float detail) {
     int branchSegs = std::max(4, static_cast<int>(std::round(12.0f * std::clamp(detail, 0.45f, 1.0f))));
     int forkSides = std::max(3, static_cast<int>(std::round(7.0f * lod)));
     int forkSegs = std::max(3, static_cast<int>(std::round(6.0f * std::clamp(detail, 0.5f, 1.0f))));
-    int twigCount = conifer ? (r.form == TreeForm::Conifer ? 4 : 6) : 6;
+    int twigCount = conifer ? (r.form == TreeForm::Conifer ? 4 : 6) : (r.curtain ? 5 : 6);
     float leafLod = std::clamp(detail, 0.12f, 1.0f);
     float forkExtra = std::clamp(detail, 0.35f, 1.0f);
+    const bool curtain = r.curtain;
 
     for (int e = 0; e < branchCount; ++e) {
         float i = (static_cast<float>(e) + 0.5f + 0.32f * ctx.y()) / static_cast<float>(branchCount);
@@ -744,10 +853,13 @@ TreeModel generateTree(const Recipe& input, float detail) {
         float attachT = r.start + (0.986f - r.start) * f;
         Vec3 F = samplePath(trunk, std::clamp(attachT, 0.0f, 1.0f));
 
-        // 树冠宽度：pow(1-i, .47) * (.84 + .27*sin(pi*i))，并按树冠轮廓归一化修正
-        float I = std::pow(std::max(0.0f, 1.0f - i), conifer ? 0.82f : 0.47f) *
-                  (0.84f + 0.27f * std::sin(kPi * i));
-        {
+        // 树冠宽度（§5.1）：垂枝 qt 为线性收窄 I=1-.58i；默认 (1-i)^.47*(.84+.27sinπi)
+        float I;
+        if (curtain) {
+            I = 1.0f - 0.58f * i;
+        } else {
+            I = std::pow(std::max(0.0f, 1.0f - i), conifer ? 0.82f : 0.47f) *
+                (0.84f + 0.27f * std::sin(kPi * i));
             auto wAt = [&](float t) {
                 float pos = std::clamp(t, 0.0f, 1.0f) * 4.0f;
                 int wi = std::min(3, static_cast<int>(pos));
@@ -760,6 +872,7 @@ TreeModel generateTree(const Recipe& input, float detail) {
             float norm = std::clamp(w / wmax, 0.0f, 1.0f);
             I *= 0.72f + 0.34f * norm;
         }
+        I *= r.crownLower + (r.crownUpper - r.crownLower) * i; // Dy 冠形修正（§10 Dy.lower/upper）
         float L = h * r.spread * I * (0.87f + (0.11f + 0.28f * r.irregularity) * ctx.y());
         float R = 0.0f;
         if (conifer && r.crown.spire) {
@@ -774,6 +887,7 @@ TreeModel generateTree(const Recipe& input, float detail) {
         float arch = 0.0f;
         if (conifer && r.crown.spire) arch = -0.09f;
         else if (conifer) arch = -0.10f;
+        else if (curtain) arch = 0.24f + 0.027f * ctx.y(); // 垂枝主枝下垂拱（§5.1 qt:+.24）
         else arch = r.crown.arch * (1.0f - 0.55f * i) + 0.027f * ctx.y();
         std::vector<Vec3> primary = ctx.tube(F, dir, rb, branchSegs, branchSides, 1, arch, 0.0f,
                                              a + ctx.y() * kPi);
@@ -781,8 +895,7 @@ TreeModel generateTree(const Recipe& input, float detail) {
 
         // 分叉，对应 r1e 中 for(n=0; n<oe; n++)
         int forks = std::max(1, r.forks);
-        float forkStart = 0.17f;
-        if (r.form == TreeForm::Broadleaf && r.leafShape == LeafShape::Lance) forkStart = 0.5f;
+        float forkStart = curtain ? 0.5f : 0.17f; // 垂枝 qt 分叉从主枝中段开始（§5.2）
         for (int n = 0; n < forks; ++n) {
             float l = (static_cast<float>(n) + 0.6f + 0.31f * ctx.y()) / static_cast<float>(forks);
             l = std::clamp(l, 0.0f, 1.0f);
@@ -796,13 +909,15 @@ TreeModel generateTree(const Recipe& input, float detail) {
             if (conifer && r.crown.spire) {
                 Mvec = radial(D) * k + Vec3(0.0f, k * (0.10f + 0.18f * ctx.y()), 0.0f);
             } else {
-                Mvec = radial(D) * (k * 0.87f) +
-                       Vec3(0.0f, k * (0.47f + r.lift * 0.55f + 0.52f * ctx.y()) * r.crown.forkLift, 0.0f);
+                float dyFork = r.crownFork + (1.0f - r.crownFork) * i * l; // Dy.fork 修正
+                float my = k * (0.47f + r.lift * 0.55f + 0.52f * ctx.y()) * dyFork * r.crown.forkLift;
+                if (curtain) my = k * (0.33f + 0.54f * ctx.y()) * dyFork; // 垂枝分叉几乎水平（§5.2）
+                Mvec = radial(D) * (k * 0.87f) + Vec3(0.0f, my, 0.0f);
             }
             float N = rb * (0.46f - 0.26f * l);
             float along = glm::mix(rb, tipR, S);
             float P = std::max(0.0015f, std::min(N, along));
-            float fArch = (conifer && r.crown.spire) ? -0.055f : (-0.047f + 0.13f * ctx.y());
+            float fArch = (conifer && r.crown.spire) ? -0.055f : (curtain ? 0.23f : (-0.047f + 0.13f * ctx.y()));
             std::vector<Vec3> fork = ctx.tube(C, Mvec, P, forkSegs, forkSides, 2, fArch, 0.0f, D + ctx.y() * kPi);
 
             // 每个分叉上 gn 根末梢小枝，小枝上喷叶（对应 gn 循环与 ui()）
@@ -817,19 +932,30 @@ TreeModel generateTree(const Recipe& input, float detail) {
                 float horiz = r.spread < 0.2f ? 0.56f : 1.0f;
                 Vec3 jdir = radial(Cangle) * (A * horiz) +
                             Vec3(0.0f, A * (0.48f + 0.8f * ctx.y() - r.droop * 1.8f), 0.0f);
+                jdir.y += A * r.crownTip * (0.38f + 0.62f * l) * (1.0f - 0.63f * i); // Dy.tip 修正
+                if (curtain) {
+                    // 垂枝核心公式（§5.3）：末梢强制向下 + 水平垂直化
+                    jdir.x *= 0.48f;
+                    jdir.z *= 0.48f;
+                    jdir.y = -std::min(Sp.y * 0.91f, h * r.droop * (0.17f + 0.4f * ctx.y()) *
+                                                                  (0.5f + 0.52f * fr));
+                }
                 float twigMax = std::max(0.0011f * O, rb * 0.061f);
                 float twigR = std::max(0.0012f, std::min(twigMax, ctx.profileRadius(P, fr, 2)));
                 std::vector<Vec3> twig = ctx.tube(Sp, jdir, twigR,
-                                                  std::max(2, static_cast<int>(std::round(3.0f * std::clamp(detail, 0.5f, 1.0f)))),
-                                                  3, 3, conifer && r.crown.spire ? -0.055f : 0.16f, 0.0f, Cangle);
+                                                  curtain ? 8 : std::max(2, static_cast<int>(std::round(3.0f * std::clamp(detail, 0.5f, 1.0f)))),
+                                                  3, 3,
+                                                  (conifer && r.crown.spire) ? -0.055f : (curtain ? 0.024f : 0.16f),
+                                                  0.0f, Cangle);
 
                 float density = r.density; // leafSpacing 默认 1
                 float baseCount = 17.0f;
                 if (conifer) {
                     baseCount = (r.leafShape == LeafShape::Scale) ? 20.0f : 18.0f;
                 }
+                float sprayFactor = curtain ? 1.86f : 1.0f; // 垂柳叶喷系数（§6 a 参数）
                 int leafCount = static_cast<int>(std::lround(density * baseCount * Lf * (1.0f + 0.25f * ctx.y()) *
-                                                             leafLod));
+                                                             leafLod * sprayFactor));
                 ctx.leafSpray(twig, leafCount, Lf, conifer);
             }
         }
@@ -983,6 +1109,13 @@ std::string recipeToJson(const Recipe& r) {
     j["windFlex"] = r.windFlex;
     j["bark"] = vec3ToJson(r.bark); j["youngBark"] = vec3ToJson(r.youngBark);
     j["leaf"] = vec3ToJson(r.leaf); j["tips"] = vec3ToJson(r.tips);
+    j["grooveScale"] = r.grooveScale; j["grooveDepth"] = r.grooveDepth; j["scars"] = r.scars;
+    j["leafTwist"] = r.leafTwist; j["leafCup"] = r.leafCup;
+    j["leafFold"] = r.leafFold; j["leafCurl"] = r.leafCurl;
+    j["curtain"] = r.curtain;
+    j["barkStyle"] = static_cast<int>(r.barkStyle);
+    j["crownLower"] = r.crownLower; j["crownUpper"] = r.crownUpper;
+    j["crownFork"] = r.crownFork; j["crownTip"] = r.crownTip;
     j["crown"]["stem"] = r.crown.stem;
     j["crown"]["widths"] = r.crown.widths;
     j["crown"]["arch"] = r.crown.arch;
@@ -1024,6 +1157,13 @@ bool recipeFromJson(const std::string& text, Recipe& out, std::string& error) {
         if (j.contains("youngBark")) r.youngBark = jsonToVec3(j["youngBark"], r.youngBark);
         if (j.contains("leaf")) r.leaf = jsonToVec3(j["leaf"], r.leaf);
         if (j.contains("tips")) r.tips = jsonToVec3(j["tips"], r.tips);
+        num("grooveScale", r.grooveScale); num("grooveDepth", r.grooveDepth); num("scars", r.scars);
+        num("leafTwist", r.leafTwist); num("leafCup", r.leafCup);
+        num("leafFold", r.leafFold); num("leafCurl", r.leafCurl);
+        num("crownLower", r.crownLower); num("crownUpper", r.crownUpper);
+        num("crownFork", r.crownFork); num("crownTip", r.crownTip);
+        if (j.contains("curtain")) r.curtain = j["curtain"].get<bool>();
+        if (j.contains("barkStyle")) r.barkStyle = static_cast<BarkStyle>(j["barkStyle"].get<int>());
         if (j.contains("crown")) {
             const auto& c = j["crown"];
             if (c.contains("stem")) r.crown.stem = c["stem"].get<float>();

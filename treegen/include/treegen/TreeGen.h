@@ -33,6 +33,8 @@ inline Vec3 radial(float angle) noexcept { return Vec3(std::cos(angle), 0.0f, st
 enum class TreeForm { Broadleaf, Conifer, Shrub };
 enum class LeafShape { Oval, Oak, Maple, Needle, Scale, Lance, Round, Compound };
 enum class TreeHabit { Natural, Sapling, Old, Windswept, Pollarded, Pruned, Storm, Charred };
+// 树皮纹理样式，对应原版 Gk()→Lk 样式表（reticulate 网状 / furrowed 沟壑）
+enum class BarkStyle { Plain, Reticulate, Furrowed };
 
 struct CrownProfile {
     float stem = 0.97f;                       // 主干占树高比例
@@ -91,6 +93,24 @@ struct Recipe {
     Vec3 leaf{0.24f, 0.42f, 0.16f};
     Vec3 tips{0.62f, 0.72f, 0.30f};
 
+    // 树皮纹理参数，对应原版 Iy(bark, grooveScale, grooveDepth, lichen, scars)
+    float grooveScale = 1.0f;
+    float grooveDepth = 1.0f;
+    float scars = 0.0f;
+    // 叶片细节形变，对应原版 ti() 的 leafTwist/leafCup/leafFold/leafCurl
+    float leafTwist = 0.0f;
+    float leafCup = 0.0f;
+    float leafFold = 0.0f;
+    float leafCurl = 0.0f;
+    // 垂枝形态（Weeping Willow / w.curtain，原版主循环 qt 分支）
+    bool curtain = false;
+    // 冠形三作用点修正，对应原版 Vy Dy(lower, upper, fork, tip)
+    float crownLower = 1.0f;
+    float crownUpper = 1.0f;
+    float crownFork = 1.0f;
+    float crownTip = 0.0f;
+
+    BarkStyle barkStyle = BarkStyle::Plain;
     CrownProfile crown;
     GrowthParams growth;
 };
