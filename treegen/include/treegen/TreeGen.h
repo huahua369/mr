@@ -74,24 +74,24 @@ struct Recipe {
     float lift = 0.64f;          // 主枝上扬
     int branches = 22;           // 主枝数
     int forks = 7;               // 每根主枝的分叉数
-    float bend = 0.25f;          // 主干弯曲
-    float twist = 0.55f;         // 枝条扭转
+    float bend = 0.46f;          // 主干弯曲（原版引擎默认 s3.bend=.46）
+    float twist = 0.54f;         // 枝条扭转（s3.twist=.54）
     float droop = 0.22f;         // 枝梢/叶片下垂
-    float irregularity = 0.35f;  // 形态不规则度
+    float irregularity = 0.5f;   // 形态不规则度（s3.irregularity=.5）
     float lean = 0.0f;           // 主干倾斜
     float leanZ = 0.0f;
-    float flare = 0.38f;         // 根颈外扩 / 板根
+    float flare = 0.65f;         // 根颈外扩 / 板根（s3.flare=.65）
     float density = 1.25f;       // 叶密度
     float leafSize = 0.20f;      // 叶片基准长度 m
     float tipRadius = 0.027f;    // 末梢最小半径比例
     float barkScale = 1.0f;      // 树皮纹理尺度
     float ridges = 1.3f;         // 树皮沟壑强度
     float lichen = 0.28f;        // 地衣覆盖
-    float variation = 0.22f;     // 颜色/尺寸随机变化
+    float variation = 0.6f;      // 颜色/尺寸随机变化（s3.variation=.6）
     float windFlex = 0.65f;      // 风柔韧度
 
     Vec3 bark{0.36f, 0.30f, 0.24f};
-    Vec3 youngBark{0.52f, 0.50f, 0.38f};
+    Vec3 youngBark{0.725f, 0.667f, 0.549f}; // #b9aa8c，原版外观默认 youngBark
     Vec3 leaf{0.24f, 0.42f, 0.16f};
     Vec3 tips{0.62f, 0.72f, 0.30f};
 
@@ -111,8 +111,11 @@ struct Recipe {
     // 叶面斑点，对应原版 spots（暗红棕色斑点的噪声强度）
     float spots = 0.0f;
     // 叶背色，对应原版 underside/undersideMix（zy(色, mix) 展开项）
-    Vec3 underside{1.0f, 1.0f, 1.0f};
-    float undersideMix = 0.0f;
+    Vec3 underside{0.847f, 0.922f, 0.737f}; // #d8ebbc，原版外观默认 underside
+    float undersideMix = 0.15f;             // 原版外观默认 undersideMix=.15
+    // rge 尺寸缩放：heightMode=natural 时按 height/speciesBaseHeight 缩放冠幅/叶尺寸/叶密度
+    // 0 = 未提供物种基准高（缩放系数 1，与垂柳 11/11=1 等效）
+    float speciesBaseHeight = 0.0f;
     // 垂枝形态（Weeping Willow / w.curtain，原版主循环 qt 分支）
     bool curtain = false;
     // 冠形三作用点修正，对应原版 Vy Dy(lower, upper, fork, tip)

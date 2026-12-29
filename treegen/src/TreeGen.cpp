@@ -720,9 +720,10 @@ Recipe preset(const std::string& name) {
         r.height = 11.0f; r.radius = 0.44f; r.start = 0.21f; r.spread = 0.58f; r.lift = 0.62f;
         r.branches = 19; r.forks = 8; r.droop = 0.92f;
         r.density = 1.12f; r.leafSize = 0.21f;
-        r.bark = hexColor("#735741"); r.youngBark = hexColor("#8a715a");
+        r.bark = hexColor("#735741"); r.youngBark = hexColor("#b9aa8c"); // 原版外观默认 youngBark
         r.leaf = hexColor("#658438"); r.tips = hexColor("#c7d46d");
         r.curtain = true;
+        r.speciesBaseHeight = 11.0f; // l3 基准高：rge 系数 = 11/11 = 1
         r.barkStyle = BarkStyle::Reticulate;
         r.grooveScale = 0.88f; r.grooveDepth = 1.32f; r.lichen = 0.16f; r.scars = 0.37f; // Iy
         r.leafTwist = 0.29f;                                                            // ti 扭转
@@ -938,6 +939,24 @@ TreeModel generateTree(const Recipe& input, float detail) {
     float leafLod = std::clamp(detail, 0.12f, 1.0f);
     float forkExtra = std::clamp(detail, 0.35f, 1.0f);
     const bool curtain = r.curtain;
+
+    // 尺寸缩放 rge（§4）：natural 模式按 height/speciesBaseHeight 缩放冠幅/叶尺寸/叶密度
+    // i=height/base；lateral=min(1.65, i^(.51-1))（灌木 .75）、blade=min(1/i,5)、
+    // spacing=min(√c, 1.8, max(.18, i^.78))，c=clamp(3600/(branches*forks*gn),1,3.4)
+    if (r.speciesBaseHeight > 1e-3f) {
+        float i = r.height / r.speciesBaseHeight;
+        if (std::fabs(i - 1.0f) > 1e-4f) {
+            bool bush = r.form == TreeForm::Shrub;
+            float lateral = std::min(1.65f, std::pow(i, (bush ? 0.75f : 0.51f) - 1.0f));
+            float blade = std::min(1.0f / i, 5.0f);
+            float s = static_cast<float>(r.branches * r.forks * twigCount);
+            float c = std::max(1.0f, std::min(3.4f, 3600.0f / s));
+            float spacing = std::min(std::sqrt(c), std::min(1.8f, std::max(0.18f, std::pow(i, 0.78f))));
+            r.spread *= lateral;
+            r.leafSize *= blade;
+            r.density *= spacing; // 原版叶量公式 density/leafSpacing*spacing（leafSpacing=1 等效）
+        }
+    }
 
     for (int e = 0; e < branchCount; ++e) {
         float i = (static_cast<float>(e) + 0.5f + 0.32f * ctx.y()) / static_cast<float>(branchCount);
@@ -1219,6 +1238,7 @@ std::string recipeToJson(const Recipe& r) {
     j["spots"] = r.spots;
     j["underside"] = vec3ToJson(r.underside);
     j["undersideMix"] = r.undersideMix;
+    j["speciesBaseHeight"] = r.speciesBaseHeight;
     j["crownLower"] = r.crownLower; j["crownUpper"] = r.crownUpper;
     j["crownFork"] = r.crownFork; j["crownTip"] = r.crownTip;
     j["crown"]["stem"] = r.crown.stem;
@@ -1275,6 +1295,7 @@ bool recipeFromJson(const std::string& text, Recipe& out, std::string& error) {
         if (j.contains("spots")) r.spots = j["spots"].get<float>();
         if (j.contains("underside")) r.underside = jsonToVec3(j["underside"], r.underside);
         if (j.contains("undersideMix")) r.undersideMix = j["undersideMix"].get<float>();
+        if (j.contains("speciesBaseHeight")) r.speciesBaseHeight = j["speciesBaseHeight"].get<float>();
         if (j.contains("crown")) {
             const auto& c = j["crown"];
             if (c.contains("stem")) r.crown.stem = c["stem"].get<float>();
