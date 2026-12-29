@@ -14,17 +14,46 @@
 
 namespace treegen {
 
-// 花型，对应原版 Zt 的 form 字符串（_ie 五分支）
+// 花型，对应原版 Zt 的 form 字符串
 enum class PlantForm {
     Goblet,      // goblet —— 杯状（番红花）
     Comfrey,     // comfrey —— 卷聚伞花序（聚合草）
     Forget,      // forget —— 勿忘我（叶莲座走 Pf）
     Fritillary,  // fritillary —— 贝母（垂钟花被）
     Harebell,    // harebell —— 风铃草（垂吊铃铛）
+    // kie 家族（原版 Tie 表：豆科野豌豆/唇形/毛蕊花/川续断）
+    Vetch,       // vetch —— 野豌豆（蝶形花）
+    GroundIvy,   // groundIvy —— 连钱草
+    DeadNettle,  // deadNettle —— 野芝麻（轮生唇形花）
+    Mullein,     // mullein —— 毛蕊花（密穗）
+    Teasel,      // teasel —— 川续断（卵圆刺头）
+    // jie 家族（原版 Aie 表）与 Yie 家族（原版 Jie 表）
+    Lip,         // lip —— 唇形二唇花（牛至）
+    Raceme,      // raceme —— 总状花序（蒜芥）
+    Umbel,       // umbel —— 伞形花序（伞形科）
+    Bract,       // bract —— 苞片大花瓣（星形花）
+    // Wie 家族（原版 Uie 表：水生植物）
+    Pennywort,   // pennywort —— 沼泽金钱草（浮水圆叶垫）
+    Natans,      // natans —— 浮叶眼子菜
+    Milfoil,     // milfoil —— 穗状狐尾藻（轮生羽叶）
+    Starwort,    // starwort —— 水马齿（线形沉水叶）
+    Crispus,     // crispus —— 卷曲眼子菜
+    FringeLily,  // fringeLily —— 花蔺（有斑点睡莲垫）
+    Nuphar,      // nuphar —— 萍蓬草（大睡莲垫+杯状花）
+    Frogbit,     // frogbit —— 水鳖（漂浮小株群）
+};
+
+// 家族 draw 函数（原版每张物种表 .map(draw:...) 绑定的构建器）
+enum class PlantFamily {
+    Generic,     // _ie —— 通用花构建器
+    Stem,        // kie —— 直立茎家族（kie+Die/Eie/Oie/lp）
+    LipUmbel,    // jie —— 唇形/总状/伞形茎家族
+    Apiaceae,    // Yie —— 伞形科大伞序家族
+    Water,       // Wie —— 水生植物家族
 };
 
 // 物候变体，对应原版 variant/farmStage 字符串
-enum class PlantVariant { Fresh, Dry, Buds, Faded, Peak, Sparse };
+enum class PlantVariant { Fresh, Dry, Buds, Faded, Peak, Sparse, Young, Ripe, Windswept };
 
 // 对应原版 Zt() 花卉配方（height/spread/leaf/tips/form/count/size/core/stems/
 // bladeLength/bladeWidth/stature）+ 实体参数（seed/variation/density/lean/variant）
@@ -37,6 +66,7 @@ struct PlantRecipe {
     Vec3 leaf{0.263f, 0.447f, 0.227f};  // 叶色 sRGB
     Vec3 tips{0.729f, 0.514f, 0.922f};  // 花色 sRGB
     PlantForm form = PlantForm::Goblet;
+    PlantFamily family = PlantFamily::Generic;  // 所属家族 draw 构建器
     int count = 6;                    // 花被/花瓣数
     float size = 0.245f;              // 花头尺寸（株高分数）
     Vec3 core{1.0f, 0.522f, 0.078f};    // 花心色 sRGB

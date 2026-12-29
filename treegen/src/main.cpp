@@ -1856,13 +1856,33 @@ static void drawUi(Overlay& ov, AppState& app, int W, int H) {
                              : pl.form == PlantForm::Comfrey   ? "卷聚伞 comfrey"
                              : pl.form == PlantForm::Forget    ? "勿忘我 forget"
                              : pl.form == PlantForm::Fritillary ? "垂钟 fritillary"
-                                                                : "铃铛 harebell";
+                             : pl.form == PlantForm::Harebell  ? "铃铛 harebell"
+                             : pl.form == PlantForm::Vetch     ? "蝶形花 vetch"
+                             : pl.form == PlantForm::GroundIvy ? "连钱草 groundIvy"
+                             : pl.form == PlantForm::DeadNettle ? "唇形轮生 deadNettle"
+                             : pl.form == PlantForm::Mullein   ? "密穗 mullein"
+                             : pl.form == PlantForm::Teasel    ? "刺头 teasel"
+                             : pl.form == PlantForm::Lip       ? "唇形花 lip"
+                             : pl.form == PlantForm::Raceme    ? "总状 raceme"
+                             : pl.form == PlantForm::Umbel     ? "伞形 umbel"
+                             : pl.form == PlantForm::Bract     ? "苞片花瓣 bract"
+                             : pl.form == PlantForm::Pennywort ? "圆叶垫 pennywort"
+                             : pl.form == PlantForm::Natans    ? "浮叶 natans"
+                             : pl.form == PlantForm::Milfoil   ? "轮生羽叶 milfoil"
+                             : pl.form == PlantForm::Starwort  ? "沉水线叶 starwort"
+                             : pl.form == PlantForm::Crispus   ? "卷叶 crispus"
+                             : pl.form == PlantForm::FringeLily ? "斑点叶垫 fringeLily"
+                             : pl.form == PlantForm::Nuphar    ? "睡莲垫 nuphar"
+                                                               : "漂浮株 frogbit";
         const char* varZh = pl.variant == PlantVariant::Fresh  ? "盛放"
                             : pl.variant == PlantVariant::Dry  ? "干枯"
                             : pl.variant == PlantVariant::Buds ? "含苞"
                             : pl.variant == PlantVariant::Faded ? "凋谢"
                             : pl.variant == PlantVariant::Peak  ? "盛花期"
-                                                                : "稀疏";
+                            : pl.variant == PlantVariant::Sparse ? "稀疏"
+                            : pl.variant == PlantVariant::Young ? "幼株"
+                            : pl.variant == PlantVariant::Ripe  ? "果期"
+                                                                : "风染";
         auto prow = [&](const char* k, const std::string& v) {
             ov.text(k, pix, py, kMuted[0], kMuted[1], kMuted[2]);
             int vx2 = pix + piw - static_cast<int>(ov.font.width(v));
