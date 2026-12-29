@@ -460,7 +460,7 @@ struct BuildContext {
     // 叶片卡片，对应 TreeGen.html ti()：kr×(Ar+1) 网格 + 形变/下垂公式（§7.2）
     // 注：原版 kr=2 依赖 4 象限贴图图集呈现叶形；无贴图时加密一行保留程序化剪影
     void leafCard(const Vec3& base, const Vec3& dir, const Vec3& side, float length,
-                  float widthFactor, LeafShape shape, float tint) {
+                  float widthFactor, LeafShape shape, float tint, const Vec4& hang = Vec4(0.0f)) {
         // 有锯齿时加密行数以呈现齿形轮廓；其余维持 LOD 行数
         int rows = r.margin != LeafMargin::Native ? 6 : (detail >= 1.25f ? 4 : 3);
         Vec3 n = safeNormalize(glm::cross(side, dir));
@@ -528,6 +528,7 @@ struct BuildContext {
                 v.color = c;
                 v.uv = Vec2(0.5f + 0.5f * mm, p);
                 v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
+                v.hang = hang;
                 foliage.pushVertex(v);
             }
         }
@@ -569,6 +570,7 @@ struct BuildContext {
                     v.color = backCol;
                     v.uv = Vec2(0.5f + 0.5f * mm, p);
                     v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
+                    v.hang = hang;
                     foliage.pushVertex(v);
                 }
             }
@@ -586,7 +588,9 @@ struct BuildContext {
     }
 
     // 沿末梢小枝喷布叶片，对应 TreeGen.html 的 ui()
-    void leafSpray(const std::vector<Vec3>& twig, int count, float leafScale, bool conifer) {
+    // strandPhase >= 0 时为垂枝悬挂模式：叶按到悬挂点的自由长度写 _HANG（垂枝摆动）
+    void leafSpray(const std::vector<Vec3>& twig, int count, float leafScale, bool conifer,
+                   float strandPhase = -1.0f) {
         if (count <= 0 || twig.size() < 2) return;
         Vec3 shootDir = twig.back() - twig.front();
         float shootLen = glm::length(shootDir);
@@ -613,7 +617,13 @@ struct BuildContext {
                                      glm::cross(leafDir, leafSide) * std::sin(spin), Vec3(1.0f, 0.0f, 0.0f));
             float len = baseSize * (1.0f + b() * 0.31f);
             float tint = std::clamp(leafScale * 0.62f + (b() * 0.5f + 0.5f) * 0.38f, 0.0f, 1.0f);
-            leafCard(pos, leafDir, leafSide, std::max(0.02f, len), wf, r.leafShape, tint);
+            // _HANG：x = 自由长度/4（到枝顶悬挂点的沿枝距离 + 叶片半长质心），y = 每枝随机相位
+            Vec4 hang(0.0f);
+            if (strandPhase >= 0.0f) {
+                float freeLen = t * shootLen + len * 0.5f;
+                hang = Vec4(freeLen * 0.25f, strandPhase, 0.0f, 0.0f);
+            }
+            leafCard(pos, leafDir, leafSide, std::max(0.02f, len), wf, r.leafShape, tint, hang);
         }
     }
 };
@@ -1063,11 +1073,32 @@ TreeModel generateTree(const Recipe& input, float detail) {
                 }
                 float twigMax = std::max(0.0011f * O, rb * 0.061f);
                 float twigR = std::max(0.0012f, std::min(twigMax, ctx.profileRadius(P, fr, 2)));
+                size_t woodBase = ctx.wood.mesh.vertices.size();
                 std::vector<Vec3> twig = ctx.tube(Sp, jdir, twigR,
                                                   curtain ? 8 : std::max(2, static_cast<int>(std::round(3.0f * std::clamp(detail, 0.5f, 1.0f)))),
                                                   3, 3,
                                                   (conifer && r.crown.spire) ? -0.055f : (curtain ? 0.024f : 0.16f),
                                                   0.0f, Cangle);
+                // 垂枝 _HANG（原版 iv(mode='hang')）：木质顶点按环累计弧长写自由长度/4，每枝随机相位
+                float strandPhase = -1.0f;
+                if (curtain) {
+                    strandPhase = ctx.y();
+                    int rings = static_cast<int>(twig.size());
+                    std::vector<float> twigArc(static_cast<size_t>(rings), 0.0f);
+                    for (int s2 = 1; s2 < rings; ++s2) {
+                        twigArc[static_cast<size_t>(s2)] = twigArc[static_cast<size_t>(s2 - 1)] +
+                                                           glm::length(twig[static_cast<size_t>(s2)] -
+                                                                       twig[static_cast<size_t>(s2 - 1)]);
+                    }
+                    constexpr int kTwigRingVerts = 4; // sides=3 → 4 顶点/环
+                    size_t emitted = ctx.wood.mesh.vertices.size() - woodBase;
+                    for (size_t vi = 0; vi < emitted; ++vi) {
+                        int ring = static_cast<int>(vi / kTwigRingVerts);
+                        ring = std::min(ring, rings - 1);
+                        ctx.wood.mesh.vertices[woodBase + vi].hang =
+                            Vec4(twigArc[static_cast<size_t>(ring)] * 0.25f, strandPhase, 0.0f, 0.0f);
+                    }
+                }
 
                 float density = r.density; // leafSpacing 默认 1
                 float baseCount = 17.0f;
@@ -1077,7 +1108,7 @@ TreeModel generateTree(const Recipe& input, float detail) {
                 float sprayFactor = curtain ? 1.86f : 1.0f; // 垂柳叶喷系数（§6 a 参数）
                 int leafCount = static_cast<int>(std::lround(density * baseCount * Lf * (1.0f + 0.25f * ctx.y()) *
                                                              leafLod * sprayFactor));
-                ctx.leafSpray(twig, leafCount, Lf, conifer);
+                ctx.leafSpray(twig, leafCount, Lf, conifer, strandPhase);
             }
         }
     }

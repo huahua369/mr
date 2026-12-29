@@ -119,6 +119,7 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec3 aColor;
 layout(location = 3) in vec2 aUv;
 layout(location = 4) in vec4 aWind; // x=高度权重 y=相位 z=柔韧度 w=跨度
+layout(location = 5) in vec4 aHang; // x=自由长度/4 y=每枝相位，对应原版 _HANG
 
 uniform mat4 uViewProj;
 uniform mat4 uModel;
@@ -158,6 +159,18 @@ void main() {
                        (n * wave + vec3(uBreeze.x, 0.35, uBreeze.y) * 0.48 * cos(t));
         // 叶片法线随颤动轻微摆动（仅叶卡）
         if (uIsLeaf > 0.5) n = normalize(n + vec3(cos(t) * 0.12, 0.0, sin(t) * 0.12));
+        // 垂枝悬挂摆动（原版逐字 iv(mode='hang')）：枝条从顶端悬挂，自由长度决定幅度。
+        // swing=free*min(1,.35+.4free)*min(2,force)；顺风向 (0.035+.05gust+.028sin(2.3t+beat))，
+        // 侧向 (0.022*sin(1.37t+1.7beat))——两频独立构成椭圆轨迹
+        if (aHang.x > 0.001) {
+            float freeLen = aHang.x * 4.0;
+            float swing = freeLen * min(1.0, 0.35 + 0.4 * freeLen) * min(2.0, uWindStrength);
+            float beat = 6.283185 * aHang.y + offset;
+            transformed.xz += uBreeze * swing *
+                              (0.035 + 0.05 * gust + 0.028 * sin(2.3 * uTime + beat));
+            transformed.xz += vec2(-uBreeze.y, uBreeze.x) * swing * 0.022 *
+                              sin(1.37 * uTime + beat * 1.7);
+        }
     }
     vec4 world = uModel * vec4(transformed, 1.0);
     vWorldPos = world.xyz;
@@ -380,6 +393,7 @@ struct GpuMesh {
         glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, color)));
         glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, uv)));
         glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, wind)));
+        glEnableVertexAttribArray(5); glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, hang)));
         glBindVertexArray(0);
         indexCount = static_cast<GLsizei>(mesh.indices.size());
     }

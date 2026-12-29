@@ -135,6 +135,7 @@ struct Vertex {
     Vec3 color{1.0f};
     Vec2 uv{0.0f};
     Vec4 wind{0.0f}; // x=高度权重 y=相位 z=柔韧度 w=跨度(m)，对应 TreeGen _WIND
+    Vec4 hang{0.0f}; // x=自由长度/4 y=每枝相位，对应原版 _HANG（垂枝悬挂摆动，>0 生效）
 };
 
 struct Mesh {
