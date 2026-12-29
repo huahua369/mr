@@ -59,6 +59,7 @@ namespace glm { using vec2 = Vec2; using vec3 = Vec3; using vec4 = Vec4; using m
     X(glGenTextures, PFNGLGENTEXTURESPROC) \
     X(glBindTexture, PFNGLBINDTEXTUREPROC) \
     X(glTexImage2D, PFNGLTEXIMAGE2DPROC) \
+    X(glGenerateMipmap, PFNGLGENERATEMIPMAPPROC) \
     X(glTexParameteri, PFNGLTEXPARAMETERIPROC) \
     X(glDeleteTextures, PFNGLDELETETEXTURESPROC) \
     X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
@@ -170,6 +171,8 @@ in vec3 vNormal;
 in vec3 vColor;
 in vec3 vWorldPos;
 in vec2 vUv;
+uniform sampler2D uBarkTex;
+uniform float uUseBark;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform vec3 uSkyColor;
@@ -190,10 +193,13 @@ void main() {
     float wrap = max(0.0, (ndl + 0.35) / 1.35);
     float hemi = 0.5 + 0.5 * N.y;
     vec3 ambient = mix(uGroundColor, uSkyColor, hemi) * 0.45;
-    vec3 lit = vColor * (ambient + uSunColor * mix(diffuse, wrap, uIsLeaf));
+    // 树干采样烘焙树皮纹理（沟壑明暗/色斑已烘入 RGB），叶片保持纯顶点色
+    vec3 baseCol = vColor;
+    if (uUseBark > 0.5) baseCol *= texture(uBarkTex, vUv).rgb;
+    vec3 lit = baseCol * (ambient + uSunColor * mix(diffuse, wrap, uIsLeaf));
     if (uIsLeaf > 0.5) {
         float back = max(0.0, dot(-N, L));
-        lit += vColor * uSunColor * back * 0.28;
+        lit += baseCol * uSunColor * back * 0.28;
     }
     float dist = length(uCamPos - vWorldPos);
     float fog = 1.0 - exp(-pow(dist * uFogDensity, 1.6));
@@ -873,6 +879,7 @@ struct AppState {
     Impostor impostor;
     std::vector<GpuLod> gpuLod;
     GLuint impostorTex = 0;
+    GLuint barkTexture = 0;
     GLuint lineVao = 0, lineVbo = 0;
     GLuint quadVao = 0, quadVbo = 0;
     GLsizei lineCount = 0;
@@ -1160,6 +1167,19 @@ static void rebuildTree(AppState& app) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, app.impostor.width, app.impostor.height, 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, app.impostor.rgba.data());
+    // 上传烘焙树皮纹理（完整细节层级生成，各 LOD 共用）
+    const TreeModel& barkModel = app.lod.levels.front().model;
+    if (!barkModel.barkTex.empty()) {
+        if (!app.barkTexture) glGenTextures(1, &app.barkTexture);
+        glBindTexture(GL_TEXTURE_2D, app.barkTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, barkModel.barkTexW, barkModel.barkTexH, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, barkModel.barkTex.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
     rebuildColliderLines(app);
     app.dirty = false;
     app.lodDirty = true;
@@ -1310,10 +1330,17 @@ static void renderScene(AppState& app, int width, int height, GlProgram& treePro
 
         if (app.wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
         glUniform1f(treeProg.u("uIsLeaf"), 0.0f);
+        const bool hasBark = !app.lod.levels.empty() && !app.lod.levels.front().model.barkTex.empty();
+        glUniform1f(treeProg.u("uUseBark"), hasBark ? 1.0f : 0.0f);
+        if (hasBark) {
+            glUniform1i(treeProg.u("uBarkTex"), 0);
+            glBindTexture(GL_TEXTURE_2D, app.barkTexture);
+        }
         glBindVertexArray(gpu.wood.vao);
         if (gpu.wood.indexCount) glDrawElements(GL_TRIANGLES, gpu.wood.indexCount, GL_UNSIGNED_INT, nullptr);
         if (app.showLeaves) {
             glUniform1f(treeProg.u("uIsLeaf"), 1.0f);
+            glUniform1f(treeProg.u("uUseBark"), 0.0f);
             glBindVertexArray(gpu.foliage.vao);
             if (gpu.foliage.indexCount) glDrawElements(GL_TRIANGLES, gpu.foliage.indexCount, GL_UNSIGNED_INT, nullptr);
         }

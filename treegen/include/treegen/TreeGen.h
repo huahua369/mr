@@ -177,6 +177,10 @@ struct TreeModel {
     Bounds bounds;
     size_t branchCount = 0;
     size_t leafCount = 0;
+    // 烘焙树皮纹理（RGBA8，u/v 双向无缝平铺），对应原版逐像素树皮绘制（§9）
+    std::vector<unsigned char> barkTex;
+    int barkTexW = 0;
+    int barkTexH = 0;
     size_t triangleCount() const noexcept { return wood.triangleCount() + foliage.triangleCount(); }
 };
 

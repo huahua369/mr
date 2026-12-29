@@ -229,14 +229,15 @@ BarkSample barkSample(float u, float v, BarkStyle style, float grooveScale, floa
     float jf = std::clamp(0.78f + 1.55f * (face - 0.5f), 0.0f, 1.0f);
     float Mg = triFall(k, A) * jf;                             // 主沟
     float Ng = triFall(k - A, A) * jf;                         // 次沟
-    float Pc = triFall(fract(u * forks - D + 1.54f * grain - 0.83f * E), 0.41f) *
-               std::clamp(0.8f - 1.23f * (face - 0.5f), 0.0f, 1.0f);  // 纵向网状交叉
+    bool ret = style == BarkStyle::Reticulate;
+    float Pc = triFall(fract(u * forks - D + 1.54f * grain - 0.83f * E + T), ret ? 0.41f : 0.41f) *
+               std::clamp((ret ? 0.8f : 0.54f) - 1.23f * (face - 0.5f), 0.0f, 1.0f);  // 纵向网状交叉
     float F = smoothNoise(u * across, (v + 0.016f * E) * 32.0f, seed + 19) + 0.09f * w;
     float Ic = triFall(F - 0.48f, 0.105f) * std::clamp(0.64f - 0.63f * grain, 0.0f, 1.0f);  // checks 龟裂
-    float L = std::max({Mg, 0.97f * Pc, checks * Ic});
+    float L = std::max({Mg, (ret ? 0.97f : 0.63f) * Pc, checks * Ic});
     float ee = triFall(w, 0.127f) * std::clamp(0.5f + grain, 0.0f, 1.0f);
     float groove = std::clamp(L + 0.2f * ee, 0.0f, 1.0f);
-    float zp = 0.18f * Ng + 0.23f * w + 0.19f * E;
+    float zp = (ret ? 0.18f : 0.18f) * Ng + 0.23f * w + 0.19f * E;
     float relief = grooveDepth * (zp + 0.18f * (face - 0.5f) - 0.64f * groove);
     float stain = 0.17f * grain + 0.12f * w + 0.23f * (F - 0.5f);
     return BarkSample{relief, groove, stain};
@@ -386,8 +387,9 @@ struct BuildContext {
                 mul = std::max(0.25f, mul);
 
                 // 树皮 UV（§4.5：u 带 .12 噪声 + .14*sin(9t+me) 微扰）
+                // 微扰项用角度 s 的周期函数表达，保证圆周接缝（j=0 与 j=sides）纹理连续
                 float bu = static_cast<float>(j) / static_cast<float>(sides) * loops + phaseNorm +
-                           0.12f * smoothNoise(static_cast<float>(j) * 1.3f, n * 5.0f, noiseSeed + 3) +
+                           0.12f * std::sin(7.0f * s + 2.3f * n + phase) * (0.6f + 0.4f * smoothNoise(0.0f, n * 5.0f, noiseSeed + 3)) +
                            0.14f * std::sin(9.0f * n + phase);
                 float bv = arc[static_cast<size_t>(e)] / tileHeight + phaseNorm;
 
@@ -740,15 +742,16 @@ Recipe preset(const std::string& name) {
         r.bark = Vec3(0.42f, 0.34f, 0.26f); r.youngBark = Vec3(0.54f, 0.46f, 0.34f);
         r.leaf = Vec3(0.22f, 0.42f, 0.15f); r.tips = Vec3(0.55f, 0.68f, 0.28f);
         r.crown = CrownProfile{0.28f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.3f};
-    } else if (name == "Giant Sequoia") {
-        r.seed = 81605u;
-        r.species = "Sequoiadendron giganteum"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Scale;
-        r.height = 42.0f; r.radius = 1.35f; r.start = 0.22f; r.spread = 0.19f; r.lift = 0.20f;
-        r.branches = 46; r.forks = 6; r.bend = 0.045f; r.twist = 0.09f; r.droop = 0.28f;
-        r.density = 1.15f; r.leafSize = 0.14f; r.flare = 0.65f; r.ridges = 1.85f;
-        r.bark = Vec3(0.40f, 0.20f, 0.13f); r.youngBark = Vec3(0.50f, 0.29f, 0.19f);
-        r.leaf = Vec3(0.11f, 0.25f, 0.14f); r.tips = Vec3(0.28f, 0.42f, 0.22f);
-        r.crown = CrownProfile{1.0f, {0.70f, 0.92f, 0.96f, 0.68f, 0.20f}, -0.12f, 0.72f, true, 10, 0.0f};
+    } else if (name == "Giant Sequoia") { // Ct["Giant Sequoia"] St(9480,...)
+        r.seed = 9480u;
+        r.species = "Sequoiadendron giganteum"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
+        r.height = 30.0f; r.radius = 0.90f; r.start = 0.33f; r.spread = 0.219f; r.lift = 0.34f;
+        r.branches = 42; r.forks = 8; r.bend = 0.06f; r.twist = 0.41f; r.droop = 0.19f;
+        r.density = 1.53f; r.leafSize = 0.27f; r.flare = 1.43f; r.ridges = 1.83f; r.barkScale = 1.45f;
+        r.bark = hexColor("#9a5335"); r.leaf = hexColor("#365c40"); r.tips = hexColor("#9db773");
+        r.crown = CrownProfile{0.98f, {0.75f, 0.96f, 0.92f, 0.58f, 0.105f}, -0.07f, 0.90f, true, 10, 0.0f};
+        r.barkStyle = BarkStyle::Furrowed;
+        r.scars = 0.25f; r.speciesBaseHeight = 30.0f; // Iy + rge 基准高
     } else { // White Oak —— Ct["White Oak"] St(81535,...) + Vy["White Oak"]
         r.name = "White Oak";
         r.seed = 81535u;
@@ -1098,6 +1101,60 @@ TreeModel generateTree(const Recipe& input, float detail) {
     if (!(model.bounds.min.x < model.bounds.max.x)) {
         model.bounds.min = Vec3(-r.radius, 0.0f, -r.radius);
         model.bounds.max = Vec3(r.radius, r.height, r.radius);
+    }
+
+    // 烘焙树皮纹理（§9：逐像素 o_e 主纹理 → 沟壑明暗/色斑），u/v 双向跨缝混融保证平铺无缝
+    if (detail > 0.95f && r.barkStyle != BarkStyle::Plain) {
+        const int TW = 512, TH = 512, B = 48;
+        const int GW = TW + B, GH = TH + B;
+        std::vector<unsigned char> gen(static_cast<size_t>(GW) * static_cast<size_t>(GH) * 4);
+        const int bakeSeed = static_cast<int>(r.seed % 10007u);
+        auto shadeTexel = [&](float u, float v, unsigned char* out) {
+            BarkSample smp = barkSample(u, v, r.barkStyle, r.grooveScale, r.grooveDepth, bakeSeed);
+            // 沟壑深压暗 + 脊部提亮，模拟原版高对比网状树皮
+            float bright = 1.16f - 0.74f * smp.groove;
+            float grain = smoothNoise(u * 91.0f, v * 91.0f, bakeSeed + 61);
+            bright *= 0.92f + 0.16f * grain;
+            Vec3 col = r.bark * bright * (1.0f + smp.stain * 0.7f);
+            out[0] = static_cast<unsigned char>(std::clamp(col.r, 0.0f, 1.0f) * 255.0f);
+            out[1] = static_cast<unsigned char>(std::clamp(col.g, 0.0f, 1.0f) * 255.0f);
+            out[2] = static_cast<unsigned char>(std::clamp(col.b, 0.0f, 1.0f) * 255.0f);
+            out[3] = 255;
+        };
+        for (int y = 0; y < GH; ++y) {
+            float v = static_cast<float>(y) / static_cast<float>(TH);
+            for (int x = 0; x < GW; ++x)
+                shadeTexel(static_cast<float>(x) / static_cast<float>(TW), v,
+                           &gen[(static_cast<size_t>(y) * GW + x) * 4]);
+        }
+        model.barkTex.assign(static_cast<size_t>(TW) * TH * 4, 0);
+        model.barkTexW = TW;
+        model.barkTexH = TH;
+        auto gAt = [&](int x, int y, int c) -> float {
+            return gen[(static_cast<size_t>(std::clamp(y, 0, GH - 1)) * GW + std::clamp(x, 0, GW - 1)) * 4 + c];
+        };
+        for (int y = 0; y < TH; ++y) {
+            int cy[2] = {y, y + TH};
+            float wy[2] = {y < B ? static_cast<float>(y) / B : 1.0f, 0.0f};
+            if (y < B) wy[1] = 1.0f - wy[0];
+            for (int x = 0; x < TW; ++x) {
+                int cx[2] = {x, x + TW};
+                float wx[2] = {x < B ? static_cast<float>(x) / B : 1.0f, 0.0f};
+                if (x < B) wx[1] = 1.0f - wx[0];
+                unsigned char* out = &model.barkTex[(static_cast<size_t>(y) * TW + x) * 4];
+                for (int c = 0; c < 4; ++c) {
+                    float acc = 0.0f;
+                    for (int iy = 0; iy < 2; ++iy) {
+                        if (wy[iy] <= 0.0f) continue;
+                        for (int ix = 0; ix < 2; ++ix) {
+                            if (wx[ix] <= 0.0f) continue;
+                            acc += gAt(cx[ix], cy[iy], c) * wx[ix] * wy[iy];
+                        }
+                    }
+                    out[c] = static_cast<unsigned char>(std::clamp(acc, 0.0f, 255.0f));
+                }
+            }
+        }
     }
     return model;
 }
