@@ -599,6 +599,15 @@ target_link_libraries(mr_editor
     vgui::editor_kit
     nlohmann_json::nlohmann_json
 )
+if(WIN32)
+  # Release is a GUI-subsystem executable so launching the standalone editor
+  # does not open a black console window behind it. Debug keeps the console
+  # subsystem for terminal diagnostics. On Windows SDL_main.h emits the WinMain
+  # entry point into main.cpp (SDL_RunApp -> SDL_main), so no entry change is
+  # needed: /SUBSYSTEM:WINDOWS simply selects it instead of mainCRTStartup.
+  set_target_properties(mr_editor PROPERTIES
+    WIN32_EXECUTABLE "$<CONFIG:Release>")
+endif()
 if(APPLE)
   # The vendored ovg link interface carries both harfbuzz::harfbuzz and
   # PkgConfig::HARFBUZZ_RASTER, so Apple's linker repeats several static
