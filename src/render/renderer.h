@@ -3081,7 +3081,8 @@ private:
     // baked bark texture and the original wind contract uniforms.
     gpu::Buffer vegetationVertexBuffer_;
     gpu::Buffer vegetationIndexBuffer_;
-    gpu::Texture vegetationBarkTexture_;
+    gpu::Texture vegetationAtlas_;
+    glm::vec4 vegetationUnderside_{ 1.0f, 1.0f, 1.0f, 0.0f };
     std::uint32_t vegetationVertexCount_ = 0;
     std::uint32_t vegetationIndexCount_ = 0;
     std::vector<VegetationDraw> vegetationDraws_;

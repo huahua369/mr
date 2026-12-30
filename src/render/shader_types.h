@@ -42,10 +42,11 @@ struct VegetationFramePS
     glm::vec4 skyColor;
     glm::vec4 groundColor;
     glm::vec4 fogColor;
-    glm::vec4 fogParams;      // x: fog density, y: useBark, w: isLeaf
+    glm::vec4 fogParams;      // x: fog density, y: useBark, z: useLeaf, w: isLeaf
     glm::vec4 cameraPosition;
+    glm::vec4 underColour;    // rgb: underside colour, w: undersideMix
 };
-static_assert(sizeof(VegetationFramePS) == 112, "VegetationFramePS drifted from 112 B");
+static_assert(sizeof(VegetationFramePS) == 128, "VegetationFramePS drifted from 128 B");
 
 // Sprite batch vertex uniform (M13-01 E1). right and up are the camera basis
 // of the view that records the frame, so a viewport's sprite batch faces that

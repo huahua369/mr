@@ -132,7 +132,7 @@ float leafWidthFactor(LeafShape shape) noexcept {
 }
 
 // 叶片轮廓宽度函数（0..1 沿叶长），程序化模拟原版叶片贴图剪影
-float leafProfile(LeafShape shape, float p) noexcept {
+[[maybe_unused]] float leafProfile(LeafShape shape, float p) noexcept {
     p = std::clamp(p, 0.0f, 1.0f);
     float s = std::sin(kPi * p);
     if (s < 0.0f) s = 0.0f;
@@ -164,7 +164,7 @@ float leafProfile(LeafShape shape, float p) noexcept {
 
 // 叶缘锯齿位移，对应原版 PD(margin, t, toothDepth)：加在叶半宽上的齿形偏移
 // t 为沿叶长的齿相位（p*齿数 + .19*噪声），depth 为相对叶半宽的齿深
-float leafMarginTooth(LeafMargin m, float t, float depth) noexcept {
+[[maybe_unused]] float leafMarginTooth(LeafMargin m, float t, float depth) noexcept {
     if (depth <= 0.0f) return 0.0f;
     float r = t - std::floor(t);
     switch (m) {
@@ -457,131 +457,56 @@ struct BuildContext {
         return path;
     }
 
-    // 叶片卡片，对应 TreeGen.html ti()：kr×(Ar+1) 网格 + 形变/下垂公式（§7.2）
-    // 注：原版 kr=2 依赖 4 象限贴图图集呈现叶形；无贴图时加密一行保留程序化剪影
+    // 叶片卡片，对应 TreeGen.html ti()：kr×(Ar+1) 矩形网格 + 4 象限贴图图集
+    // 叶形/叶脉/叶缘锯齿/斑点全部来自原版烘焙贴图；顶点只带亮度变化与形变
     void leafCard(const Vec3& base, const Vec3& dir, const Vec3& side, float length,
                   float widthFactor, LeafShape shape, float tint, const Vec4& hang = Vec4(0.0f)) {
-        // 有锯齿时加密行数以呈现齿形轮廓；其余维持 LOD 行数
-        int rows = r.margin != LeafMargin::Native ? 6 : (detail >= 1.25f ? 4 : 3);
+        (void)shape;
+        const int rows = detail >= 2.5f ? 3 : 2;
+        const int cols = 2;
         Vec3 n = safeNormalize(glm::cross(side, dir));
         // 每叶随机下垂系数 l=(2rand-1)*.12+.085（原版 ti() 与 droop 无关）
         float l = 0.085f + 0.12f * b();
-        // 齿相位噪声偏移：原版 s += PD(margin, p*teeth + .19*r, toothDepth)
-        float toothJitter = b();
-        // 颜色（§7.1）：lerp(leaf, tips, (v*.63+.06)*variation)，亮度 .945±.22
-        float mixT = std::clamp((rng2.next() * 0.63f + 0.06f) * std::clamp(r.variation, 0.0f, 1.0f), 0.0f, 1.0f);
         float h = 0.945f + b() * 0.22f;
-        Vec3 col = glm::mix(r.leaf, r.tips, mixT) * h;
-        if (shape == LeafShape::Needle || shape == LeafShape::Scale) {
-            float lum = (col.r + col.g + col.b) / 3.0f;
-            col = Vec3(lum, lum, lum) * 0.27f + col * 0.73f;
-        }
-        // 叶背色（原版背面着色器）：under = underColour * pow(luma, .5-.24*mix²)，mix(col, under, mix)
-        Vec3 backCol = col;
-        if (r.undersideMix > 0.0f) {
-            float lum = glm::dot(col, Vec3(0.2126f, 0.7152f, 0.0722f));
-            Vec3 under = r.underside * std::pow(std::max(0.0f, lum),
-                                                0.5f - 0.24f * r.undersideMix * r.undersideMix);
-            backCol = glm::mix(col, under, std::clamp(r.undersideMix, 0.0f, 1.0f));
-        }
-        // 背面层沿 -n 偏移，与正面分离（渲染端双面渲染无剔除，避免 z 冲突）
-        float backOffset = r.undersideMix > 0.0f ? length * 0.012f : 0.0f;
+        // 原版 ti() 的四象限 UV：u=(o%2+.5+m*.495)*.5, v=(floor(o/2)+.005+p*.99)*.5
+        const int quad = leafCount & 3;
+        const float qu = static_cast<float>(quad & 1);
+        const float qv = static_cast<float>(quad >> 1);
         uint32_t baseVertex = static_cast<uint32_t>(foliage.mesh.vertices.size());
         for (int i = 0; i <= rows; ++i) {
             float p = static_cast<float>(i) / static_cast<float>(rows);
-            float prof = leafProfile(shape, p);
-            // 叶缘锯齿（原版 PD）：齿相位 p*teeth + .19*噪声
-            if (r.margin != LeafMargin::Native) {
-                prof = std::max(0.0f,
-                                prof + leafMarginTooth(r.margin, p * static_cast<float>(r.teeth) + 0.19f * toothJitter,
-                                                       r.toothDepth));
-            }
-            for (int j = 0; j <= 2; ++j) {
-                float mm = static_cast<float>(j) - 1.0f; // -1, 0, 1
-                Vec3 pos = base + dir * (length * p) + side * (length * widthFactor * prof * mm);
+            for (int j = 0; j <= cols; ++j) {
+                float mm = 2.0f * static_cast<float>(j) / static_cast<float>(cols) - 1.0f;
+                Vec3 pos = base + dir * (length * p) + side * (length * 0.5f * mm);
                 // ti() 形变：leafFold/leafCup/leafTwist/leafCurl 沿叶法向
                 float deform = length * (widthFactor * (r.leafFold * std::fabs(mm) +
                                                         r.leafCup * mm * mm * (0.5f + p) +
                                                         r.leafTwist * mm * p) -
                                          r.leafCurl * p * p);
                 pos += n * deform;
-                // ti() 下垂：|m|*c*(.21+.1p) - p*l + sin(πp)*(.087+.22l)
+                // ti() 下垂：|m|*a*(.21+.1p) - p*l + sin(πp)*(.087+.22l)
                 float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * l +
                             std::sin(kPi * p) * (0.087f + 0.22f * l);
                 pos.y += length * sag;
-                // 斑点（原版 spots）：we=smoothstep01(12*(.47n1+.38n2+.15n3-.69))*spots
-                // 颜色向暗红棕 (0.47,.25,.106) 以 we*.84 混合，亮度 -0.25*we
-                Vec3 c = col;
-                if (r.spots > 0.0f) {
-                    float uu = 0.5f + 0.5f * mm, vv = p;
-                    float n1 = smoothNoise(uu * 6.0f, vv * 6.0f, noiseSeed + 101);
-                    float n2 = smoothNoise(uu * 6.0f + 17.3f, vv * 6.0f + 9.1f, noiseSeed + 102);
-                    float n3 = smoothNoise(uu * 6.0f + 31.7f, vv * 6.0f + 23.9f, noiseSeed + 103);
-                    float x = std::clamp((0.47f * n1 + 0.38f * n2 + 0.15f * n3 - 0.69f) * 12.0f, 0.0f, 1.0f);
-                    float we = x * x * (3.0f - 2.0f * x) * r.spots;
-                    c = glm::mix(c, Vec3(0.47f, 0.25f, 0.106f), we * 0.84f);
-                    c *= 1.0f - 0.25f * we;
-                }
                 Vertex v;
                 v.pos = pos;
-                v.normal = safeNormalize(n + side * (mm * (0.41f + 0.2f * p)) + dir * 0.12f, n);
-                v.color = c;
-                v.uv = Vec2(0.5f + 0.5f * mm, p);
+                v.normal = safeNormalize(n + side * (mm * (0.41f + r.leafFold + r.leafCup * p) +
+                                                     r.leafTwist * p) + dir * ((p - 0.5f) * 0.38f), n);
+                v.color = Vec3(h, h, h);
+                v.uv = Vec2((qu + 0.5f + mm * 0.495f) * 0.5f,
+                            (qv + 0.005f + p * 0.99f) * 0.5f);
                 v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
                 v.hang = hang;
                 foliage.pushVertex(v);
             }
         }
         for (int i = 0; i < rows; ++i) {
-            for (int j = 0; j < 2; ++j) {
-                uint32_t a = baseVertex + static_cast<uint32_t>(i * 3 + j);
+            for (int j = 0; j < cols; ++j) {
+                uint32_t a = baseVertex + static_cast<uint32_t>(i * (cols + 1) + j);
                 uint32_t b = a + 1;
-                uint32_t d = baseVertex + static_cast<uint32_t>((i + 1) * 3 + j);
+                uint32_t d = baseVertex + static_cast<uint32_t>((i + 1) * (cols + 1) + j);
                 uint32_t c = d + 1;
                 foliage.quad(a, b, c, d);
-            }
-        }
-        // 叶背层：同一网格沿 -n 偏移，用背面公式颜色，wind 与正面逐顶点一致以保证同步摆动
-        if (r.undersideMix > 0.0f) {
-            uint32_t backBase = static_cast<uint32_t>(foliage.mesh.vertices.size());
-            for (int i = 0; i <= rows; ++i) {
-                float p = static_cast<float>(i) / static_cast<float>(rows);
-                float prof = leafProfile(shape, p);
-                if (r.margin != LeafMargin::Native) {
-                    prof = std::max(0.0f,
-                                    prof + leafMarginTooth(r.margin, p * static_cast<float>(r.teeth) + 0.19f * toothJitter,
-                                                           r.toothDepth));
-                }
-                for (int j = 0; j <= 2; ++j) {
-                    float mm = static_cast<float>(j) - 1.0f;
-                    Vec3 pos = base + dir * (length * p) + side * (length * widthFactor * prof * mm);
-                    float deform = length * (widthFactor * (r.leafFold * std::fabs(mm) +
-                                                            r.leafCup * mm * mm * (0.5f + p) +
-                                                            r.leafTwist * mm * p) -
-                                             r.leafCurl * p * p);
-                    pos += n * deform;
-                    float sag = std::fabs(mm) * widthFactor * (0.21f + 0.10f * p) - p * l +
-                                std::sin(kPi * p) * (0.087f + 0.22f * l);
-                    pos.y += length * sag;
-                    pos -= n * backOffset;
-                    Vertex v;
-                    v.pos = pos;
-                    v.normal = -n;
-                    v.color = backCol;
-                    v.uv = Vec2(0.5f + 0.5f * mm, p);
-                    v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
-                    v.hang = hang;
-                    foliage.pushVertex(v);
-                }
-            }
-            for (int i = 0; i < rows; ++i) {
-                for (int j = 0; j < 2; ++j) {
-                    uint32_t a = backBase + static_cast<uint32_t>(i * 3 + j);
-                    uint32_t b = a + 1;
-                    uint32_t d = backBase + static_cast<uint32_t>((i + 1) * 3 + j);
-                    uint32_t c = d + 1;
-                    foliage.quad(a, b, c, d);
-                }
             }
         }
         ++leafCount;

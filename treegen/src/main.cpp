@@ -30,6 +30,7 @@
 #include <vgui/backend/vgui_sdl3.h>
 #include <vgui/vgui.h>
 #include <glm/glm.hpp>
+#include <stb_image.h>
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -70,6 +72,7 @@ struct AppState {
     float fps = 60.0f;
     size_t renderedTriangles = 0;
     std::string status = "就绪";
+    std::string leafDir;
     Vec3 orbitTarget{ 0.0f, 8.0f, 0.0f };
     float orbitYaw = 0.62f, orbitPitch = 0.14f, orbitDistance = 30.0f;
     int libraryFilter = 0; // 0 全部 1 阔叶 2 针叶 3 灌木 4 植株
@@ -143,10 +146,15 @@ static void frameCamera(AppState& app) {
     }
 }
 
+static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
+                          std::vector<uint8_t>& out, int& w, int& h);
+
 static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage,
-    const std::vector<uint8_t>& barkTex, int barkW, int barkH, float height) {
+    const std::vector<uint8_t>& barkTex, int barkW, int barkH,
+    const std::vector<uint8_t>& leafTex, int leafW, int leafH,
+    const glm::vec4& underside, float height) {
     mr::VegetationMesh out;
-    auto append = [&out](const Mesh& m, bool leaf, bool bark) {
+    auto append = [&out](const Mesh& m, bool leaf, bool bark, bool useLeaf) {
         const uint32_t base = static_cast<uint32_t>(out.vertices.size());
         out.vertices.reserve(out.vertices.size() + m.vertices.size());
         for (const Vertex& v : m.vertices) {
@@ -162,15 +170,35 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
         const uint32_t indexOffset = static_cast<uint32_t>(out.indices.size());
         out.indices.reserve(out.indices.size() + m.indices.size());
         for (uint32_t idx : m.indices) out.indices.push_back(base + idx);
-        out.draws.push_back({ indexOffset, static_cast<uint32_t>(m.indices.size()), leaf, bark });
+        out.draws.push_back({ indexOffset, static_cast<uint32_t>(m.indices.size()), leaf, bark, useLeaf });
     };
-    append(wood, false, !barkTex.empty());
-    append(foliage, true, false);
+    append(wood, false, !barkTex.empty(), false);
+    append(foliage, true, false, !leafTex.empty());
     out.barkTex = barkTex;
     out.barkWidth = static_cast<uint32_t>(barkW);
     out.barkHeight = static_cast<uint32_t>(barkH);
+    out.leafTex = leafTex;
+    out.leafWidth = static_cast<uint32_t>(leafW);
+    out.leafHeight = static_cast<uint32_t>(leafH);
+    out.underside = underside;
     out.height = height;
     return out;
+}
+
+struct LeafAtlasEntry {
+    std::vector<uint8_t> data;
+    int w = 0, h = 0;
+    bool tried = false;
+};
+
+static LeafAtlasEntry& leafAtlasFor(const std::string& leafDir, const std::string& name) {
+    static std::unordered_map<std::string, LeafAtlasEntry> cache;
+    LeafAtlasEntry& e = cache[name];
+    if (!e.tried) {
+        e.tried = true;
+        loadLeafAtlas(leafDir, name, e.data, e.w, e.h);
+    }
+    return e;
 }
 
 static void rebuildSceneGeometry(AppState& app) {
@@ -180,7 +208,7 @@ static void rebuildSceneGeometry(AppState& app) {
     if (app.plantMode) {
         app.plant = generatePlant(app.plant.recipe);
         mr::VegetationMesh vm = toVegetationMesh(app.plant.wood, app.plant.foliage,
-            {}, 0, 0, app.plant.recipe.height);
+            {}, 0, 0, {}, 0, 0, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), app.plant.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "植株上传失败: " + error);
             return;
@@ -188,8 +216,13 @@ static void rebuildSceneGeometry(AppState& app) {
         app.renderedTriangles = app.plant.triangleCount();
     } else {
         TreeModel model = generateTree(app.recipe, 1.0f);
+        LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
+        Vec3 under = app.recipe.underside;
+        glm::vec4 underside(std::pow(under.x, 2.2f), std::pow(under.y, 2.2f),
+                            std::pow(under.z, 2.2f), app.recipe.undersideMix);
         mr::VegetationMesh vm = toVegetationMesh(model.wood, model.foliage,
-            model.barkTex, model.barkTexW, model.barkTexH, app.recipe.height);
+            model.barkTex, model.barkTexW, model.barkTexH,
+            leaf.data, leaf.w, leaf.h, underside, app.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "树体上传失败: " + error);
             return;
@@ -333,6 +366,52 @@ static std::string findShaderDir(const std::string& exeDir) {
             return fs::weakly_canonical(p, ec).generic_string();
     }
     return candidates.front().generic_string();
+}
+
+static std::string findLeafDir(const std::string& exeDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> candidates{ fs::path(exeDir) / "leaf" };
+    fs::path dir = fs::weakly_canonical(fs::path(exeDir), ec);
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        const fs::path parent = depth == 0 ? dir : dir.parent_path();
+        if (parent.empty()) break;
+        candidates.push_back(parent / "leaf");
+        candidates.push_back(parent / "treegen" / "assets" / "leaf");
+        dir = parent;
+    }
+    for (const fs::path& p : candidates) {
+        if (fs::exists(p / "leaf_White_Oak.png", ec))
+            return fs::weakly_canonical(p, ec).generic_string();
+    }
+    return {};
+}
+
+static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
+                          std::vector<uint8_t>& out, int& w, int& h) {
+    out.clear();
+    w = h = 0;
+    if (leafDir.empty()) return false;
+    std::string key = name;
+    for (char& c : key) if (c == ' ') c = '_';
+    const std::string path = leafDir + "/leaf_" + key + ".png";
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        std::cerr << "Leaf atlas open failed: " << path << "\n";
+        return false;
+    }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    int channels = 0;
+    unsigned char* pixels = stbi_load_from_memory(
+        bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
+    if (!pixels) {
+        std::cerr << "Leaf atlas decode failed: " << path << " bytes=" << bytes.size()
+                  << " reason=" << stbi_failure_reason() << "\n";
+        return false;
+    }
+    out.assign(pixels, pixels + static_cast<std::size_t>(w) * h * 4u);
+    stbi_image_free(pixels);
+    return true;
 }
 
 static std::vector<std::string> utf8Args(int argc, char** argv) {
@@ -564,6 +643,7 @@ int main(int argc, char** argv) {
     form->sync_ui_scale(true);
 
     AppState app;
+    app.leafDir = findLeafDir(exeDir);
     app.renderer = &renderer;
     app.viewport = viewport;
     frameCamera(app);

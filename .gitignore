@@ -363,6 +363,7 @@ MigrationBackup/
 FodyWeavers.xsd
 
 *.glb
+treegen/dist/leaf/
 vcpkg_installed/
 .zcode/
 .trae/

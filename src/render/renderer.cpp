@@ -1750,7 +1750,7 @@ void Renderer::shutdown()
     vegetationSampler_.reset();
     vegetationVertexBuffer_.reset();
     vegetationIndexBuffer_.reset();
-    vegetationBarkTexture_.reset();
+    vegetationAtlas_.reset();
     vegetationDraws_.clear();
     particleAlphaPipeline_.reset();
     particleAdditivePipeline_.reset();
@@ -6821,21 +6821,32 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
         clearVegetationMesh();
         return false;
     }
-    if (mesh.barkWidth && mesh.barkHeight &&
-        mesh.barkTex.size() >=
-            static_cast<std::size_t>(mesh.barkWidth) * mesh.barkHeight * 4u) {
+    const Uint32 kHalf = 512;
+    if ((mesh.barkWidth && mesh.barkHeight) || (mesh.leafWidth && mesh.leafHeight)) {
+        std::vector<std::uint8_t> atlas(static_cast<std::size_t>(kHalf) * kHalf * 2u * 4u, 255);
+        auto blit = [&](const std::vector<std::uint8_t>& src, Uint32 w, Uint32 h, Uint32 yOff) {
+            if (!w || !h || src.size() < static_cast<std::size_t>(w) * h * 4u) return;
+            const Uint32 copyW = std::min(w, kHalf), copyH = std::min(h, kHalf);
+            for (Uint32 y = 0; y < copyH; ++y)
+                std::memcpy(atlas.data() + (static_cast<std::size_t>(yOff + y) * kHalf) * 4u,
+                            src.data() + static_cast<std::size_t>(y) * w * 4u,
+                            static_cast<std::size_t>(copyW) * 4u);
+        };
+        blit(mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 0);
+        blit(mesh.barkTex, mesh.barkWidth, mesh.barkHeight, kHalf);
         if (!device_->createTextureWithPixels(
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                mesh.barkWidth,
-                mesh.barkHeight,
-                mesh.barkTex.data(),
-                vegetationBarkTexture_,
+                kHalf,
+                kHalf * 2u,
+                atlas.data(),
+                vegetationAtlas_,
                 error)) {
             clearVegetationMesh();
             return false;
         }
     }
+    vegetationUnderside_ = mesh.underside;
     vegetationVertexCount_ = static_cast<std::uint32_t>(mesh.vertices.size());
     vegetationIndexCount_ = static_cast<std::uint32_t>(mesh.indices.size());
     vegetationDraws_ = mesh.draws;
@@ -6847,7 +6858,8 @@ void Renderer::clearVegetationMesh()
 {
     vegetationVertexBuffer_.reset();
     vegetationIndexBuffer_.reset();
-    vegetationBarkTexture_.reset();
+    vegetationAtlas_.reset();
+    vegetationUnderside_ = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
     vegetationVertexCount_ = 0;
     vegetationIndexCount_ = 0;
     vegetationDraws_.clear();
@@ -6883,7 +6895,7 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
     SDL_GPUBufferBinding indexBinding{ vegetationIndexBuffer_.get(), 0 };
     SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
     SDL_GPUTextureSamplerBinding textureBinding{
-        vegetationBarkTexture_ ? vegetationBarkTexture_.get() : defaultWhiteSrgb_.get(),
+        vegetationAtlas_ ? vegetationAtlas_.get() : defaultWhiteSrgb_.get(),
         vegetationSampler_.get() };
     SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
 
@@ -6900,9 +6912,11 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         uniformsPS.groundColor = glm::vec4(vegetationGroundColor_, 1.0f);
         uniformsPS.fogColor = glm::vec4(vegetationFogColor_, 1.0f);
         uniformsPS.fogParams = glm::vec4(vegetationFogDensity_,
-            draw.useBark && vegetationBarkTexture_ ? 1.0f : 0.0f, 0.0f,
+            draw.useBark && vegetationAtlas_ ? 1.0f : 0.0f,
+            draw.useLeaf && vegetationAtlas_ ? 1.0f : 0.0f,
             draw.isLeaf ? 1.0f : 0.0f);
         uniformsPS.cameraPosition = frameVS.cameraPosition;
+        uniformsPS.underColour = vegetationUnderside_;
         SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
         SDL_PushGPUFragmentUniformData(command, 0, &uniformsPS, sizeof(uniformsPS));
         SDL_DrawGPUIndexedPrimitives(renderPass, draw.indexCount, 1, draw.indexOffset, 0, 0);

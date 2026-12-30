@@ -28,6 +28,7 @@ struct VegetationDraw
     std::uint32_t indexCount = 0;
     bool isLeaf = false;
     bool useBark = false;
+    bool useLeaf = false;
 };
 
 // A single generated tree or herb, uploaded directly from memory (no glTF
@@ -40,6 +41,10 @@ struct VegetationMesh
     std::vector<std::uint8_t> barkTex;   // RGBA8, barkWidth * barkHeight * 4
     std::uint32_t barkWidth = 0;
     std::uint32_t barkHeight = 0;
+    std::vector<std::uint8_t> leafTex;   // RGBA8, 4-quadrant leaf atlas
+    std::uint32_t leafWidth = 0;
+    std::uint32_t leafHeight = 0;
+    glm::vec4 underside{ 1.0f, 1.0f, 1.0f, 0.0f }; // rgb: underColour, a: undersideMix
     float height = 1.0f;
 };
 

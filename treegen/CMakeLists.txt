@@ -33,6 +33,10 @@ set_target_properties(TreeGenStudio PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/dist/debug"
     OUTPUT_NAME "TreeGenStudio")
 add_dependencies(TreeGenStudio mr_shaders)
+add_custom_command(TARGET TreeGenStudio POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/leaf"
+        "$<TARGET_FILE_DIR:TreeGenStudio>/leaf")
 
 enable_testing()
 add_test(NAME treegen_selftest COMMAND TreeGenStudio --selftest)

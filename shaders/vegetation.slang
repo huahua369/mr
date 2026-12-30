@@ -1,8 +1,8 @@
 #include "mr_shared.slang"
 
 // Vegetation channel for TreeGenStudio: carries the original TreeGen wind
-// contract (sway / flutter / _hang) and the baked bark texture in mr's GPU
-// pipeline without touching any existing scene shader variant. The vertex
+// contract (sway / flutter / _hang) and the baked bark + leaf atlases in mr's
+// GPU pipeline without touching any existing scene shader variant. The vertex
 // uniform mirrors mr::shader::VegetationFrameVS in render/shader_types.h.
 struct VegetationFrameVS
 {
@@ -28,22 +28,26 @@ struct VegetationFramePS
     float4 skyColor;
     float4 groundColor;
     float4 fogColor;
-    float4 fogParams;      // x: density, y: useBark, w: isLeaf
+    float4 fogParams;      // x: density, y: useBark, z: useLeaf, w: isLeaf
     float4 cameraPosition;
+    float4 underColour;    // rgb: underside colour, w: undersideMix
 };
 
 [[vk::binding(0, 3)]]
 ConstantBuffer<VegetationFramePS> framePS : register(b0, space3);
 
+// Single 512x1024 atlas: upper half (v 0..0.5) is the original 4-quadrant
+// leaf albedo+alpha, lower half (v 0.5..1) is the baked bark albedo. One
+// sampler slot keeps the Vulkan/SPIR-V and D3D12 bindings identical.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 2)]]
-Sampler2D<float4> barkTex;
+Sampler2D<float4> atlasTex;
 #else
 [[vk::binding(0, 2)]]
-Texture2D<float4> barkTex : register(t0, space2);
+Texture2D<float4> atlasTex : register(t0, space2);
 
 [[vk::binding(1, 2)]]
-SamplerState barkSampler : register(s0, space2);
+SamplerState atlasSampler : register(s0, space2);
 #endif
 
 struct VSInput
@@ -141,12 +145,36 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     const float3 ambient = lerp(framePS.groundColor.rgb, framePS.skyColor.rgb, hemi) * 0.45;
 
     float3 baseCol = input.color.rgb;
-    if (framePS.fogParams.y > 0.5)
+    if (framePS.fogParams.z > 0.5)
+    {
+        // Original TreeGen bakes the 4-quadrant leaf atlas in sRGB and cuts
+        // holes at alpha < 0.43; vertex colour carries only the brightness
+        // multiplier, so the leaf silhouette, veins, teeth and spots come
+        // straight from the atlas.
+#if defined(MR_VULKAN)
+        const float4 leaf = atlasTex.Sample(input.uv * float2(1.0, 0.5));
+#else
+        const float4 leaf = atlasTex.Sample(atlasSampler, input.uv * float2(1.0, 0.5));
+#endif
+        if (leaf.a < 0.43)
+            discard;
+        baseCol *= pow(leaf.rgb, float3(2.2, 2.2, 2.2));
+        const float undersideMix = framePS.underColour.w;
+        if (!isFrontFace && undersideMix > 0.001)
+        {
+            const float brightness = dot(baseCol, float3(0.2126, 0.7152, 0.0722));
+            const float3 under = framePS.underColour.rgb *
+                pow(max(0.0, brightness), 0.5 - 0.24 * undersideMix * undersideMix);
+            baseCol = lerp(baseCol, under, undersideMix);
+        }
+    }
+    else if (framePS.fogParams.y > 0.5)
     {
 #if defined(MR_VULKAN)
-        baseCol *= barkTex.Sample(input.uv).rgb;
+        baseCol *= atlasTex.Sample(input.uv * float2(1.0, 0.5) + float2(0.0, 0.5)).rgb;
 #else
-        baseCol *= barkTex.Sample(barkSampler, input.uv).rgb;
+        baseCol *= atlasTex.Sample(atlasSampler,
+            input.uv * float2(1.0, 0.5) + float2(0.0, 0.5)).rgb;
 #endif
     }
     float3 lit = baseCol * (ambient + framePS.sunColor.rgb * lerp(diffuse, wrap, isLeaf));
