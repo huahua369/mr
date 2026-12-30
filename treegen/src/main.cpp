@@ -77,6 +77,7 @@ struct AppState {
     std::vector<std::string> visibleNames;
     bool cameraDrag = false;
     int dragButton = 1;
+    float dragLastX = 0.0f, dragLastY = 0.0f;
     // vgui widgets
     vgui_widget* filterButtons[5]{};
     vgui_widget* libraryList = nullptr;
@@ -737,9 +738,10 @@ int main(int argc, char** argv) {
         if (e->type == VGUI_EVENT_MOUSE_DOWN) {
             app.cameraDrag = true;
             app.dragButton = e->button;
+            SDL_GetMouseState(&app.dragLastX, &app.dragLastY);
             return 1;
         }
-        if (e->type == VGUI_EVENT_MOUSE_UP) {
+        if (e->type == VGUI_EVENT_MOUSE_UP || e->type == VGUI_EVENT_CANCEL) {
             app.cameraDrag = false;
             return 1;
         }
@@ -793,8 +795,12 @@ int main(int argc, char** argv) {
             vgui_context_set_size(ui, W, H);
         }
         if (app.cameraDrag) {
-            float dx = 0, dy = 0;
-            SDL_GetRelativeMouseState(&dx, &dy);
+            float mx = 0.0f, my = 0.0f;
+            SDL_GetMouseState(&mx, &my);
+            const float dx = mx - app.dragLastX;
+            const float dy = my - app.dragLastY;
+            app.dragLastX = mx;
+            app.dragLastY = my;
             if (app.dragButton == SDL_BUTTON_RIGHT) {
                 float s = app.orbitDistance * 0.002f;
                 Vec3 rightDir(std::cos(app.orbitYaw), 0, -std::sin(app.orbitYaw));
