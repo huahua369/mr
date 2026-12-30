@@ -1741,6 +1741,7 @@ void Renderer::shutdown()
     bloomDownsamplePipeline_.reset();
     bloomPrefilterPipeline_.reset();
     overlayLinePipeline_.reset();
+    hostLineDepthPipeline_.reset();
     spritePipeline_.reset();
     spriteSampler_.reset();
     vegetationPipeline_.reset();
@@ -5206,13 +5207,15 @@ void Renderer::setShadowFrustumDebug(bool enabled)
 // is what keeps a write outside the frame path cheap and safe. The count is
 // already capped by the facade; an empty list also releases the device pair so
 // a session that clears its gizmo stops owning 32 MiB it cannot draw with.
-void Renderer::setHostLines(const LineVertex* vertices, std::uint32_t count)
+void Renderer::setHostLines(const LineVertex* vertices, std::uint32_t count,
+    bool depthTested)
 {
     if (count == 0) {
         hostLines_.clear();
     } else {
         hostLines_.assign(vertices, vertices + count);
     }
+    hostLinesDepthTested_ = depthTested;
     ++hostLineGeneration_;
     if (hostLines_.empty()) {
         releaseHostLineBuffers();
@@ -6075,7 +6078,8 @@ bool Renderer::createPipelines(std::string& error)
             "taa",
             taaPipeline_,
             error))
-        || !createOverlayLinePipeline(error)
+        || !createOverlayLinePipeline(error, false, overlayLinePipeline_)
+        || !createOverlayLinePipeline(error, true, hostLineDepthPipeline_)
         || !createSpriteResources(error)) {
         return false;
     }
@@ -6084,7 +6088,7 @@ bool Renderer::createPipelines(std::string& error)
     }
 
     logInfo("Pipelines created: %u scene, %u shadow, sky, 2 tonemap, 2 shadow-map debug, "
-            "3 bloom, 2 fxaa, overlay line, sprite",
+            "3 bloom, 2 fxaa, 2 overlay line, sprite",
         scenePipelineCount,
         shadowPipelineCount);
     if (config_.screenAo) {
@@ -6906,7 +6910,8 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
     }
 }
 
-bool Renderer::createOverlayLinePipeline(std::string& error)
+bool Renderer::createOverlayLinePipeline(std::string& error, bool depthTested,
+    gpu::GraphicsPipeline& outPipeline)
 {
     SDL_GPUVertexBufferDescription vertexBufferDescription{};
     vertexBufferDescription.slot = 0;
@@ -6956,12 +6961,14 @@ bool Renderer::createOverlayLinePipeline(std::string& error)
     pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipelineInfo.rasterizer_state.enable_depth_clip = true;
     pipelineInfo.multisample_state.sample_count = sampleCount_;
-    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
-    pipelineInfo.depth_stencil_state.enable_depth_test = false;
+    pipelineInfo.depth_stencil_state.compare_op = depthTested
+        ? SDL_GPU_COMPAREOP_LESS_OR_EQUAL : SDL_GPU_COMPAREOP_ALWAYS;
+    pipelineInfo.depth_stencil_state.enable_depth_test = depthTested;
     pipelineInfo.depth_stencil_state.enable_depth_write = false;
     pipelineInfo.target_info = targetInfo;
 
-    SDL_PropertiesID properties = createPipelineProperties("shadow-debug-overlay");
+    const char* name = depthTested ? "host-line-depth" : "shadow-debug-overlay";
+    SDL_PropertiesID properties = createPipelineProperties(name);
     pipelineInfo.props = properties;
     SDL_GPUGraphicsPipeline* handle =
         SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
@@ -6969,12 +6976,12 @@ bool Renderer::createOverlayLinePipeline(std::string& error)
         SDL_DestroyProperties(properties);
     }
     if (!handle) {
-        error = std::string("SDL_CreateGPUGraphicsPipeline failed for shadow-debug-overlay: ") +
+        error = std::string("SDL_CreateGPUGraphicsPipeline failed for ") + name + ": " +
             SDL_GetError();
         return false;
     }
 
-    overlayLinePipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
+    outPipeline = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
 }
 
@@ -14715,15 +14722,17 @@ void Renderer::renderContent(
     }
 
     // Host lines draw last and outside the scene guard: the overlay pipeline
-    // turns depth test and depth write off, so what the editor drew covers what
-    // the scene drew regardless of the scene's own depth, and an empty list
-    // costs no state change and no draw call at all. A dangling endpoint is
-    // dropped here rather than left to the topology: D3D ignores an odd vertex
-    // and Vulkan says nothing about one, so the even count is what makes the
-    // published "two vertices make one line" wording hold on both backends.
+    // turns depth test and depth write off so editor gizmos cover the scene,
+    // while depth-tested host lines are occluded by scene geometry. An empty
+    // list costs no state change and no draw call at all. A dangling endpoint
+    // is dropped here rather than left to the topology: D3D ignores an odd
+    // vertex and Vulkan says nothing about one, so the even count is what makes
+    // the published "two vertices make one line" wording hold on both backends.
     const std::size_t hostLineVertices = hostLines_.size() & ~std::size_t(1u);
     if (hostLineVertices > 0 && frame.hostLineBuffer) {
-        SDL_BindGPUGraphicsPipeline(renderPass, overlayLinePipeline_.get());
+        SDL_BindGPUGraphicsPipeline(renderPass,
+            hostLinesDepthTested_ ? hostLineDepthPipeline_.get()
+                                  : overlayLinePipeline_.get());
         SDL_PushGPUVertexUniformData(command, 0, &frameVS, sizeof(frameVS));
 
         SDL_GPUBufferBinding hostBinding{};

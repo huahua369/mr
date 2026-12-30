@@ -385,13 +385,15 @@ public:
     // inside the call, which keeps every GPU write on the frame thread. count is
     // vertices, not lines: two endpoints make a line and a lone trailing vertex
     // draws nothing. kMaxHostLineVertices is what mr_overlay_set_lines refuses
-    // above. The lines share the overlay pipeline, so they land on top of the
-    // scene in the library presentation and in every viewport, and they are
-    // drawn on their own -- turning the library's overlays off leaves these
-    // exactly as they were, and clearing these leaves the scene.
+    // above. By default the lines use the overlay pipeline and land on top of
+    // the scene (editor gizmos); depthTested selects the depth-tested pipeline
+    // instead so scene guides such as a ground grid are occluded by geometry.
+    // They are drawn on their own -- turning the library's overlays off leaves
+    // these exactly as they were, and clearing these leaves the scene.
     static constexpr std::uint32_t kMaxHostLineVertices = 1u << 20;
 
-    void setHostLines(const LineVertex* vertices, std::uint32_t count);
+    void setHostLines(const LineVertex* vertices, std::uint32_t count,
+        bool depthTested = false);
     void clearHostLines() { setHostLines(nullptr, 0); }
     std::uint32_t hostLineCount() const
     {
@@ -1887,7 +1889,8 @@ private:
     void releaseSkyCube();
     void releaseIblResources();
     bool uploadShadowDebugLines(std::string& error);
-    bool createOverlayLinePipeline(std::string& error);
+    bool createOverlayLinePipeline(std::string& error, bool depthTested,
+        gpu::GraphicsPipeline& outPipeline);
     void prepareLights();
     // Rebuilds the key uniforms and both Forward+ pools from scene_.lights.
     // updateActivation is the load-time half: the activation decision, the
@@ -2452,6 +2455,7 @@ private:
     std::array<SDL_GPUGraphicsPipeline*, kVertexVariants * 2> motionPipelines_{};
     gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
+    gpu::GraphicsPipeline hostLineDepthPipeline_;
     gpu::GraphicsPipeline spritePipeline_;
     gpu::Shader vegetationVertexShader_;
     gpu::Shader vegetationFragmentShader_;
@@ -3069,6 +3073,7 @@ private:
     // what makes "at most one upload per generation" true whether the next draw
     // is the library presentation, a viewport, or both.
     std::vector<LineVertex> hostLines_;
+    bool hostLinesDepthTested_ = false;
     std::uint32_t hostLineGeneration_ = 1;
     std::uint32_t hostLineBytes_ = 0;
 

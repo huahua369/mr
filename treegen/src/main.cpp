@@ -223,7 +223,8 @@ static void rebuildSceneGeometry(AppState& app) {
             }
         }
     }
-    app.renderer->setHostLines(app.sceneLines.data(), static_cast<uint32_t>(app.sceneLines.size()));
+    app.renderer->setHostLines(app.sceneLines.data(),
+        static_cast<uint32_t>(app.sceneLines.size()), true);
     char buf[256];
     std::snprintf(buf, sizeof(buf),
         "%s | %s | 种子 %u | %zu 三角形 | 风力 %.2f | vgui + mr",
