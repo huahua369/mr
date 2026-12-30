@@ -12,8 +12,9 @@
 //   W(id,...)   —— 物种包装：seed = 420000 + id*193。
 //
 // 与原版差异（已在注释标明）：宿主 wind/hang 属性由本项目按 Pye 植株语义填写
-// （叶片 wind=[行分数*.9+.1, 相位, 柔韧, 尺寸*2.4]，hang=[自由长/4, 相位]），
-// 复用现有树体着色器；原版植株材质走叶图集 UV 着色，本项目用顶点色。
+// （叶片 wind=[行分数*.9+.1, 相位, 柔韧, 尺寸*2.4]；hang 按世界坐标连续推导，
+// 保证分段管、叶、花在共享位置的悬挂位移一致），复用现有树体着色器；
+// 原版植株材质走叶图集 UV 着色，本项目用顶点色。
 
 #include "treegen/PlantGen.h"
 
@@ -104,7 +105,7 @@ struct BladeOpts {
 
 // 顶点风场/悬挂环境（本项目宿主语义，对应原版 Pye 植株 wind/hang 契约）
 struct VertEnv {
-    Vec2 hang{0.0f, 0.0f}; // x=自由长度/4(m) y=相位
+    Vec2 hang{0.0f, 0.0f}; // 保留原版配方字段；实际 hang 由 Builder::hangFor 按世界坐标连续推导
     float phase = 0.0f;    // 叶颤相位 0..1
     float flex = 0.45f;    // 柔韧度（rate=8+flex*7）
     float flutter = 0.0f;  // 尺寸权重 clamp(size*2.4)
@@ -121,9 +122,17 @@ struct Builder {
 
     Mesh& target(bool woodMesh) { return woodMesh ? *wood : *foliage; }
 
+    // 原版 Pye 的 hang 沿枝条连续变化；本项目的管段/叶片/花朵是独立网格，
+    // 必须由世界坐标连续推导，才能避免风效开启时共享顶点位移不一致而断截。
+    static Vec4 hangFor(const Vec3& pos, float height) {
+        const float frac = std::clamp(pos.y / std::max(0.2f, height * 1.15f), 0.0f, 1.0f);
+        return Vec4{0.22f * frac, 0.13f * pos.x + 0.19f * pos.z, 0.0f, 0.0f};
+    }
+
     // 对应 Tf.r：uv 图集象限编码原样保留
     void vertex(Mesh& m, const Vec3& p, int kind, float u, float v, const Vec3& col,
                 const Vec4& wind, const Vec2& hang) {
+        (void)hang;
         Vertex out;
         out.pos = p * height;
         out.normal = kUp;
@@ -131,7 +140,7 @@ struct Builder {
         out.uv = Vec2{0.5f + 0.25f * (static_cast<float>(kind % 2) + 0.055f + 0.89f * u),
                       0.5f + 0.25f * (static_cast<float>(kind >> 1) + 0.055f + 0.89f * v)};
         out.wind = wind;
-        out.hang = Vec4{hang.x, hang.y, 0.0f, 0.0f};
+        out.hang = hangFor(out.pos, height);
         m.vertices.push_back(out);
         bounds.expand(out.pos);
     }
@@ -157,7 +166,7 @@ struct Builder {
                 vertex(m, p, 0, static_cast<float>(d) / segs, 0.03f * n, colour, wind, hang);
                 if (n && d) {
                     uint32_t y = static_cast<uint32_t>(m.vertices.size() - 1);
-                    quad(m, y - segs - 2, y - segs - 1, y, y - 1);
+                    quad(m, y - segs - 1, y - segs - 2, y - 1, y);
                 }
             }
         }
@@ -1654,7 +1663,7 @@ void drawWaterFamily(PlantJob& job) {
                               0.5f + 0.25f * (1.0f + 0.055f + 0.89f * (0.5f + 0.085f * x3))};
                 out.wind = Vec4{0.1f + 0.9f * r2, rng.next(), 0.45f,
                                 std::clamp(c2 * B.height * 2.4f, 0.0f, 1.0f)};
-                out.hang = Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+                out.hang = Builder::hangFor(out.pos, B.height);
                 mesh.vertices.push_back(out);
                 B.bounds.expand(out.pos);
                 uint32_t idx = static_cast<uint32_t>(mesh.vertices.size() - 1);
