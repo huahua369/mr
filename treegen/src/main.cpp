@@ -149,7 +149,7 @@ static void frameCamera(AppState& app) {
 
 static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
                           std::vector<uint8_t>& out, int& w, int& h);
-static bool loadPlantAtlas(const std::string& plantDir,
+static bool loadPlantAtlas(const std::string& plantDir, const std::string& name,
                            std::vector<uint8_t>& out, int& w, int& h);
 
 static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage,
@@ -204,11 +204,12 @@ static LeafAtlasEntry& leafAtlasFor(const std::string& leafDir, const std::strin
     return e;
 }
 
-static LeafAtlasEntry& plantAtlasFor(const std::string& plantDir) {
-    static LeafAtlasEntry e;
+static LeafAtlasEntry& plantAtlasFor(const std::string& plantDir, const std::string& name) {
+    static std::unordered_map<std::string, LeafAtlasEntry> cache;
+    LeafAtlasEntry& e = cache[name];
     if (!e.tried) {
         e.tried = true;
-        loadPlantAtlas(plantDir, e.data, e.w, e.h);
+        loadPlantAtlas(plantDir, name, e.data, e.w, e.h);
     }
     return e;
 }
@@ -219,7 +220,7 @@ static void rebuildSceneGeometry(AppState& app) {
     app.sceneLines.clear();
     if (app.plantMode) {
         app.plant = generatePlant(app.plant.recipe);
-        LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir);
+        LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir, app.plant.recipe.name);
         mr::VegetationMesh vm = toVegetationMesh(app.plant.wood, app.plant.foliage,
             {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), app.plant.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
@@ -450,10 +451,13 @@ static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
     return loadPngRgba(leafDir + "/leaf_" + key + ".png", "Leaf atlas", out, w, h);
 }
 
-static bool loadPlantAtlas(const std::string& plantDir,
+static bool loadPlantAtlas(const std::string& plantDir, const std::string& name,
                            std::vector<uint8_t>& out, int& w, int& h) {
     if (plantDir.empty()) return false;
-    return loadPngRgba(plantDir + "/plant_atlas.png", "Plant atlas", out, w, h);
+    // Frogbit 在原版 species 表中独立存在（planes:'star'），QA 烘焙的图集与
+    // 其他 34 种草本共用的默认图集不同，按其原版图集单独加载。
+    const char* file = name == "Frogbit" ? "/plant_1709.png" : "/plant_atlas.png";
+    return loadPngRgba(plantDir + file, "Plant atlas", out, w, h);
 }
 
 static std::vector<std::string> utf8Args(int argc, char** argv) {

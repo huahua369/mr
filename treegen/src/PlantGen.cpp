@@ -2110,7 +2110,7 @@ constexpr PlantDef kPlantDefs[] = {
     {1606, "Marsh Pennywort", "Hydrocotyle vulgaris", PlantForm::Pennywort, PlantFamily::Water,
      0.1f, 1.04f, 0.013f, 0.18f, 0.18f, 0.89f, 5, 23, "#53973d", "#ffefe2", "#b8826d"},
     {1646, "Broad-Leaved Pondweed", "Potamogeton natans", PlantForm::Natans, PlantFamily::Water,
-     1.09f, 0.39f, 0.067f, 0.09f, 0.024f, 0.89f, 6, 6, "#517734", "#acaa4d", "#80522e"},
+     1.09f, 0.39f, 0.067f, 0.09f, 0.024f, 0.89f, 16, 6, "#517734", "#acaa4d", "#80522e"},
     {1661, "Spiked Water-Milfoil", "Myriophyllum spicatum", PlantForm::Milfoil, PlantFamily::Water,
      0.64f, 0.28f, 0.124f, 0.057f, 0.019f, 0.81f, 9, 5, "#568035", "#b35648", "#f4c57c"},
     {1667, "Water Starwort", "Callitriche stagnalis", PlantForm::Starwort, PlantFamily::Water,
