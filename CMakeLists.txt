@@ -1207,3 +1207,8 @@ endif()
 # libmr.so links this archive on Linux; its objects must be position independent
 # or the shared link fails on thread-local references. MSVC ignores this property.
 set_target_properties(mr_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# TreeGenStudio: standalone tree/plant generator editor (also builds on its own
+# from treegen/CMakeLists.txt). Registered here so VS CMake presets pick it up
+# as a first-class launch target alongside mr_editor.
+add_subdirectory(treegen)
