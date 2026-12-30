@@ -870,6 +870,7 @@ int main(int argc, char** argv) {
     device.destroy();
     frames.detach(form);
     vgui_destroy(ui);
+    form->viewport->ui = nullptr; // 已手动销毁，避免 gui_viewport 析构时重复释放
     backend->shutdown();
     free_ctx_cb(cb);
     delete_font_family(familys);
