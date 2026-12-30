@@ -42,7 +42,10 @@ add_dependencies(TreeGenStudio mr_shaders)
 add_custom_command(TARGET TreeGenStudio POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/leaf"
-        "$<TARGET_FILE_DIR:TreeGenStudio>/leaf")
+        "$<TARGET_FILE_DIR:TreeGenStudio>/leaf"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/plant"
+        "$<TARGET_FILE_DIR:TreeGenStudio>/plant")
 
 enable_testing()
 add_test(NAME treegen_selftest COMMAND TreeGenStudio --selftest)

@@ -73,6 +73,7 @@ struct AppState {
     size_t renderedTriangles = 0;
     std::string status = "就绪";
     std::string leafDir;
+    std::string plantDir;
     Vec3 orbitTarget{ 0.0f, 8.0f, 0.0f };
     float orbitYaw = 0.62f, orbitPitch = 0.14f, orbitDistance = 30.0f;
     int libraryFilter = 0; // 0 全部 1 阔叶 2 针叶 3 灌木 4 植株
@@ -148,6 +149,8 @@ static void frameCamera(AppState& app) {
 
 static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
                           std::vector<uint8_t>& out, int& w, int& h);
+static bool loadPlantAtlas(const std::string& plantDir,
+                           std::vector<uint8_t>& out, int& w, int& h);
 
 static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage,
     const std::vector<uint8_t>& barkTex, int barkW, int barkH,
@@ -201,14 +204,24 @@ static LeafAtlasEntry& leafAtlasFor(const std::string& leafDir, const std::strin
     return e;
 }
 
+static LeafAtlasEntry& plantAtlasFor(const std::string& plantDir) {
+    static LeafAtlasEntry e;
+    if (!e.tried) {
+        e.tried = true;
+        loadPlantAtlas(plantDir, e.data, e.w, e.h);
+    }
+    return e;
+}
+
 static void rebuildSceneGeometry(AppState& app) {
     if (!app.renderer) return;
     std::string error;
     app.sceneLines.clear();
     if (app.plantMode) {
         app.plant = generatePlant(app.plant.recipe);
+        LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir);
         mr::VegetationMesh vm = toVegetationMesh(app.plant.wood, app.plant.foliage,
-            {}, 0, 0, {}, 0, 0, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), app.plant.recipe.height);
+            {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), app.plant.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "植株上传失败: " + error);
             return;
@@ -387,17 +400,32 @@ static std::string findLeafDir(const std::string& exeDir) {
     return {};
 }
 
-static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
-                          std::vector<uint8_t>& out, int& w, int& h) {
+static std::string findPlantDir(const std::string& exeDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> candidates{ fs::path(exeDir) / "plant" };
+    fs::path dir = fs::weakly_canonical(fs::path(exeDir), ec);
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        const fs::path parent = depth == 0 ? dir : dir.parent_path();
+        if (parent.empty()) break;
+        candidates.push_back(parent / "plant");
+        candidates.push_back(parent / "treegen" / "assets" / "plant");
+        dir = parent;
+    }
+    for (const fs::path& p : candidates) {
+        if (fs::exists(p / "plant_atlas.png", ec))
+            return fs::weakly_canonical(p, ec).generic_string();
+    }
+    return {};
+}
+
+static bool loadPngRgba(const std::string& path, const char* label,
+                        std::vector<uint8_t>& out, int& w, int& h) {
     out.clear();
     w = h = 0;
-    if (leafDir.empty()) return false;
-    std::string key = name;
-    for (char& c : key) if (c == ' ') c = '_';
-    const std::string path = leafDir + "/leaf_" + key + ".png";
     std::ifstream file(path, std::ios::binary);
     if (!file) {
-        std::cerr << "Leaf atlas open failed: " << path << "\n";
+        std::cerr << label << " open failed: " << path << "\n";
         return false;
     }
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -405,13 +433,27 @@ static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
     unsigned char* pixels = stbi_load_from_memory(
         bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
     if (!pixels) {
-        std::cerr << "Leaf atlas decode failed: " << path << " bytes=" << bytes.size()
+        std::cerr << label << " decode failed: " << path << " bytes=" << bytes.size()
                   << " reason=" << stbi_failure_reason() << "\n";
         return false;
     }
     out.assign(pixels, pixels + static_cast<std::size_t>(w) * h * 4u);
     stbi_image_free(pixels);
     return true;
+}
+
+static bool loadLeafAtlas(const std::string& leafDir, const std::string& name,
+                          std::vector<uint8_t>& out, int& w, int& h) {
+    if (leafDir.empty()) return false;
+    std::string key = name;
+    for (char& c : key) if (c == ' ') c = '_';
+    return loadPngRgba(leafDir + "/leaf_" + key + ".png", "Leaf atlas", out, w, h);
+}
+
+static bool loadPlantAtlas(const std::string& plantDir,
+                           std::vector<uint8_t>& out, int& w, int& h) {
+    if (plantDir.empty()) return false;
+    return loadPngRgba(plantDir + "/plant_atlas.png", "Plant atlas", out, w, h);
 }
 
 static std::vector<std::string> utf8Args(int argc, char** argv) {
@@ -644,6 +686,7 @@ int main(int argc, char** argv) {
 
     AppState app;
     app.leafDir = findLeafDir(exeDir);
+    app.plantDir = findPlantDir(exeDir);
     app.renderer = &renderer;
     app.viewport = viewport;
     frameCamera(app);

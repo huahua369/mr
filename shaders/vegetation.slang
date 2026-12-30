@@ -179,7 +179,15 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
     float3 lit = baseCol * (ambient + framePS.sunColor.rgb * lerp(diffuse, wrap, isLeaf));
     if (isLeaf > 0.5)
-        lit += baseCol * framePS.sunColor.rgb * max(0.0, dot(-N, L)) * 0.28;
+    {
+        // Original i1e leaf transmission: mix with sqrt luminance for the
+        // soft backlit glow, combining back-face sun and view-aligned rim.
+        const float3 V = normalize(camPos - input.worldPosition);
+        const float3 transmitted = lerp(baseCol, sqrt(max(float3(0.0, 0.0, 0.0), baseCol)), 0.33);
+        const float back = 0.098 * max(0.0, -ndl) +
+                           0.024 * pow(max(0.0, -dot(V, L)), 4.0);
+        lit += transmitted * framePS.sunColor.rgb * back;
+    }
 
     const float dist = length(camPos - input.worldPosition);
     const float fog = 1.0 - exp(-pow(dist * framePS.fogParams.x, 1.6));

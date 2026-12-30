@@ -1071,7 +1071,11 @@ TreeModel generateTree(const Recipe& input, float detail) {
             float bright = 1.16f - 0.74f * smp.groove;
             float grain = smoothNoise(u * 91.0f, v * 91.0f, bakeSeed + 61);
             bright *= 0.92f + 0.16f * grain;
-            Vec3 col = r.bark * bright * (1.0f + smp.stain * 0.7f);
+            // 顶点色已含 r.bark 基色与风化/地衣色相，贴图只烘焙灰度明暗纹理，
+            // 避免 bark 基色在顶点色与贴图间重复相乘导致树干过暗（与原版
+            // bark albedo × 顶点乘子的乘积等价）。
+            float lum = bright * (1.0f + smp.stain * 0.7f);
+            Vec3 col(lum, lum, lum);
             out[0] = static_cast<unsigned char>(std::clamp(col.r, 0.0f, 1.0f) * 255.0f);
             out[1] = static_cast<unsigned char>(std::clamp(col.g, 0.0f, 1.0f) * 255.0f);
             out[2] = static_cast<unsigned char>(std::clamp(col.b, 0.0f, 1.0f) * 255.0f);
