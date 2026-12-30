@@ -32,6 +32,12 @@ set_target_properties(TreeGenStudio PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/dist/debug"
     OUTPUT_NAME "TreeGenStudio")
+if(WIN32)
+    # Release uses the GUI subsystem so launching the editor does not open a
+    # black console window; Debug keeps the console for diagnostics. SDL_main.h
+    # supplies WinMain, so /SUBSYSTEM:WINDOWS needs no entry-point change.
+    set_target_properties(TreeGenStudio PROPERTIES WIN32_EXECUTABLE "$<CONFIG:Release>")
+endif()
 add_dependencies(TreeGenStudio mr_shaders)
 add_custom_command(TARGET TreeGenStudio POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
