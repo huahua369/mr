@@ -309,22 +309,24 @@ static std::string ensureEmptyScene(const std::string& exeDir) {
 static std::string findShaderDir(const std::string& exeDir) {
     namespace fs = std::filesystem;
 #ifdef NDEBUG
-    std::vector<fs::path> candidates = {
-        fs::path(exeDir) / "shaders",
-        fs::path(exeDir) / ".." / ".." / "out" / "build" / "x64-release" / "shaders",
-        fs::path(exeDir) / ".." / ".." / "out" / "build" / "x64-debug" / "shaders",
-        fs::path(exeDir) / ".." / ".." / "shaders",
-    };
+    const char* preferred = "x64-release";
+    const char* fallback = "x64-debug";
 #else
-    std::vector<fs::path> candidates = {
-        fs::path(exeDir) / "shaders",
-        fs::path(exeDir) / ".." / ".." / "out" / "build" / "x64-debug" / "shaders",
-        fs::path(exeDir) / ".." / ".." / "out" / "build" / "x64-release" / "shaders",
-        fs::path(exeDir) / ".." / ".." / "shaders",
-    };
+    const char* preferred = "x64-debug";
+    const char* fallback = "x64-release";
 #endif
+    std::error_code ec;
+    std::vector<fs::path> candidates{ fs::path(exeDir) / "shaders" };
+    fs::path dir = fs::weakly_canonical(fs::path(exeDir), ec);
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        const fs::path parent = depth == 0 ? dir : dir.parent_path();
+        if (parent.empty()) break;
+        candidates.push_back(parent / "out" / "build" / preferred / "shaders");
+        candidates.push_back(parent / "shaders");
+        candidates.push_back(parent / "out" / "build" / fallback / "shaders");
+        dir = parent;
+    }
     for (const fs::path& p : candidates) {
-        std::error_code ec;
         if (fs::exists(p / "vegetation.vert.dxil", ec) || fs::exists(p / "vegetation.vert.spv", ec))
             return fs::weakly_canonical(p, ec).generic_string();
     }
