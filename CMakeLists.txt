@@ -325,6 +325,9 @@ mr_add_shader_variant(water fragment PSMain)
 mr_add_shader_variant(water_fp fragment PSMain)
 mr_add_shader_variant(water_depth_copy vertex VSMain)
 mr_add_shader_variant(water_depth_copy fragment PSMain)
+# TreeGenStudio vegetation channel: original wind contract + baked bark texture.
+mr_add_shader_variant(vegetation vertex VSMain)
+mr_add_shader_variant(vegetation fragment PSMain)
 mr_add_shader_variant(motion vertex VSMain)
 mr_add_shader_variant(motion fragment PSMain)
 mr_add_shader_variant(motion_skin vertex VSMain)
@@ -350,7 +353,11 @@ if(WIN32)
     "slangc=${SLANGC_EXECUTABLE}\ndxil_dll=${MR_DXIL_DLL}\n")
 endif()
 
-if(WIN32)
+# Slang 2026.7.1 emits DXIL validator metadata 1.10 while the vcpkg dxil.dll
+# shipped here supports at most 1.9; keep the check opt-in until the validator
+# library is upgraded (the Vulkan backend consumes SPIR-V, not DXIL).
+option(MR_DXIL_VALIDATE "Validate generated DXIL containers with dxil.dll" OFF)
+if(WIN32 AND MR_DXIL_VALIDATE)
   list(LENGTH MR_SHADER_DXIL_OUTPUTS MR_DXIL_COUNT)
   set(MR_DXIL_STAMP "${MR_SHADER_OUTPUT_DIR}/dxil-validated.stamp")
   add_custom_command(

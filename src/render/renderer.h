@@ -23,6 +23,7 @@
 #include "render/shadow.h"
 #include "render/skin_palette_dirty.h"
 #include "render/terrain_runtime.h"
+#include "render/vegetation.h"
 #include "render/water.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -406,6 +407,15 @@ public:
     void setSpriteTexture(const std::string& path);
     void setSpriteInstances(const SpriteInstance* instances, std::uint32_t count);
     void clearSprites() { setSpriteInstances(nullptr, 0); }
+
+    // TreeGenStudio vegetation channel (memory-uploaded mesh, wind + bark).
+    bool setVegetationMesh(const VegetationMesh& mesh, std::string& error);
+    void clearVegetationMesh();
+    void setVegetationWind(float time, float force, glm::vec2 breeze);
+    void setVegetationLighting(glm::vec3 sunDir, glm::vec3 sunColor,
+        glm::vec3 skyColor, glm::vec3 groundColor, glm::vec3 fogColor,
+        float fogDensity);
+    bool vegetationReady() const { return vegetationVertexCount_ > 0; }
 
     // Attached-form window geometry and state (M8-01 batch E7). The convenience
     // form reads the window it owns through SDL every time it needs the size;
@@ -1739,6 +1749,9 @@ private:
     // a drawn frame, the sort + upload before the HDR pass that stores depth
     // for the sprite pass, and the pass itself after OIT / transmission.
     bool createSpriteResources(std::string& error);
+    bool ensureVegetationPipeline(std::string& error);
+    void drawVegetation(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* renderPass,
+        const shader::VegetationFrameVS& frameVS);
     void applyPendingSpriteTexture();
     void releaseRetiredSpriteTextures();
     bool ensureSpriteInstanceBuffers(FrameResources& frame, std::uint32_t bytes, std::string& error);
@@ -2440,6 +2453,10 @@ private:
     gpu::GraphicsPipelineCache pipelineCache_;
     gpu::GraphicsPipeline overlayLinePipeline_;
     gpu::GraphicsPipeline spritePipeline_;
+    gpu::Shader vegetationVertexShader_;
+    gpu::Shader vegetationFragmentShader_;
+    gpu::GraphicsPipeline vegetationPipeline_;
+    gpu::Sampler vegetationSampler_;
     gpu::GraphicsPipeline particleAdditivePipeline_;
     gpu::GraphicsPipeline particleAlphaPipeline_;
     gpu::GraphicsPipeline skyPipeline_;
@@ -3054,6 +3071,25 @@ private:
     std::vector<LineVertex> hostLines_;
     std::uint32_t hostLineGeneration_ = 1;
     std::uint32_t hostLineBytes_ = 0;
+
+    // TreeGenStudio vegetation channel: dedicated vertex/index buffers,
+    // baked bark texture and the original wind contract uniforms.
+    gpu::Buffer vegetationVertexBuffer_;
+    gpu::Buffer vegetationIndexBuffer_;
+    gpu::Texture vegetationBarkTexture_;
+    std::uint32_t vegetationVertexCount_ = 0;
+    std::uint32_t vegetationIndexCount_ = 0;
+    std::vector<VegetationDraw> vegetationDraws_;
+    float vegetationHeight_ = 1.0f;
+    float vegetationTime_ = 0.0f;
+    float vegetationForce_ = 0.75f;
+    glm::vec2 vegetationBreeze_{ 1.0f, 0.0f };
+    glm::vec3 vegetationSunDir_{ 0.46f, 0.78f, 0.42f };
+    glm::vec3 vegetationSunColor_{ 1.15f, 1.08f, 0.95f };
+    glm::vec3 vegetationSkyColor_{ 0.62f, 0.74f, 0.92f };
+    glm::vec3 vegetationGroundColor_{ 0.30f, 0.32f, 0.28f };
+    glm::vec3 vegetationFogColor_{ 0.58f, 0.68f, 0.78f };
+    float vegetationFogDensity_ = 0.008f;
 
     // Sprite batch (M13-01 E1): host order is kept in spriteInstances_; the
     // per-frame far-to-near copy lives in spriteScratch_. The texture path is

@@ -16,6 +16,37 @@ struct SceneFrameVS
     glm::mat4 viewProjection;
 };
 
+// TreeGenStudio vegetation channel uniform (mirrors shaders/vegetation.slang).
+struct VegetationFrameVS
+{
+    glm::mat4 viewProjection;
+    glm::vec4 windParams;     // x: time, y: force, z: height, w: isLeaf
+    glm::vec4 breeze;         // xy: wind direction
+    glm::vec4 sunDir;
+    glm::vec4 sunColor;
+    glm::vec4 skyColor;
+    glm::vec4 groundColor;
+    glm::vec4 fogColor;
+    glm::vec4 fogParams;      // x: fog density, y: useBark, z: origin offset
+    glm::vec4 cameraPosition;
+};
+static_assert(sizeof(VegetationFrameVS) == 208, "VegetationFrameVS drifted from 208 B");
+
+// Fragment-side companion uniform (space3, b0) for shaders/vegetation.slang.
+// SDL_GPU push uniforms are stage-local, so the lighting terms read by PSMain
+// must be pushed separately from VegetationFrameVS.
+struct VegetationFramePS
+{
+    glm::vec4 sunDir;
+    glm::vec4 sunColor;
+    glm::vec4 skyColor;
+    glm::vec4 groundColor;
+    glm::vec4 fogColor;
+    glm::vec4 fogParams;      // x: fog density, y: useBark, w: isLeaf
+    glm::vec4 cameraPosition;
+};
+static_assert(sizeof(VegetationFramePS) == 112, "VegetationFramePS drifted from 112 B");
+
 // Sprite batch vertex uniform (M13-01 E1). right and up are the camera basis
 // of the view that records the frame, so a viewport's sprite batch faces that
 // viewport. Declared here and in shaders/sprite.slang only: putting it in

@@ -1,0 +1,46 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <glm/glm.hpp>
+
+namespace mr {
+
+// Vertex layout shared with treegen's Vertex: position, normal, colour, uv,
+// wind (x=height weight, y=phase, z=flex, w=span) and hang (x=free length / 4,
+// y=per-branch phase), matching the original TreeGen wind shader contract.
+struct VegetationVertex
+{
+    glm::vec3 position{ 0.0f };
+    glm::vec3 normal{ 0.0f, 1.0f, 0.0f };
+    glm::vec4 color{ 1.0f };
+    glm::vec2 uv{ 0.0f };
+    glm::vec4 wind{ 0.0f };
+    glm::vec4 hang{ 0.0f };
+};
+static_assert(sizeof(VegetationVertex) == 80, "VegetationVertex drifted from 80 B");
+
+struct VegetationDraw
+{
+    std::uint32_t indexOffset = 0; // offset in indices
+    std::uint32_t indexCount = 0;
+    bool isLeaf = false;
+    bool useBark = false;
+};
+
+// A single generated tree or herb, uploaded directly from memory (no glTF
+// round trip) into the mr vegetation channel.
+struct VegetationMesh
+{
+    std::vector<VegetationVertex> vertices;
+    std::vector<std::uint32_t> indices;
+    std::vector<VegetationDraw> draws;   // typically wood + foliage
+    std::vector<std::uint8_t> barkTex;   // RGBA8, barkWidth * barkHeight * 4
+    std::uint32_t barkWidth = 0;
+    std::uint32_t barkHeight = 0;
+    float height = 1.0f;
+};
+
+} // namespace mr

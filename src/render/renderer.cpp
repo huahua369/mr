@@ -1743,6 +1743,14 @@ void Renderer::shutdown()
     overlayLinePipeline_.reset();
     spritePipeline_.reset();
     spriteSampler_.reset();
+    vegetationPipeline_.reset();
+    vegetationVertexShader_.reset();
+    vegetationFragmentShader_.reset();
+    vegetationSampler_.reset();
+    vegetationVertexBuffer_.reset();
+    vegetationIndexBuffer_.reset();
+    vegetationBarkTexture_.reset();
+    vegetationDraws_.clear();
     particleAlphaPipeline_.reset();
     particleAdditivePipeline_.reset();
     particleDepthSampler_.reset();
@@ -5584,6 +5592,10 @@ bool Renderer::loadShaders(std::string& error)
         joinPath(config_.shaderDir, "sprite.vert." + extension);
     const std::string spriteFragmentPath =
         joinPath(config_.shaderDir, "sprite.frag." + extension);
+    const std::string vegetationVertexPath =
+        joinPath(config_.shaderDir, "vegetation.vert." + extension);
+    const std::string vegetationFragmentPath =
+        joinPath(config_.shaderDir, "vegetation.frag." + extension);
     const std::string skyCubeVertexPath =
         joinPath(config_.shaderDir, "sky_cube.vert." + extension);
     const std::string skyCubeFragmentPath =
@@ -5691,6 +5703,22 @@ bool Renderer::loadShaders(std::string& error)
             1,
             0,
             spriteFragmentShader_,
+            error)
+        && device_->createShader(
+            vegetationVertexPath,
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            "VSMain",
+            0,
+            1,
+            vegetationVertexShader_,
+            error)
+        && device_->createShader(
+            vegetationFragmentPath,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            "PSMain",
+            1,
+            1,
+            vegetationFragmentShader_,
             error)
         && device_->createShader(
             skyCubeVertexPath,
@@ -6656,6 +6684,226 @@ bool Renderer::createFullscreenPipeline(
 
     pipeline = gpu::GraphicsPipeline(device_->handle(), handle);
     return true;
+}
+
+bool Renderer::ensureVegetationPipeline(std::string& error)
+{
+    static_assert(sizeof(VegetationVertex) == 80, "VegetationVertex drifted from 80 B");
+    if (vegetationPipeline_) {
+        return true;
+    }
+    if (!vegetationVertexShader_ || !vegetationFragmentShader_) {
+        error = "The vegetation shaders were not loaded.";
+        return false;
+    }
+
+    SDL_GPUSamplerCreateInfo samplerInfo{};
+    samplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+    samplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    samplerInfo.min_lod = 0.0f;
+    samplerInfo.max_lod = 0.0f;
+    SDL_GPUSampler* samplerHandle = SDL_CreateGPUSampler(device_->handle(), &samplerInfo);
+    if (!samplerHandle) {
+        error = "SDL_CreateGPUSampler failed for vegetation-bark: " + std::string(SDL_GetError());
+        return false;
+    }
+    vegetationSampler_ = gpu::Sampler(device_->handle(), samplerHandle);
+
+    SDL_GPUVertexBufferDescription bufferDescription{};
+    bufferDescription.slot = 0;
+    bufferDescription.pitch = sizeof(VegetationVertex);
+    bufferDescription.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute attributes[6]{};
+    attributes[0].location = 0;
+    attributes[0].buffer_slot = 0;
+    attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[0].offset = static_cast<Uint32>(offsetof(VegetationVertex, position));
+    attributes[1].location = 1;
+    attributes[1].buffer_slot = 0;
+    attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[1].offset = static_cast<Uint32>(offsetof(VegetationVertex, normal));
+    attributes[2].location = 2;
+    attributes[2].buffer_slot = 0;
+    attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[2].offset = static_cast<Uint32>(offsetof(VegetationVertex, color));
+    attributes[3].location = 3;
+    attributes[3].buffer_slot = 0;
+    attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attributes[3].offset = static_cast<Uint32>(offsetof(VegetationVertex, uv));
+    attributes[4].location = 4;
+    attributes[4].buffer_slot = 0;
+    attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[4].offset = static_cast<Uint32>(offsetof(VegetationVertex, wind));
+    attributes[5].location = 5;
+    attributes[5].buffer_slot = 0;
+    attributes[5].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[5].offset = static_cast<Uint32>(offsetof(VegetationVertex, hang));
+
+    SDL_GPUVertexInputState vertexInputState{};
+    vertexInputState.vertex_buffer_descriptions = &bufferDescription;
+    vertexInputState.num_vertex_buffers = 1;
+    vertexInputState.vertex_attributes = attributes;
+    vertexInputState.num_vertex_attributes = 6;
+
+    SDL_GPUColorTargetDescription colorTarget{};
+    colorTarget.format = kHdrFormat;
+    colorTarget.blend_state.enable_blend = false;
+
+    SDL_GPUGraphicsPipelineTargetInfo targetInfo{};
+    targetInfo.color_target_descriptions = &colorTarget;
+    targetInfo.num_color_targets = 1;
+    targetInfo.depth_stencil_format = kDepthFormat;
+    targetInfo.has_depth_stencil_target = true;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.vertex_shader = vegetationVertexShader_.get();
+    pipelineInfo.fragment_shader = vegetationFragmentShader_.get();
+    pipelineInfo.vertex_input_state = vertexInputState;
+    pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipelineInfo.rasterizer_state.enable_depth_clip = true;
+    pipelineInfo.multisample_state.sample_count = sampleCount_;
+    pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+    pipelineInfo.depth_stencil_state.enable_depth_test = true;
+    pipelineInfo.depth_stencil_state.enable_depth_write = true;
+    pipelineInfo.target_info = targetInfo;
+    pipelineInfo.props = createPipelineProperties("treegen-vegetation");
+    SDL_GPUGraphicsPipeline* handle =
+        SDL_CreateGPUGraphicsPipeline(device_->handle(), &pipelineInfo);
+    if (pipelineInfo.props) {
+        SDL_DestroyProperties(pipelineInfo.props);
+    }
+    if (!handle) {
+        error = "SDL_CreateGPUGraphicsPipeline failed for treegen-vegetation: " +
+            std::string(SDL_GetError());
+        return false;
+    }
+    vegetationPipeline_ = gpu::GraphicsPipeline(device_->handle(), handle);
+    return true;
+}
+
+bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
+{
+    if (!device_) {
+        error = "Device is not initialized.";
+        return false;
+    }
+    if (!ensureVegetationPipeline(error)) {
+        return false;
+    }
+    clearVegetationMesh();
+    if (mesh.vertices.empty() || mesh.indices.empty()) {
+        return true;
+    }
+    if (!device_->createBufferWithData(
+            SDL_GPU_BUFFERUSAGE_VERTEX,
+            mesh.vertices.data(),
+            static_cast<Uint32>(mesh.vertices.size() * sizeof(VegetationVertex)),
+            vegetationVertexBuffer_,
+            error) ||
+        !device_->createBufferWithData(
+            SDL_GPU_BUFFERUSAGE_INDEX,
+            mesh.indices.data(),
+            static_cast<Uint32>(mesh.indices.size() * sizeof(std::uint32_t)),
+            vegetationIndexBuffer_,
+            error)) {
+        clearVegetationMesh();
+        return false;
+    }
+    if (mesh.barkWidth && mesh.barkHeight &&
+        mesh.barkTex.size() >=
+            static_cast<std::size_t>(mesh.barkWidth) * mesh.barkHeight * 4u) {
+        if (!device_->createTextureWithPixels(
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                mesh.barkWidth,
+                mesh.barkHeight,
+                mesh.barkTex.data(),
+                vegetationBarkTexture_,
+                error)) {
+            clearVegetationMesh();
+            return false;
+        }
+    }
+    vegetationVertexCount_ = static_cast<std::uint32_t>(mesh.vertices.size());
+    vegetationIndexCount_ = static_cast<std::uint32_t>(mesh.indices.size());
+    vegetationDraws_ = mesh.draws;
+    vegetationHeight_ = mesh.height > 0.0f ? mesh.height : 1.0f;
+    return true;
+}
+
+void Renderer::clearVegetationMesh()
+{
+    vegetationVertexBuffer_.reset();
+    vegetationIndexBuffer_.reset();
+    vegetationBarkTexture_.reset();
+    vegetationVertexCount_ = 0;
+    vegetationIndexCount_ = 0;
+    vegetationDraws_.clear();
+}
+
+void Renderer::setVegetationWind(float time, float force, glm::vec2 breeze)
+{
+    vegetationTime_ = time;
+    vegetationForce_ = force;
+    vegetationBreeze_ = breeze;
+}
+
+void Renderer::setVegetationLighting(glm::vec3 sunDir, glm::vec3 sunColor,
+    glm::vec3 skyColor, glm::vec3 groundColor, glm::vec3 fogColor, float fogDensity)
+{
+    vegetationSunDir_ = sunDir;
+    vegetationSunColor_ = sunColor;
+    vegetationSkyColor_ = skyColor;
+    vegetationGroundColor_ = groundColor;
+    vegetationFogColor_ = fogColor;
+    vegetationFogDensity_ = fogDensity;
+}
+
+void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
+    SDL_GPURenderPass* renderPass, const shader::VegetationFrameVS& frameVS)
+{
+    if (!vegetationReady() || !vegetationPipeline_) {
+        return;
+    }
+    SDL_BindGPUGraphicsPipeline(renderPass, vegetationPipeline_.get());
+    SDL_GPUBufferBinding vertexBinding{ vegetationVertexBuffer_.get(), 0 };
+    SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1);
+    SDL_GPUBufferBinding indexBinding{ vegetationIndexBuffer_.get(), 0 };
+    SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    SDL_GPUTextureSamplerBinding textureBinding{
+        vegetationBarkTexture_ ? vegetationBarkTexture_.get() : defaultWhiteSrgb_.get(),
+        vegetationSampler_.get() };
+    SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+
+    for (const VegetationDraw& draw : vegetationDraws_) {
+        if (!draw.indexCount) {
+            continue;
+        }
+        shader::VegetationFrameVS uniforms = frameVS;
+        uniforms.windParams.w = draw.isLeaf ? 1.0f : 0.0f;
+        shader::VegetationFramePS uniformsPS;
+        uniformsPS.sunDir = glm::vec4(glm::normalize(vegetationSunDir_), 0.0f);
+        uniformsPS.sunColor = glm::vec4(vegetationSunColor_, 1.0f);
+        uniformsPS.skyColor = glm::vec4(vegetationSkyColor_, 1.0f);
+        uniformsPS.groundColor = glm::vec4(vegetationGroundColor_, 1.0f);
+        uniformsPS.fogColor = glm::vec4(vegetationFogColor_, 1.0f);
+        uniformsPS.fogParams = glm::vec4(vegetationFogDensity_,
+            draw.useBark && vegetationBarkTexture_ ? 1.0f : 0.0f, 0.0f,
+            draw.isLeaf ? 1.0f : 0.0f);
+        uniformsPS.cameraPosition = frameVS.cameraPosition;
+        SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
+        SDL_PushGPUFragmentUniformData(command, 0, &uniformsPS, sizeof(uniformsPS));
+        SDL_DrawGPUIndexedPrimitives(renderPass, draw.indexCount, 1, draw.indexOffset, 0, 0);
+        ++lastDrawCalls_;
+    }
 }
 
 bool Renderer::createOverlayLinePipeline(std::string& error)
@@ -14389,6 +14637,21 @@ void Renderer::renderContent(
     // opaque and the blended batches then composite on top of it. The pipeline
     // keeps depth writes disabled, so it cannot occlude anything either way.
     renderSky(command, renderPass, viewProjection, cameraPosition);
+
+    if (vegetationReady()) {
+        shader::VegetationFrameVS vegVS{};
+        vegVS.viewProjection = viewProjection;
+        vegVS.windParams = glm::vec4(vegetationTime_, vegetationForce_, vegetationHeight_, 0.0f);
+        vegVS.breeze = glm::vec4(vegetationBreeze_, 0.0f, 0.0f);
+        vegVS.sunDir = glm::vec4(glm::normalize(vegetationSunDir_), 0.0f);
+        vegVS.sunColor = glm::vec4(vegetationSunColor_, 1.0f);
+        vegVS.skyColor = glm::vec4(vegetationSkyColor_, 1.0f);
+        vegVS.groundColor = glm::vec4(vegetationGroundColor_, 1.0f);
+        vegVS.fogColor = glm::vec4(vegetationFogColor_, 1.0f);
+        vegVS.fogParams = glm::vec4(vegetationFogDensity_, 0.0f, 0.0f, 0.0f);
+        vegVS.cameraPosition = glm::vec4(cameraPosition, 1.0f);
+        drawVegetation(command, renderPass, vegVS);
+    }
 
     if (hasScene) {
         bindSceneResources(command, renderPass, frame, frameVS, framePS);
