@@ -103,8 +103,6 @@ VSOutput VSMain(VSInput input)
         const float wave = sin(t) + 0.34 * sin(1.71 * rate * time + 2.71 * phase);
         transformed += tip * (0.78 + 0.27 * gust) *
             (n * wave + float3(breeze.x, 0.35, breeze.y) * 0.48 * cos(t));
-        if (isLeaf > 0.5)
-            n = normalize(n + float3(cos(t) * 0.12, 0.0, sin(t) * 0.12));
 
         // Original _hang swing for drooping twigs and hanging plant stems.
         if (input.hang.x > 0.001)

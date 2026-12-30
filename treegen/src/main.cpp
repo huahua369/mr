@@ -558,10 +558,23 @@ static int runSelftest(const std::string& fontSpec) {
             bool geo = a.triangleCount() > 50 && a.leafCount > 0 && a.flowerCount > 0;
             bool sizeOk = a.bounds.max.y > pr.height * 0.25f && a.bounds.max.y < pr.height * 2.5f &&
                           a.bounds.max.x > 0.0f;
-            std::printf("[植株 %s] tri=%zu woodV=%zu leafV=%zu 叶=%zu 花=%zu | det=%d finite=%d geo=%d size=%d\n",
+            // 原版 nv() 对 planes:'star' 植株的 wind 契约；wood 无 wind，独立植株无 _hang
+            bool windOk = true;
+            for (const auto& v : a.wood.vertices)
+                if (std::abs(v.wind.x) + std::abs(v.wind.w) + std::abs(v.hang.x) + std::abs(v.hang.y) > 1e-5f)
+                    { windOk = false; break; }
+            for (const auto& v : a.foliage.vertices) {
+                const float x = std::clamp(v.pos.y / std::max(0.001f, pr.height), 0.0f, 1.0f);
+                const float w = std::min(1.0f, pr.height);
+                if (std::abs(v.wind.x - x) > 1e-4f || std::abs(v.wind.y - 0.4f) > 1e-4f ||
+                    std::abs(v.wind.z - 0.62f) > 1e-4f || std::abs(v.wind.w - w) > 1e-4f ||
+                    std::abs(v.hang.x) + std::abs(v.hang.y) > 1e-5f)
+                    { windOk = false; break; }
+            }
+            std::printf("[植株 %s] tri=%zu woodV=%zu leafV=%zu 叶=%zu 花=%zu | det=%d finite=%d geo=%d size=%d wind=%d\n",
                         name.c_str(), a.triangleCount(), a.wood.vertices.size(),
-                        a.foliage.vertices.size(), a.leafCount, a.flowerCount, det, fin, geo, sizeOk);
-            plantOk = plantOk && det && fin && geo && sizeOk;
+                        a.foliage.vertices.size(), a.leafCount, a.flowerCount, det, fin, geo, sizeOk, windOk);
+            plantOk = plantOk && det && fin && geo && sizeOk && windOk;
         }
         std::printf("植株系统: %s\n", plantOk ? "OK" : "FAIL");
         ok = ok && plantOk;
@@ -963,7 +976,12 @@ int main(int argc, char** argv) {
         view.target = glm::vec3(app.orbitTarget.x, app.orbitTarget.y, app.orbitTarget.z);
         view.up = glm::vec3(0.0f, 1.0f, 0.0f);
         renderer.setViewportView(*viewport, view, error);
-        renderer.setVegetationWind(app.time, app.windOn ? app.windStrength : 0.0f,
+        // 原版 gM.updateWind：草本植株的 tgStrength 先乘 min(1, height*.55)，
+        // 着色器内的 sway 再乘一次 min(1, height*.55)，叶颤则用缩放后的 tgStrength。
+        const float windForce = app.windOn
+            ? app.windStrength * (app.plantMode ? std::min(1.0f, app.plant.recipe.height * 0.55f) : 1.0f)
+            : 0.0f;
+        renderer.setVegetationWind(app.time, windForce,
             glm::vec2(std::cos(glm::radians(app.windDir)), std::sin(glm::radians(app.windDir))));
         bool rendered = renderer.renderViewport(*viewport, error);
         if (!rendered || !renderer.waitViewport(error)) {

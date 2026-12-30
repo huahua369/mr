@@ -11,11 +11,12 @@
 //                  支持 dry/buds/faded 变体；茎为 7 段管链，莲座叶沿茎基散布。
 //   W(id,...)   —— 物种包装：seed = 420000 + id*193。
 //
-// 与原版差异（已在注释标明）：宿主 wind/hang 属性由本项目按 Pye 植株语义填写
-// （叶片 wind=[行分数*.9+.1, 相位, 柔韧, 尺寸*2.4]；hang 按世界坐标连续推导，
-// 保证分段管、叶、花在共享位置的悬挂位移一致），复用现有树体着色器；
-// 原版植株材质同样走 closeup 叶图集 UV 着色（右下象限四子象限的近白叶脉/花瓣纹理
-// 乘顶点色），本项目由 QA(recipe,'leaf') 烘焙 plant_<id>.png 并接入同一植被管线。
+// 风效属性与原版 nv() 对齐：35 种原版植株均为 planes:'star' 的草本花卉，
+// nv(foliage, leaves, parameters) 在 n.planes 分支统一写入
+// wind=[clamp(y/height,0,1), .4, .62, min(1,height)]；树干无 wind 属性，
+// 且原版独立植株没有 _hang（_hang 只用于场景悬挂资产）。植株材质同样走
+// closeup 叶图集 UV 着色（右下象限四子象限的近白叶脉/花瓣纹理乘顶点色），
+// 本项目由 QA(recipe,'leaf') 烘焙 plant_atlas.png 并接入同一植被管线。
 
 #include "treegen/PlantGen.h"
 
@@ -104,12 +105,12 @@ struct BladeOpts {
     std::optional<Vec3> margin;
 };
 
-// 顶点风场/悬挂环境（本项目宿主语义，对应原版 Pye 植株 wind/hang 契约）
+// 环境字段保留以维持配方结构；风效属性统一由 Builder::windFor 按原版 nv() 推导
 struct VertEnv {
-    Vec2 hang{0.0f, 0.0f}; // 保留原版配方字段；实际 hang 由 Builder::hangFor 按世界坐标连续推导
-    float phase = 0.0f;    // 叶颤相位 0..1
-    float flex = 0.45f;    // 柔韧度（rate=8+flex*7）
-    float flutter = 0.0f;  // 尺寸权重 clamp(size*2.4)
+    Vec2 hang{0.0f, 0.0f};
+    float phase = 0.0f;
+    float flex = 0.45f;
+    float flutter = 0.0f;
 };
 
 // 植株几何宿主，对应原版 Nye() + Tf.r：位置乘 recipe.height，法线恒向上
@@ -123,16 +124,18 @@ struct Builder {
 
     Mesh& target(bool woodMesh) { return woodMesh ? *wood : *foliage; }
 
-    // 原版 Pye 的 hang 沿枝条连续变化；本项目的管段/叶片/花朵是独立网格，
-    // 必须由世界坐标连续推导，才能避免风效开启时共享顶点位移不一致而断截。
-    static Vec4 hangFor(const Vec3& pos, float height) {
-        const float frac = std::clamp(pos.y / std::max(0.2f, height * 1.15f), 0.0f, 1.0f);
-        return Vec4{0.22f * frac, 0.13f * pos.x + 0.19f * pos.z, 0.0f, 0.0f};
+    // 原版 nv(e,t,n) 的 n.planes 分支：wind=[clamp(y/height), .4, .62, min(1,height)]。
+    // 所有 35 种草本植株的实测 wind.x 与该公式误差 <= 0.002（仅 8-bit 量化误差），
+    // 且 y/height 连续，保证管段/叶片/花朵在共享位置位移一致，不会断截。
+    static Vec4 windFor(const Vec3& pos, float height) {
+        const float h = std::max(0.001f, height);
+        return Vec4{std::clamp(pos.y / h, 0.0f, 1.0f), 0.4f, 0.62f, std::min(1.0f, h)};
     }
 
     // 对应 Tf.r：uv 图集象限编码原样保留
     void vertex(Mesh& m, const Vec3& p, int kind, float u, float v, const Vec3& col,
                 const Vec4& wind, const Vec2& hang) {
+        (void)wind;
         (void)hang;
         Vertex out;
         out.pos = p * height;
@@ -140,8 +143,9 @@ struct Builder {
         out.color = clamp01(col);
         out.uv = Vec2{0.5f + 0.25f * (static_cast<float>(kind % 2) + 0.055f + 0.89f * u),
                       0.5f + 0.25f * (static_cast<float>(kind >> 1) + 0.055f + 0.89f * v)};
-        out.wind = wind;
-        out.hang = hangFor(out.pos, height);
+        // 原版仅 foliage 有 wind 属性，wood 无 wind（仅随高度摆动、无叶颤）
+        out.wind = (&m == wood) ? Vec4{0, 0, 0, 0} : windFor(out.pos, height);
+        out.hang = Vec4{0, 0, 0, 0};
         m.vertices.push_back(out);
         bounds.expand(out.pos);
     }
@@ -1662,9 +1666,8 @@ void drawWaterFamily(PlantJob& job) {
                 out.color = clamp01(E2);
                 out.uv = Vec2{0.5f + 0.25f * (1.0f + 0.055f + 0.89f * (0.5f + 0.1f * b3)),
                               0.5f + 0.25f * (1.0f + 0.055f + 0.89f * (0.5f + 0.085f * x3))};
-                out.wind = Vec4{0.1f + 0.9f * r2, rng.next(), 0.45f,
-                                std::clamp(c2 * B.height * 2.4f, 0.0f, 1.0f)};
-                out.hang = Builder::hangFor(out.pos, B.height);
+                out.wind = Builder::windFor(out.pos, B.height);
+                out.hang = Vec4{0, 0, 0, 0};
                 mesh.vertices.push_back(out);
                 B.bounds.expand(out.pos);
                 uint32_t idx = static_cast<uint32_t>(mesh.vertices.size() - 1);
