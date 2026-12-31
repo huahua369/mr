@@ -7,6 +7,7 @@
 // directly into mr's vegetation channel (original wind + baked bark texture).
 #include "treegen/TreeGen.h"
 #include "treegen/PlantGen.h"
+#include "treegen/NativeGen.h"
 
 #include "core/log.h"
 #include "gpu/device.h"
@@ -66,6 +67,23 @@ struct AppState {
     Recipe baseRecipe = preset("European Oak"); // 当前物种预设（生长形态/恢复预设基线）
     PlantModel plant;
     bool plantMode = false;
+    // treegen-native 后端（工具栏「原生库」开关）；开启时忽略 Recipe 预设，直接用原生配方生长。
+    bool nativeMode = false;
+    std::string nativeSpecies;
+    std::string nativeKind;
+    uint32_t nativeSeed = 1;
+    float nativeHeight = 10.0f;
+    float nativeDensity = 1.0f;
+    float nativeLeafSize = 0.1f;
+    bool nativeHasDensity = false;
+    bool nativeHasLeafSize = false;
+    int nativeDetail = 0;   // 0 均衡 balanced / 1 特写 closeup
+    int nativeHabit = 0;    // kNativeHabits 下标
+    int nativeRes = 1;      // 0 256px / 1 512px
+    Vec3 nativeLeafColor{ 0.3f, 0.46f, 0.18f };
+    Vec3 nativeTipsColor{ 0.75f, 0.82f, 0.35f };
+    float nativeBarkDepth = 0.016f;
+    NativePlantData nativeData;
     bool dirty = true;
     bool windOn = true;
     bool showGrid = true;
@@ -84,6 +102,7 @@ struct AppState {
     int libraryFilter = 0; // 0 全部 1 阔叶 2 针叶 3 灌木 4 植株
     std::string searchQuery;
     std::vector<std::string> visibleNames;
+    bool libraryBusy = false; // 刷新列表时忽略 vgui 触发的选择通知
     bool cameraDrag = false;
     int dragButton = 1;
     float dragLastX = 0.0f, dragLastY = 0.0f;
@@ -99,6 +118,8 @@ struct AppState {
     vgui_widget* shapePlantPane = nullptr;
     vgui_widget* matTreePane = nullptr;
     vgui_widget* matPlantPane = nullptr;
+    vgui_widget* shapeNativePane = nullptr;
+    vgui_widget* matNativePane = nullptr;
     mr::Renderer* renderer = nullptr;
     mr::Viewport* viewport = nullptr;
     std::vector<mr::LineVertex> sceneLines;
@@ -142,8 +163,55 @@ static std::string lowerAscii(std::string s) {
     return s;
 }
 
+// —— treegen-native 参数表 ——
+struct NativeHabit { const char* key; const char* label; };
+static const NativeHabit kNativeHabits[] = {
+    { "natural", "自然生长 natural" }, { "sapling", "幼树 sapling" }, { "old", "老树 old" },
+    { "windswept", "风袭 windswept" }, { "pollarded", "截顶 pollarded" }, { "pruned", "修剪 pruned" },
+    { "storm", "风暴 storm" }, { "charred", "焦枯 charred" } };
+static const char* kNativeDetailKeys[] = { "balanced", "closeup" };
+static const char* kNativeDetailLabels[] = { "均衡 balanced", "特写 closeup" };
+
+static int nativeHabitIndex(const std::string& key) {
+    for (size_t i = 0; i < std::size(kNativeHabits); ++i)
+        if (key == kNativeHabits[i].key) return static_cast<int>(i);
+    return 0;
+}
+
+static std::string colorHex(const Vec3& c) {
+    auto byte = [](float x) { return static_cast<int>(std::lround(std::clamp(x, 0.0f, 1.0f) * 255.0f)); };
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", byte(c.x), byte(c.y), byte(c.z));
+    return buf;
+}
+
+static const char* nativeKindZh(const std::string& kind) {
+    if (kind == "tree") return "乔木";
+    if (kind == "shrub") return "灌木";
+    if (kind == "flower") return "花卉";
+    if (kind == "fern") return "蕨类";
+    if (kind == "crop") return "作物";
+    if (kind == "grass") return "草类";
+    if (kind == "nature") return "自然物";
+    if (kind == "rock") return "岩石";
+    return "植物";
+}
+
 static void frameCamera(AppState& app) {
-    if (app.plantMode) {
+    if (app.nativeMode) {
+        const float h = std::max(app.nativeHeight, 0.05f);
+        const bool tall = app.nativeKind == "tree" || app.nativeKind == "shrub";
+        if (tall) {
+            app.orbitTarget = Vec3(0.0f, h * 0.5f, 0.0f);
+            app.orbitDistance = std::max(4.0f, h * 1.55f);
+            app.orbitPitch = 0.14f;
+        } else {
+            app.orbitTarget = Vec3(0.0f, h * 0.45f, 0.0f);
+            app.orbitDistance = std::max(0.35f, h * 4.5f);
+            app.orbitPitch = 0.32f;
+        }
+        app.orbitYaw = 0.62f;
+    } else if (app.plantMode) {
         float h = std::max(app.plant.recipe.height, 0.05f);
         app.orbitTarget = Vec3(0.0f, h * 0.45f, 0.0f);
         app.orbitDistance = std::max(0.35f, h * 4.5f);
@@ -232,6 +300,65 @@ static void rebuildSceneGeometry(AppState& app) {
     if (!app.renderer) return;
     std::string error;
     app.sceneLines.clear();
+    if (app.nativeMode) {
+        NativeGrowParams np;
+        np.setSeed = true;
+        np.seed = static_cast<double>(app.nativeSeed);
+        np.setHeight = true;
+        np.height = static_cast<double>(app.nativeHeight);
+        np.setDensity = app.nativeHasDensity;
+        np.density = static_cast<double>(app.nativeDensity);
+        np.setLeafSize = app.nativeHasLeafSize;
+        np.leafSize = static_cast<double>(app.nativeLeafSize);
+        np.detail = kNativeDetailKeys[std::clamp(app.nativeDetail, 0, 1)];
+        np.habit = kNativeHabits[std::clamp(app.nativeHabit, 0, static_cast<int>(std::size(kNativeHabits)) - 1)].key;
+        np.leaf = colorHex(app.nativeLeafColor);
+        np.tips = colorHex(app.nativeTipsColor);
+        np.resolution = app.nativeRes == 0 ? 256.0 : 512.0;
+        NativePlantData data;
+        std::string nativeError;
+        if (!nativeGrow(app.nativeSpecies, np, data, nativeError)) {
+            notify(app, "原生生长失败: " + nativeError);
+            return;
+        }
+        // 原生顶点色即原版顶点色（已含树皮/叶片亮度），贴图为原版烘焙的 sRGB 图片；
+        // 材质参数沿用原版 MeshStandard 语义：叶片 1.0/0.57/1.26，树皮 POM 深度可调。
+        mr::VegetationMesh vm = toVegetationMesh(data.wood, data.foliage,
+            data.barkTex, data.barkAuxTex, data.barkHeightTex, data.barkW, data.barkH,
+            data.leafTex, data.leafW, data.leafH, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
+            glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth), data.height);
+        if (!app.renderer->setVegetationMesh(vm, error)) {
+            notify(app, "原生树体上传失败: " + error);
+            return;
+        }
+        app.nativeData = std::move(data);
+        app.renderedTriangles = app.nativeData.wood.triangleCount() + app.nativeData.foliage.triangleCount();
+        if (app.showGrid) {
+            const float s = std::max(4.0f, app.nativeHeight * 1.5f);
+            const int n = 16;
+            for (int i = -n; i <= n; ++i) {
+                float t = s * static_cast<float>(i) / n;
+                glm::vec4 c = i == 0 ? glm::vec4(0.24f, 0.38f, 0.32f, 1.0f)
+                                     : glm::vec4(0.15f, 0.22f, 0.19f, 1.0f);
+                auto add = [&](glm::vec3 a, glm::vec3 b) {
+                    app.sceneLines.push_back({ glm::vec4(a, 1.0f), c });
+                    app.sceneLines.push_back({ glm::vec4(b, 1.0f), c });
+                };
+                add({ t, 0.0f, -s }, { t, 0.0f, s });
+                add({ -s, 0.0f, t }, { s, 0.0f, t });
+            }
+        }
+        app.renderer->setHostLines(app.sceneLines.data(),
+            static_cast<uint32_t>(app.sceneLines.size()), true);
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+            "%s | 原生·%s | 种子 %u | 部件 %u | %zu 三角形 | 风力 %.2f | treegen-native",
+            app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), app.nativeSeed,
+            app.nativeData.partCount, app.renderedTriangles, app.windStrength);
+        app.status = buf;
+        if (app.statusLabel) vgui_widget_set_text(app.statusLabel, buf);
+        return;
+    }
     if (app.plantMode) {
         app.plant = generatePlant(app.plant.recipe);
         LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir, app.plant.recipe.name);
@@ -311,7 +438,15 @@ static void exportCurrent(AppState& app, bool glb) {
     std::string path = glb ? "treegen_export.glb" : "treegen_export.obj";
     std::string error;
     bool ok = false;
-    if (app.plantMode) {
+    if (app.nativeMode) {
+        TreeModel proxy;
+        proxy.recipe.name = app.nativeSpecies;
+        proxy.recipe.seed = app.nativeSeed;
+        proxy.recipe.height = app.nativeHeight;
+        proxy.wood = app.nativeData.wood;
+        proxy.foliage = app.nativeData.foliage;
+        ok = glb ? exportGLB(proxy, path, error) : exportOBJ(proxy, path, error);
+    } else if (app.plantMode) {
         TreeModel proxy;
         proxy.recipe = preset("European Oak");
         proxy.wood = app.plant.wood;
@@ -674,10 +809,13 @@ static void syncAllParams(AppState& app) {
 }
 
 static void updateModePanes(AppState& app) {
-    if (app.shapeTreePane) vgui_widget_set_visible(app.shapeTreePane, app.plantMode ? 0 : 1);
-    if (app.shapePlantPane) vgui_widget_set_visible(app.shapePlantPane, app.plantMode ? 1 : 0);
-    if (app.matTreePane) vgui_widget_set_visible(app.matTreePane, app.plantMode ? 0 : 1);
-    if (app.matPlantPane) vgui_widget_set_visible(app.matPlantPane, app.plantMode ? 1 : 0);
+    const bool nat = app.nativeMode;
+    if (app.shapeTreePane) vgui_widget_set_visible(app.shapeTreePane, (!nat && !app.plantMode) ? 1 : 0);
+    if (app.shapePlantPane) vgui_widget_set_visible(app.shapePlantPane, (!nat && app.plantMode) ? 1 : 0);
+    if (app.matTreePane) vgui_widget_set_visible(app.matTreePane, (!nat && !app.plantMode) ? 1 : 0);
+    if (app.matPlantPane) vgui_widget_set_visible(app.matPlantPane, (!nat && app.plantMode) ? 1 : 0);
+    if (app.shapeNativePane) vgui_widget_set_visible(app.shapeNativePane, nat ? 1 : 0);
+    if (app.matNativePane) vgui_widget_set_visible(app.matNativePane, nat ? 1 : 0);
 }
 
 // mr::Renderer::initialize always queues a glTF scene; give it a valid empty
@@ -981,16 +1119,129 @@ static int runSelftest(const std::string& fontSpec) {
         std::printf("植株系统: %s\n", plantOk ? "OK" : "FAIL");
         ok = ok && plantOk;
     }
+    {
+        // treegen-native 接入：目录、默认配方、生长与贴图通道齐全
+        const auto& catalog = nativeSpeciesCatalog();
+        bool catOk = catalog.size() > 2000;
+        bool hasOak = false, hasBirch = false;
+        for (const auto& s : catalog) {
+            if (s.name == "English Oak" && s.kind == "tree") hasOak = true;
+            if (s.name == "Silver Birch" && s.kind == "tree") hasBirch = true;
+        }
+        NativeRecipeDefaults defaults;
+        std::string err;
+        bool defaultsOk = nativeRecipeDefaults("Silver Birch", defaults, err) &&
+            defaults.height > 1.0 && !defaults.leaf.empty() && !defaults.tips.empty();
+        NativeGrowParams gp;
+        gp.setSeed = true;
+        gp.seed = defaults.seed;
+        gp.setHeight = true;
+        gp.height = defaults.height;
+        gp.detail = kNativeDetailKeys[0];
+        gp.habit = "natural";
+        gp.leaf = defaults.leaf;
+        gp.tips = defaults.tips;
+        gp.resolution = 512.0;
+        NativePlantData data;
+        bool grew = defaultsOk && nativeGrow("Silver Birch", gp, data, err);
+        bool texOk = grew && data.barkW == 512 && data.barkH == 512 && data.barkTex.size() == 512u * 512u * 4u &&
+            data.barkAuxTex.size() == data.barkTex.size() &&
+            data.barkHeightTex.size() == 512u * 512u && data.leafW == 512 && data.leafH == 512 &&
+            data.leafTex.size() == 512u * 512u * 4u;
+        auto finiteMesh = [](const Mesh& m) {
+            for (const auto& v : m.vertices) {
+                auto fin = [](float x) { return std::isfinite(x); };
+                if (!fin(v.pos.x) || !fin(v.pos.y) || !fin(v.pos.z) ||
+                    !fin(v.normal.x) || !fin(v.normal.y) || !fin(v.normal.z) ||
+                    !fin(v.color.x) || !fin(v.color.y) || !fin(v.color.z) ||
+                    !fin(v.uv.x) || !fin(v.uv.y)) return false;
+            }
+            return true;
+        };
+        bool meshOk = grew && !data.wood.vertices.empty() && !data.foliage.vertices.empty() &&
+            finiteMesh(data.wood) && finiteMesh(data.foliage) && data.partCount >= 2;
+        bool nativeOk = catOk && hasOak && hasBirch && defaultsOk && texOk && meshOk;
+        std::printf("原生库: 目录=%zu oak=%d birch=%d 默认=%d 生长=%d 贴图=%d 网格=%d | %s\n",
+                    catalog.size(), hasOak, hasBirch, defaultsOk, grew, texOk, meshOk,
+                    nativeOk ? "OK" : "FAIL");
+        ok = ok && nativeOk;
+    }
     std::printf("字体集: vgui | 字体名=%s\n", fontSpec.c_str());
     std::printf("SELFTEST %s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
 
+static const char* kBuiltinFilterLabels[5] = { "全部", "阔叶", "针叶", "灌木", "植株" };
+static const char* kNativeFilterLabels[5] = { "全部", "乔木", "灌木", "花草", "林下" };
+
+static void updateFilterChips(AppState& app) {
+    const char* const* labels = app.nativeMode ? kNativeFilterLabels : kBuiltinFilterLabels;
+    for (int i = 0; i < 5; ++i) {
+        if (!app.filterButtons[i]) continue;
+        vgui_widget_set_text(app.filterButtons[i], labels[i]);
+        vgui_widget_set_background(app.filterButtons[i], i == app.libraryFilter ? kRgb(42, 96, 74) : kPanel2);
+    }
+}
+
+static std::string nativeKindOf(const std::string& name) {
+    for (const auto& s : nativeSpeciesCatalog()) if (s.name == name) return s.kind;
+    return "";
+}
+
+// 读取原生物种默认配方，写入编辑器状态（切换原生物种时调用）
+static void applyNativeDefaults(AppState& app, const std::string& name) {
+    NativeRecipeDefaults d;
+    std::string err;
+    if (!nativeRecipeDefaults(name, d, err)) {
+        notify(app, "原生物种配方读取失败: " + err);
+        return;
+    }
+    app.nativeSpecies = name;
+    app.nativeKind = nativeKindOf(name);
+    app.nativeSeed = static_cast<uint32_t>(std::lround(std::clamp(d.seed, 0.0, 999999.0)));
+    app.nativeHeight = static_cast<float>(std::max(0.01, d.height));
+    app.nativeDensity = d.hasDensity ? static_cast<float>(d.density) : 1.0f;
+    app.nativeLeafSize = d.hasLeafSize ? static_cast<float>(d.leafSize) : 0.1f;
+    app.nativeHasDensity = d.hasDensity;
+    app.nativeHasLeafSize = d.hasLeafSize;
+    app.nativeDetail = d.detail == "closeup" ? 1 : 0;
+    // 草本在 balanced 下只是一张整株绘画卡片，编辑器中默认用 closeup 才是 3D 植株
+    if (app.nativeKind != "tree" && app.nativeKind != "shrub") app.nativeDetail = 1;
+    app.nativeHabit = nativeHabitIndex(d.habit);
+    app.nativeRes = d.resolution >= 512.0 ? 1 : 0;
+    if (!parseHexColor(d.leaf.c_str(), app.nativeLeafColor)) app.nativeLeafColor = Vec3(0.3f, 0.46f, 0.18f);
+    if (!parseHexColor(d.tips.c_str(), app.nativeTipsColor)) app.nativeTipsColor = Vec3(0.75f, 0.82f, 0.35f);
+}
+
+static bool nativeFilterPass(const std::string& kind, int filter) {
+    switch (filter) {
+    case 1: return kind == "tree";
+    case 2: return kind == "shrub";
+    case 3: return kind == "flower" || kind == "fern" || kind == "crop";
+    case 4: return kind == "grass" || kind == "nature" || kind == "rock";
+    default: return true;
+    }
+}
+
 static void refreshLibrary(AppState& app) {
     if (!app.libraryList) return;
+    // vgui_list_clear 会把旧选中项以 selected=0 通知选择回调，刷新期间必须屏蔽，
+    // 否则旧条目下标会在新列表里选中错误物种（如切原生库时被旧列表的 White Oak 覆盖）。
+    const bool wasBusy = app.libraryBusy;
+    app.libraryBusy = true;
     vgui_list_clear(app.libraryList);
     app.visibleNames.clear();
-    if (app.plantMode) {
+    const std::string query = lowerAscii(app.searchQuery);
+    if (app.nativeMode) {
+        for (const auto& s : nativeSpeciesCatalog()) {
+            if (!nativeFilterPass(s.kind, app.libraryFilter)) continue;
+            if (!query.empty()) {
+                std::string hay = lowerAscii(s.name + " " + s.kind);
+                if (hay.find(query) == std::string::npos) continue;
+            }
+            app.visibleNames.push_back(s.name);
+        }
+    } else if (app.plantMode) {
         for (const auto& n : plantPresetNames()) app.visibleNames.push_back(n);
     } else {
         for (const auto& n : presetNames()) {
@@ -1001,9 +1252,9 @@ static void refreshLibrary(AppState& app) {
                 (app.libraryFilter == 2 && conifer) ||
                 (app.libraryFilter == 3 && pr.form == TreeForm::Shrub);
             if (!pass) continue;
-            if (!app.searchQuery.empty()) {
+            if (!query.empty()) {
                 std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhName(n));
-                if (hay.find(lowerAscii(app.searchQuery)) == std::string::npos) continue;
+                if (hay.find(query) == std::string::npos) continue;
             }
             app.visibleNames.push_back(n);
         }
@@ -1012,17 +1263,26 @@ static void refreshLibrary(AppState& app) {
         vgui_item_id id = vgui_list_add_item(app.libraryList,
             presetZhName(app.visibleNames[i]), reinterpret_cast<void*>(i + 1));
         const std::string& n = app.visibleNames[i];
-        bool selected = (!app.plantMode && app.recipe.name == n) ||
-                        (app.plantMode && app.plant.recipe.name == n);
+        bool selected = app.nativeMode ? (app.nativeSpecies == n)
+            : ((!app.plantMode && app.recipe.name == n) || (app.plantMode && app.plant.recipe.name == n));
         if (selected) vgui_list_select(app.libraryList, id, 1);
     }
+    app.libraryBusy = wasBusy;
 }
 
 static void selectSpecies(AppState& app, vgui_item_id item) {
     void* user = vgui_list_get_item_user(app.libraryList, item);
     intptr_t idx = reinterpret_cast<intptr_t>(user) - 1;
     if (idx < 0 || static_cast<size_t>(idx) >= app.visibleNames.size()) return;
-    const std::string& name = app.visibleNames[static_cast<size_t>(idx)];
+    const std::string name = app.visibleNames[static_cast<size_t>(idx)];
+    if (app.nativeMode) {
+        applyNativeDefaults(app, name);
+        syncAllParams(app);
+        frameCamera(app);
+        app.dirty = true;
+        notify(app, "已切换原生物种: " + name);
+        return;
+    }
     if (app.plantMode) {
         app.plant.recipe = plantPreset(name);
         app.recipe.name = app.plant.recipe.name;
@@ -1177,6 +1437,8 @@ int main(int argc, char** argv) {
     vgui_widget_set_size(btnGlb, 84, 28);
     vgui_widget* btnObj = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 OBJ");
     vgui_widget_set_size(btnObj, 84, 28);
+    vgui_widget* btnNative = vgui_widget_add(toolbar, VGUI_BUTTON, "原生库: 关");
+    vgui_widget_set_size(btnNative, 98, 28);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
     vgui_widget_set_grow(mainRow, 1.0f);
@@ -1517,6 +1779,57 @@ int main(int argc, char** argv) {
         pcol(sec, "花心颜色", &PlantRecipe::core);
     }
 
+    // —— 形状页 · 原生（treegen-native） ——
+    vgui_widget* shapeNative = makePane(shapePage);
+    app.shapeNativePane = shapeNative;
+    {
+        vgui_widget* sec = addSection(shapeNative, "原生配方 treegen-native", true);
+        std::vector<std::string> habitLabels;
+        for (const auto& h : kNativeHabits) habitLabels.emplace_back(h.label);
+        addChoiceRow(sec, app, "生长形态", habitLabels,
+            [&app]() { return app.nativeHabit; },
+            [&app](int idx) {
+                app.nativeHabit = std::clamp(idx, 0, static_cast<int>(std::size(kNativeHabits)) - 1);
+                app.dirty = true;
+            });
+        addNumberRow(sec, app, "种子", 0, 999999, 1,
+            [&app]() { return static_cast<float>(app.nativeSeed); },
+            [&app](float v) { app.nativeSeed = static_cast<uint32_t>(std::lround(v)); app.dirty = true; },
+            nullptr, false);
+        addNumberRow(sec, app, "高度", 0.02f, 120.0f, 0.01f,
+            [&app]() { return app.nativeHeight; },
+            [&app](float v) { app.nativeHeight = v; app.dirty = true; }, "m");
+        addNumberRow(sec, app, "叶密度", 0.0f, 2.5f, 0.01f,
+            [&app]() { return app.nativeDensity; },
+            [&app](float v) { app.nativeDensity = v; app.dirty = true; });
+        addNumberRow(sec, app, "叶尺寸", 0.02f, 0.8f, 0.01f,
+            [&app]() { return app.nativeLeafSize; },
+            [&app](float v) { app.nativeLeafSize = v; app.dirty = true; });
+        std::vector<std::string> detailLabels = { kNativeDetailLabels[0], kNativeDetailLabels[1] };
+        addChoiceRow(sec, app, "网格细节", detailLabels,
+            [&app]() { return app.nativeDetail; },
+            [&app](int idx) { app.nativeDetail = std::clamp(idx, 0, 1); app.dirty = true; });
+        addChoiceRow(sec, app, "纹理分辨率", { "256 px", "512 px" },
+            [&app]() { return app.nativeRes; },
+            [&app](int idx) { app.nativeRes = std::clamp(idx, 0, 1); app.dirty = true; });
+    }
+
+    // —— 材质页 · 原生 ——
+    vgui_widget* matNative = makePane(matPage);
+    app.matNativePane = matNative;
+    {
+        vgui_widget* sec = addSection(matNative, "原生材质", true);
+        addColorRow(sec, app, "叶片颜色",
+            [&app]() { return app.nativeLeafColor; },
+            [&app](const Vec3& c) { app.nativeLeafColor = c; app.dirty = true; });
+        addColorRow(sec, app, "新梢颜色",
+            [&app]() { return app.nativeTipsColor; },
+            [&app](const Vec3& c) { app.nativeTipsColor = c; app.dirty = true; });
+        addNumberRow(sec, app, "树皮凹凸深度", 0.0f, 0.05f, 0.001f,
+            [&app]() { return app.nativeBarkDepth; },
+            [&app](float v) { app.nativeBarkDepth = v; app.dirty = true; });
+    }
+
     vgui_widget* footer = vgui_widget_add(right, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(footer, VGUI_LAYOUT_ROW);
     vgui_widget_set_align_self(footer, VGUI_ALIGN_STRETCH);
@@ -1566,24 +1879,25 @@ int main(int argc, char** argv) {
     vgui_list_on_activate(app.libraryList, [](vgui_widget*, vgui_item_id item, void* user) {
         selectSpecies(*static_cast<AppState*>(user), item);
     }, &app);
-    vgui_list_on_select(app.libraryList, [](vgui_widget*, vgui_item_id item, int, void* user) {
-        selectSpecies(*static_cast<AppState*>(user), item);
+    vgui_list_on_select(app.libraryList, [](vgui_widget*, vgui_item_id item, int selected, void* user) {
+        auto* a = static_cast<AppState*>(user);
+        if (!selected || a->libraryBusy) return;
+        selectSpecies(*a, item);
     }, &app);
 
     auto onFilter = [](vgui_widget* widget, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
-        const char* label = vgui_widget_get_text(widget);
         int idx = 0;
-        if (label && std::strcmp(label, "阔叶") == 0) idx = 1;
-        else if (label && std::strcmp(label, "针叶") == 0) idx = 2;
-        else if (label && std::strcmp(label, "灌木") == 0) idx = 3;
-        else if (label && std::strcmp(label, "植株") == 0) idx = 4;
+        for (int i = 0; i < 5; ++i) if (app->filterButtons[i] == widget) { idx = i; break; }
+        app->libraryFilter = idx;
+        updateFilterChips(*app);
+        if (app->nativeMode) {
+            refreshLibrary(*app);
+            return;
+        }
         bool wasPlant = app->plantMode;
         app->plantMode = (idx == 4);
-        app->libraryFilter = idx;
-        for (int i = 0; i < 5; ++i)
-            vgui_widget_set_background(app->filterButtons[i], i == idx ? kRgb(42, 96, 74) : kPanel2);
         if (app->plantMode && !wasPlant) app->plant.recipe = plantPreset(plantPresetNames().front());
         updateModePanes(*app);
         syncAllParams(*app);
@@ -1592,12 +1906,38 @@ int main(int argc, char** argv) {
         app->dirty = true;
     };
     for (int i = 0; i < 5; ++i) vgui_widget_on_event(app.filterButtons[i], onFilter, &app);
+    vgui_widget_on_event(btnNative, [](vgui_widget* w, const vgui_event* e, void* user) {
+        if (e->type != VGUI_EVENT_CLICK) return;
+        auto* app = static_cast<AppState*>(user);
+        app->nativeMode = !app->nativeMode;
+        app->libraryFilter = 0;
+        app->plantMode = false;
+        if (app->nativeMode) {
+            if (app->nativeSpecies.empty()) {
+                const auto& cat = nativeSpeciesCatalog();
+                std::string pick = cat.empty() ? std::string() : cat.front().name;
+                for (const auto& s : cat) if (s.name == "English Oak") { pick = s.name; break; }
+                if (!pick.empty()) applyNativeDefaults(*app, pick);
+            } else {
+                applyNativeDefaults(*app, app->nativeSpecies);
+            }
+        }
+        vgui_widget_set_text(w, app->nativeMode ? "原生库: 开" : "原生库: 关");
+        updateFilterChips(*app);
+        updateModePanes(*app);
+        syncAllParams(*app);
+        refreshLibrary(*app);
+        frameCamera(*app);
+        app->dirty = true;
+        notify(*app, app->nativeMode ? ("已切换到原生库: " + app->nativeSpecies) : std::string("已切回内置物种库"));
+    }, &app);
 
     vgui_widget_on_event(btnSeed, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         uint32_t seed = static_cast<uint32_t>(SDL_GetTicks() * 2654435761u % 999983u + 1u);
-        if (app->plantMode) app->plant.recipe.seed = seed;
+        if (app->nativeMode) app->nativeSeed = seed;
+        else if (app->plantMode) app->plant.recipe.seed = seed;
         else app->recipe.seed = seed;
         syncAllParams(*app);
         app->dirty = true;
@@ -1654,9 +1994,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (e->type == VGUI_EVENT_MOUSE_WHEEL) {
-            float lo = app.plantMode ? std::max(0.08f, app.plant.recipe.height * 0.6f)
-                                     : app.recipe.height * 0.25f;
-            float hi = app.plantMode ? app.plant.recipe.height * 14.0f : app.recipe.height * 8.0f;
+            const float h = app.nativeMode ? app.nativeHeight
+                : (app.plantMode ? app.plant.recipe.height : app.recipe.height);
+            const bool tall = app.nativeMode ? (app.nativeKind == "tree" || app.nativeKind == "shrub")
+                                             : !app.plantMode;
+            const float lo = tall ? h * 0.25f : std::max(0.08f, h * 0.6f);
+            const float hi = tall ? h * 8.0f : h * 14.0f;
             app.orbitDistance = std::clamp(app.orbitDistance * (1.0f - e->wheel_y * 0.1f), lo, hi);
             return 1;
         }
@@ -1742,15 +2085,19 @@ int main(int argc, char** argv) {
         view.enabled = true;
         view.fovY = glm::radians(45.0f);
         view.nearPlane = 0.05f;
-        view.farPlane = std::max(400.0f, app.recipe.height * 12.0f);
+        view.farPlane = std::max(400.0f, (app.nativeMode ? app.nativeHeight : app.recipe.height) * 12.0f);
         view.position = glm::vec3(eye.x, eye.y, eye.z);
         view.target = glm::vec3(app.orbitTarget.x, app.orbitTarget.y, app.orbitTarget.z);
         view.up = glm::vec3(0.0f, 1.0f, 0.0f);
         renderer.setViewportView(*viewport, view, error);
         // 原版 gM.updateWind：草本植株的 tgStrength 先乘 min(1, height*.55)，
         // 着色器内的 sway 再乘一次 min(1, height*.55)，叶颤则用缩放后的 tgStrength。
+        const bool nativeTall = app.nativeKind == "tree" || app.nativeKind == "shrub";
+        const float herbHeight = app.nativeMode ? (nativeTall ? 1.0f : app.nativeHeight)
+                                                : app.plant.recipe.height;
+        const bool herb = app.nativeMode ? !nativeTall : app.plantMode;
         const float windForce = app.windOn
-            ? app.windStrength * (app.plantMode ? std::min(1.0f, app.plant.recipe.height * 0.55f) : 1.0f)
+            ? app.windStrength * (herb ? std::min(1.0f, herbHeight * 0.55f) : 1.0f)
             : 0.0f;
         renderer.setVegetationWind(app.time, windForce,
             glm::vec2(std::cos(glm::radians(app.windDir)), std::sin(glm::radians(app.windDir))));
@@ -1763,12 +2110,19 @@ int main(int argc, char** argv) {
         }
 
         char stats[256];
-        std::snprintf(stats, sizeof(stats),
-            "%s | %s | 种子 %u | %zu 三角形 | %.0f FPS | vgui + mr",
-            app.plantMode ? app.plant.recipe.name.c_str() : presetZhName(app.recipe.name),
-            app.plantMode ? "植株" : formLabel(app.recipe.form),
-            app.plantMode ? app.plant.recipe.seed : app.recipe.seed,
-            app.renderedTriangles, app.fps);
+        if (app.nativeMode) {
+            std::snprintf(stats, sizeof(stats),
+                "%s | 原生·%s | 种子 %u | %zu 三角形 | %.0f FPS | treegen-native",
+                app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), app.nativeSeed,
+                app.renderedTriangles, app.fps);
+        } else {
+            std::snprintf(stats, sizeof(stats),
+                "%s | %s | 种子 %u | %zu 三角形 | %.0f FPS | vgui + mr",
+                app.plantMode ? app.plant.recipe.name.c_str() : presetZhName(app.recipe.name),
+                app.plantMode ? "植株" : formLabel(app.recipe.form),
+                app.plantMode ? app.plant.recipe.seed : app.recipe.seed,
+                app.renderedTriangles, app.fps);
+        }
         vgui_widget_set_text(app.statsLabel, stats);
 
         frames.draw_all();

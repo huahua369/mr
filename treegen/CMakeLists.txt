@@ -14,6 +14,7 @@ add_executable(TreeGenStudio
     src/TreeGen.cpp
     src/PlantGen.cpp
     src/TreeExport.cpp
+    src/NativeGen.cpp
     src/main.cpp
 )
 target_include_directories(TreeGenStudio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -23,6 +24,7 @@ target_link_libraries(TreeGenStudio PRIVATE
     glm::glm
     nlohmann_json::nlohmann_json
     SDL3::SDL3
+    treegen
 )
 if(MSVC)
     target_compile_options(TreeGenStudio PRIVATE /W4 /permissive- /utf-8)
@@ -38,14 +40,17 @@ if(WIN32)
     # supplies WinMain, so /SUBSYSTEM:WINDOWS needs no entry-point change.
     set_target_properties(TreeGenStudio PROPERTIES WIN32_EXECUTABLE "$<CONFIG:Release>")
 endif()
-add_dependencies(TreeGenStudio mr_shaders)
+add_dependencies(TreeGenStudio mr_shaders treegen)
 add_custom_command(TARGET TreeGenStudio POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/leaf"
         "$<TARGET_FILE_DIR:TreeGenStudio>/leaf"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/plant"
-        "$<TARGET_FILE_DIR:TreeGenStudio>/plant")
+        "$<TARGET_FILE_DIR:TreeGenStudio>/plant"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:treegen>"
+        "$<TARGET_FILE_DIR:TreeGenStudio>/")
 
 enable_testing()
 add_test(NAME treegen_selftest COMMAND TreeGenStudio --selftest)
