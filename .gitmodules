@@ -1,3 +1,6 @@
 [submodule "external/vgui"]
 	path = external/vgui
 	url = https://github.com/huahua369/vgui.git
+[submodule "external/treegen-native"]
+	path = external/treegen-native
+	url = https://github.com/SamG-Coder/treegen-native
