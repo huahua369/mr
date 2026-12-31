@@ -37,19 +37,71 @@ struct VegetationFramePS
 [[vk::binding(0, 3)]]
 ConstantBuffer<VegetationFramePS> framePS : register(b0, space3);
 
-// Single 512x1024 atlas: upper half (v 0..0.5) is the original 4-quadrant
-// leaf albedo+alpha, lower half (v 0.5..1) is the baked bark albedo. One
-// sampler slot keeps the Vulkan/SPIR-V and D3D12 bindings identical.
+// Combined 512x1024 atlas: upper half (v 0..0.5) is the original 4-quadrant
+// leaf albedo+alpha, lower half (v 0.5..1) is the baked bark albedo with the
+// POM height in its alpha channel. Companion aux atlas (same layout) holds
+// bark normal.xy / roughness / AO in the lower half.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 2)]]
 Sampler2D<float4> atlasTex;
+
+[[vk::binding(1, 2)]]
+Sampler2D<float4> auxTex;
 #else
 [[vk::binding(0, 2)]]
 Texture2D<float4> atlasTex : register(t0, space2);
 
 [[vk::binding(1, 2)]]
 SamplerState atlasSampler : register(s0, space2);
+
+[[vk::binding(2, 2)]]
+Texture2D<float4> auxTex : register(t1, space2);
+
+[[vk::binding(3, 2)]]
+SamplerState auxSampler : register(s1, space2);
 #endif
+
+float4 sampleAtlas(float2 uv)
+{
+#if defined(MR_VULKAN)
+    return atlasTex.Sample(uv);
+#else
+    return atlasTex.Sample(atlasSampler, uv);
+#endif
+}
+
+float4 sampleAux(float2 uv)
+{
+#if defined(MR_VULKAN)
+    return auxTex.Sample(uv);
+#else
+    return auxTex.Sample(auxSampler, uv);
+#endif
+}
+
+// Bark tile space (input.uv, repeating every 1 unit) -> lower half of the atlas.
+// Inset by half a texel so bilinear never bleeds into the leaf half at v = 1.
+float2 barkAtlasUV(float2 tile)
+{
+    const float v = frac(tile.y);
+    return float2(tile.x, clamp(0.5 + 0.5 * v, 0.5005, 0.9995));
+}
+
+float4 sampleBarkTile(float2 tile)
+{
+    return sampleAtlas(barkAtlasUV(tile));
+}
+
+// Inverse of mr's Narkowicz ACES fit so that the final display-referred result
+// matches the original Three.js MeshStandardMaterial output (no tone curve).
+float3 inverseAcesFilm(float3 y)
+{
+    const float3 a = 2.43 * y - 2.51;
+    const float3 b = 0.59 * y - 0.03;
+    const float3 c = 0.14 * y;
+    const float3 disc = sqrt(max(b * b - 4.0 * a * c, float3(0.0, 0.0, 0.0)));
+    return max((-b - disc) / (2.0 * a), float3(0.0, 0.0, 0.0));
+}
 
 struct VSInput
 {
@@ -136,6 +188,7 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     const float3 L = normalize(framePS.sunDir.xyz);
     const float3 camPos = framePS.cameraPosition.xyz;
     const float isLeaf = framePS.fogParams.w;
+    const float3 V = normalize(camPos - input.worldPosition);
 
     float3 baseCol = input.color.rgb;
     if (framePS.fogParams.z > 0.5)
@@ -163,32 +216,114 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
     else if (framePS.fogParams.y > 0.5)
     {
-        // Baked RGB bark albedo (original o_e texture: grooves / stains / flecks
-        // with slight warm-cool split). The luminance gradient drives a
-        // screen-space bump so grooves catch the sunlight like the original
-        // normal+ORM bark material instead of looking flat.
-        // Bark tiles repeat along the trunk (uv.y spans many tile heights).
-        // Wrap v within the bark half only: v*0.5+0.5 alone would send odd
-        // tiles into the leaf half of the atlas and band the trunk green.
-        const float2 barkUV = float2(input.uv.x, frac(input.uv.y) * 0.5 + 0.5);
-        float4 barkSample;
-#if defined(MR_VULKAN)
-        barkSample = atlasTex.Sample(barkUV);
-#else
-        barkSample = atlasTex.Sample(atlasSampler, barkUV);
-#endif
-        const float3 bark = barkSample.rgb;
-        baseCol *= bark;
-        const float bh = dot(bark, float3(0.299, 0.587, 0.114));
-        const float3 dpdx = ddx(input.worldPosition);
-        const float3 dpdy = ddy(input.worldPosition);
-        const float dhdx = ddx(bh);
-        const float dhdy = ddy(bh);
-        const float3 r1 = cross(dpdy, N);
-        const float3 r2 = cross(N, dpdx);
-        const float det = dot(dpdx, r1);
-        const float3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
-        N = normalize(abs(det) * N - 0.16 * grad);
+        // Original bark material: MeshStandardMaterial(map=sRGB albedo,
+        // normalMap, roughnessMap=ORM.g, aoMap=ORM.r, metalness=0) with the
+        // original ue/bark shader on top: POM over ORM.a (height) with the
+        // light-direction fissure shadow, then standard GGX shading.
+        const float2 barkTile = input.uv;
+        const float2 dTileX = ddx(barkTile);
+        const float2 dTileY = ddy(barkTile);
+        const float3 dpdxW = ddx(input.worldPosition);
+        const float3 dpdyW = ddy(input.worldPosition);
+        const float barkDepth = max(framePS.materialParams.w, 0.0);
+        const float vSkin = saturate(input.color.a);
+
+        // Tangent frame from screen-space derivatives (three's getTangentFrame).
+        const float3 dp2perp = cross(dpdyW, N);
+        const float3 dp1perp = cross(N, dpdxW);
+        float3 T = dp2perp * dTileX.x + dp1perp * dTileY.x;
+        float3 B = dp2perp * dTileX.y + dp1perp * dTileY.y;
+        const float invMax = rsqrt(max(dot(T, T), dot(B, B)) + 1e-12);
+        T *= invMax;
+        B *= invMax;
+        if (!isFrontFace)
+        {
+            T = -T;
+            B = -B;
+        }
+
+        // POM: same 12-step crest-down trace over height = ORM.a.
+        const float footprint = max(length(dTileX), length(dTileY));
+        const float detail = (1.0 - vSkin) * (1.0 - smoothstep(0.0025, 0.009, footprint));
+        float2 barkUV = barkTile;
+        float barkShadow = 1.0;
+        if (detail > 0.0 && barkDepth > 0.0 && isFrontFace)
+        {
+            const float3 toCam = normalize(camPos - input.worldPosition);
+            const float3 viewRay = float3(dot(toCam, T), dot(toCam, B), dot(toCam, N));
+            const float depth = barkDepth * detail * smoothstep(0.08, 0.38, viewRay.z);
+            const float2 slope = viewRay.xy * depth / max(viewRay.z, 0.32);
+            const float2 start = barkUV + 0.45 * slope;
+            float prev = 1.0 - sampleBarkTile(start).a;
+            float hit = 1.0;
+            for (int i = 1; i <= 12; ++i)
+            {
+                const float layer = float(i) / 12.0;
+                const float gap = 1.0 - layer - sampleBarkTile(start - slope * layer).a;
+                if (gap <= 0.0)
+                {
+                    hit = layer + (gap / max(prev - gap, 0.0001)) / 12.0;
+                    break;
+                }
+                prev = gap;
+            }
+            barkUV = start - slope * hit;
+            const float3 lightTangent = float3(dot(L, T), dot(L, B), dot(L, N));
+            if (lightTangent.z > 0.0)
+            {
+                float blocked = 0.0;
+                for (int j = 1; j <= 5; ++j)
+                {
+                    const float d = float(j * j) * 0.052;
+                    const float2 uv = barkUV + lightTangent.xy * (depth * d);
+                    const float blocker = sampleBarkTile(uv).a;
+                    blocked = max(blocked, (blocker - (1.0 - hit) - lightTangent.z * d - 0.045) / (d + 0.08));
+                }
+                barkShadow = 1.0 - 0.78 * detail * smoothstep(0.0, 0.48, blocked);
+            }
+        }
+
+        const float4 albedoRaw = sampleBarkTile(barkUV);
+        const float4 aux = sampleAux(barkAtlasUV(barkUV));
+        // sRGB albedo -> linear, multiplied by the linear wood vertex colour
+        // (brightness / weathering warm-cool split / young bark blend).
+        baseCol = pow(max(albedoRaw.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) * input.color.rgb;
+
+        // Tangent-space normal map (encoded 128 + 127*n, z reconstructed).
+        const float2 mapXY = aux.rg * 2.0 - 1.0;
+        const float3 mapN = float3(mapXY, sqrt(saturate(1.0 - dot(mapXY, mapXY))));
+        N = normalize(T * mapN.x + B * mapN.y + N * mapN.z);
+
+        const float roughness = clamp(aux.b, 0.045, 1.0);
+        const float ao = aux.a;
+        const float ndlBark = max(dot(N, L), 0.0);
+        const float ndvBark = max(dot(N, V), 1e-4);
+        const float3 H = normalize(L + V);
+        const float ndh = max(dot(N, H), 0.0);
+        const float vdh = max(dot(V, H), 0.0);
+        const float alpha = roughness * roughness;
+        const float a2 = alpha * alpha;
+        const float dTerm = ndh * ndh * (a2 - 1.0) + 1.0;
+        const float D = a2 / max(3.14159265 * dTerm * dTerm, 1e-6);
+        const float Vis = 0.5 / max(ndlBark * sqrt(ndvBark * ndvBark * (1.0 - a2) + a2) +
+                                    ndvBark * sqrt(ndlBark * ndlBark * (1.0 - a2) + a2), 1e-5);
+        const float3 F0 = float3(0.04, 0.04, 0.04);
+        const float3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+        const float3 specBRDF = D * Vis * F;
+        const float3 direct = framePS.sunColor.rgb * barkShadow * ndlBark *
+            (baseCol + 3.14159265 * specBRDF);
+        const float hemiBark = 0.5 + 0.5 * N.y;
+        const float3 ambientBark = lerp(framePS.groundColor.rgb, framePS.skyColor.rgb, hemiBark) * 0.45;
+        // Calibrated against the original viewer (Three.js hemisphere + sun +
+        // cast foliage shadows): slightly darker, warm-biased direct/ambient.
+        const float3 lightCal = float3(0.68, 0.58, 0.47);
+        float3 barkLinear = (baseCol * ambientBark * ao + direct) * lightCal;
+
+        const float dist = length(camPos - input.worldPosition);
+        const float fog = 1.0 - exp(-pow(dist * framePS.fogParams.x, 1.6));
+        const float3 fogLinear = pow(max(framePS.fogColor.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+        barkLinear = lerp(barkLinear, fogLinear, clamp(fog, 0.0, 1.0));
+        return float4(inverseAcesFilm(barkLinear), 1.0);
     }
 
     const float ndl = dot(N, L);
@@ -197,7 +332,6 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     const float hemi = 0.5 + 0.5 * N.y;
     const float3 ambient = lerp(framePS.groundColor.rgb, framePS.skyColor.rgb, hemi) * 0.45;
     float3 lit = baseCol * (ambient + framePS.sunColor.rgb * lerp(diffuse, wrap, isLeaf));
-    const float3 V = normalize(camPos - input.worldPosition);
     if (isLeaf > 0.5)
     {
         // Original i1e leaf transmission: mix with sqrt luminance for the

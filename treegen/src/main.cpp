@@ -163,7 +163,8 @@ static bool loadPlantAtlas(const std::string& plantDir, const std::string& name,
                            std::vector<uint8_t>& out, int& w, int& h);
 
 static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage,
-    const std::vector<uint8_t>& barkTex, int barkW, int barkH,
+    const std::vector<uint8_t>& barkTex, const std::vector<uint8_t>& barkAuxTex,
+    const std::vector<uint8_t>& barkHeightTex, int barkW, int barkH,
     const std::vector<uint8_t>& leafTex, int leafW, int leafH,
     const glm::vec4& underside, const glm::vec4& material, float height) {
     mr::VegetationMesh out;
@@ -174,7 +175,7 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
             mr::VegetationVertex o;
             o.position = glm::vec3(v.pos.x, v.pos.y, v.pos.z);
             o.normal = glm::vec3(v.normal.x, v.normal.y, v.normal.z);
-            o.color = glm::vec4(v.color.x, v.color.y, v.color.z, 1.0f);
+            o.color = glm::vec4(v.color.x, v.color.y, v.color.z, leaf ? 1.0f : v.skin);
             o.uv = glm::vec2(v.uv.x, v.uv.y);
             o.wind = glm::vec4(v.wind.x, v.wind.y, v.wind.z, v.wind.w);
             o.hang = glm::vec4(v.hang.x, v.hang.y, v.hang.z, v.hang.w);
@@ -188,6 +189,8 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
     append(wood, false, !barkTex.empty(), false);
     append(foliage, true, false, !leafTex.empty());
     out.barkTex = barkTex;
+    out.barkAuxTex = barkAuxTex;
+    out.barkHeightTex = barkHeightTex;
     out.barkWidth = static_cast<uint32_t>(barkW);
     out.barkHeight = static_cast<uint32_t>(barkH);
     out.leafTex = leafTex;
@@ -233,7 +236,7 @@ static void rebuildSceneGeometry(AppState& app) {
         app.plant = generatePlant(app.plant.recipe);
         LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir, app.plant.recipe.name);
         mr::VegetationMesh vm = toVegetationMesh(app.plant.wood, app.plant.foliage,
-            {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
+            {}, {}, {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
             glm::vec4(1.0f, 0.57f, 1.26f, 0.88f), app.plant.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "植株上传失败: " + error);
@@ -246,10 +249,17 @@ static void rebuildSceneGeometry(AppState& app) {
         Vec3 under = app.recipe.underside;
         glm::vec4 underside(std::pow(under.x, 2.2f), std::pow(under.y, 2.2f),
                             std::pow(under.z, 2.2f), app.recipe.undersideMix);
+        // material.w 现在承载原版 POM 深度：barkDepth = (H1.has(barkType) ? .022 : .011) * ridges
+        const BarkStyle bs = app.recipe.barkStyle;
+        const bool deepBark = bs == BarkStyle::Reticulate || bs == BarkStyle::Furrowed ||
+            bs == BarkStyle::Plate || bs == BarkStyle::Shaggy || bs == BarkStyle::Scaly ||
+            bs == BarkStyle::Fibrous || bs == BarkStyle::Diamond || bs == BarkStyle::Block ||
+            bs == BarkStyle::Cork;
+        const float barkDepth = (deepBark ? 0.022f : 0.011f) * app.recipe.ridges;
         glm::vec4 material(app.recipe.leafOpacity, app.recipe.leafRoughness,
-                           app.recipe.transmission, app.recipe.barkRoughness);
+                           app.recipe.transmission, barkDepth);
         mr::VegetationMesh vm = toVegetationMesh(model.wood, model.foliage,
-            model.barkTex, model.barkTexW, model.barkTexH,
+            model.barkTex, model.barkAuxTex, model.barkHeightTex, model.barkTexW, model.barkTexH,
             leaf.data, leaf.w, leaf.h, underside, material, app.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "树体上传失败: " + error);
@@ -1052,6 +1062,24 @@ int main(int argc, char** argv) {
                 f.put(static_cast<char>(m.barkTex[p + 1]));
                 f.put(static_cast<char>(m.barkTex[p + 2]));
             }
+            // 原始 RGBA（行序与烘焙一致）供与原版逐像素比对
+            std::string baseFn = fn.substr(0, fn.size() - 4);
+            {
+                std::ofstream raw(baseFn + "_albedo.raw", std::ios::binary);
+                raw.write(reinterpret_cast<const char*>(m.barkTex.data()), static_cast<std::streamsize>(m.barkTex.size()));
+            }
+            if (!m.barkAuxTex.empty()) {
+                std::ofstream raw(baseFn + "_aux.raw", std::ios::binary);
+                raw.write(reinterpret_cast<const char*>(m.barkAuxTex.data()), static_cast<std::streamsize>(m.barkAuxTex.size()));
+                std::string afn = baseFn + "_aux.ppm";
+                std::ofstream af(afn, std::ios::binary);
+                af << "P6\n" << m.barkTexW << " " << m.barkTexH << "\n255\n";
+                for (size_t p = 0; p + 3 < m.barkAuxTex.size(); p += 4) {
+                    af.put(static_cast<char>(m.barkAuxTex[p]));
+                    af.put(static_cast<char>(m.barkAuxTex[p + 1]));
+                    af.put(static_cast<char>(m.barkAuxTex[p + 2]));
+                }
+            }
         }
         std::cout << "bark dumped to " << args[i + 1] << "\n";
         return 0;
@@ -1264,10 +1292,12 @@ int main(int argc, char** argv) {
         { BarkStyle::Shaggy, "蓬松 shaggy" },
         { BarkStyle::Scaly, "鳞片 scaly" },
         { BarkStyle::Paper, "纸质 paper" },
-        { BarkStyle::Lace, "斑驳 lace / mottled" },
+        { BarkStyle::Mottled, "斑驳 mottled" },
+        { BarkStyle::Lace, "拼布 lace" },
         { BarkStyle::Fibrous, "纤维 fibrous" },
         { BarkStyle::Lenticel, "皮孔 lenticel" },
         { BarkStyle::Smooth, "平滑 smooth" },
+        { BarkStyle::Fine, "细纹 fine" },
         { BarkStyle::Diamond, "菱形 diamond" },
         { BarkStyle::Block, "块状 block" },
         { BarkStyle::Cork, "软木 cork" },

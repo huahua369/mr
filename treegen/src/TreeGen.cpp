@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <memory>
 #include <numeric>
 
 namespace treegen {
@@ -194,93 +195,330 @@ float leafLengthScale(LeafShape shape) noexcept {
     }
 }
 
-// —— 树皮纹理系统，对应原版 Gk()/s_e()/Lk 样式表 → o_e() 主纹理函数（§9）——
+// —— 树皮纹理系统：逐函数移植原版 Gk()/o_e()/qge()/s_e()/l_e()/$A() ——
+// 原版噪声 v2(seed)：mulberry32 随机表 + 双线性平滑值噪声 + 抖动网格细胞（Worley F2-F1）
+struct BarkNoise {
+    std::vector<float> tab;
+    explicit BarkNoise(int seed) : tab(65536) {
+        uint32_t s = static_cast<uint32_t>(seed);
+        auto next = [&s]() -> float {
+            s = s + 0x6d2b79f5u;
+            uint32_t t = s;
+            t = (t ^ (t >> 15)) * (t | 1u);
+            t ^= t + ((t ^ (t >> 7)) * (t | 61u));
+            return static_cast<float>((t ^ (t >> 14))) / 4294967296.0f;
+        };
+        for (int i = 0; i < 65536; ++i) tab[static_cast<size_t>(i)] = next();
+    }
+    static int wrapInt(int v, int n) noexcept {
+        if (v >= 0 && v < n) return v;
+        int m = v % n;
+        return m < 0 ? m + n : m;
+    }
+    static float smooth01(float t) noexcept { return t * t * (3.0f - 2.0f * t); }
+    // 对应原版 v2().noise(x,y,fx,fy)
+    float noise(float x, float y, int nx, int ny) const {
+        float a = x * static_cast<float>(nx), o = y * static_cast<float>(ny);
+        float s = std::floor(a), c = std::floor(o);
+        float l = smooth01(a - s), u = smooth01(o - c);
+        int d = wrapInt(static_cast<int>(s), nx);
+        int f = d + 1 == nx ? 0 : d + 1;
+        int p = wrapInt(static_cast<int>(c), ny) * 256;
+        int m = (p + 256 == ny * 256) ? 0 : p + 256;
+        float lo = tab[p + d] + (tab[p + f] - tab[p + d]) * l;
+        float hi = tab[m + d] + (tab[m + f] - tab[m + d]) * l;
+        return lo + (hi - lo) * u;
+    }
+    // 对应原版 v2().cells(x,y,nx,ny)
+    float cells(float x, float y, int nx, int ny) const {
+        float ox = x * static_cast<float>(nx), oy = y * static_cast<float>(ny);
+        int cx = static_cast<int>(std::floor(ox)), cy = static_cast<int>(std::floor(oy));
+        float u = ox - static_cast<float>(cx), v = oy - static_cast<float>(cy);
+        float m1 = 8.0f, m2 = 8.0f;
+        for (int sy = -1; sy <= 1; ++sy) {
+            for (int sx = -1; sx <= 1; ++sx) {
+                int idx = wrapInt(cy + sy, ny) * 256 + wrapInt(cx + sx, nx);
+                float jx = static_cast<float>(sx) + tab[static_cast<size_t>(idx)];
+                float jy = static_cast<float>(sy) + tab[static_cast<size_t>((idx + 8117) & 65535)];
+                float dx = jx - u, dy = jy - v;
+                float r = dx * dx + dy * dy;
+                if (r < m1) { m2 = m1; m1 = r; }
+                else if (r < m2) m2 = r;
+            }
+        }
+        return std::sqrt(m2) - std::sqrt(m1);
+    }
+};
+
+inline float barkSmooth(float x) noexcept { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
+inline float barkTri(float a, float b) noexcept {
+    float n = std::clamp(1.0f - std::fabs(a) / b, 0.0f, 1.0f);
+    return n * n * (3.0f - 2.0f * n);
+}
+inline float barkFrac2(float x) noexcept { return std::fabs(x - std::round(x)) * 2.0f; }
+inline float clamp01(float v) noexcept { return std::clamp(v, 0.0f, 1.0f); }
+
+// 原版 uk()：241x239 特化噪声生成椭圆细胞亮斑（s_e lenticel/smooth 等）
+float barkUk(const BarkNoise& nz, float t, float n, int r, int i, float a) noexcept {
+    float o = t * static_cast<float>(r), s = n * static_cast<float>(i);
+    float c = std::floor(o), l = std::floor(s);
+    float u = c - static_cast<float>(r) * std::floor(c / static_cast<float>(r)) +
+              static_cast<float>(r) * (l - static_cast<float>(i) * std::floor(l / static_cast<float>(i)));
+    auto d = [&](int k) {
+        return nz.noise(std::fmod(u, 241.0f) / 241.0f,
+                        static_cast<float>(k * 7 + static_cast<int>(std::floor(u / 241.0f))) / 239.0f, 241, 239);
+    };
+    if (d(1) > a) return 0.0f;
+    float f = 0.17f + 0.29f * std::pow(d(2), 1.2f);
+    float p = (o - c - f - 0.03f - (0.94f - 2.0f * f) * d(3)) / f;
+    float m = (s - l - 0.36f - 0.28f * d(4)) / (0.13f + 0.17f * d(5));
+    return barkSmooth(1.9f * (1.0f - p * p - std::fabs(m)));
+}
+
 struct BarkSample {
     float relief = 0.0f;  // 几何位移量
     float groove = 0.0f;  // 沟槽明暗
     float stain = 0.0f;   // 色斑
     float fleck = 0.0f;   // 碎片/剥落亮点
+    float scar = 0.0f;    // 枝疤/节痕
 };
 
-// 三角衰减，对应原版 Ik(a,b)=clamp01(1-|a-round(a)|/b)
-float triFall(float a, float b) noexcept {
-    if (b <= 1e-4f) return 0.0f;
-    return std::clamp(1.0f - std::fabs(a - std::round(a)) / b, 0.0f, 1.0f);
+struct BarkFields {
+    float x = 0.0f, y = 0.0f, edge = 1.0f, face = 0.0f;
+    float drift = 0.0f, grain = 0.0f, chip = 0.0f, grit = 0.0f;
+    float groove = 0.0f, relief = 0.0f, stain = 0.0f, fleck = 0.0f;
+    float scar = 0.0f, core = 0.0f, collar = 0.0f, rings = 0.0f, wound = 0.0f;
+    bool hasStain = false;
+    bool hasTint = false;
+    float tint[3] = {1.0f, 1.0f, 1.0f};
+    float ink = 0.0f, peelRoughness = 0.0f;
+};
+
+struct BarkLkParams { float across, along, forks, width, checks, rough; };
+
+BarkLkParams barkLk(const BarkStyle s) noexcept {
+    switch (s) {
+        case BarkStyle::Furrowed: return {18.0f, 5.0f, 32.0f, 0.235f, 0.24f, 0.83f};
+        case BarkStyle::Plate: return {14.0f, 7.0f, 32.0f, 0.235f, 0.88f, 1.22f};
+        case BarkStyle::Shaggy: return {17.0f, 3.0f, 34.0f, 0.19f, 0.24f, 0.83f};
+        case BarkStyle::Reticulate: return {16.0f, 6.0f, 23.0f, 0.245f, 0.28f, 0.93f};
+        case BarkStyle::Diamond: return {13.0f, 5.0f, 16.0f, 0.29f, 0.24f, 0.83f};
+        case BarkStyle::Block: return {10.0f, 7.0f, 23.0f, 0.235f, 0.91f, 1.22f};
+        case BarkStyle::Cork: return {13.0f, 5.0f, 32.0f, 0.29f, 0.64f, 1.8f};
+        default: return {16.0f, 6.0f, 23.0f, 0.245f, 0.28f, 0.93f};
+    }
 }
 
-float clamp01(float v) noexcept { return std::clamp(v, 0.0f, 1.0f); }
+// 原版 o_e()：Lk 样式表驱动的通用沟裂样式（plate/furrowed/shaggy/reticulate/diamond/block/cork）
+void barkStyleLk(BarkFields& f, BarkStyle style, float grooveDepth, float grooveScale, const BarkNoise& nz) {
+    auto rf = [grooveScale](float v) { return std::max(2.0f, std::round(v / grooveScale)); };
+    const BarkLkParams u = barkLk(style);
+    const bool a = style == BarkStyle::Block;
+    const bool o = style == BarkStyle::Cork;
+    const bool s = style == BarkStyle::Shaggy;
+    const bool c = style == BarkStyle::Reticulate;
+    const bool l = style == BarkStyle::Diamond;
+    const float m = rf(u.across), h = rf(u.forks), al = rf(u.along);
+    const float fx = f.x, fy = f.y, grain = f.grain, chip = f.chip, grit = f.grit, face = f.face, drift = f.drift;
+    const float w = nz.noise(fx, fy, 83, 14) - 0.5f;
+    const float T = u.rough * (0.15f * chip + 0.078f * grit + 0.16f * w);
+    const float E = nz.noise(fx, fy, static_cast<int>(m), static_cast<int>(al)) - 0.5f;
+    const float D = l ? 3.0f * fy : (c ? 2.0f * fy : 0.0f);
+    const float O = fx * m + 0.94f * E + T + D + 0.33f * grain;
+    const float k = std::fabs(O - std::round(O));
+    const float A = u.width * (1.13f + 0.78f * grain + 0.52f * chip + 0.6f * w);
+    const float j = clamp01(0.78f + 1.55f * (face - 0.5f) + 0.75f * chip);
+    const float M = barkTri(k, A) * j;
+    const float N = barkTri(k - A, A) * j;
+    const float P = barkTri(barkFrac2(fx * h - D + 1.54f * grain - 0.83f * E + T), l ? 0.53f : 0.41f) *
+                    clamp01((l || c ? 0.8f : 0.54f) - 1.23f * (face - 0.5f) + 0.62f * chip);
+    const float F = nz.noise(fx, fy + 0.016f * E, static_cast<int>(m), a ? 19 : 32) + 0.097f * grit + 0.09f * w;
+    const float I = barkTri(F - 0.48f, a ? 0.15f : 0.105f) * clamp01((a ? 0.82f : 0.64f) + 1.08f * chip - 0.63f * grain);
+    const float L = std::max(M, std::max((l || c ? 0.97f : 0.63f) * P, u.checks * I));
+    const float ee = barkTri(w + 0.19f * grit, 0.127f) * clamp01(0.5f + grain + chip);
+    const float R = clamp01(L + (o ? 0.42f : 0.2f) * ee);
+    const float z = (s ? 0.43f : 0.18f) * N + 0.23f * w + 0.19f * E + 0.17f * u.rough * chip;
+    f.edge = k;
+    f.groove = R;
+    f.relief = f.scar + grooveDepth * (z + 0.18f * (face - 0.5f) - 0.64f * R);
+    f.stain = 0.17f * grain + 0.12f * drift + 0.12f * w + (a ? 0.23f * (F - 0.5f) : 0.0f);
+    f.fleck = s ? N : I * u.checks;
+    f.hasStain = true;
+}
 
-struct BarkLkParams {
-    float across, along, forks, width, checks, rough;
-};
+// 原版 qge()：mottled 斑驳树皮（English Oak 走默认色板 Kge）
+void barkStyleMottled(BarkFields& f, float grooveDepth, float grooveScale, float u0, float v0, const BarkNoise& nz) {
+    static constexpr float kKge[3][3] = {{0.87f, 0.88f, 0.89f}, {1.13f, 1.1f, 1.04f}, {1.01f, 0.97f, 0.92f}};
+    auto o = [grooveScale](float v) { return std::clamp(std::round(v / grooveScale), 2.0f, 239.0f); };
+    const float grain = f.grain, chip = f.chip, grit = f.grit, drift = f.drift;
+    const float mx = u0 + 0.024f * drift + 0.017f * grain + 0.011f * chip;
+    const float hy = v0 + 0.021f * grain + 0.013f * chip;
+    const float g = 0.5f * nz.noise(mx, hy, static_cast<int>(o(6)), static_cast<int>(o(5))) +
+                    0.35f * nz.noise(mx, hy, static_cast<int>(o(15)), static_cast<int>(o(12))) +
+                    0.15f * nz.noise(mx, hy, static_cast<int>(o(31)), static_cast<int>(o(25))) +
+                    0.07f * chip + 0.05f * grit;
+    const float under = barkSmooth((g - 0.565f) * 34.0f);
+    const float v = barkSmooth((g - 0.45f) * 30.0f) * (1.0f - under);
+    const float y = std::max(barkSmooth(1.0f - std::fabs(g - 0.565f) * 46.0f),
+                             0.7f * barkSmooth(1.0f - std::fabs(g - 0.45f) * 52.0f));
+    const float b = barkSmooth(1.0f - std::fabs(g - 0.541f) * 50.0f);
+    const float xx = barkSmooth(1.0f - 7.0f * nz.cells(mx, hy, static_cast<int>(o(13)), static_cast<int>(o(11)))) *
+                     (1.0f - under) * clamp01(0.3f + 2.0f * grain);
+    f.groove = 0.42f * y + 0.33f * xx;
+    f.relief = f.scar + grooveDepth * (0.13f * (1.0f - under) - 0.05f * v + 0.08f * b + 0.05f * chip -
+                                       0.17f * y - 0.1f * xx);
+    f.stain = 0.12f * drift + 0.09f * chip + 0.05f * b - 0.1f * y;
+    f.fleck = 0.0f;
+    const float S = 1.0f - v - under;
+    for (int e = 0; e < 3; ++e) f.tint[e] = S * kKge[0][e] + under * kKge[1][e] + v * kKge[2][e];
+    f.hasTint = true;
+    f.hasStain = true;
+    f.peelRoughness = -0.1f * under;
+}
 
-BarkSample barkSample(float u0, float v0, const Recipe& r, int seed) {
+// 原版 s_e()：风格/物种分支
+void barkStyleS(BarkFields& f, BarkStyle style, float grooveDepth, float grooveScale, float u0, float v0,
+                const std::string& species, const BarkNoise& nz) {
+    auto u = [grooveScale](float v) { return std::clamp(std::round(v / grooveScale), 2.0f, 255.0f); };
+    const float fx = f.x, fy = f.y, grain = f.grain, grit = f.grit, face = f.face, drift = f.drift;
+    float T = 0.0f, E = 0.0f, D = 0.0f, O = 0.0f;
+    switch (style) {
+        case BarkStyle::Scaly: {
+            float w = fy * u(9);
+            float C = fx * u(13);
+            float e = C + 0.26f * std::sin(w * 2.0f * kPi);
+            float t = barkFrac2(w + 0.39f * std::pow(barkFrac2(e), 2.0f) + 0.22f * grain);
+            T = std::max(barkTri(t, 0.26f), 0.62f * barkTri(barkFrac2(e), 0.23f));
+            E = 0.19f * grit + 0.17f * barkTri(t - 0.32f, 0.31f);
+            D = 0.14f * std::cos(2.0f * kPi * w);
+            break;
+        }
+        case BarkStyle::Fibrous: {
+            // 原版 s_e() 对红杉类物种（Coast Redwood / Giant Sequoia / Dawn Redwood / Bald Cypress）走独立分支
+            if (species == "Coast Redwood" || species == "Giant Sequoia" ||
+                species == "Dawn Redwood" || species == "Bald Cypress") {
+                const bool e = species == "Giant Sequoia";
+                const bool t = species == "Dawn Redwood";
+                const bool n = species == "Bald Cypress";
+                const float i2 = u(e ? 10.0f : (t ? 19.0f : (n ? 22.0f : 14.0f)));
+                const float o2 = nz.noise(fx, fy, static_cast<int>(i2), static_cast<int>(u(n ? 4.0f : 2.0f))) - 0.5f;
+                const float s2 = nz.noise(fx + 0.006f * f.chip, fy,
+                                          static_cast<int>(u(e ? 77.0f : 96.0f)), static_cast<int>(u(t ? 13.0f : 7.0f)));
+                const float l2 = barkFrac2(i2 * fx + 0.78f * o2 + 0.29f * (s2 - 0.5f) + 0.14f * f.chip);
+                const float p2 = barkTri(l2, e ? 0.57f : (n ? 0.29f : 0.43f)) * clamp01(0.79f + grain + 0.54f * f.chip);
+                const float m2 = barkTri(s2 - 0.78f, 0.17f);
+                T = clamp01(0.91f * p2 + 0.33f * m2);
+                E = 0.14f * barkTri(l2 - 0.31f, 0.3f) + 0.34f * (s2 - 0.5f);
+                D = 0.18f * grain + 0.26f * (s2 - 0.5f) - 0.08f * p2;
+                break;
+            }
+            float s = nz.cells(fx, fy, static_cast<int>(u(31)), static_cast<int>(u(3)));
+            float l = nz.noise(fx + 0.002f * grit, fy, static_cast<int>(u(64)), static_cast<int>(u(9)));
+            T = barkTri(s, 0.2f);
+            float e = barkTri(l - 0.53f, 0.24f);
+            E = 0.29f * (l - 0.5f) + 0.09f * grit;
+            T = clamp01(T * 0.35f + 0.37f * e);
+            D = 0.14f * grit;
+            break;
+        }
+        case BarkStyle::Lenticel:
+        case BarkStyle::Smooth: {
+            float t = v0 + 0.01f * drift + 0.004f * grain + 0.001f * grit;
+            bool r = style == BarkStyle::Smooth;
+            float i = r ? barkUk(nz, u0, t, static_cast<int>(u(19)), static_cast<int>(u(73)), 0.3f)
+                        : barkUk(nz, u0, t, static_cast<int>(u(11)), static_cast<int>(u(37)), 0.55f);
+            float o = nz.noise(u0, t, static_cast<int>(u(9)), static_cast<int>(u(83))) - 0.5f;
+            float c = r ? 0.3f : 1.0f;
+            E = c * (0.09f * i + 0.06f * o) + 0.065f * grain;
+            T = 0.3f * i * c;
+            D = 0.12f * drift + 0.1f * grain + 0.11f * o - 0.31f * i * c;
+            break;
+        }
+        case BarkStyle::Fine:
+            return; // 原版 s_e() 对 fine 直接提前返回：字段保持 Gk 初始值（stain 未定义 → l_e 走通用分支）
+        case BarkStyle::Lace:
+        default: {
+            // 原版 default 分支（lace/spotted/scribbly/scroll/ribbon），English Oak 统一走 lace 系数
+            float i = (nz.cells(fx, fy, static_cast<int>(u(13)), static_cast<int>(u(9))) * 0.48f +
+                       0.3f * face + 0.14f * grain) * 6.0f;
+            float s = barkTri(barkFrac2(i), 0.2f);
+            float l = clamp01((std::floor(i) + 0.5f) / 4.0f);
+            T = s * 0.115f;
+            E = 0.062f * l + 0.12f * barkTri(barkFrac2(i) - 0.27f, 0.2f);
+            D = (l - 0.45f) * 1.12f;
+            O = 1.0f - l;
+            break;
+        }
+    }
+    f.groove = clamp01(T);
+    f.relief = f.scar + grooveDepth * (E - 0.56f * T + 0.1f * (face - 0.5f));
+    f.stain = D;
+    f.fleck = O;
+    f.hasStain = true;
+}
+
+// 原版 Gk()：域扰动 + 枝疤/节痕 + 样式分派，返回逐纹素字段
+void barkFields(float u0, float v0, const Recipe& r, const BarkNoise& nz, BarkFields& f) {
+    const BarkStyle style = r.barkStyle;
     const float gs = std::max(0.2f, r.grooveScale);
     const float gd = r.grooveDepth;
-    // 原版 Gk 前置扰动：drift/grain/chip/grit 四层噪声域扭曲 + grainLean 斜纹
-    float drift = smoothNoise(u0 * 5.0f, v0 * 3.0f, seed + 101) - 0.5f;
-    float grain = smoothNoise(u0 * 15.0f, v0 * 8.0f, seed + 103) - 0.5f;
-    float chip = smoothNoise(u0 * 47.0f, v0 * 31.0f, seed + 107) - 0.5f;
-    float grit = smoothNoise(u0 * 133.0f, v0 * 119.0f, seed + 109) - 0.5f;
+    float drift = nz.noise(u0, v0, 5, 3) - 0.5f;
+    float grain = nz.noise(u0, v0, 15, 8) - 0.5f;
+    float chip = nz.noise(u0, v0, 47, 31) - 0.5f;
+    float grit = nz.noise(u0, v0, 133, 119) - 0.5f;
     float x = u0 + 0.061f * drift + 0.024f * grain + 0.009f * chip + 0.003f * grit;
-    x += r.grainTilt * std::sin(kTau * v0) / kTau;
+    x += r.grainTilt * std::sin(2.0f * kPi * v0) / kTau;
     float y = v0 + 0.058f * grain + 0.016f * chip + 0.005f * grit;
-    float grainW = smoothNoise(x * 83.0f, y * 14.0f, seed + 13) - 0.5f;
-    float face = smoothNoise(x * 24.0f, y * 5.0f, seed + 11);
-
-    float groove = 0.0f, relief = 0.0f, stain = 0.0f, fleck = 0.0f;
-    const BarkStyle style = r.barkStyle;
-
-    auto genericLk = [&](BarkStyle st) {
-        BarkLkParams p{16.0f, 6.0f, 23.0f, 0.245f, 0.28f, 0.93f};
-        if (st == BarkStyle::Furrowed) p = {18.0f, 5.0f, 32.0f, 0.235f, 0.24f, 0.83f};
-        else if (st == BarkStyle::Plate) p = {14.0f, 7.0f, 32.0f, 0.235f, 0.88f, 1.22f};
-        else if (st == BarkStyle::Shaggy) p = {17.0f, 3.0f, 34.0f, 0.19f, 0.24f, 0.83f};
-        else if (st == BarkStyle::Diamond) p = {13.0f, 5.0f, 16.0f, 0.29f, 0.24f, 0.83f};
-        else if (st == BarkStyle::Block) p = {10.0f, 7.0f, 23.0f, 0.235f, 0.91f, 1.22f};
-        else if (st == BarkStyle::Cork) p = {13.0f, 5.0f, 32.0f, 0.29f, 0.64f, 1.8f};
-        // 原版 Lk 物种覆盖表
-        if (r.name == "Aleppo Pine") p = {11.0f, 5.0f, 28.0f, 0.2f, 0.66f, 1.05f};
-        else if (r.name == "Douglas Fir") p = {10.0f, 3.0f, 26.0f, 0.29f, 0.16f, 1.18f};
-        else if (r.name == "Apricot Tree") p = {15.0f, 9.0f, 23.0f, 0.23f, 0.85f, 1.0f};
-        const bool diam = st == BarkStyle::Diamond;
-        const bool ret = st == BarkStyle::Reticulate;
-        const bool cork = st == BarkStyle::Cork;
-        const bool shag = st == BarkStyle::Shaggy;
-        const bool block = st == BarkStyle::Block;
-        const float m = std::max(1.0f, std::round(p.across / gs));
-        const float al = std::max(1.0f, std::round(p.along / gs));
-        const float h = std::max(1.0f, std::round(p.forks / gs));
-        const float T = p.rough * (0.15f * chip + 0.078f * grit + 0.16f * grainW);
-        const float E = smoothNoise(x * m, y * al, seed + 17) - 0.5f;
-        const float D = diam ? 3.0f * v0 : (ret ? 2.0f * v0 : 0.0f);
-        const float O = x * m + 0.94f * E + T + D + 0.33f * grain;
-        const float kDist = std::fabs(O - std::round(O));
-        const float A = p.width * (1.13f + 0.78f * grain + 0.52f * chip + 0.6f * grainW);
-        const float jf = clamp01(0.78f + 1.55f * (face - 0.5f) + 0.75f * chip);
-        const float Mg = clamp01(1.0f - kDist / std::max(1e-4f, A)) * jf;
-        const float Ng = clamp01(1.0f - std::fabs(kDist - A) / std::max(1e-4f, A)) * jf;
-        const float P = triFall(fract(x * h - D + 1.54f * grain - 0.83f * E + T), diam ? 0.53f : 0.41f) *
-                        clamp01((diam || ret ? 0.8f : 0.54f) - 1.23f * (face - 0.5f) + 0.62f * chip);
-        const float F = smoothNoise(x * m, (y + 0.016f * E) * (block ? 19.0f : 32.0f), seed + 19) +
-                        0.097f * grit + 0.09f * grainW;
-        const float Ic = triFall(F - 0.48f, block ? 0.15f : 0.105f) *
-                         clamp01((block ? 0.82f : 0.64f) + 1.08f * chip - 0.63f * grain);
-        const float L = std::max(Mg, std::max((diam || ret ? 0.97f : 0.63f) * P, p.checks * Ic));
-        const float ee = triFall(grainW + 0.19f * grit, 0.127f) * clamp01(0.5f + grain + chip);
-        groove = clamp01(L + (cork ? 0.42f : 0.2f) * ee);
-        const float z = (shag ? 0.43f : 0.18f) * Ng + 0.23f * grainW + 0.19f * E + 0.17f * p.rough * chip;
-        relief = gd * (z + 0.18f * (face - 0.5f) - 0.64f * groove);
-        stain = 0.17f * grain + 0.12f * drift + 0.12f * grainW + (block ? 0.23f * (F - 0.5f) : 0.0f);
-        fleck = shag ? Ng : Ic * p.checks;
-        if (r.name == "Douglas Fir") {
-            relief += gd * (0.17f * Ng - 0.21f * Mg);
-            fleck = clamp01(Ng + 0.45f * P);
-            stain += 0.17f * Ng - 0.18f * Mg;
+    float core = 0.0f, collar = 0.0f, rings = 0.0f, wound = 0.0f, scar = 0.0f;
+    if (r.scars > 0.0f) {
+        struct Blob { float x, y, size, slant, stretch; };
+        Blob blobs[12];
+        for (int row = 0; row < 3; ++row) {
+            for (int i = 0; i < 4; ++i) {
+                auto a = [&](int k) {
+                    return nz.noise((static_cast<float>(i) + static_cast<float>(k * 5)) / 89.0f,
+                                    (static_cast<float>(row) + static_cast<float>(k * 7)) / 67.0f, 89, 67);
+                };
+                float sz = (0.38f + 0.62f * a(4)) * barkSmooth((r.scars - a(1)) * 6.0f);
+                blobs[row * 4 + i] = {0.36f + a(2) * 0.28f, 0.38f + a(3) * 0.24f, sz, (a(5) - 0.5f) * 0.7f,
+                                      0.81f + a(6) * 0.34f};
+            }
         }
-    };
-
+        float tt = (u0 - std::floor(u0)) * 4.0f;
+        float rr = (v0 - std::floor(v0)) * 3.0f;
+        const Blob& bl = blobs[static_cast<int>(std::floor(rr)) * 4 + static_cast<int>(std::floor(tt))];
+        if (bl.size > 0.0f) {
+            float e = (rr - std::floor(rr) - bl.y) / bl.size;
+            float nn = (tt - std::floor(tt) - bl.x) / bl.size + e * bl.slant;
+            float o = 1.44f * nn * nn + bl.stretch * e * e;
+            if (o < 0.105f) {
+                float t2 = 1.0f - barkSmooth(o / 0.105f);
+                x -= nn * t2 * bl.size * 0.188f;
+                y += e * t2 * bl.size * 0.054f;
+                float rr2 = std::max(0.0f, std::sqrt(o) * 7.6f + chip * 0.29f + grit * 0.17f);
+                core = 1.0f - barkSmooth((rr2 - 0.27f) * 2.6f);
+                wound = 1.0f - barkSmooth(std::fabs(rr2 - 0.53f) * 6.0f);
+                collar = (1.0f - barkSmooth(std::fabs(rr2 - 0.86f) * 2.75f)) * (0.91f + grain);
+                rings = std::sin(rr2 * 30.0f + 1.9f * grit) * (1.0f - barkSmooth(rr2 * 0.74f));
+                scar = 0.41f * collar - 0.39f * wound - 0.32f * core;
+            }
+        }
+    }
+    auto max2round = [gs](float val) { return static_cast<int>(std::max(2.0f, std::round(val / gs))); };
+    const float face = nz.noise(x, y, max2round(style == BarkStyle::Plate ? 11.0f : 24.0f),
+                                max2round(style == BarkStyle::Plate ? 12.0f : 5.0f));
+    f = BarkFields{};
+    f.x = x; f.y = y; f.edge = 1.0f; f.face = face;
+    f.drift = drift; f.grain = grain; f.chip = chip; f.grit = grit;
+    f.wound = wound; f.core = core; f.rings = rings; f.collar = collar; f.scar = scar;
+    f.groove = 0.0f; f.relief = scar;
     switch (style) {
+        case BarkStyle::Plain:
+        case BarkStyle::Paper:
+            break;
+        case BarkStyle::Mottled:
+            barkStyleMottled(f, gd, gs, u0, v0, nz);
+            break;
         case BarkStyle::Reticulate:
         case BarkStyle::Furrowed:
         case BarkStyle::Plate:
@@ -288,99 +526,211 @@ BarkSample barkSample(float u0, float v0, const Recipe& r, int seed) {
         case BarkStyle::Diamond:
         case BarkStyle::Block:
         case BarkStyle::Cork:
-            genericLk(style);
+            barkStyleLk(f, style, gd, gs, nz);
             break;
-        case BarkStyle::Scaly: {
-            // 原版 s_e case `scaly`：大片鳞片状剥落 + 横向裂隙
-            float w = smoothNoise(x * 11.0f, y * 3.0f, seed + 31) - 0.5f;
-            float e0 = drift + 0.26f * std::sin(w * kTau);
-            float t = fract(w + 0.39f * fract(e0) * fract(e0) + 0.22f * grain);
-            float T = std::max(triFall(t, 0.26f), 0.62f * triFall(fract(e0), 0.23f));
-            float E = 0.19f * grit + 0.17f * triFall(t - 0.32f, 0.31f);
-            float D = 0.14f * (smoothNoise(x * 2.0f, y * 2.0f, seed + 37) - 0.5f) * 2.0f;
-            groove = clamp01(T);
-            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
-            stain = D;
-            fleck = 0.0f;
+        default:
+            barkStyleS(f, style, gd, gs, u0, v0, r.barkSpecies, nz);
             break;
-        }
-        case BarkStyle::Paper: {
-            // 桦树纸质树皮：横向深色皮孔条带 + 细碎横向短线 + 大块暗斑
-            float bandN = smoothNoise(x * 5.0f, y * 28.0f, seed + 59);
-            float band = smoothstep(0.72f, 0.9f, bandN) * clamp01(0.5f + 0.5f * std::sin(y * kTau * 3.0f + x * 7.0f));
-            float fine = triFall(fract(y * 19.0f + 0.22f * smoothNoise(x * 3.0f, y * 3.0f, seed + 61)), 0.06f) *
-                         smoothstep(0.45f, 0.8f, smoothNoise(x * 13.0f, y * 4.0f, seed + 63));
-            float dark = smoothstep(0.62f, 0.82f, smoothNoise(x * 3.0f, y * 5.0f, seed + 67));
-            groove = clamp01(0.55f * band + 0.65f * fine + 0.45f * dark * dark);
-            relief = gd * (0.05f * (bandN - 0.5f) + 0.04f * grainW - 0.25f * groove);
-            stain = 0.12f * grain + 0.18f * (bandN - 0.5f) - 0.1f * fine;
-            fleck = fine;
-            break;
-        }
-        case BarkStyle::Lace:
-        case BarkStyle::Plain:
-        default: {
-            // 悬铃木/山毛榉斑驳细纹（原版 s_e default `lace` 分支）
-            float i = (smoothNoise(x * 8.0f, y * 7.0f, seed + 71) * 0.55f + 0.3f * grit +
-                       0.14f * grain + 0.09f * chip) * 6.0f;
-            float tick = triFall(fract(i), 0.2f);
-            float l = clamp01((std::round(i) + 0.5f) / 4.0f);
-            float T = tick * 0.115f;
-            float E = 0.062f * l + 0.12f * triFall(fract(i) - 0.27f, 0.2f);
-            float D = (l - 0.45f) * 1.12f;
-            groove = clamp01(T);
-            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
-            stain = D;
-            fleck = l;
-            break;
-        }
-        case BarkStyle::Fibrous: {
-            // 杉/柏类纵向纤维树皮（原版 s_e case `fibrous`）
-            float s = smoothNoise(x * 24.0f, y * 3.0f, seed + 41);
-            float l = smoothNoise(x * 64.0f, y * 8.0f, seed + 43);
-            float p4 = triFall(fract(3.0f * grainW + 0.5f * grain + 0.1f * chip), 0.18f);
-            float T = triFall(s, 0.2f);
-            T = clamp01(T * 0.35f + 0.37f * triFall(l - 0.53f, 0.24f)) + 0.2f * p4;
-            float E = 0.29f * (l - 0.5f) + 0.09f * grit;
-            float D = 0.14f * chip + 0.22f * (l - 0.5f);
-            groove = clamp01(T);
-            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
-            stain = D;
-            fleck = 0.0f;
-            break;
-        }
-        case BarkStyle::Lenticel:
-        case BarkStyle::Smooth: {
-            // 榛/山毛榉类光滑树皮：横向皮孔小点（原版 s_e case `lenticel`/`smooth`）
-            float i = smoothNoise(x * 7.0f, y * 19.0f, seed + 47);
-            float o = smoothNoise(x * 9.0f, y * 83.0f, seed + 49) - 0.5f;
-            float c = style == BarkStyle::Smooth ? 0.3f : 1.0f;
-            float E = c * (0.09f * i + 0.06f * o) + 0.065f * grain;
-            float T = 0.3f * i * c;
-            float D = 0.12f * drift + 0.1f * chip + 0.11f * o - 0.31f * i * c;
-            if (style == BarkStyle::Lenticel) {
-                float dash = triFall(fract(y * 14.0f + 0.3f * smoothNoise(x * 3.0f, y * 3.0f, seed + 53)), 0.08f) *
-                             smoothstep(0.6f, 0.9f, smoothNoise(x * 9.0f, y * 3.0f, seed + 55));
-                T = clamp01(T + dash * 0.35f);
-                D += dash * 0.18f;
-            }
-            groove = clamp01(T);
-            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
-            stain = D;
-            fleck = 0.0f;
-            break;
-        }
     }
+}
 
-    // 枝疤/创伤（原版 c_e：recipe.scars 叠加纵向裂口与暗斑）
-    if (r.scars > 0.001f) {
-        float vv = fract(y * 2.7f + 0.35f * (smoothNoise(x * 3.0f, y * 3.0f, seed + 23) - 0.5f));
-        float ridgeLine = triFall(vv, 0.06f) * smoothstep(0.55f, 0.85f, smoothNoise(x * 4.0f, y * 4.0f, seed + 29));
-        groove = clamp01(groove + ridgeLine * r.scars * 0.5f);
-        relief -= gd * ridgeLine * r.scars * 0.35f;
-        stain += ridgeLine * r.scars * 0.25f;
+// 几何位移用：原版 Gk 字段 → relief/groove/stain/fleck/scar
+BarkSample barkSample(float u0, float v0, const Recipe& r, const BarkNoise& nz) {
+    BarkFields f;
+    barkFields(u0, v0, r, nz, f);
+    return BarkSample{f.relief, f.groove, f.stain, f.fleck, f.scar};
+}
+
+// 原版 $A()：按高度场坡度对 AO（orm.r）做三级模糊压暗
+void barkAoFromHeight(const std::vector<float>& h, std::vector<unsigned char>& orm, int n) {
+    const int r = n - 1;
+    const int lv[3] = {1, std::max(2, n >> 8), std::max(4, n >> 6)};
+    for (int a = 0; a < n; ++a) {
+        for (int s = 0; s < n; ++s) {
+            const int idx = a * n + s;
+            const float c = h[static_cast<size_t>(idx)];
+            float l = 0.0f;
+            for (int t = 0; t < 3; ++t) {
+                const int o = lv[t];
+                const float u = (h[static_cast<size_t>(a * n + ((s - o) & r))] +
+                                 h[static_cast<size_t>(a * n + ((s + o) & r))] +
+                                 h[static_cast<size_t>(((a - o) & r) * n + s)] +
+                                 h[static_cast<size_t>(((a + o) & r) * n + s)]) * 0.25f;
+                l += clamp01((u - c) * static_cast<float>(n) * 0.013f / static_cast<float>(o)) * 0.22f;
+            }
+            orm[static_cast<size_t>(idx) * 4] = static_cast<unsigned char>(
+                std::clamp(std::nearbyint(static_cast<float>(orm[static_cast<size_t>(idx) * 4]) * (1.0f - l)), 0.0f, 255.0f));
+        }
     }
-    return BarkSample{relief, groove, stain, fleck};
+}
+
+inline unsigned char barkByte(float v) noexcept {
+    return static_cast<unsigned char>(std::clamp(std::nearbyint(v * 255.0f), 0.0f, 255.0f));
+}
+
+// 原版 l_e()：逐像素生成树皮 albedo（sRGB，含基色/风化/地衣）、ORM（R=AO,G=roughness,B=metalness）
+// 以及高度场 → 法线（RG 打包）与粗糙度/AO，写入 albedo 与 aux（RGBA8：r=normal.x,g=normal.y,b=roughness,a=AO）
+void bakeBarkMaps(const Recipe& r, int n, std::vector<unsigned char>& albedo,
+                  std::vector<unsigned char>& aux, std::vector<unsigned char>& heightOut) {
+    const BarkStyle c = r.barkStyle;
+    BarkNoise nz(static_cast<int>(r.seed) + 13);
+    std::vector<unsigned char> orm(static_cast<size_t>(n) * n * 4, 0);
+    std::vector<float> height(static_cast<size_t>(n) * n, 0.0f);
+    albedo.assign(static_cast<size_t>(n) * n * 4, 255);
+    heightOut.assign(static_cast<size_t>(n) * n, 0);
+    uint32_t rs = static_cast<uint32_t>(r.seed);
+    auto rnd = [&rs]() -> float {
+        rs = rs + 0x6d2b79f5u;
+        uint32_t t = rs;
+        t = (t ^ (t >> 15)) * (t | 1u);
+        t ^= t + ((t ^ (t >> 7)) * (t | 61u));
+        return static_cast<float>(t ^ (t >> 14)) / 4294967296.0f;
+    };
+    const float b = r.weathering;
+    const bool v = c == BarkStyle::Mottled || c == BarkStyle::Smooth || c == BarkStyle::Lenticel ||
+                   c == BarkStyle::Lace;
+    const float lichen = r.lichen;
+    const float devX = 1.0f - barkSmooth(r.barkDevelopment); // 原版 x = 1 - Uk(barkDevelopment ?? 1)
+    const float base[3] = {r.bark.x, r.bark.y, r.bark.z};
+    for (int C = 0; C < n; ++C) {
+        for (int T = 0; T < n; ++T) {
+            const size_t w = static_cast<size_t>(C) * n + T;
+            const float E = (static_cast<float>(T) + 0.5f) / static_cast<float>(n);
+            const float D = (static_cast<float>(C) + 0.5f) / static_cast<float>(n);
+            BarkFields f;
+            barkFields(E, D, r, nz, f);
+            const float O = f.x, k = f.y, grain = f.grain, chip = f.chip, grit = f.grit;
+            const float drift = f.drift;
+            const float groove = f.groove, relief = f.relief, stain = f.stain, fleck = f.fleck, scar = f.scar;
+            const float core = f.core, collar = f.collar, rings = f.rings, wound = f.wound;
+            const float peelRoughness = f.peelRoughness;
+            const float oe = rnd() - 0.5f;
+            const float se = nz.noise(O, k, 98, 18) - 0.5f;
+            const float V = nz.noise(O + 0.002f * grit, k, 237, 48) - 0.5f;
+            const float ce = nz.noise(O, k, 86, 93) - 0.5f;
+            const float le = nz.noise(O, k, 213, 237) - 0.5f;
+            const float ue = nz.noise(O, k, 42, 7) - 0.5f;
+            const float de = nz.noise(E, D, 7, 10) - 0.5f;
+            float fe = 0.0f, pe = 0.0f, me = 0.0f, he = 0.0f, _e = 0.0f;
+            float ge[3] = {1.0f, 1.0f, 1.0f};
+            bool hasGe = false;
+            if (f.hasStain) {
+                const float tScale = v ? 0.24f : 1.0f;
+                const float nn = barkSmooth((groove - 0.36f) * 2.4f);
+                const float rr = (0.21f * se + 0.16f * V + 0.1f * ue) * tScale;
+                fe = 0.46f + relief - scar + rr + 0.07f * le - 0.12f * nn;
+                he = clamp01(0.51f * groove + 0.39f * nn + 0.1f * tScale * ce);
+                me = clamp01(0.48f * groove + 0.72f * fleck + 0.11f * grain);
+                _e = clamp01(0.21f + 0.29f * grain + 0.27f * drift - 0.51f * he) * (f.hasTint ? 0.22f : (v ? 0.45f : 0.74f));
+                pe = 0.94f + stain + 0.16f * grain + 0.11f * drift + rr + 0.11f * ce + 0.12f * chip + 0.32f * relief;
+                if (f.hasTint) { ge[0] = f.tint[0]; ge[1] = f.tint[1]; ge[2] = f.tint[2]; hasGe = true; }
+                if (c == BarkStyle::Lace) {
+                    ge[0] = f.hasTint ? f.tint[0] : (0.98f + 0.13f * fleck);
+                    ge[1] = f.hasTint ? f.tint[1] : 1.0f;
+                    ge[2] = f.hasTint ? f.tint[2] : (0.98f - 0.22f * fleck);
+                    hasGe = true;
+                }
+            } else if (c == BarkStyle::Paper) {
+                const float e2 = D + 0.022f * drift + 0.008f * grain + 0.002f * grit;
+                const float t = barkSmooth((nz.noise(E + 0.01f * chip, e2, 22, 173) + 0.1f * oe + 0.16f * ce - 0.735f) * 7.0f);
+                const float n2 = nz.noise(O, e2, 9, 18) + 0.31f * chip + 0.21f * grit + 0.14f * le;
+                const float r2 = barkSmooth((n2 - 0.71f) * 11.0f);
+                const float i2 = nz.noise(E, e2 + 0.002f * le, 7, 89);
+                const float a2 = barkSmooth((i2 + chip * 0.24f - 0.72f) * 12.0f);
+                const float o2 = (1.0f - barkSmooth(std::fabs(i2 - 0.77f) * 19.0f)) * barkSmooth(0.47f + grain + chip);
+                const float c2 = 1.0f - barkSmooth(std::fabs(n2 - 0.69f) * 22.0f);
+                fe = 0.48f + 0.14f * grain - 0.31f * t - 0.4f * r2 + 0.19f * c2 + 0.055f * se + 0.17f * o2 - 0.11f * a2;
+                he = clamp01(0.88f * r2 + 0.63f * t + 0.24f * a2);
+                me = 0.52f * r2 + 0.24f * t + 0.18f * a2;
+                pe = 1.01f + 0.26f * drift + 0.13f * chip + 0.17f * c2 - 0.19f * r2 + 0.19f * o2;
+            } else {
+                // 原版通用回退分支（兜底，保证 Plain 也有稳定输出）
+                const float e = (1.0f - barkSmooth(std::fabs(se + 0.05f * V) * 14.0f)) * barkSmooth(2.0f * chip + 0.57f);
+                const float t = barkSmooth((nz.noise(O, k, 14, 92) + 0.12f * grit - 0.77f) * 7.0f);
+                fe = 0.44f + 0.16f * grain + 0.19f * ue + 0.09f * se + 0.09f * V - 0.17f * e - 0.14f * t;
+                he = 0.34f * e + 0.23f * t;
+                _e = 0.31f + 0.43f * drift;
+                pe = 0.97f + 0.36f * drift + 0.2f * chip + 0.19f * grain + 0.18f * ue + 0.12f * ce;
+            }
+            fe += scar;
+            const float ve = nz.noise(O * 2.0f, k * 2.0f, 223, 177) - 0.5f;
+            const float ye = nz.noise((O + 0.0016f * le) * 3.0f, k, 227, 109) - 0.5f;
+            const float be = 0.41f * ve + 0.29f * ye + 0.3f * oe;
+            const float xe = barkSmooth((le + 0.63f * be + 0.22f * grit - 0.33f) * 10.0f);
+            const float Se = (1.0f - barkSmooth(std::fabs(V + 0.46f * ye + 0.14f * oe) * 10.0f)) *
+                             barkSmooth((grain + se + 0.32f) * 2.0f);
+            const float Ce = barkSmooth(0.48f + 0.74f * de + 1.1f * chip + 0.97f * ue + 0.61f * be);
+            const float we = barkSmooth((ce + 0.6f * le + 0.62f * grit + be * 0.62f - 0.31f) * 10.0f) * Ce;
+            const float Te = 0.36f * ye + 0.28f * ve + 0.18f * oe - 0.27f * Se - 0.39f * xe + 0.28f * we;
+            // 原版：Ee = (['smooth','lenticel','satin','spotted','scribbly','mottled'].includes(c) || d) ? .25 : paper ? .45 : fine ? .6 : 1
+            const float Ee = (c == BarkStyle::Smooth || c == BarkStyle::Lenticel || c == BarkStyle::Mottled)
+                                 ? 0.25f : (c == BarkStyle::Paper ? 0.45f : (c == BarkStyle::Fine ? 0.6f : 1.0f));
+            const float De = Ee * (0.48f + 0.54f * Ce) * (1.0f - 0.55f * he);
+            fe += (0.26f * Te + 0.11f * we) * De + 0.09f * rings;
+            pe += (Te + 0.13f * we) * De + 0.13f * rings + 0.17f * collar - 0.21f * core;
+            he = clamp01(he + 0.42f * wound + 0.34f * core + 0.18f * xe * Ee);
+            me = clamp01(me + 0.24f * we + 0.46f * core + 0.19f * collar);
+            if (devX > 0.0f) {
+                // 原版 l_e：barkDevelopment < 1 时向幼树皮状态插值
+                const float e = barkSmooth((nz.noise(E, D, 24, 180) + 0.08f * grit - 0.73f) * 8.0f);
+                const float t = 0.46f + 0.11f * grain + 0.07f * ue + 0.045f * ye + 0.057f * e;
+                const float nDev = devX * 0.92f;
+                fe += (t - fe) * nDev;
+                pe += (0.88f + 0.23f * drift + 0.26f * grain + 0.24f * e - pe) * nDev;
+                he *= 1.0f - nDev;
+                me *= 1.0f - nDev;
+                _e *= 1.0f - nDev;
+            }
+
+            const float Oe = 0.61f * nz.noise(E, D, 11, 13) + 0.24f * nz.noise(E, D, 34, 39) +
+                             0.15f * nz.noise(E, D, 71, 85) + 0.14f * grit + 0.11f * be + 0.05f * le -
+                             (0.83f - lichen * 0.39f);
+            const float ke = std::min(1.0f, lichen * 4.0f) * (1.0f - 0.78f * he);
+            const float Ae = barkSmooth(Oe * 28.0f) * ke;
+            const float je = (1.0f - barkSmooth(std::fabs(Oe - 0.022f) * 29.0f)) * ke;
+            const float Me = clamp01(0.41f + 0.9f * ce + 0.42f * le + 0.6f * de + 0.43f * je + 0.7f * be);
+            const float Ne = 0.115f * grit + 0.16f * le + 0.09f * oe + 0.09f * ce;
+            const float Pe = b * barkSmooth(0.56f + 1.4f * drift + 0.85f * de + 0.66f * V - 0.61f * he);
+            const float Fe = (pe + Ne + 0.21f * _e + 0.17f * Pe) * (1.0f - he * 0.58f);
+            const float Ie = 0.19f * me - 0.115f * _e - 0.21f * Pe;
+            const float Le = 1.0f;
+            const float Re = 0.0f;
+            for (int e = 0; e < 3; ++e) {
+                const float t = base[e] * (1.0f + static_cast<float>(1 - e) * Ie) * (hasGe ? ge[e] : 1.0f);
+                const float iC = (e == 0 ? 0.28f : (e == 1 ? 0.34f : 0.18f)) + 0.43f * Me;
+                const float aC = (e == 2 ? 0.625f : 0.71f) + 0.13f * be;
+                const float oC = Fe * t * (1.0f - 0.89f * Ae) + 0.89f * Ae * (iC + Ne);
+                const float sC = (oC + (aC - oC) * je * 0.76f) * Le;
+                const float outV = sC + Re * (0.89f - 0.074f * static_cast<float>(e) - sC);
+                albedo[w * 4 + static_cast<size_t>(e)] = barkByte(outV);
+            }
+            albedo[w * 4 + 3] = 255;
+            const float Be = fe + 0.14f * Ne + 0.084f * je + 0.138f * Ae;
+            height[w] = Be * r.ridges;
+            orm[w * 4 + 0] = barkByte(clamp01(0.99f - 0.39f * he + 0.05f * grit));
+            orm[w * 4 + 1] = barkByte(clamp01(r.barkRoughness + peelRoughness + 0.16f * he - 0.19f * me +
+                                              0.13f * _e + Ne + 0.12f * be - 0.12f * Ae));
+            orm[w * 4 + 3] = barkByte(clamp01(0.23f + 0.61f * Be));
+            heightOut[w] = orm[w * 4 + 3];
+        }
+    }
+    barkAoFromHeight(height, orm, n);
+    // 法线：原版 QA 由高度场中心差分（系数 .008）→ 127/hypot 归一化编码；aux 打包 法线xy + 粗糙度 + AO
+    aux.assign(static_cast<size_t>(n) * n * 4, 255);
+    for (int e = 0; e < n; ++e) {
+        for (int a = 0; a < n; ++a) {
+            const size_t idx = static_cast<size_t>(e) * n + a;
+            const float sx = (height[static_cast<size_t>(e) * n + (a + n - 1) % n] -
+                              height[static_cast<size_t>(e) * n + (a + 1) % n]) * static_cast<float>(n) * 0.008f;
+            const float sy = (height[static_cast<size_t>((e + n - 1) % n) * n + a] -
+                              height[static_cast<size_t>((e + 1) % n) * n + a]) * static_cast<float>(n) * 0.008f;
+            const float d = 127.0f / std::sqrt(sx * sx + sy * sy + 1.0f);
+            aux[idx * 4 + 0] = static_cast<unsigned char>(std::clamp(std::nearbyint(128.0f + sx * d), 0.0f, 255.0f));
+            aux[idx * 4 + 1] = static_cast<unsigned char>(std::clamp(std::nearbyint(128.0f + sy * d), 0.0f, 255.0f));
+            aux[idx * 4 + 2] = orm[idx * 4 + 1];
+            aux[idx * 4 + 3] = orm[idx * 4 + 0];
+        }
+    }
 }
 
 
@@ -398,6 +748,7 @@ struct BuildContext {
     std::vector<SkeletonNode>& skeleton;
     size_t& branchCount;
     size_t& leafCount;
+    mutable std::unique_ptr<BarkNoise> barkNoise;
 
     float y() noexcept { return rng.signedNext(); }
     float b() noexcept { return rng2.signedNext(); }
@@ -562,31 +913,41 @@ struct BuildContext {
                 // 树皮 relief 径向位移（§9.4：min(.019*bs, r*.065)*relief，roughBase 控制基部粗糙度）
                 BarkSample bark;
                 if (r.barkStyle != BarkStyle::Plain) {
-                    bark = barkSample(bu, bv, r, noiseSeed);
+                    if (!barkNoise) barkNoise = std::make_unique<BarkNoise>(static_cast<int>(r.seed) + 13);
+                    bark = barkSample(bu, bv, r, *barkNoise);
                     float baseScale = std::clamp(r.roughBase, 0.04f, 1.0f);
                     pos += radialDir * (std::min(0.019f * r.barkScale * baseScale, o * 0.065f) * bark.relief);
                     if (depth == 0) pos.y = std::max(pos.y, -0.02f * r.radius);
                 }
 
-                // 顶点色（§4.5）：se 亮度 × 风化 oe 发黄 × 幼枝 youngRatio 逐通道混合
+                // 顶点色（原版木网格公式）：纯亮度 se × 近地风化 oe 冷暖偏移，逐通道乘在树皮 albedo 贴图上
                 float aboveGround = std::max(0.0f, pos.y);
                 float Bn = smoothNoise(static_cast<float>(j) * 2.1f, n * 9.0f, noiseSeed + 7) - 0.5f;
                 float se = (0.6f + 0.4f * std::min(1.0f, n * 7.0f)) *
                            (0.68f + 0.32f * std::min(1.0f, aboveGround / std::max(0.05f, 0.06f * r.height))) *
                            (1.0f + Bn * 0.49f);
-                float weather = r.weathering * std::max(0.0f, 1.0f - aboveGround / (0.21f * r.height)) *
-                                (0.6f + 0.4f * std::sin(4.0f * s + phase + 15.0f * n));
-                Vec3 col = r.bark * se * Vec3(1.0f - 0.52f * weather, 1.0f + 0.09f * weather, 1.0f - 0.45f * weather);
-                Vec3 youngRatio = glm::clamp(r.youngBark / glm::max(r.bark, Vec3(0.025f)), Vec3(0.0f), Vec3(5.0f));
-                float ne = depth >= 2 ? std::min(1.0f, (static_cast<float>(depth) + n) * 0.44f) * 0.85f
-                                      : smoothstep(0.35f, 1.0f, n) * 0.12f;
-                col = glm::mix(col, col * youngRatio, std::clamp(ne, 0.0f, 1.0f));
-                if (depth == 0) {
-                    float lichenNoise = smoothNoise(s * 1.7f + 3.0f, n * 14.0f, noiseSeed + 17);
-                    float lichen = r.lichen * std::exp(-3.2f * n) * smoothstep(0.35f, 0.75f, lichenNoise);
-                    col = glm::mix(col, Vec3(0.49f, 0.54f, 0.42f), lichen * 0.55f);
+                float weather = r.weathering * std::max(0.0f, 1.0f - aboveGround / (0.21f * r.height));
+                float oe = weather > 0.0f ? weather * (0.6f + 0.4f * std::sin(4.0f * s + phase + 15.0f * n)) : 0.0f;
+                Vec3 col(se * (1.0f - 0.52f * oe), se * (1.0f + 0.09f * oe), se * (1.0f - 0.45f * oe));
+                // 顶部树皮过渡（barkTransition<1 生效）与幼枝皮混合：乘 youngBark 线性色
+                float te = 0.0f;
+                if (r.barkTransition < 1.0f) {
+                    const float tx = aboveGround / std::max(0.05f, r.height) + 0.062f * Bn;
+                    const float tr0 = r.barkTransition - 0.052f, tr1 = r.barkTransition + 0.074f;
+                    float t = std::clamp((tx - tr0) / std::max(1e-4f, tr1 - tr0), 0.0f, 1.0f);
+                    te = t * t * (3.0f - 2.0f * t);
                 }
-                // 沟槽/色斑细节由烘焙树皮贴图（RGB）逐像素相乘，顶点色不再重复压暗
+                float ne = std::max(te, std::min(1.0f, (static_cast<float>(depth) + n) * 0.44f) * r.twigSmooth);
+                if (ne > 0.0f) {
+                    const float eFac = te > 0.001f ? 1.0f : 0.38f;
+                    auto lin = [](float c) {
+                        c = std::clamp(c, 0.0f, 1.0f);
+                        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                    };
+                    const Vec3 yl(lin(r.youngBark.x), lin(r.youngBark.y), lin(r.youngBark.z));
+                    const float ym = std::clamp(ne * eFac, 0.0f, 1.0f);
+                    col = col * Vec3(1.0f + (yl.x - 1.0f) * ym, 1.0f + (yl.y - 1.0f) * ym, 1.0f + (yl.z - 1.0f) * ym);
+                }
 
                 // 法线（§4.5）：ce 径向扰动 + 上倾
                 float ce = 0.12f * std::sin(5.0f * s + 3.0f * n) + 0.10f * std::cos(13.0f * s + 5.0f * n + phase);
@@ -597,6 +958,7 @@ struct BuildContext {
                 v.pos = pos;
                 v.normal = nrm;
                 v.color = col;
+                v.skin = ne;
                 v.uv = Vec2(bu, bv);
                 v.wind = Vec4(std::clamp(pos.y / std::max(1.0f, r.height), 0.0f, 1.0f), phaseNorm,
                               r.windFlex * (depth == 0 ? 0.45f : 1.0f), r.height);
@@ -744,10 +1106,12 @@ BarkStyle barkStyleFromKey(const std::string& key) {
     if (key == "shaggy") return BarkStyle::Shaggy;
     if (key == "scaly") return BarkStyle::Scaly;
     if (key == "paper") return BarkStyle::Paper;
-    if (key == "lace" || key == "mottled") return BarkStyle::Lace;
+    if (key == "mottled") return BarkStyle::Mottled;
+    if (key == "lace") return BarkStyle::Lace;
     if (key == "fibrous") return BarkStyle::Fibrous;
     if (key == "lenticel") return BarkStyle::Lenticel;
     if (key == "smooth") return BarkStyle::Smooth;
+    if (key == "fine") return BarkStyle::Fine;
     if (key == "diamond") return BarkStyle::Diamond;
     if (key == "block") return BarkStyle::Block;
     if (key == "cork") return BarkStyle::Cork;
@@ -762,10 +1126,12 @@ const char* barkStyleKey(BarkStyle style) {
         case BarkStyle::Shaggy: return "shaggy";
         case BarkStyle::Scaly: return "scaly";
         case BarkStyle::Paper: return "paper";
+        case BarkStyle::Mottled: return "mottled";
         case BarkStyle::Lace: return "lace";
         case BarkStyle::Fibrous: return "fibrous";
         case BarkStyle::Lenticel: return "lenticel";
         case BarkStyle::Smooth: return "smooth";
+        case BarkStyle::Fine: return "fine";
         case BarkStyle::Diamond: return "diamond";
         case BarkStyle::Block: return "block";
         case BarkStyle::Cork: return "cork";
@@ -876,7 +1242,9 @@ Recipe preset(const std::string& name) {
         r.crown = CrownProfile{1.0f, {0.99f, 0.82f, 0.56f, 0.32f, 0.045f}, -0.08f, 1.35f, true, 0, 0.0f};
     } else if (name == "Weeping Willow") { // 原版物种默认表 l3["Weeping Willow"] + Vy
         r.seed = 137u;
-        r.species = "Salix babylonica"; r.leafShape = LeafShape::Lance;
+        r.species = "Salix babylonica";
+        r.barkSpecies = "Weeping Willow";
+        r.leafShape = LeafShape::Lance;
         r.height = 11.0f; r.radius = 0.44f; r.start = 0.21f; r.spread = 0.58f; r.lift = 0.62f;
         r.branches = 19; r.forks = 8; r.bend = 0.46f; r.twist = 0.54f; r.droop = 0.92f;
         r.density = 1.12f; r.leafSize = 0.21f; r.lean = 0.0f; r.flare = 0.65f;
@@ -892,7 +1260,9 @@ Recipe preset(const std::string& name) {
         r.crownLower = 1.08f; r.crownUpper = 1.05f; r.crownFork = 0.92f; r.crownTip = -0.1f;
     } else if (name == "Common Hazel") { // 原版物种默认表 l3["Common Hazel"]
         r.seed = 44097u;
-        r.species = "Corylus avellana"; r.form = TreeForm::Shrub; r.leafShape = LeafShape::Round;
+        r.species = "Corylus avellana";
+        r.barkSpecies = "Common Hazel";
+        r.form = TreeForm::Shrub; r.leafShape = LeafShape::Round;
         r.height = 3.8f; r.radius = 0.0836f; r.start = 0.09f; r.spread = 0.62f; r.lift = 0.87f;
         r.branches = 13; r.forks = 6; r.bend = 0.46f; r.twist = 0.66f; r.droop = 0.12f;
         r.density = 1.15f; r.leafSize = 0.305f; r.lean = 0.0f; r.flare = 0.65f;
@@ -905,7 +1275,9 @@ Recipe preset(const std::string& name) {
         r.crown = CrownProfile{0.28f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.3f};
     } else if (name == "Giant Sequoia") { // 原版物种默认表 l3["Giant Sequoia"]
         r.seed = 9480u;
-        r.species = "Sequoiadendron giganteum"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
+        r.species = "Sequoiadendron giganteum";
+        r.barkSpecies = "Giant Sequoia";
+        r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
         r.height = 30.0f; r.radius = 0.90f; r.start = 0.33f; r.spread = 0.219f; r.lift = 0.34f;
         r.branches = 42; r.forks = 8; r.bend = 0.06f; r.twist = 0.41f; r.droop = 0.19f;
         r.density = 1.53f; r.leafSize = 0.27f; r.lean = 0.0f; r.flare = 1.43f;
@@ -1290,65 +1662,16 @@ TreeModel generateTree(const Recipe& input, float detail, bool bakeBark) {
         model.bounds.max = Vec3(r.radius, r.height, r.radius);
     }
 
-    // 烘焙树皮纹理（§9：逐像素 o_e 主纹理 → 沟壑明暗/色斑），u/v 双向跨缝混融保证平铺无缝
+    // 烘焙树皮贴图：albedo（sRGB 含基色/风化/地衣）+ aux（法线xy/粗糙度/AO），u/v 双向天然无缝
     if (bakeBark && r.barkStyle != BarkStyle::Plain) {
-        const int TW = std::clamp(r.barkRes, 128, 512), TH = TW;
-        const int B = std::max(8, TW * 3 / 32);
-        const int GW = TW + B, GH = TH + B;
-        std::vector<unsigned char> gen(static_cast<size_t>(GW) * static_cast<size_t>(GH) * 4);
-        const int bakeSeed = static_cast<int>(r.seed % 10007u);
-        auto shadeTexel = [&](float u, float v, unsigned char* out) {
-            BarkSample smp = barkSample(u, v, r, bakeSeed);
-            // 原版树皮贴图：RGB 多通道明暗（沟槽压暗、色斑/剥落碎片提亮、冷暖偏色 + 细颗粒）
-            // 顶点色只保留基色/幼枝/地衣/风化，此处输出以 1 为基准的 RGB 乘子，避免二次压暗
-            float bright = 1.12f - 0.82f * smp.groove;
-            float grain = smoothNoise(u * 91.0f, v * 91.0f, bakeSeed + 61) - 0.5f;
-            bright *= 1.0f + 0.10f * grain;
-            float stain = smp.stain;
-            float fleck = smp.fleck;
-            float lum = std::clamp(bright * (1.0f + stain * 0.85f + fleck * 0.35f), 0.04f, 1.7f);
-            Vec3 col(lum * (1.0f + 0.06f * stain + 0.05f * fleck),
-                     lum * (1.0f + 0.02f * stain),
-                     lum * (1.0f - 0.07f * stain - 0.08f * smp.groove + 0.03f * fleck));
-            out[0] = static_cast<unsigned char>(clamp01(col.r) * 255.0f);
-            out[1] = static_cast<unsigned char>(clamp01(col.g) * 255.0f);
-            out[2] = static_cast<unsigned char>(clamp01(col.b) * 255.0f);
-            out[3] = 255;
-        };
-        for (int y = 0; y < GH; ++y) {
-            float v = static_cast<float>(y) / static_cast<float>(TH);
-            for (int x = 0; x < GW; ++x)
-                shadeTexel(static_cast<float>(x) / static_cast<float>(TW), v,
-                           &gen[(static_cast<size_t>(y) * GW + x) * 4]);
-        }
-        model.barkTex.assign(static_cast<size_t>(TW) * TH * 4, 0);
-        model.barkTexW = TW;
-        model.barkTexH = TH;
-        auto gAt = [&](int x, int y, int c) -> float {
-            return gen[(static_cast<size_t>(std::clamp(y, 0, GH - 1)) * GW + std::clamp(x, 0, GW - 1)) * 4 + c];
-        };
-        for (int y = 0; y < TH; ++y) {
-            int cy[2] = {y, y + TH};
-            float wy[2] = {y < B ? static_cast<float>(y) / B : 1.0f, 0.0f};
-            if (y < B) wy[1] = 1.0f - wy[0];
-            for (int x = 0; x < TW; ++x) {
-                int cx[2] = {x, x + TW};
-                float wx[2] = {x < B ? static_cast<float>(x) / B : 1.0f, 0.0f};
-                if (x < B) wx[1] = 1.0f - wx[0];
-                unsigned char* out = &model.barkTex[(static_cast<size_t>(y) * TW + x) * 4];
-                for (int c = 0; c < 4; ++c) {
-                    float acc = 0.0f;
-                    for (int iy = 0; iy < 2; ++iy) {
-                        if (wy[iy] <= 0.0f) continue;
-                        for (int ix = 0; ix < 2; ++ix) {
-                            if (wx[ix] <= 0.0f) continue;
-                            acc += gAt(cx[ix], cy[iy], c) * wx[ix] * wy[iy];
-                        }
-                    }
-                    out[c] = static_cast<unsigned char>(std::clamp(acc, 0.0f, 255.0f));
-                }
-            }
-        }
+        const int T = std::clamp(r.barkRes, 128, 512);
+        std::vector<unsigned char> albedo, aux, height;
+        bakeBarkMaps(r, T, albedo, aux, height);
+        model.barkTex = std::move(albedo);
+        model.barkAuxTex = std::move(aux);
+        model.barkHeightTex = std::move(height);
+        model.barkTexW = T;
+        model.barkTexH = T;
     }
     return model;
 }
@@ -1494,6 +1817,9 @@ std::string recipeToJson(const Recipe& r) {
     j["trunkSmooth"] = r.trunkSmooth; j["surfaceRoots"] = r.surfaceRoots;
     j["grainTilt"] = r.grainTilt; j["weathering"] = r.weathering;
     j["roughBase"] = r.roughBase; j["twigSmooth"] = r.twigSmooth;
+    j["barkSpecies"] = r.barkSpecies;
+    j["barkTransition"] = r.barkTransition;
+    j["barkDevelopment"] = r.barkDevelopment;
     j["barkRoughness"] = r.barkRoughness;
     j["leafOpacity"] = r.leafOpacity; j["leafRoughness"] = r.leafRoughness;
     j["transmission"] = r.transmission; j["autumn"] = r.autumn;
@@ -1559,6 +1885,9 @@ bool recipeFromJson(const std::string& text, Recipe& out, std::string& error) {
         if (j.contains("weathering")) r.weathering = j["weathering"].get<float>();
         if (j.contains("roughBase")) r.roughBase = j["roughBase"].get<float>();
         if (j.contains("twigSmooth")) r.twigSmooth = j["twigSmooth"].get<float>();
+        if (j.contains("barkSpecies")) r.barkSpecies = j["barkSpecies"].get<std::string>();
+        if (j.contains("barkTransition")) r.barkTransition = j["barkTransition"].get<float>();
+        if (j.contains("barkDevelopment")) r.barkDevelopment = j["barkDevelopment"].get<float>();
         if (j.contains("barkRoughness")) r.barkRoughness = j["barkRoughness"].get<float>();
         if (j.contains("leafOpacity")) r.leafOpacity = j["leafOpacity"].get<float>();
         if (j.contains("leafRoughness")) r.leafRoughness = j["leafRoughness"].get<float>();

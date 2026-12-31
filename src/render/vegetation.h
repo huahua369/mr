@@ -38,14 +38,16 @@ struct VegetationMesh
     std::vector<VegetationVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<VegetationDraw> draws;   // typically wood + foliage
-    std::vector<std::uint8_t> barkTex;   // RGBA8, barkWidth * barkHeight * 4
+    std::vector<std::uint8_t> barkTex;   // RGBA8, barkWidth * barkHeight * 4 (sRGB albedo)
+    std::vector<std::uint8_t> barkAuxTex; // RGBA8, same size: r/g = normal map x/y, b = roughness, a = AO
+    std::vector<std::uint8_t> barkHeightTex; // 1 byte per texel: POM height (original ORM alpha)
     std::uint32_t barkWidth = 0;
     std::uint32_t barkHeight = 0;
     std::vector<std::uint8_t> leafTex;   // RGBA8, 4-quadrant leaf atlas
     std::uint32_t leafWidth = 0;
     std::uint32_t leafHeight = 0;
     glm::vec4 underside{ 1.0f, 1.0f, 1.0f, 0.0f }; // rgb: underColour, a: undersideMix
-    // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
+    // x: leafOpacity, y: leafRoughness, z: transmission, w: barkPOM depth
     glm::vec4 material{ 1.0f, 0.57f, 1.26f, 0.88f };
     float height = 1.0f;
 };

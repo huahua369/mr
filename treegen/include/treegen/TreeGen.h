@@ -34,7 +34,7 @@ enum class TreeForm { Broadleaf, Conifer, Shrub };
 enum class LeafShape { Oval, Oak, Maple, Needle, Scale, Lance, Round, Compound };
 enum class TreeHabit { Natural, Sapling, Old, Windswept, Pollarded, Pruned, Storm, Charred };
 // 树皮纹理样式，对应原版 Gk()/s_e()/Lk 的 barkType（reticulate/plate/shaggy/scaly/paper/lace/fibrous/lenticel 等）
-enum class BarkStyle { Plain, Reticulate, Furrowed, Plate, Shaggy, Scaly, Paper, Lace, Fibrous, Lenticel, Smooth, Diamond, Block, Cork };
+enum class BarkStyle { Plain, Reticulate, Furrowed, Plate, Shaggy, Scaly, Paper, Mottled, Lace, Fibrous, Lenticel, Smooth, Fine, Diamond, Block, Cork };
 BarkStyle barkStyleFromKey(const std::string& key);
 const char* barkStyleKey(BarkStyle style);
 // 叶缘形态，对应原版 margin 枚举（native/entire/serrate/double/scalloped/spiny/wavy）
@@ -65,6 +65,7 @@ struct Recipe {
     uint32_t seed = 734;
     std::string name = "European Oak";
     std::string species = "Quercus robur";
+    std::string barkSpecies = "English Oak"; // 原版树皮物种名（i_e/Lk/Tk/qge 物种覆盖表使用；内置预设默认 English Oak）
     TreeForm form = TreeForm::Broadleaf;
     TreeHabit habit = TreeHabit::Natural;
     LeafShape leafShape = LeafShape::Oak;
@@ -135,6 +136,8 @@ struct Recipe {
     float weathering = 0.62f;      // 风化强度（原版 weathering）
     float roughBase = 1.0f;        // 树皮粗糙基部（原版 roughBase）
     float twigSmooth = 0.39f;      // 细枝平滑（原版 twigSmooth）
+    float barkTransition = 1.0f;   // 幼枝皮过渡高度比例（原版 barkTransition，1=不启用）
+    float barkDevelopment = 1.0f;  // 树皮发育度（原版 barkDevelopment，1=成熟，<1 更幼嫩）
     float barkRoughness = 0.88f;   // 树皮粗糙度（原版 roughness）
     float curveRes = 1.0f;         // 沿曲线细分倍率
     float ringRes = 1.0f;          // 环向细分倍率
@@ -163,6 +166,7 @@ struct Vertex {
     Vec2 uv{0.0f};
     Vec4 wind{0.0f}; // x=高度权重 y=相位 z=柔韧度 w=跨度(m)，对应 TreeGen _WIND
     Vec4 hang{0.0f}; // x=自由长度/4 y=每枝相位，对应原版 _HANG（垂枝悬挂摆动，>0 生效）
+    float skin = 0.0f; // 原版 youngSkin 顶点属性：0=成熟树皮，1=幼枝皮（关闭 POM/细节）
 };
 
 struct Mesh {
@@ -207,6 +211,10 @@ struct TreeModel {
     size_t leafCount = 0;
     // 烘焙树皮纹理（RGBA8，u/v 双向无缝平铺），对应原版逐像素树皮绘制（§9）
     std::vector<unsigned char> barkTex;
+    // 树皮辅助贴图（RGBA8，线性）：r=切线空间法线 x  g=法线 y  b=粗糙度  a=AO
+    std::vector<unsigned char> barkAuxTex;
+    // 树皮高度（单通道，A 通道 POM 高度 0.23+0.61*Be，对应原版 ORM.a）
+    std::vector<unsigned char> barkHeightTex;
     int barkTexW = 0;
     int barkTexH = 0;
     size_t triangleCount() const noexcept { return wood.triangleCount() + foliage.triangleCount(); }

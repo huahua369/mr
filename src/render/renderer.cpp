@@ -1751,6 +1751,7 @@ void Renderer::shutdown()
     vegetationVertexBuffer_.reset();
     vegetationIndexBuffer_.reset();
     vegetationAtlas_.reset();
+    vegetationAux_.reset();
     vegetationDraws_.clear();
     particleAlphaPipeline_.reset();
     particleAdditivePipeline_.reset();
@@ -5719,7 +5720,7 @@ bool Renderer::loadShaders(std::string& error)
             vegetationFragmentPath,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             "PSMain",
-            1,
+            2,
             1,
             vegetationFragmentShader_,
             error)
@@ -6834,6 +6835,17 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
         };
         blit(mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 0);
         blit(mesh.barkTex, mesh.barkWidth, mesh.barkHeight, kHalf);
+        // POM height rides in the bark-half alpha channel (unused once alphaTest=0).
+        if (!mesh.barkHeightTex.empty() && mesh.barkWidth && mesh.barkHeight) {
+            const Uint32 copyW = std::min(mesh.barkWidth, kHalf);
+            const Uint32 copyH = std::min(mesh.barkHeight, kHalf);
+            for (Uint32 y = 0; y < copyH; ++y) {
+                for (Uint32 x = 0; x < copyW; ++x) {
+                    atlas[((static_cast<std::size_t>(kHalf + y) * kHalf) + x) * 4u + 3u] =
+                        mesh.barkHeightTex[static_cast<std::size_t>(y) * mesh.barkWidth + x];
+                }
+            }
+        }
         if (!device_->createTextureWithPixels(
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER,
@@ -6841,6 +6853,31 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
                 kHalf * 2u,
                 atlas.data(),
                 vegetationAtlas_,
+                error)) {
+            clearVegetationMesh();
+            return false;
+        }
+        // Companion atlas: lower half = bark aux (normal.xy, roughness, AO);
+        // upper half stays a neutral flat normal so sampling never leaves range.
+        std::vector<std::uint8_t> auxAtlas(static_cast<std::size_t>(kHalf) * kHalf * 2u * 4u, 255);
+        for (std::size_t p = 0; p < auxAtlas.size(); p += 4u) {
+            auxAtlas[p] = 128u; auxAtlas[p + 1] = 128u; auxAtlas[p + 2] = 255u; auxAtlas[p + 3] = 255u;
+        }
+        if (!mesh.barkAuxTex.empty()) {
+            const Uint32 aw = mesh.barkWidth, ah = mesh.barkHeight;
+            const Uint32 copyW = std::min(aw, kHalf), copyH = std::min(ah, kHalf);
+            for (Uint32 y = 0; y < copyH; ++y)
+                std::memcpy(auxAtlas.data() + (static_cast<std::size_t>(kHalf + y) * kHalf) * 4u,
+                            mesh.barkAuxTex.data() + static_cast<std::size_t>(y) * aw * 4u,
+                            static_cast<std::size_t>(copyW) * 4u);
+        }
+        if (!device_->createTextureWithPixels(
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                kHalf,
+                kHalf * 2u,
+                auxAtlas.data(),
+                vegetationAux_,
                 error)) {
             clearVegetationMesh();
             return false;
@@ -6860,6 +6897,7 @@ void Renderer::clearVegetationMesh()
     vegetationVertexBuffer_.reset();
     vegetationIndexBuffer_.reset();
     vegetationAtlas_.reset();
+    vegetationAux_.reset();
     vegetationUnderside_ = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
     vegetationMaterial_ = glm::vec4(1.0f, 0.57f, 1.26f, 0.88f);
     vegetationVertexCount_ = 0;
@@ -6896,10 +6934,10 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
     SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1);
     SDL_GPUBufferBinding indexBinding{ vegetationIndexBuffer_.get(), 0 };
     SDL_BindGPUIndexBuffer(renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-    SDL_GPUTextureSamplerBinding textureBinding{
-        vegetationAtlas_ ? vegetationAtlas_.get() : defaultWhiteSrgb_.get(),
-        vegetationSampler_.get() };
-    SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1);
+    SDL_GPUTextureSamplerBinding textureBindings[2]{
+        { vegetationAtlas_ ? vegetationAtlas_.get() : defaultWhiteSrgb_.get(), vegetationSampler_.get() },
+        { vegetationAux_ ? vegetationAux_.get() : defaultWhiteSrgb_.get(), vegetationSampler_.get() } };
+    SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 2);
 
     for (const VegetationDraw& draw : vegetationDraws_) {
         if (!draw.indexCount) {
