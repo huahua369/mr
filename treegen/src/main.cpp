@@ -8,6 +8,7 @@
 #include "treegen/TreeGen.h"
 #include "treegen/PlantGen.h"
 #include "treegen/NativeGen.h"
+#include "NativeSpeciesTypes.h"
 
 #include "core/log.h"
 #include "gpu/device.h"
@@ -72,7 +73,8 @@ struct AppState {
     // treegen-native 后端（默认）；关闭后用内置物种库（Recipe 预设）。
     bool nativeMode = true;
     std::string nativeSpecies;
-    std::string nativeKind;
+    std::string nativeKind; // 上游 tg_species_kind 粗类，驱动相机/滑块范围/生长逻辑
+    std::string nativeType; // 细分类型（32 类），驱动列表标签与状态栏显示
     // 当前原生配方的全部有效参数（读自 treegen-native，编辑时写回）。
     std::unordered_map<std::string, double> nativeNum;
     std::unordered_map<std::string, std::string> nativeText;
@@ -434,42 +436,76 @@ static std::string colorHex(const Vec3& c) {
     return buf;
 }
 
-static const char* nativeKindZh(const std::string& kind) {
-    if (kind == "tree") return "乔木";
-    if (kind == "shrub") return "灌木";
-    if (kind == "flower") return "花卉";
-    if (kind == "fern") return "蕨类";
-    if (kind == "crop") return "作物";
-    if (kind == "grass") return "草类";
-    if (kind == "nature") return "自然物";
-    if (kind == "fungus") return "真菌";
-    if (kind == "rock") return "岩石";
+// 全量 2137 个物种的细分类型中文标签，来源见 NativeSpeciesTypes.h
+static const char* nativeTypeZh(const std::string& type) {
+    if (type == "tree") return "乔木";
+    if (type == "shrub") return "灌木";
+    if (type == "flower") return "花卉";
+    if (type == "fern") return "蕨类";
+    if (type == "crop") return "作物";
+    if (type == "grass") return "草类";
+    if (type == "rock") return "岩石";
+    if (type == "herb") return "草本";
+    if (type == "succulent") return "多肉";
+    if (type == "epiphyte") return "附生";
+    if (type == "tropical") return "热带";
+    if (type == "aquatic") return "水生";
+    if (type == "cactus") return "仙人掌";
+    if (type == "fungus") return "真菌";
+    if (type == "debris") return "枯落物";
+    if (type == "scrub") return "灌丛";
+    if (type == "bamboo") return "竹类";
+    if (type == "marsh") return "沼泽";
+    if (type == "climber") return "藤本";
+    if (type == "berry") return "浆果";
+    if (type == "shore") return "滨岸";
+    if (type == "reef") return "礁栖";
+    if (type == "plantation") return "栽培";
+    if (type == "ornamental") return "观赏";
+    if (type == "carnivorous") return "食虫";
+    if (type == "moss") return "苔藓";
+    if (type == "landscaping") return "园林";
+    if (type == "marine") return "海洋";
+    if (type == "lichen") return "地衣";
+    if (type == "broadleaf") return "阔叶树";
+    if (type == "conifer") return "针叶树";
+    if (type == "liverwort") return "苔类";
     return "植物";
 }
 
-// 上游 tg_species_kind 把真菌归入 nature（asset='nature'），这里按名称细分出 16 种真菌
-static bool isNativeFungus(const std::string& name) {
-    static const char* const keywords[] = {
-        "Agaric", "Porcini", "Chanterelle", "Morel", "Mushroom",
-        "Turkey Tail", "Ink Cap", "Puffball", "Elf Cup", "Earthstar",
-        "Lion", "Spindles", "Coral Fungus", "Deceiver", "Bird", "Sulphur Shelf"
-    };
-    for (const char* k : keywords)
-        if (name.find(k) != std::string::npos) return true;
-    return false;
-}
-
-// 中文搜索别名：让用户可用「蘑菇/真菌/岩石/花草」等词直接定位原生物种
-static const char* nativeKindSearchAliases(const std::string& kind) {
-    if (kind == "tree") return "乔木 树木 树";
-    if (kind == "shrub") return "灌木";
-    if (kind == "flower") return "花卉 花 花草";
-    if (kind == "fern") return "蕨类 蕨 花草";
-    if (kind == "crop") return "作物 农作物 花草";
-    if (kind == "grass") return "草类 草 花草";
-    if (kind == "nature") return "自然物 自然";
-    if (kind == "fungus") return "真菌 蘑菇 菌类 自然物 自然";
-    if (kind == "rock") return "岩石 石头 石块";
+// 中文搜索别名：覆盖全部细分类型；nature 下的类型都带「自然物 自然」以便整体检索
+static const char* nativeTypeAliases(const std::string& type) {
+    if (type == "tree" || type == "broadleaf" || type == "conifer")
+        return "乔木 树木 树 阔叶 针叶";
+    if (type == "shrub") return "灌木";
+    if (type == "flower") return "花卉 花 花草";
+    if (type == "fern") return "蕨类 蕨 花草";
+    if (type == "crop") return "作物 农作物 花草";
+    if (type == "grass") return "草类 草 花草";
+    if (type == "rock") return "岩石 石头 石块";
+    if (type == "herb") return "草本 草药 花草 自然物 自然";
+    if (type == "succulent") return "多肉 多肉植物 自然物 自然";
+    if (type == "epiphyte") return "附生 附生植物 自然物 自然";
+    if (type == "tropical") return "热带 热带植物 自然物 自然";
+    if (type == "aquatic") return "水生 水草 水域 自然物 自然";
+    if (type == "cactus") return "仙人掌 仙人球 自然物 自然";
+    if (type == "fungus") return "真菌 蘑菇 菌类 自然物 自然";
+    if (type == "debris") return "枯落物 枯木 倒木 落叶 树枝 松果 自然物 自然";
+    if (type == "scrub") return "灌丛 灌木 自然物 自然";
+    if (type == "bamboo") return "竹类 竹子 竹 自然物 自然";
+    if (type == "marsh") return "沼泽 湿地 自然物 自然";
+    if (type == "climber") return "藤本 藤蔓 攀援 自然物 自然";
+    if (type == "berry") return "浆果 果实 自然物 自然";
+    if (type == "shore") return "滨岸 海岸 沙滩 自然物 自然";
+    if (type == "reef") return "礁栖 珊瑚 珊瑚礁 自然物 自然";
+    if (type == "plantation") return "栽培 种植 经济作物 自然物 自然";
+    if (type == "ornamental") return "观赏 园艺 自然物 自然";
+    if (type == "carnivorous") return "食虫 食虫植物 自然物 自然";
+    if (type == "moss") return "苔藓 苔 自然物 自然";
+    if (type == "landscaping") return "园林 景观 草坪 自然物 自然";
+    if (type == "marine") return "海洋 海藻 海草 自然物 自然";
+    if (type == "lichen") return "地衣 自然物 自然";
+    if (type == "liverwort") return "苔类 地钱 苔藓 自然物 自然";
     return "植物";
 }
 
@@ -615,7 +651,7 @@ static void rebuildSceneGeometry(AppState& app) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
             "%s | 原生·%s | 种子 %u | 部件 %u | %zu 三角形 | 风力 %.2f | treegen-native",
-            app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), nativeSeedOf(app),
+            app.nativeSpecies.c_str(), nativeTypeZh(app.nativeType), nativeSeedOf(app),
             app.nativeData.partCount, app.renderedTriangles, app.windStrength);
         app.status = buf;
         if (app.statusLabel) vgui_widget_set_text(app.statusLabel, buf);
@@ -1694,14 +1730,23 @@ static void updateFilterChips(AppState& app) {
 
 static std::string nativeKindOf(const std::string& name) {
     for (const auto& s : nativeSpeciesCatalog())
-        if (s.name == name) return s.kind == "nature" && isNativeFungus(name) ? "fungus" : s.kind;
+        if (s.name == name) return s.kind;
     return "";
+}
+
+// 细分类型：目录顺序与 tg_species_name 一致，按名称查表得到上游真实类型
+static std::string nativeTypeOf(const std::string& name) {
+    const auto& catalog = nativeSpeciesCatalog();
+    for (uint32_t i = 0; i < catalog.size(); ++i)
+        if (catalog[i].name == name) return treegen::nativeSpeciesType(i);
+    return "tree";
 }
 
 // 读取原生物种默认配方，写入编辑器状态（切换原生物种 / 回到原生模式时调用）
 static void applyNativeDefaults(AppState& app, const std::string& name) {
     app.nativeSpecies = name;
     app.nativeKind = nativeKindOf(name);
+    app.nativeType = nativeTypeOf(name);
     nativeSessionDestroy(app.nativeSession);
     std::string err;
     app.nativeSession = nativeSessionCreate(name, err);
@@ -1779,13 +1824,14 @@ static void refreshLibrary(AppState& app) {
     app.visibleKinds.clear();
     const std::string query = lowerAscii(app.searchQuery);
     if (app.nativeMode) {
-        for (const auto& s : nativeSpeciesCatalog()) {
+        const auto& catalog = nativeSpeciesCatalog();
+        for (uint32_t i = 0; i < catalog.size(); ++i) {
+            const auto& s = catalog[i];
             if (!nativeFilterPass(s.kind, app.libraryFilter)) continue;
-            const bool fungus = s.kind == "nature" && isNativeFungus(s.name);
-            const std::string tag = fungus ? "fungus" : s.kind;
+            const std::string tag = treegen::nativeSpeciesType(i);
             if (!query.empty()) {
-                std::string hay = lowerAscii(s.name + " " + s.kind + " "
-                    + presetZhName(s.name) + " " + nativeKindSearchAliases(tag));
+                std::string hay = lowerAscii(s.name + " " + s.kind + " " + tag + " "
+                    + presetZhName(s.name) + " " + nativeTypeAliases(tag));
                 if (hay.find(query) == std::string::npos) continue;
             }
             app.visibleNames.push_back(s.name);
@@ -1813,7 +1859,7 @@ static void refreshLibrary(AppState& app) {
         const std::string& n = app.visibleNames[i];
         std::string label = presetZhName(n);
         if (app.nativeMode && i < app.visibleKinds.size())
-            label = std::string("[") + nativeKindZh(app.visibleKinds[i]) + "] " + label;
+            label = std::string("[") + nativeTypeZh(app.visibleKinds[i]) + "] " + label;
         vgui_item_id id = vgui_list_add_item(app.libraryList,
             label.c_str(), reinterpret_cast<void*>(i + 1));
         bool selected = app.nativeMode ? (app.nativeSpecies == n)
@@ -2762,7 +2808,7 @@ int main(int argc, char** argv) {
         if (app.nativeMode) {
             std::snprintf(stats, sizeof(stats),
                 "%s | 原生·%s | 种子 %u | %zu 三角形 | %.0f FPS | treegen-native",
-                app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), nativeSeedOf(app),
+                app.nativeSpecies.c_str(), nativeTypeZh(app.nativeType), nativeSeedOf(app),
                 app.renderedTriangles, app.fps);
         } else {
             std::snprintf(stats, sizeof(stats),
