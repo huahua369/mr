@@ -29,6 +29,7 @@
 #include <SDL3/SDL_main.h>
 #include <vgui/backend/vgui_multiwindow.h>
 #include <vgui/backend/vgui_sdl3.h>
+#include <vgui/editor/color_picker.h>
 #include <vgui/vgui.h>
 #include <glm/glm.hpp>
 #include <stb_image.h>
@@ -44,6 +45,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -803,12 +805,12 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
     vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
-    vgui_widget_set_gap(row, 5);
+    vgui_widget_set_gap(row, 4);
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_size(caption, 96, 22);
     vgui_widget_set_text_color(caption, kMuted);
     vgui_widget* button = vgui_widget_add(row, VGUI_BUTTON, "");
-    vgui_widget_set_size(button, 206, 22);
+    vgui_widget_set_size(button, 228, 22);
     gChoices.emplace_back();
     ChoiceBinding* b = &gChoices.back();
     b->row = row;
@@ -853,11 +855,17 @@ static bool parseHexColor(const char* text, Vec3& out) {
     return true;
 }
 
+// —— 颜色行：vgui 原生色盘（vgui_editor_kit::color_picker）弹窗 + 预设色板 ——
+static const char* const kColorPalette[] = {
+    "#8e887a", "#70604b", "#d4cec2", "#b9aa8c", "#81604b", "#895640",
+    "#4d6f2f", "#a4ba55", "#285342", "#7aa68a", "#c3ce98", "#d8ebbc",
+    "#658438", "#c7d46d", "#e5b149", "#c43e16", "#ffffff", "#000000"
+};
+
 struct ColorBinding {
     vgui_widget* row = nullptr;
     vgui_widget* swatch = nullptr;
     vgui_widget* edit = nullptr;
-    vgui_widget* menu = nullptr;
     std::function<Vec3()> get;
     std::function<void(const Vec3&)> set;
     std::function<bool()> visible;
@@ -878,24 +886,67 @@ struct ColorBinding {
         }
         busy = false;
     }
+    void apply(const Vec3& c) {
+        if (!set) return;
+        busy = true;
+        set(c);
+        busy = false;
+        sync();
+    }
 };
 static std::deque<ColorBinding> gColors;
 
-static void onColorMenuActivate(vgui_widget* menu, vgui_item_id item, void* user) {
-    auto* b = static_cast<ColorBinding*>(user);
-    if (!b || b->busy) return;
+static std::unique_ptr<vgui_editor_kit::color_picker> gColorPicker;
+static ColorBinding* gColorPickerOwner = nullptr;
+static Vec3 gColorPickerStart{ 0.5f, 0.5f, 0.5f };
+
+static void onColorPickerClose(void*, int reason) {
+    ColorBinding* b = gColorPickerOwner;
+    gColorPickerOwner = nullptr;
+    // Esc 取消整次取色会话，恢复打开前的颜色；点外/滚动/显式关闭保留已应用的值。
+    if (b && reason == VGUI_POPUP_CLOSE_ESCAPE) b->apply(gColorPickerStart);
+}
+
+static void onColorPickerApply(ColorBinding* b, const std::string& hex) {
+    if (!b) return;
     Vec3 c;
-    if (!parseHexColor(vgui_menu_get_item_text(menu, item), c)) return;
-    b->busy = true;
-    if (b->set) b->set(c);
-    b->busy = false;
-    b->sync();
+    if (!parseHexColor(hex.c_str(), c)) return;
+    b->apply(c);
+}
+
+static void openColorPicker(vgui_context* ctx, ColorBinding* b) {
+    if (!ctx || !b || !b->swatch) return;
+    if (!gColorPicker) {
+        gColorPicker = std::make_unique<vgui_editor_kit::color_picker>();
+        gColorPicker->set_id("treegen.color-picker");
+        gColorPicker->build(ctx);
+        vgui_widget_set_background(gColorPicker->widget(), kPanel2);
+        vgui_widget_set_border(gColorPicker->widget(), kRgb(58, 78, 70), 1.0f);
+        std::vector<std::string> presets;
+        for (const char* hex : kColorPalette) presets.emplace_back(hex);
+        gColorPicker->set_presets(presets);
+        vgui_popup_on_close(ctx, onColorPickerClose, nullptr);
+    }
+    if (vgui_popup_active(ctx)) vgui_popup_close(ctx);
+    const Vec3 cur = b->get ? b->get() : Vec3(0.5f, 0.5f, 0.5f);
+    const std::string hex = colorHex(cur);
+    gColorPicker->set_on_change([b](const std::string& h) { onColorPickerApply(b, h); });
+    gColorPicker->set_on_commit([b](const std::string& h) { onColorPickerApply(b, h); });
+    gColorPicker->set_value(hex);
+    gColorPicker->set_current(hex);
+    gColorPickerOwner = b;
+    gColorPickerStart = cur;
+    float ax = 0, ay = 0, aw = 0, ah = 0;
+    vgui_widget_get_rect(b->swatch, &ax, &ay, &aw, &ah);
+    if (!vgui_popup_open_anchored(ctx, gColorPicker->widget(), ax, ay, aw, ah, 4.0f))
+        gColorPickerOwner = nullptr;
 }
 
 static void onColorSwatchClick(vgui_widget*, const vgui_event* e, void* user) {
     auto* b = static_cast<ColorBinding*>(user);
-    if (!b || !b->menu || e->type != VGUI_EVENT_CLICK) return;
-    vgui_menu_open_below(b->menu, b->swatch);
+    if (!b || b->busy || !b->swatch || e->type != VGUI_EVENT_CLICK) return;
+    vgui_context* ctx = vgui_widget_get_context(b->swatch);
+    if (ctx) openColorPicker(ctx, b);
 }
 
 static void onColorEdit(vgui_widget* w, const vgui_event* e, void* user) {
@@ -921,19 +972,21 @@ static void onColorEdit(vgui_widget* w, const vgui_event* e, void* user) {
 
 static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char* label,
     std::function<Vec3()> get, std::function<void(const Vec3&)> set, std::function<bool()> visible = {}) {
+    (void)app;
     vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
     vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
-    vgui_widget_set_gap(row, 5);
+    vgui_widget_set_gap(row, 4);
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_size(caption, 96, 22);
     vgui_widget_set_text_color(caption, kMuted);
     vgui_widget* swatch = vgui_widget_add(row, VGUI_BUTTON, nullptr);
     vgui_widget_set_size(swatch, 46, 22);
+    vgui_widget_set_tooltip(swatch, "点击打开色盘");
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, 98, 22);
+    vgui_widget_set_size(edit, 120, 22);
     gColors.emplace_back();
     ColorBinding* b = &gColors.back();
     b->row = row;
@@ -942,17 +995,6 @@ static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char*
     b->get = std::move(get);
     b->set = std::move(set);
     b->visible = std::move(visible);
-    b->menu = vgui_widget_create(app.ui, VGUI_MENU, nullptr);
-    static const char* kPalette[] = {
-        "#8e887a", "#70604b", "#d4cec2", "#b9aa8c", "#81604b", "#895640",
-        "#4d6f2f", "#a4ba55", "#285342", "#7aa68a", "#c3ce98", "#d8ebbc",
-        "#658438", "#c7d46d", "#e5b149", "#c43e16", "#ffffff", "#000000"
-    };
-    for (const char* hex : kPalette) {
-        vgui_item_id id = vgui_menu_add_item(b->menu, hex);
-        (void)id;
-    }
-    vgui_menu_on_activate(b->menu, onColorMenuActivate, b);
     vgui_widget_on_event(swatch, onColorSwatchClick, b);
     vgui_widget_on_event(edit, onColorEdit, b);
     b->sync();
@@ -968,20 +1010,22 @@ static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char
     vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
-    vgui_widget_set_gap(row, 5);
+    vgui_widget_set_gap(row, 4);
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_size(caption, 96, 22);
     vgui_widget_set_text_color(caption, kMuted);
+    const bool hasUnit = unit && *unit;
     vgui_widget* slider = nullptr;
     if (withSlider) {
         slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
-        vgui_widget_set_size(slider, 142, 22);
+        vgui_widget_set_size(slider, hasUnit ? 128.0f : 142.0f, 22);
         vgui_widget_set_range(slider, lo, hi);
         vgui_widget_set_step(slider, step);
     }
+    // 数值框宽 72：可完整显示 “-0.000” 这类 6 字符负数（原先 54 会截断）。
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, withSlider ? 54.0f : 142.0f, 22.0f);
-    if (unit && *unit) {
+    vgui_widget_set_size(edit, withSlider ? 72.0f : 142.0f, 22.0f);
+    if (hasUnit) {
         vgui_widget* unitLabel = vgui_widget_add(row, VGUI_LABEL, unit);
         vgui_widget_set_size(unitLabel, 16, 22);
         vgui_widget_set_text_color(unitLabel, kMuted);
@@ -1044,12 +1088,12 @@ static TextBinding* addTextRow(vgui_widget* parent, AppState& app, const char* l
     vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
-    vgui_widget_set_gap(row, 5);
+    vgui_widget_set_gap(row, 4);
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_size(caption, 96, 22);
     vgui_widget_set_text_color(caption, kMuted);
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, 206, 22);
+    vgui_widget_set_size(edit, 228, 22);
     (void)app;
     gTexts.emplace_back();
     TextBinding* b = &gTexts.back();
@@ -2588,6 +2632,11 @@ int main(int argc, char** argv) {
     }
 
     if (vpUser.texture) vgui_texture_destroy(vpUser.texture);
+    if (gColorPicker) {
+        if (vgui_popup_active(ui) && vgui_popup_content(ui) == gColorPicker->widget()) vgui_popup_close(ui);
+        vgui_widget_destroy(gColorPicker->widget());
+        gColorPicker.reset();
+    }
     nativeSessionDestroy(app.nativeSession);
     app.nativeSession = nullptr;
     renderer.clearVegetationMesh();

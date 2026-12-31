@@ -21,6 +21,7 @@ target_include_directories(TreeGenStudio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(TreeGenStudio PRIVATE
     mr_core
     vgui::vgui
+    vgui::editor_kit
     glm::glm
     nlohmann_json::nlohmann_json
     SDL3::SDL3
