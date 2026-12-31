@@ -773,7 +773,7 @@ struct ChoiceBinding {
         if (!button || !get || labels.empty()) return;
         int idx = std::clamp(get(), 0, static_cast<int>(labels.size()) - 1);
         busy = true;
-        std::string text = labels[static_cast<size_t>(idx)] + "  ▾";
+        std::string text = labels[static_cast<size_t>(idx)] + "  ▼";
         vgui_widget_set_text(button, text.c_str());
         busy = false;
     }
@@ -859,9 +859,22 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
     (void)caption;
     vgui_widget* button = vgui_widget_add(row, VGUI_BUTTON, "");
     vgui_widget_set_size(button, 180, gRowH);
-    vgui_widget_set_min_size(button, 120, gRowH);
     vgui_widget_set_padding(button, 10, 2, 10, 2);
+    // 最小宽度按最长选项实测（含下拉箭头与左右各 10px padding），
+    // 面板被压窄时按钮收缩也不会截断选项文字。
+    float widestLabel = 0.0f;
+    {
+        vgui_context* bctx = vgui_widget_get_context(button);
+        const float bscale = bctx ? std::max(vgui_context_get_ui_scale(bctx), 0.01f) : 1.0f;
+        for (const auto& l : labels) {
+            const std::string t = l + "  ▼";
+            widestLabel = std::max(widestLabel, std::ceil(vgui_widget_measure_text(button, t.c_str()) / bscale));
+        }
+    }
+    const float minBtnW = std::max(120.0f, widestLabel + 24.0f);
+    vgui_widget_set_min_size(button, minBtnW, gRowH);
     vgui_widget_set_grow(button, 1.0f);
+    if (minBtnW > 180.0f) vgui_widget_set_size(button, minBtnW, gRowH);
     gChoices.emplace_back();
     ChoiceBinding* b = &gChoices.back();
     b->row = row;
@@ -1181,7 +1194,7 @@ struct Section {
 static std::deque<Section> gSections;
 
 static void updateSectionHeader(Section& s) {
-    std::string text = (s.open ? "▾ " : "▸ ") + s.title;
+    std::string text = (s.open ? "▼ " : "▶ ") + s.title;
     vgui_widget_set_text(s.header, text.c_str());
 }
 

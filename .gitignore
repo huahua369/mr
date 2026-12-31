@@ -371,3 +371,6 @@ vcpkg_installed/
 .screenshots/
 .github/
 .workbuddy/
+/docs/TreeGen/TreeGen.zip
+/docs/TreeGen/TreeGen.html
+/treegen/dist
