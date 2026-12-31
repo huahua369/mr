@@ -780,6 +780,34 @@ struct ChoiceBinding {
 };
 static std::deque<ChoiceBinding> gChoices;
 
+// —— 参数行标签列：按所有标签中实测最宽者统一列宽，避免固定 96px 在长标签或非整数缩放时截断文字 ——
+static std::vector<vgui_widget*> gCaptions;
+static float gCaptionWidth = 96.0f;
+
+static vgui_widget* addRowCaption(vgui_widget* row, const char* label) {
+    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
+    vgui_widget_set_size(caption, gCaptionWidth, 22);
+    vgui_widget_set_text_color(caption, kMuted);
+    gCaptions.push_back(caption);
+    return caption;
+}
+
+static void finalizeCaptionWidth() {
+    float need = 96.0f;
+    for (vgui_widget* c : gCaptions) {
+        if (!c) continue;
+        vgui_context* ctx = vgui_widget_get_context(c);
+        const float scale = ctx ? std::max(vgui_context_get_ui_scale(ctx), 0.01f) : 1.0f;
+        const char* text = vgui_widget_get_text(c);
+        const float w = text && *text ? vgui_widget_measure_text(c, text) / scale : 0.0f;
+        need = std::max(need, std::ceil(w) + 14.0f);
+    }
+    gCaptionWidth = std::min(need, 140.0f);
+    for (vgui_widget* c : gCaptions) {
+        if (c) vgui_widget_set_size(c, gCaptionWidth, 22);
+    }
+}
+
 static void onChoiceActivate(vgui_widget* menu, vgui_item_id item, void* user) {
     auto* b = static_cast<ChoiceBinding*>(user);
     if (!b || b->busy) return;
@@ -806,11 +834,12 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
     vgui_widget_set_gap(row, 4);
-    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 96, 22);
-    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* caption = addRowCaption(row, label);
+    (void)caption;
     vgui_widget* button = vgui_widget_add(row, VGUI_BUTTON, "");
-    vgui_widget_set_size(button, 228, 22);
+    vgui_widget_set_size(button, 180, 22);
+    vgui_widget_set_min_size(button, 120, 22);
+    vgui_widget_set_grow(button, 1.0f);
     gChoices.emplace_back();
     ChoiceBinding* b = &gChoices.back();
     b->row = row;
@@ -979,14 +1008,15 @@ static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char*
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
     vgui_widget_set_gap(row, 4);
-    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 96, 22);
-    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* caption = addRowCaption(row, label);
+    (void)caption;
     vgui_widget* swatch = vgui_widget_add(row, VGUI_BUTTON, nullptr);
     vgui_widget_set_size(swatch, 46, 22);
     vgui_widget_set_tooltip(swatch, "点击打开色盘");
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, 120, 22);
+    vgui_widget_set_size(edit, 150, 22);
+    vgui_widget_set_min_size(edit, 96, 22);
+    vgui_widget_set_grow(edit, 1.0f);
     gColors.emplace_back();
     ColorBinding* b = &gColors.back();
     b->row = row;
@@ -1011,20 +1041,27 @@ static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
     vgui_widget_set_gap(row, 4);
-    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 96, 22);
-    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* caption = addRowCaption(row, label);
+    (void)caption;
     const bool hasUnit = unit && *unit;
     vgui_widget* slider = nullptr;
     if (withSlider) {
         slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
         vgui_widget_set_size(slider, hasUnit ? 128.0f : 142.0f, 22);
+        vgui_widget_set_min_size(slider, 56, 22);
+        vgui_widget_set_grow(slider, 1.0f);
         vgui_widget_set_range(slider, lo, hi);
         vgui_widget_set_step(slider, step);
     }
-    // 数值框宽 72：可完整显示 “-0.000” 这类 6 字符负数（原先 54 会截断）。
+    // 数值框宽 72：可完整显示 “-0.000” 这类 6 字符负数；无滑块行改为自适应填充。
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
     vgui_widget_set_size(edit, withSlider ? 72.0f : 142.0f, 22.0f);
+    if (withSlider) {
+        vgui_widget_set_min_size(edit, 72, 22);
+    } else {
+        vgui_widget_set_min_size(edit, 120, 22);
+        vgui_widget_set_grow(edit, 1.0f);
+    }
     if (hasUnit) {
         vgui_widget* unitLabel = vgui_widget_add(row, VGUI_LABEL, unit);
         vgui_widget_set_size(unitLabel, 16, 22);
@@ -1089,11 +1126,12 @@ static TextBinding* addTextRow(vgui_widget* parent, AppState& app, const char* l
     vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(row, 4, 1, 4, 1);
     vgui_widget_set_gap(row, 4);
-    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 96, 22);
-    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* caption = addRowCaption(row, label);
+    (void)caption;
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, 228, 22);
+    vgui_widget_set_size(edit, 180, 22);
+    vgui_widget_set_min_size(edit, 120, 22);
+    vgui_widget_set_grow(edit, 1.0f);
     (void)app;
     gTexts.emplace_back();
     TextBinding* b = &gTexts.back();
@@ -2341,6 +2379,7 @@ int main(int argc, char** argv) {
     vgui_widget_set_size(btnGrid, 118, 26);
     vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, "重置视角");
     vgui_widget_set_size(btnFrame, 118, 26);
+    finalizeCaptionWidth();
     syncAllParams(app);
     updateModePanes(app);
     vgui_widget_on_event(btnCollapse, [](vgui_widget*, const vgui_event* e, void* user) {
