@@ -5,6 +5,7 @@
 //   nature/ -> growNature（asset=nature，含浆果/真菌/仙人掌/枯落物等）
 //   rocks/  -> growRock（asset=rock）
 // 未出现在对应路径白名单中的配方键即使可写也不会影响输出。
+// 例外：nature 路径的 fruit / bloom 来自本仓库 fork（huahua369/treegen-native）的游戏阶段参数。
 #pragma once
 #include <algorithm>
 #include <iterator>
@@ -50,9 +51,9 @@ inline bool nativePathAllows(NativePath path, std::string_view key) {
         }
         case NativePath::Nature: {
             static constexpr std::string_view kKeys[] = {
-                "bladeCount", "bladeScale", "branchCount", "height", "leaf", "lean", "resolution", "roughness",
-                "seed", "spread", "stemCount", "stemThickness", "subBranches", "tips", "variant", "variation",
-                "veins",
+                "bladeCount", "bladeScale", "bloom", "branchCount", "fruit", "height", "leaf", "lean",
+                "resolution", "roughness", "seed", "spread", "stemCount", "stemThickness", "subBranches", "tips",
+                "variant", "variation", "veins",
             };
             return std::ranges::find(kKeys, key) != std::end(kKeys);
         }

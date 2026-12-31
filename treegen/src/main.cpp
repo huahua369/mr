@@ -305,6 +305,8 @@ static const std::vector<NativeParamDef>& nativeParamDefs() {
         choice("organ", "器官类型", gOrgan, { "native", "none", "flower", "fruit", "cone" });
         num("organDensity", "花果密度", gOrgan, 0.0f, 0.8f, 0.01f);
         num("organSize", "花果尺寸", gOrgan, 0.3f, 2.0f, 0.01f);
+        num("bloom", "开花占比", gOrgan, 0.0f, 1.0f, 0.01f);
+        num("fruit", "结果密度", gOrgan, 0.0f, 1.0f, 0.01f);
 
         integer("stemCount", "茎数", gHerb, 1.0f, 30.0f);
         num("stemThickness", "茎粗", gHerb, 0.005f, 0.5f, 0.001f, "m");
@@ -415,6 +417,8 @@ static bool nativeHasKey(const AppState& app, const std::string& key) {
     // 上游按 asset/plantKind 分派到 growTree/growPatch/growNature/growRock 四条路径，
     // 每条路径只读取 Recipe 的部分字段；不在当前路径白名单中的键改了也不会生效。
     if (!treegen::nativePathAllows(treegen::nativePathOf(app.nativeKind), key)) return false;
+    // fruit / bloom（fork 新增的游戏阶段参数）只对浆果类有意义：结果点集中在 nature/edible.cpp
+    if (key == "fruit" || key == "bloom") return app.nativeType == "berry";
     auto it = app.nativeHas.find(key);
     return it != app.nativeHas.end() && it->second;
 }
@@ -1340,7 +1344,9 @@ static void syncAllParams(AppState& app) {
         } else if (path != treegen::NativePath::Tree) {
             vgui_widget_set_visible(gOrganHint, 1);
             vgui_widget_set_text(gOrganHint, path == treegen::NativePath::Nature
-                ? "花果由原生配方固定；颜色请调「新梢颜色」"
+                ? (app.nativeType == "berry"
+                       ? "生长阶段：结果密度 0 为营养期；开花占比 1 为盛花期；成熟转色调「新梢颜色」"
+                       : "花果由原生配方固定；颜色请调「新梢颜色」")
                 : "花部由原生配方固定；颜色请调「新梢颜色」");
         } else {
             vgui_widget_set_visible(gOrganHint, 1);
