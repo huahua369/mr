@@ -98,6 +98,7 @@ struct AppState {
     int libraryFilter = 0; // 0 全部 1 阔叶 2 针叶 3 灌木 4 植株
     std::string searchQuery;
     std::vector<std::string> visibleNames;
+    std::vector<std::string> visibleKinds; // 与 visibleNames 一一对应（原生模式类别标签）
     bool libraryBusy = false; // 刷新列表时忽略 vgui 触发的选择通知
     bool cameraDrag = false;
     int dragButton = 1;
@@ -441,7 +442,34 @@ static const char* nativeKindZh(const std::string& kind) {
     if (kind == "crop") return "作物";
     if (kind == "grass") return "草类";
     if (kind == "nature") return "自然物";
+    if (kind == "fungus") return "真菌";
     if (kind == "rock") return "岩石";
+    return "植物";
+}
+
+// 上游 tg_species_kind 把真菌归入 nature（asset='nature'），这里按名称细分出 16 种真菌
+static bool isNativeFungus(const std::string& name) {
+    static const char* const keywords[] = {
+        "Agaric", "Porcini", "Chanterelle", "Morel", "Mushroom",
+        "Turkey Tail", "Ink Cap", "Puffball", "Elf Cup", "Earthstar",
+        "Lion", "Spindles", "Coral Fungus", "Deceiver", "Bird", "Sulphur Shelf"
+    };
+    for (const char* k : keywords)
+        if (name.find(k) != std::string::npos) return true;
+    return false;
+}
+
+// 中文搜索别名：让用户可用「蘑菇/真菌/岩石/花草」等词直接定位原生物种
+static const char* nativeKindSearchAliases(const std::string& kind) {
+    if (kind == "tree") return "乔木 树木 树";
+    if (kind == "shrub") return "灌木";
+    if (kind == "flower") return "花卉 花 花草";
+    if (kind == "fern") return "蕨类 蕨 花草";
+    if (kind == "crop") return "作物 农作物 花草";
+    if (kind == "grass") return "草类 草 花草";
+    if (kind == "nature") return "自然物 自然";
+    if (kind == "fungus") return "真菌 蘑菇 菌类 自然物 自然";
+    if (kind == "rock") return "岩石 石头 石块";
     return "植物";
 }
 
@@ -1665,7 +1693,8 @@ static void updateFilterChips(AppState& app) {
 }
 
 static std::string nativeKindOf(const std::string& name) {
-    for (const auto& s : nativeSpeciesCatalog()) if (s.name == name) return s.kind;
+    for (const auto& s : nativeSpeciesCatalog())
+        if (s.name == name) return s.kind == "nature" && isNativeFungus(name) ? "fungus" : s.kind;
     return "";
 }
 
@@ -1747,15 +1776,20 @@ static void refreshLibrary(AppState& app) {
     app.libraryBusy = true;
     vgui_list_clear(app.libraryList);
     app.visibleNames.clear();
+    app.visibleKinds.clear();
     const std::string query = lowerAscii(app.searchQuery);
     if (app.nativeMode) {
         for (const auto& s : nativeSpeciesCatalog()) {
             if (!nativeFilterPass(s.kind, app.libraryFilter)) continue;
+            const bool fungus = s.kind == "nature" && isNativeFungus(s.name);
+            const std::string tag = fungus ? "fungus" : s.kind;
             if (!query.empty()) {
-                std::string hay = lowerAscii(s.name + " " + s.kind);
+                std::string hay = lowerAscii(s.name + " " + s.kind + " "
+                    + presetZhName(s.name) + " " + nativeKindSearchAliases(tag));
                 if (hay.find(query) == std::string::npos) continue;
             }
             app.visibleNames.push_back(s.name);
+            app.visibleKinds.push_back(tag);
         }
     } else if (app.plantMode) {
         for (const auto& n : plantPresetNames()) app.visibleNames.push_back(n);
@@ -1776,14 +1810,28 @@ static void refreshLibrary(AppState& app) {
         }
     }
     for (size_t i = 0; i < app.visibleNames.size(); ++i) {
-        vgui_item_id id = vgui_list_add_item(app.libraryList,
-            presetZhName(app.visibleNames[i]), reinterpret_cast<void*>(i + 1));
         const std::string& n = app.visibleNames[i];
+        std::string label = presetZhName(n);
+        if (app.nativeMode && i < app.visibleKinds.size())
+            label = std::string("[") + nativeKindZh(app.visibleKinds[i]) + "] " + label;
+        vgui_item_id id = vgui_list_add_item(app.libraryList,
+            label.c_str(), reinterpret_cast<void*>(i + 1));
         bool selected = app.nativeMode ? (app.nativeSpecies == n)
             : ((!app.plantMode && app.recipe.name == n) || (app.plantMode && app.plant.recipe.name == n));
         if (selected) vgui_list_select(app.libraryList, id, 1);
     }
     app.libraryBusy = wasBusy;
+}
+
+// 键入走 VGUI_EVENT_TEXT，粘贴/撤销走 vgui_widget_on_text；统一入口并按文本去重，
+// 避免同一改动触发两条路径时重复重建 2137 项列表。
+static void onSearchTextChanged(vgui_widget* w, const char* text, void* user) {
+    (void)w;
+    auto* app = static_cast<AppState*>(user);
+    std::string next = text ? text : "";
+    if (next == app->searchQuery) return;
+    app->searchQuery = std::move(next);
+    refreshLibrary(*app);
 }
 
 static void selectSpecies(AppState& app, vgui_item_id item) {
@@ -2567,12 +2615,10 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnFrame, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type == VGUI_EVENT_CLICK) frameCamera(*static_cast<AppState*>(user));
     }, &app);
+    vgui_widget_on_text(app.searchEdit, onSearchTextChanged, &app);
     vgui_widget_on_event(app.searchEdit, [](vgui_widget* w, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_VALUE_CHANGED && e->type != VGUI_EVENT_TEXT) return;
-        auto* app = static_cast<AppState*>(user);
-        const char* text = vgui_widget_get_text(w);
-        app->searchQuery = text ? text : "";
-        refreshLibrary(*app);
+        onSearchTextChanged(w, vgui_widget_get_text(w), user);
     }, &app);
 
     // Custom viewport: paints the mr offscreen texture and drives orbit camera.
