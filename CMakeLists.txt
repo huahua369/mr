@@ -1215,6 +1215,27 @@ endif()
 # or the shared link fails on thread-local references. MSVC ignores this property.
 set_target_properties(mr_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# ---------------------------------------------------------------------------
+# treegen-native — the original TreeGen as a C++ library, plus its PBR
+# material module (treegen_pbr). Only the libraries and the PBR module are
+# built here; the samples and the JavaScript golden comparison stay off, and
+# the targets (treegen, treegen_pbr) are available to every mr target.
+# ---------------------------------------------------------------------------
+option(MR_TREEGEN_NATIVE "Build the treegen-native library and its PBR module" ON)
+if(MR_TREEGEN_NATIVE)
+  set(TREEGEN_SAMPLES OFF CACHE BOOL "" FORCE)
+  set(TREEGEN_TESTS OFF CACHE BOOL "" FORCE)
+  set(TREEGEN_PBR ON CACHE BOOL "" FORCE)
+  add_subdirectory(external/treegen-native)
+  if(MSVC)
+    # Upstream uk_blades.cpp leaves dead branches after an always-true guard in
+    # Debug and trips /W4 C4702; the submodule ships as-is, so quiet that one
+    # warning ID on the vendored core target only.
+    target_compile_options(treegen_core PRIVATE /wd4702)
+  endif()
+  message(STATUS "mr: treegen-native targets: treegen, treegen_pbr")
+endif()
+
 # TreeGenStudio: standalone tree/plant generator editor (also builds on its own
 # from treegen/CMakeLists.txt). Registered here so VS CMake presets pick it up
 # as a first-class launch target alongside mr_editor.
