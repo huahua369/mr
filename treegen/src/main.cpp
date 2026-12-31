@@ -2080,7 +2080,8 @@ int main(int argc, char** argv) {
 
     vgui_widget* left = vgui_widget_add(mainRow, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(left, VGUI_LAYOUT_COLUMN);
-    vgui_widget_set_size(left, 304, 600);
+    vgui_widget_set_size(left, 304, 0);
+    vgui_widget_set_align_self(left, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(left, 8, 8, 8, 8);
     vgui_widget_set_gap(left, 6);
     vgui_widget_set_background(left, kPanel2);
@@ -2089,6 +2090,8 @@ int main(int argc, char** argv) {
     styleRowEdit(app.searchEdit);
     vgui_edit_set_placeholder(app.searchEdit, "搜索物种…");
     app.libraryList = vgui_widget_add(left, VGUI_LIST, nullptr);
+    vgui_widget_set_grow(app.libraryList, 1.0f);
+    vgui_widget_set_align_self(app.libraryList, VGUI_ALIGN_STRETCH);
     vgui_widget_set_size(app.libraryList, 288, 600);
 
     app.viewportWidget = vgui_widget_add(mainRow, VGUI_CUSTOM, nullptr);
@@ -2098,7 +2101,8 @@ int main(int argc, char** argv) {
 
     vgui_widget* right = vgui_widget_add(mainRow, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(right, VGUI_LAYOUT_COLUMN);
-    vgui_widget_set_size(right, 384, 600);
+    vgui_widget_set_size(right, 384, 0);
+    vgui_widget_set_align_self(right, VGUI_ALIGN_STRETCH);
     vgui_widget_set_padding(right, 8, 8, 8, 8);
     vgui_widget_set_gap(right, 4);
     vgui_widget_set_background(right, kPanel2);
