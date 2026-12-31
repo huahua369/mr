@@ -1256,6 +1256,8 @@ struct Section {
     std::vector<vgui_widget*> rows;
 };
 static std::deque<Section> gSections;
+// 花果参数生效条件提示：native/none 时上游 treegen-native 不使用密度/尺寸/颜色
+static vgui_widget* gOrganHint = nullptr;
 
 static void updateSectionHeader(Section& s) {
     std::string text = (s.open ? "▼ " : "▶ ") + s.title;
@@ -1327,6 +1329,13 @@ static void syncAllParams(AppState& app) {
     for (auto& c : gChoices) c.sync();
     for (auto& c : gColors) c.sync();
     for (auto& t : gTexts) t.sync();
+    if (gOrganHint) {
+        const std::string organ = nativeTextVal(app, "organ");
+        const bool active = organ == "flower" || organ == "fruit" || organ == "cone";
+        vgui_widget_set_text(gOrganHint, active
+            ? "花果已启用：可调整密度/尺寸/颜色"
+            : "器官类型设为 flower/fruit/cone 才生效");
+    }
     for (auto& s : gSections) {
         if (!s.nativeOwned) continue;
         bool any = false;
@@ -2444,7 +2453,8 @@ int main(int argc, char** argv) {
             const std::string group = nativeParamDefs()[di].group;
             if (group != currentGroup) {
                 currentGroup = group;
-                const bool open = group == "基础" || group == "叶片形状" || group == "叶片与花果" || group == "树皮";
+                const bool open = group == "基础" || group == "叶片形状" || group == "花与果" ||
+                    group == "叶片与花果" || group == "树皮";
                 curSec = sectionFor(isMatGroup(group) ? matNative : shapeNative, group.c_str(), open);
             }
             auto vis = [&app, key]() { return nativeHasKey(app, key); };
@@ -2487,6 +2497,14 @@ int main(int argc, char** argv) {
                         setNativeText(app, d.key, d.options[static_cast<size_t>(idx)], true);
                     }, vis);
                 curSec->rows.push_back(c->row);
+                if (key == "organ") {
+                    gOrganHint = vgui_widget_add(curSec->content, VGUI_LABEL, "");
+                    ensureRowMetrics(gOrganHint);
+                    vgui_widget_set_size(gOrganHint, 340, gRowH);
+                    vgui_widget_set_align_self(gOrganHint, VGUI_ALIGN_STRETCH);
+                    vgui_widget_set_padding(gOrganHint, 4, 0, 4, 0);
+                    vgui_widget_set_text_color(gOrganHint, kMuted);
+                }
             } else if (kind == NKind::ChoiceNum) {
                 std::vector<std::string> opts = nativeParamDefs()[di].options;
                 ChoiceBinding* c = addChoiceRow(curSec->content, app, nativeParamDefs()[di].label.c_str(), opts,
