@@ -33,16 +33,19 @@
 #include <stb_image.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -60,6 +63,7 @@ constexpr uint32_t kMuted = kRgb(134, 156, 144);
 
 struct AppState {
     Recipe recipe = preset("European Oak");
+    Recipe baseRecipe = preset("European Oak"); // 当前物种预设（生长形态/恢复预设基线）
     PlantModel plant;
     bool plantMode = false;
     bool dirty = true;
@@ -68,6 +72,7 @@ struct AppState {
     bool showColliders = false;
     float windStrength = 0.55f;
     float windDir = 25.0f;
+    float detailLevel = 1.0f;
     float time = 0.0f;
     float fps = 60.0f;
     size_t renderedTriangles = 0;
@@ -83,12 +88,17 @@ struct AppState {
     int dragButton = 1;
     float dragLastX = 0.0f, dragLastY = 0.0f;
     // vgui widgets
+    vgui_context* ui = nullptr;
     vgui_widget* filterButtons[5]{};
     vgui_widget* libraryList = nullptr;
     vgui_widget* searchEdit = nullptr;
     vgui_widget* viewportWidget = nullptr;
     vgui_widget* statusLabel = nullptr;
     vgui_widget* statsLabel = nullptr;
+    vgui_widget* shapeTreePane = nullptr;
+    vgui_widget* shapePlantPane = nullptr;
+    vgui_widget* matTreePane = nullptr;
+    vgui_widget* matPlantPane = nullptr;
     mr::Renderer* renderer = nullptr;
     mr::Viewport* viewport = nullptr;
     std::vector<mr::LineVertex> sceneLines;
@@ -155,7 +165,7 @@ static bool loadPlantAtlas(const std::string& plantDir, const std::string& name,
 static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage,
     const std::vector<uint8_t>& barkTex, int barkW, int barkH,
     const std::vector<uint8_t>& leafTex, int leafW, int leafH,
-    const glm::vec4& underside, float height) {
+    const glm::vec4& underside, const glm::vec4& material, float height) {
     mr::VegetationMesh out;
     auto append = [&out](const Mesh& m, bool leaf, bool bark, bool useLeaf) {
         const uint32_t base = static_cast<uint32_t>(out.vertices.size());
@@ -184,6 +194,7 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
     out.leafWidth = static_cast<uint32_t>(leafW);
     out.leafHeight = static_cast<uint32_t>(leafH);
     out.underside = underside;
+    out.material = material;
     out.height = height;
     return out;
 }
@@ -222,21 +233,24 @@ static void rebuildSceneGeometry(AppState& app) {
         app.plant = generatePlant(app.plant.recipe);
         LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir, app.plant.recipe.name);
         mr::VegetationMesh vm = toVegetationMesh(app.plant.wood, app.plant.foliage,
-            {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), app.plant.recipe.height);
+            {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
+            glm::vec4(1.0f, 0.57f, 1.26f, 0.88f), app.plant.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "植株上传失败: " + error);
             return;
         }
         app.renderedTriangles = app.plant.triangleCount();
     } else {
-        TreeModel model = generateTree(app.recipe, 1.0f);
+        TreeModel model = generateTree(app.recipe, app.detailLevel);
         LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
         Vec3 under = app.recipe.underside;
         glm::vec4 underside(std::pow(under.x, 2.2f), std::pow(under.y, 2.2f),
                             std::pow(under.z, 2.2f), app.recipe.undersideMix);
+        glm::vec4 material(app.recipe.leafOpacity, app.recipe.leafRoughness,
+                           app.recipe.transmission, app.recipe.barkRoughness);
         mr::VegetationMesh vm = toVegetationMesh(model.wood, model.foliage,
             model.barkTex, model.barkTexW, model.barkTexH,
-            leaf.data, leaf.w, leaf.h, underside, app.recipe.height);
+            leaf.data, leaf.w, leaf.h, underside, material, app.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "树体上传失败: " + error);
             return;
@@ -300,35 +314,360 @@ static void exportCurrent(AppState& app, bool glb) {
     notify(app, ok ? ("已导出 " + path) : ("导出失败: " + error));
 }
 
-struct SliderBinding {
-    vgui_widget* widget = nullptr;
-    std::function<void(float)> apply;
-    float lo = 0.0f, hi = 1.0f;
-    void sync(float value) {
-        if (widget) vgui_widget_set_value(widget, std::clamp((value - lo) / (hi - lo), 0.0f, 1.0f));
+// —— 参数面板绑定：数字框 + 滑块双向同步、下拉、颜色、折叠分组 ——
+// 所有绑定存放在 std::deque 中，保证回调持有的指针在追加控件时不会失效。
+static void syncAllParams(AppState& app);
+
+struct ParamBinding {
+    vgui_widget* slider = nullptr;
+    vgui_widget* edit = nullptr;
+    std::function<float()> get;
+    std::function<void(float)> set;
+    float lo = 0.0f, hi = 1.0f, step = 0.01f;
+    int decimals = 2;
+    bool busy = false;
+    void writeEdit(float v) {
+        if (!edit) return;
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+        vgui_edit_set_text(edit, buf);
+    }
+    void sync() {
+        if (!get) return;
+        float v = std::clamp(get(), lo, hi);
+        busy = true;
+        if (slider) vgui_widget_set_value(slider, v);
+        writeEdit(v);
+        busy = false;
+    }
+    void commit(float v, bool rewriteEdit) {
+        if (!set) return;
+        v = std::clamp(v, lo, hi);
+        if (step > 0.0f) v = std::clamp(std::round(v / step) * step, lo, hi);
+        busy = true;
+        set(v);
+        busy = false;
+        if (slider) vgui_widget_set_value(slider, v);
+        if (rewriteEdit) writeEdit(v);
     }
 };
-static std::vector<SliderBinding> gSliders;
+static std::deque<ParamBinding> gParams;
 
-static void onSliderValue(vgui_widget*, float value, void* user) {
-    auto* binding = static_cast<SliderBinding*>(user);
-    if (binding && binding->apply) binding->apply(binding->lo + value * (binding->hi - binding->lo));
+static void onParamSlider(vgui_widget*, float value, void* user) {
+    auto* b = static_cast<ParamBinding*>(user);
+    if (!b || b->busy) return;
+    b->commit(value, true);
 }
 
-static void addParameterSlider(vgui_widget* parent, AppState& app, const char* label,
-    float lo, float hi, std::function<void(float)> apply, std::function<float()> get) {
+static void onParamEdit(vgui_widget* w, const vgui_event* e, void* user) {
+    auto* b = static_cast<ParamBinding*>(user);
+    if (!b || b->busy) return;
+    if (e->type == VGUI_EVENT_CANCEL) { b->sync(); return; }
+    const bool submit = e->type == VGUI_EVENT_SUBMIT;
+    const bool live = e->type == VGUI_EVENT_TEXT || e->type == VGUI_EVENT_VALUE_CHANGED;
+    if (!submit && !live) return;
+    const char* text = vgui_edit_get_text(w);
+    if (!text || !*text) return;
+    char* end = nullptr;
+    float v = std::strtof(text, &end);
+    if (end == text) return;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' && *end != '\r' && *end != '\n') return;
+    b->commit(v, submit);
+}
+
+struct ChoiceBinding {
+    vgui_widget* button = nullptr;
+    vgui_widget* menu = nullptr;
+    std::vector<std::string> labels;
+    std::function<int()> get;
+    std::function<void(int)> set;
+    bool busy = false;
+    void sync() {
+        if (!button || !get || labels.empty()) return;
+        int idx = std::clamp(get(), 0, static_cast<int>(labels.size()) - 1);
+        busy = true;
+        std::string text = labels[static_cast<size_t>(idx)] + "  ▾";
+        vgui_widget_set_text(button, text.c_str());
+        busy = false;
+    }
+};
+static std::deque<ChoiceBinding> gChoices;
+
+static void onChoiceActivate(vgui_widget* menu, vgui_item_id item, void* user) {
+    auto* b = static_cast<ChoiceBinding*>(user);
+    if (!b || b->busy) return;
+    intptr_t idx = reinterpret_cast<intptr_t>(vgui_menu_get_item_user(menu, item));
+    if (idx < 0 || idx >= static_cast<intptr_t>(b->labels.size())) return;
+    b->busy = true;
+    if (b->set) b->set(static_cast<int>(idx));
+    b->busy = false;
+    b->sync();
+}
+
+static void onChoiceButton(vgui_widget*, const vgui_event* e, void* user) {
+    auto* b = static_cast<ChoiceBinding*>(user);
+    if (!b || !b->menu || e->type != VGUI_EVENT_CLICK) return;
+    vgui_menu_open_below(b->menu, b->button);
+}
+
+static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const char* label,
+    std::vector<std::string> labels, std::function<int()> get, std::function<void(int)> set) {
     vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
-    vgui_widget_set_padding(row, 4, 2, 4, 2);
-    vgui_widget_set_gap(row, 8);
+    vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+    vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_padding(row, 4, 1, 4, 1);
+    vgui_widget_set_gap(row, 5);
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, 96, 22);
+    vgui_widget_set_size(caption, 104, 22);
     vgui_widget_set_text_color(caption, kMuted);
-    vgui_widget* slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
-    vgui_widget_set_size(slider, 180, 22);
-    gSliders.push_back({ slider, [&app, apply](float v) { apply(v); app.dirty = true; }, lo, hi });
-    gSliders.back().sync(get());
-    vgui_widget_on_value(slider, onSliderValue, &gSliders.back());
+    vgui_widget* button = vgui_widget_add(row, VGUI_BUTTON, "");
+    vgui_widget_set_size(button, 206, 22);
+    gChoices.emplace_back();
+    ChoiceBinding* b = &gChoices.back();
+    b->button = button;
+    b->labels = std::move(labels);
+    b->get = std::move(get);
+    b->set = std::move(set);
+    b->menu = vgui_widget_create(app.ui, VGUI_MENU, nullptr);
+    for (size_t i = 0; i < b->labels.size(); ++i) {
+        vgui_item_id id = vgui_menu_add_item(b->menu, b->labels[i].c_str());
+        vgui_menu_set_item_user(b->menu, id, reinterpret_cast<void*>(i));
+    }
+    vgui_menu_on_activate(b->menu, onChoiceActivate, b);
+    vgui_widget_on_event(button, onChoiceButton, b);
+    b->sync();
+    return b;
+}
+
+static bool parseHexColor(const char* text, Vec3& out) {
+    if (!text) return false;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (*text == '#') ++text;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    int digits[6];
+    int n = 0;
+    while (n < 6 && nib(text[n]) >= 0) { digits[n] = nib(text[n]); ++n; }
+    if ((n != 3 && n != 6) || text[n] != '\0') return false;
+    if (n == 3) {
+        for (int i = 0; i < 3; ++i) {
+            digits[i * 2] = digits[i * 2 + 1] = digits[i];
+        }
+    }
+    out = Vec3((digits[0] * 16 + digits[1]) / 255.0f,
+               (digits[2] * 16 + digits[3]) / 255.0f,
+               (digits[4] * 16 + digits[5]) / 255.0f);
+    return true;
+}
+
+struct ColorBinding {
+    vgui_widget* swatch = nullptr;
+    vgui_widget* edit = nullptr;
+    vgui_widget* menu = nullptr;
+    std::function<Vec3()> get;
+    std::function<void(const Vec3&)> set;
+    bool busy = false;
+    void sync() {
+        if (!get) return;
+        Vec3 c = get();
+        int r = static_cast<int>(std::lround(std::clamp(c.x, 0.0f, 1.0f) * 255.0f));
+        int g = static_cast<int>(std::lround(std::clamp(c.y, 0.0f, 1.0f) * 255.0f));
+        int b = static_cast<int>(std::lround(std::clamp(c.z, 0.0f, 1.0f) * 255.0f));
+        busy = true;
+        if (swatch) vgui_widget_set_background(swatch, kRgb(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b)));
+        if (edit) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", r, g, b);
+            vgui_edit_set_text(edit, buf);
+        }
+        busy = false;
+    }
+};
+static std::deque<ColorBinding> gColors;
+
+static void onColorMenuActivate(vgui_widget* menu, vgui_item_id item, void* user) {
+    auto* b = static_cast<ColorBinding*>(user);
+    if (!b || b->busy) return;
+    Vec3 c;
+    if (!parseHexColor(vgui_menu_get_item_text(menu, item), c)) return;
+    b->busy = true;
+    if (b->set) b->set(c);
+    b->busy = false;
+    b->sync();
+}
+
+static void onColorSwatchClick(vgui_widget*, const vgui_event* e, void* user) {
+    auto* b = static_cast<ColorBinding*>(user);
+    if (!b || !b->menu || e->type != VGUI_EVENT_CLICK) return;
+    vgui_menu_open_below(b->menu, b->swatch);
+}
+
+static void onColorEdit(vgui_widget* w, const vgui_event* e, void* user) {
+    auto* b = static_cast<ColorBinding*>(user);
+    if (!b || b->busy) return;
+    if (e->type == VGUI_EVENT_CANCEL) { b->sync(); return; }
+    const bool submit = e->type == VGUI_EVENT_SUBMIT;
+    const bool live = e->type == VGUI_EVENT_TEXT || e->type == VGUI_EVENT_VALUE_CHANGED;
+    if (!submit && !live) return;
+    Vec3 c;
+    if (!parseHexColor(vgui_edit_get_text(w), c)) return;
+    b->busy = true;
+    if (b->set) b->set(c);
+    b->busy = false;
+    if (submit) b->sync();
+    else if (b->swatch) {
+        int r = static_cast<int>(std::lround(c.x * 255.0f));
+        int g = static_cast<int>(std::lround(c.y * 255.0f));
+        int bl = static_cast<int>(std::lround(c.z * 255.0f));
+        vgui_widget_set_background(b->swatch, kRgb(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(bl)));
+    }
+}
+
+static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char* label,
+    std::function<Vec3()> get, std::function<void(const Vec3&)> set) {
+    vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+    vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+    vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+    vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_padding(row, 4, 1, 4, 1);
+    vgui_widget_set_gap(row, 5);
+    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
+    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* swatch = vgui_widget_add(row, VGUI_BUTTON, nullptr);
+    vgui_widget_set_size(swatch, 46, 22);
+    vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
+    vgui_widget_set_size(edit, 98, 22);
+    gColors.emplace_back();
+    ColorBinding* b = &gColors.back();
+    b->swatch = swatch;
+    b->edit = edit;
+    b->get = std::move(get);
+    b->set = std::move(set);
+    b->menu = vgui_widget_create(app.ui, VGUI_MENU, nullptr);
+    static const char* kPalette[] = {
+        "#8e887a", "#70604b", "#d4cec2", "#b9aa8c", "#81604b", "#895640",
+        "#4d6f2f", "#a4ba55", "#285342", "#7aa68a", "#c3ce98", "#d8ebbc",
+        "#658438", "#c7d46d", "#e5b149", "#c43e16", "#ffffff", "#000000"
+    };
+    for (const char* hex : kPalette) {
+        vgui_item_id id = vgui_menu_add_item(b->menu, hex);
+        (void)id;
+    }
+    vgui_menu_on_activate(b->menu, onColorMenuActivate, b);
+    vgui_widget_on_event(swatch, onColorSwatchClick, b);
+    vgui_widget_on_event(edit, onColorEdit, b);
+    b->sync();
+    return b;
+}
+
+static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char* label,
+    float lo, float hi, float step, std::function<float()> get, std::function<void(float)> set,
+    const char* unit = nullptr, bool withSlider = true) {
+    (void)app;
+    vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+    vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+    vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+    vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_padding(row, 4, 1, 4, 1);
+    vgui_widget_set_gap(row, 5);
+    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
+    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* slider = nullptr;
+    if (withSlider) {
+        slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
+        vgui_widget_set_size(slider, 142, 22);
+        vgui_widget_set_range(slider, lo, hi);
+        vgui_widget_set_step(slider, step);
+    }
+    vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
+    vgui_widget_set_size(edit, withSlider ? 54.0f : 142.0f, 22.0f);
+    if (unit && *unit) {
+        vgui_widget* unitLabel = vgui_widget_add(row, VGUI_LABEL, unit);
+        vgui_widget_set_size(unitLabel, 16, 22);
+        vgui_widget_set_text_color(unitLabel, kMuted);
+    }
+    gParams.emplace_back();
+    ParamBinding* b = &gParams.back();
+    b->slider = slider;
+    b->edit = edit;
+    b->get = std::move(get);
+    b->set = std::move(set);
+    b->lo = lo;
+    b->hi = hi;
+    b->step = step;
+    if (step >= 1.0f) b->decimals = 0;
+    else if (step >= 0.1f) b->decimals = 1;
+    else if (step >= 0.01f) b->decimals = 2;
+    else b->decimals = 3;
+    b->sync();
+    if (slider) vgui_widget_on_value(slider, onParamSlider, b);
+    vgui_widget_on_event(edit, onParamEdit, b);
+    return b;
+}
+
+struct Section {
+    vgui_widget* header = nullptr;
+    vgui_widget* content = nullptr;
+    std::string title;
+    bool open = true;
+};
+static std::deque<Section> gSections;
+
+static void updateSectionHeader(Section& s) {
+    std::string text = (s.open ? "▾ " : "▸ ") + s.title;
+    vgui_widget_set_text(s.header, text.c_str());
+}
+
+static void onSectionClick(vgui_widget*, const vgui_event* e, void* user) {
+    if (e->type != VGUI_EVENT_CLICK) return;
+    auto* s = static_cast<Section*>(user);
+    s->open = !s->open;
+    vgui_widget_set_visible(s->content, s->open ? 1 : 0);
+    updateSectionHeader(*s);
+}
+
+static vgui_widget* addSection(vgui_widget* parent, const char* title, bool open = true) {
+    vgui_widget* header = vgui_widget_add(parent, VGUI_BUTTON, nullptr);
+    vgui_widget_set_size(header, 340, 26);
+    vgui_widget_set_min_size(header, 160, 26);
+    vgui_widget_set_align_self(header, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_background(header, kRgb(31, 46, 42));
+    vgui_widget_set_text_color(header, kAccent);
+    vgui_widget* content = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+    vgui_widget_set_layout(content, VGUI_LAYOUT_COLUMN);
+    vgui_widget_set_align_items(content, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_align_self(content, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_padding(content, 2, 2, 2, 4);
+    vgui_widget_set_gap(content, 1);
+    vgui_widget_set_background(content, kRgb(22, 33, 30));
+    vgui_widget_set_visible(content, open ? 1 : 0);
+    gSections.push_back({header, content, title, open});
+    Section* s = &gSections.back();
+    updateSectionHeader(*s);
+    vgui_widget_on_event(header, onSectionClick, s);
+    return content;
+}
+
+static void syncAllParams(AppState& app) {
+    (void)app;
+    for (auto& b : gParams) b.sync();
+    for (auto& c : gChoices) c.sync();
+    for (auto& c : gColors) c.sync();
+}
+
+static void updateModePanes(AppState& app) {
+    if (app.shapeTreePane) vgui_widget_set_visible(app.shapeTreePane, app.plantMode ? 0 : 1);
+    if (app.shapePlantPane) vgui_widget_set_visible(app.shapePlantPane, app.plantMode ? 1 : 0);
+    if (app.matTreePane) vgui_widget_set_visible(app.matTreePane, app.plantMode ? 0 : 1);
+    if (app.matPlantPane) vgui_widget_set_visible(app.matPlantPane, app.plantMode ? 1 : 0);
 }
 
 // mr::Renderer::initialize always queues a glTF scene; give it a valid empty
@@ -541,6 +880,55 @@ static int runSelftest(const std::string& fontSpec) {
                 g.stage.c_str(), g.height, g.radius, g.mature, habitOk);
     ok = ok && habitOk;
     {
+        // 参数生效性：修改 Recipe 字段后几何/树皮必须变化，防止 UI 参数空转
+        Recipe base = preset("White Oak");
+        TreeModel m0 = generateTree(base, 1.0f);
+        auto posDiff = [](const Mesh& a, const Mesh& b) -> float {
+            if (a.vertices.size() != b.vertices.size()) return 1e9f;
+            float d = 0.0f;
+            for (size_t i = 0; i < a.vertices.size(); ++i)
+                d = std::max(d, glm::length(a.vertices[i].pos - b.vertices[i].pos));
+            return d;
+        };
+        auto colDiff = [](const Mesh& a, const Mesh& b) -> float {
+            if (a.vertices.size() != b.vertices.size()) return 1e9f;
+            float d = 0.0f;
+            for (size_t i = 0; i < a.vertices.size(); ++i)
+                d = std::max(d, glm::length(a.vertices[i].color - b.vertices[i].color));
+            return d;
+        };
+        Recipe rh = base; rh.height *= 1.5f;
+        bool pHeight = generateTree(rh, 1.0f).bounds.max.y > m0.bounds.max.y * 1.15f;
+        Recipe rn = base; rn.trunkNoise = 1.5f;
+        bool pNoise = posDiff(m0.wood, generateTree(rn, 1.0f).wood) > 0.01f;
+        Recipe rc = base; rc.curveRes = 1.6f; rc.ringRes = 1.4f;
+        bool pRes = generateTree(rc, 1.0f).wood.vertices.size() > m0.wood.vertices.size();
+        Recipe rll = base; rll.leafLow = 40.0f;
+        bool pLeafLow = generateTree(rll, 1.0f).foliage.vertices.size() < m0.foliage.vertices.size();
+        Recipe rlh = base; rlh.leafHigh = 40.0f;
+        bool pLeafHigh = generateTree(rlh, 1.0f).foliage.vertices.size() < m0.foliage.vertices.size();
+        Recipe rp = base; rp.barkStyle = BarkStyle::Plain;
+        bool pPlain = generateTree(rp, 1.0f).barkTex.empty();
+        Recipe rr = base; rr.barkRes = 256;
+        TreeModel mr = generateTree(rr, 1.0f);
+        bool pBarkRes = mr.barkTexW == 256 && mr.barkTexH == 256 && !mr.barkTex.empty();
+        Recipe rbs = base; rbs.barkStyle = BarkStyle::Paper;
+        bool pBarkStyle = !generateTree(rbs, 1.0f).barkTex.empty() && !m0.barkTex.empty() &&
+                          generateTree(rbs, 1.0f).barkTex != m0.barkTex;
+        Recipe ra = base; ra.autumn = 1.0f;
+        bool pAutumn = colDiff(m0.foliage, generateTree(ra, 1.0f).foliage) > 0.05f;
+        Recipe rls = base; rls.leafShape = LeafShape::Needle;
+        bool pLeafShape = posDiff(m0.foliage, generateTree(rls, 1.0f).foliage) > 0.005f;
+        Recipe rlf = base; rlf.leafFold = 0.5f; rlf.leafCurl = 0.3f;
+        bool pLeafDeform = posDiff(m0.foliage, generateTree(rlf, 1.0f).foliage) > 0.002f;
+        bool paramsOk = pHeight && pNoise && pRes && pLeafLow && pLeafHigh && pPlain &&
+                        pBarkRes && pBarkStyle && pAutumn && pLeafShape && pLeafDeform;
+        std::printf("参数生效: 高度=%d 主干噪声=%d 细分=%d 叶下限=%d 叶上限=%d 树皮关=%d 树皮分辨率=%d 树皮样式=%d 秋季=%d 叶形=%d 叶形变=%d\n",
+                    pHeight, pNoise, pRes, pLeafLow, pLeafHigh, pPlain, pBarkRes, pBarkStyle,
+                    pAutumn, pLeafShape, pLeafDeform);
+        ok = ok && paramsOk;
+    }
+    {
         auto allFinitePlant = [](const Mesh& m) {
             for (const auto& v : m.vertices) {
                 auto fin = [](float x) { return std::isfinite(x); };
@@ -631,8 +1019,10 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
         app.recipe.species = app.plant.recipe.name;
         app.recipe.height = app.plant.recipe.height;
     } else {
-        app.recipe = preset(name);
+        app.baseRecipe = preset(name);
+        app.recipe = app.baseRecipe;
     }
+    syncAllParams(app);
     frameCamera(app);
     app.dirty = true;
     notify(app, "已切换物种: " + std::string(presetZhName(name)));
@@ -645,6 +1035,27 @@ int main(int argc, char** argv) {
     bool selftest = false;
     for (const auto& a : args) if (a == "--selftest") selftest = true;
     if (selftest) return runSelftest("Segoe UI,Microsoft YaHei,Tahoma,Arial");
+    // --dumpbark <dir>：导出各树种烘焙树皮贴图为 PPM，便于核对纹理（诊断用）
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] != "--dumpbark" || i + 1 >= args.size()) continue;
+        std::filesystem::create_directories(args[i + 1]);
+        for (const auto& name : presetNames()) {
+            Recipe r = preset(name);
+            TreeModel m = generateTree(r, 1.0f);
+            if (m.barkTex.empty()) continue;
+            std::string fn = args[i + 1] + "/bark_" + name + ".ppm";
+            for (auto& c : fn) if (c == ' ') c = '_';
+            std::ofstream f(fn, std::ios::binary);
+            f << "P6\n" << m.barkTexW << " " << m.barkTexH << "\n255\n";
+            for (size_t p = 0; p + 3 < m.barkTex.size(); p += 4) {
+                f.put(static_cast<char>(m.barkTex[p]));
+                f.put(static_cast<char>(m.barkTex[p + 1]));
+                f.put(static_cast<char>(m.barkTex[p + 2]));
+            }
+        }
+        std::cout << "bark dumped to " << args[i + 1] << "\n";
+        return 0;
+    }
 
     // ---- vgui backend: window + SDL_GPUDevice ----
     app_mgr* backend = new app_mgr();
@@ -764,38 +1175,358 @@ int main(int argc, char** argv) {
 
     vgui_widget* right = vgui_widget_add(mainRow, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(right, VGUI_LAYOUT_COLUMN);
-    vgui_widget_set_size(right, 336, 600);
-    vgui_widget_set_padding(right, 10, 10, 10, 10);
-    vgui_widget_set_gap(right, 6);
+    vgui_widget_set_size(right, 384, 600);
+    vgui_widget_set_padding(right, 8, 8, 8, 8);
+    vgui_widget_set_gap(right, 4);
     vgui_widget_set_background(right, kPanel2);
-    vgui_widget* inspectorTitle = vgui_widget_add(right, VGUI_LABEL, "参数与统计");
+    vgui_widget* inspectorTitle = vgui_widget_add(right, VGUI_LABEL, "参数检查器");
     vgui_widget_set_text_color(inspectorTitle, kAccent);
     app.statsLabel = vgui_widget_add(right, VGUI_LABEL, "");
     vgui_widget_set_text_color(app.statsLabel, kMuted);
 
-    addParameterSlider(right, app, "树高 / 株高", 0.5f, 40.0f,
-        [&app](float v) { app.recipe.height = v; }, [&app] { return app.recipe.height; });
-    addParameterSlider(right, app, "冠幅 spread", 0.05f, 1.2f,
-        [&app](float v) { app.recipe.spread = v; }, [&app] { return app.recipe.spread; });
-    addParameterSlider(right, app, "主枝数", 3.0f, 90.0f,
-        [&app](float v) { app.recipe.branches = static_cast<int>(v); }, [&app] { return static_cast<float>(app.recipe.branches); });
-    addParameterSlider(right, app, "分叉数", 1.0f, 12.0f,
-        [&app](float v) { app.recipe.forks = static_cast<int>(v); }, [&app] { return static_cast<float>(app.recipe.forks); });
-    addParameterSlider(right, app, "叶尺寸", 0.05f, 1.0f,
-        [&app](float v) { app.recipe.leafSize = v; }, [&app] { return app.recipe.leafSize; });
-    addParameterSlider(right, app, "叶密度", 0.2f, 3.0f,
-        [&app](float v) { app.recipe.density = v; }, [&app] { return app.recipe.density; });
-    addParameterSlider(right, app, "弯曲 bend", 0.0f, 1.0f,
-        [&app](float v) { app.recipe.bend = v; }, [&app] { return app.recipe.bend; });
-    addParameterSlider(right, app, "风力", 0.0f, 2.0f,
-        [&app](float v) { app.windStrength = v; }, [&app] { return app.windStrength; });
+    app.ui = ui;
+    vgui_widget* tabs = vgui_widget_add(right, VGUI_TABVIEW, nullptr);
+    vgui_widget_set_grow(tabs, 1.0f);
+    vgui_widget_set_align_self(tabs, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_size(tabs, 368, 600);
+    auto makePage = [&ui]() {
+        vgui_widget* page = vgui_widget_create(ui, VGUI_PANEL, nullptr);
+        vgui_widget_set_layout(page, VGUI_LAYOUT_COLUMN);
+        vgui_widget_set_align_items(page, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_padding(page, 6, 6, 6, 6);
+        vgui_widget_set_gap(page, 4);
+        vgui_panel_set_scrollable(page, 0, 1);
+        return page;
+    };
+    vgui_widget* shapePage = makePage();
+    vgui_widget* matPage = makePage();
+    vgui_item_id shapeTab = vgui_tab_add(tabs, "形状", shapePage);
+    vgui_item_id matTab = vgui_tab_add(tabs, "材质", matPage);
+    vgui_tab_set_closeable(tabs, shapeTab, 0);
+    vgui_tab_set_closeable(tabs, matTab, 0);
 
-    vgui_widget* btnWind = vgui_widget_add(right, VGUI_BUTTON, "风效: 开");
-    vgui_widget_set_size(btnWind, 296, 28);
-    vgui_widget* btnGrid = vgui_widget_add(right, VGUI_BUTTON, "地面网格: 开");
-    vgui_widget_set_size(btnGrid, 296, 28);
-    vgui_widget* btnFrame = vgui_widget_add(right, VGUI_BUTTON, "重置视角 (F)");
-    vgui_widget_set_size(btnFrame, 296, 28);
+    auto tnum = [&app](vgui_widget* parent, const char* label, float Recipe::* member,
+        float lo, float hi, float step, const char* unit = nullptr, bool withSlider = true) {
+        addNumberRow(parent, app, label, lo, hi, step,
+            [&app, member]() { return app.recipe.*member; },
+            [&app, member](float v) { app.recipe.*member = v; app.dirty = true; },
+            unit, withSlider);
+    };
+    auto tcol = [&app](vgui_widget* parent, const char* label, Vec3 Recipe::* member) {
+        addColorRow(parent, app, label,
+            [&app, member]() { return app.recipe.*member; },
+            [&app, member](const Vec3& c) { app.recipe.*member = c; app.dirty = true; });
+    };
+    auto pnum = [&app](vgui_widget* parent, const char* label, float PlantRecipe::* member,
+        float lo, float hi, float step, const char* unit = nullptr, bool withSlider = true) {
+        addNumberRow(parent, app, label, lo, hi, step,
+            [&app, member]() { return app.plant.recipe.*member; },
+            [&app, member](float v) { app.plant.recipe.*member = v; app.dirty = true; },
+            unit, withSlider);
+    };
+    auto pcol = [&app](vgui_widget* parent, const char* label, Vec3 PlantRecipe::* member) {
+        addColorRow(parent, app, label,
+            [&app, member]() { return app.plant.recipe.*member; },
+            [&app, member](const Vec3& c) { app.plant.recipe.*member = c; app.dirty = true; });
+    };
+
+    auto makePane = [](vgui_widget* page) {
+        vgui_widget* pane = vgui_widget_add(page, VGUI_PANEL, nullptr);
+        vgui_widget_set_layout(pane, VGUI_LAYOUT_COLUMN);
+        vgui_widget_set_align_items(pane, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_align_self(pane, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_gap(pane, 3);
+        return pane;
+    };
+    auto addActionRow = [](vgui_widget* parent, const char* leftText, const char* rightText,
+        vgui_widget** outLeft, vgui_widget** outRight) {
+        vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+        vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+        vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_gap(row, 6);
+        vgui_widget_set_padding(row, 4, 2, 4, 2);
+        vgui_widget* a = vgui_widget_add(row, VGUI_BUTTON, leftText);
+        vgui_widget_set_size(a, 170, 26);
+        vgui_widget* b = vgui_widget_add(row, VGUI_BUTTON, rightText);
+        vgui_widget_set_size(b, 170, 26);
+        if (outLeft) *outLeft = a;
+        if (outRight) *outRight = b;
+    };
+
+    static const TreeHabit kHabitValues[] = { TreeHabit::Natural, TreeHabit::Sapling, TreeHabit::Old,
+        TreeHabit::Windswept, TreeHabit::Pollarded, TreeHabit::Pruned, TreeHabit::Storm, TreeHabit::Charred };
+    static const float kDetailValues[] = { 0.55f, 0.78f, 1.0f, 1.25f };
+    struct BarkChoice { BarkStyle style; const char* label; };
+    static const BarkChoice kBarkChoices[] = {
+        { BarkStyle::Furrowed, "沟裂 furrowed" },
+        { BarkStyle::Reticulate, "网状 reticulate" },
+        { BarkStyle::Plate, "片状 plate" },
+        { BarkStyle::Shaggy, "蓬松 shaggy" },
+        { BarkStyle::Scaly, "鳞片 scaly" },
+        { BarkStyle::Paper, "纸质 paper" },
+        { BarkStyle::Lace, "斑驳 lace / mottled" },
+        { BarkStyle::Fibrous, "纤维 fibrous" },
+        { BarkStyle::Lenticel, "皮孔 lenticel" },
+        { BarkStyle::Smooth, "平滑 smooth" },
+        { BarkStyle::Diamond, "菱形 diamond" },
+        { BarkStyle::Block, "块状 block" },
+        { BarkStyle::Cork, "软木 cork" },
+    };
+
+    // —— 形状页 · 树种 ——
+    vgui_widget* shapeTree = makePane(shapePage);
+    app.shapeTreePane = shapeTree;
+    {
+        std::vector<std::string> labels = { "自然生长 natural", "幼树 sapling", "老树 old", "风袭 windswept",
+            "截顶 pollarded", "修剪 pruned", "风暴 storm", "焦枯 charred" };
+        addChoiceRow(shapeTree, app, "生长形态", labels,
+            [&app]() { return static_cast<int>(app.recipe.habit); },
+            [&app](int idx) {
+                idx = std::clamp(idx, 0, 7);
+                app.recipe = applyHabit(app.baseRecipe, kHabitValues[idx]);
+                app.dirty = true;
+                syncAllParams(app);
+            });
+    }
+    addNumberRow(shapeTree, app, "种子", 0, 999999, 1,
+        [&app]() { return static_cast<float>(app.recipe.seed); },
+        [&app](float v) { app.recipe.seed = static_cast<uint32_t>(std::lround(v)); app.dirty = true; },
+        nullptr, false);
+    vgui_widget* btnCollapse = nullptr;
+    vgui_widget* btnReset = nullptr;
+    addActionRow(shapeTree, "全部折叠", "恢复预设", &btnCollapse, &btnReset);
+
+    {
+        vgui_widget* sec = addSection(shapeTree, "树干", true);
+        tnum(sec, "高度", &Recipe::height, 1.0f, 100.0f, 0.1f, "m");
+        addChoiceRow(sec, app, "高度模式", { "自然增长 natural", "遗产缩放 legacy" },
+            [&app]() { return app.recipe.heightMode; },
+            [&app](int idx) { app.recipe.heightMode = std::clamp(idx, 0, 1); app.dirty = true; });
+        tnum(sec, "基地半径", &Recipe::radius, 0.02f, 2.5f, 0.01f, "m");
+        tnum(sec, "弯曲", &Recipe::bend, 0.0f, 2.0f, 0.01f);
+        tnum(sec, "倾斜", &Recipe::lean, -1.0f, 1.0f, 0.01f);
+        tnum(sec, "主干噪声", &Recipe::trunkNoise, 0.0f, 2.0f, 0.01f);
+        tnum(sec, "噪声比例", &Recipe::trunkNoiseScale, 0.25f, 8.0f, 0.01f);
+        tnum(sec, "路径平滑", &Recipe::trunkSmooth, 0.0f, 1.0f, 0.01f);
+    }
+    {
+        vgui_widget* sec = addSection(shapeTree, "树根", false);
+        tnum(sec, "根颈外扩", &Recipe::flare, 0.0f, 2.5f, 0.01f);
+        tnum(sec, "地表根头", &Recipe::surfaceRoots, 0.0f, 1.0f, 0.01f);
+    }
+    {
+        vgui_widget* sec = addSection(shapeTree, "树枝", false);
+        addNumberRow(sec, app, "树枝数", 1.0f, 56.0f, 1.0f,
+            [&app]() { return static_cast<float>(app.recipe.branches); },
+            [&app](float v) { app.recipe.branches = static_cast<int>(std::lround(v)); app.dirty = true; });
+        addNumberRow(sec, app, "每枝分叉", 1.0f, 10.0f, 1.0f,
+            [&app]() { return static_cast<float>(app.recipe.forks); },
+            [&app](float v) { app.recipe.forks = static_cast<int>(std::lround(v)); app.dirty = true; });
+        tnum(sec, "冠层起始", &Recipe::start, 0.02f, 0.85f, 0.01f);
+        tnum(sec, "冠幅", &Recipe::spread, 0.05f, 1.5f, 0.01f);
+        tnum(sec, "主枝上扬", &Recipe::lift, 0.0f, 1.5f, 0.01f);
+        tnum(sec, "扭转", &Recipe::twist, 0.0f, 2.0f, 0.01f);
+        tnum(sec, "不规则度", &Recipe::irregularity, 0.0f, 2.0f, 0.01f);
+        tnum(sec, "末梢半径", &Recipe::tipRadius, 0.01f, 0.5f, 0.001f);
+    }
+    {
+        vgui_widget* sec = addSection(shapeTree, "枝叶", false);
+        tnum(sec, "叶密度", &Recipe::density, 0.0f, 1.8f, 0.01f);
+        tnum(sec, "最低叶片", &Recipe::leafLow, 0.0f, 100.0f, 1.0f, "%");
+        tnum(sec, "最高叶片", &Recipe::leafHigh, 0.0f, 100.0f, 1.0f, "%");
+        tnum(sec, "叶尺寸", &Recipe::leafSize, 0.04f, 0.8f, 0.01f);
+        addNumberRow(sec, app, "叶片不透明度", 0.0f, 100.0f, 1.0f,
+            [&app]() { return app.recipe.leafOpacity * 100.0f; },
+            [&app](float v) { app.recipe.leafOpacity = std::clamp(v / 100.0f, 0.0f, 1.0f); app.dirty = true; },
+            "%");
+        tnum(sec, "枝梢下垂", &Recipe::droop, 0.0f, 2.0f, 0.01f);
+        tnum(sec, "叶片扭转", &Recipe::leafTwist, -1.0f, 1.0f, 0.01f);
+        tnum(sec, "叶片折叠", &Recipe::leafFold, -0.45f, 0.65f, 0.01f);
+        tnum(sec, "叶片卷曲", &Recipe::leafCurl, -0.4f, 0.45f, 0.01f);
+        tnum(sec, "叶片杯状", &Recipe::leafCup, -0.45f, 0.55f, 0.01f);
+    }
+    {
+        vgui_widget* sec = addSection(shapeTree, "高级网格", false);
+        addChoiceRow(sec, app, "网格细节", { "移动端 mobile", "游戏 game", "均衡 balanced", "3D 特写 closeup" },
+            [&app]() {
+                int best = 2;
+                float bestD = 1e9f;
+                for (int i = 0; i < 4; ++i) {
+                    float d = std::fabs(app.detailLevel - kDetailValues[i]);
+                    if (d < bestD) { bestD = d; best = i; }
+                }
+                return best;
+            },
+            [&app](int idx) { app.detailLevel = kDetailValues[std::clamp(idx, 0, 3)]; app.dirty = true; });
+        tnum(sec, "沿曲线细分", &Recipe::curveRes, 0.25f, 2.0f, 0.01f);
+        tnum(sec, "环向细分", &Recipe::ringRes, 0.25f, 2.0f, 0.01f);
+    }
+    {
+        vgui_widget* sec = addSection(shapeTree, "场景与风效", false);
+        addNumberRow(sec, app, "风力", 0.0f, 2.0f, 0.01f,
+            [&app]() { return app.windStrength; },
+            [&app](float v) { app.windStrength = v; },
+            nullptr, true);
+        addNumberRow(sec, app, "风向", 0.0f, 360.0f, 1.0f,
+            [&app]() { return app.windDir; },
+            [&app](float v) { app.windDir = v; },
+            "°", true);
+    }
+
+    // —— 形状页 · 植株 ——
+    vgui_widget* shapePlant = makePane(shapePage);
+    app.shapePlantPane = shapePlant;
+    addNumberRow(shapePlant, app, "种子", 0, 999999, 1,
+        [&app]() { return static_cast<float>(app.plant.recipe.seed); },
+        [&app](float v) { app.plant.recipe.seed = static_cast<uint32_t>(std::lround(v)); app.dirty = true; },
+        nullptr, false);
+    vgui_widget* btnResetPlant = nullptr;
+    {
+        vgui_widget* row = vgui_widget_add(shapePlant, VGUI_PANEL, nullptr);
+        vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+        vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_gap(row, 6);
+        vgui_widget_set_padding(row, 4, 2, 4, 2);
+        btnResetPlant = vgui_widget_add(row, VGUI_BUTTON, "恢复植株预设");
+        vgui_widget_set_size(btnResetPlant, 200, 26);
+    }
+    {
+        vgui_widget* sec = addSection(shapePlant, "植株", true);
+        pnum(sec, "株高", &PlantRecipe::height, 0.01f, 5.0f, 0.01f, "m");
+        pnum(sec, "展幅", &PlantRecipe::spread, 0.1f, 2.5f, 0.01f);
+        pnum(sec, "花头尺寸", &PlantRecipe::size, 0.02f, 1.5f, 0.01f);
+        addNumberRow(sec, app, "花被数", 1.0f, 30.0f, 1.0f,
+            [&app]() { return static_cast<float>(app.plant.recipe.count); },
+            [&app](float v) { app.plant.recipe.count = static_cast<int>(std::lround(v)); app.dirty = true; });
+        addNumberRow(sec, app, "花茎数", 1.0f, 30.0f, 1.0f,
+            [&app]() { return static_cast<float>(app.plant.recipe.stems); },
+            [&app](float v) { app.plant.recipe.stems = static_cast<int>(std::lround(v)); app.dirty = true; });
+        pnum(sec, "基生叶长", &PlantRecipe::bladeLength, 0.05f, 2.0f, 0.01f);
+        pnum(sec, "基生叶宽", &PlantRecipe::bladeWidth, 0.002f, 0.2f, 0.001f);
+        pnum(sec, "茎高比例", &PlantRecipe::stature, 0.05f, 1.5f, 0.01f);
+        pnum(sec, "变化", &PlantRecipe::variation, 0.0f, 1.0f, 0.01f);
+        pnum(sec, "密度", &PlantRecipe::density, 0.2f, 3.0f, 0.01f);
+        pnum(sec, "倾斜", &PlantRecipe::lean, -0.6f, 0.6f, 0.01f);
+    }
+
+    // —— 材质页 · 树种 ——
+    vgui_widget* matTree = makePane(matPage);
+    app.matTreePane = matTree;
+    {
+        vgui_widget* sec = addSection(matTree, "树皮", true);
+        std::vector<std::string> barkLabels;
+        for (const auto& bc : kBarkChoices) barkLabels.emplace_back(bc.label);
+        addChoiceRow(sec, app, "树皮样式", barkLabels,
+            [&app]() {
+                for (size_t i = 0; i < std::size(kBarkChoices); ++i)
+                    if (kBarkChoices[i].style == app.recipe.barkStyle) return static_cast<int>(i);
+                return 0;
+            },
+            [&app](int idx) {
+                idx = std::clamp(idx, 0, static_cast<int>(std::size(kBarkChoices)) - 1);
+                app.recipe.barkStyle = kBarkChoices[idx].style;
+                app.dirty = true;
+            });
+        tcol(sec, "基础颜色", &Recipe::bark);
+        tcol(sec, "嫩树皮", &Recipe::youngBark);
+        tnum(sec, "树皮缩放", &Recipe::barkScale, 0.45f, 2.5f, 0.01f);
+        tnum(sec, "树皮凹凸", &Recipe::ridges, 0.1f, 2.0f, 0.01f);
+        tnum(sec, "树皮粗糙度", &Recipe::barkRoughness, 0.25f, 1.0f, 0.01f);
+    }
+    {
+        vgui_widget* sec = addSection(matTree, "树皮结构", false);
+        tnum(sec, "图案缩放", &Recipe::grooveScale, 0.4f, 2.5f, 0.01f);
+        tnum(sec, "沟槽深度", &Recipe::grooveDepth, 0.0f, 2.0f, 0.01f);
+        tnum(sec, "纹理倾斜", &Recipe::grainTilt, -0.5f, 0.5f, 0.01f);
+        tnum(sec, "风化", &Recipe::weathering, 0.0f, 1.0f, 0.01f);
+        tnum(sec, "地衣", &Recipe::lichen, 0.0f, 1.0f, 0.01f);
+        tnum(sec, "枝疤", &Recipe::scars, 0.0f, 1.0f, 0.01f);
+        tnum(sec, "粗糙基部", &Recipe::roughBase, 0.04f, 1.0f, 0.01f);
+        tnum(sec, "细枝平滑", &Recipe::twigSmooth, 0.0f, 1.0f, 0.01f);
+        addChoiceRow(sec, app, "纹理分辨率", { "256 px", "512 px" },
+            [&app]() { return app.recipe.barkRes >= 512 ? 1 : 0; },
+            [&app](int idx) { app.recipe.barkRes = idx == 0 ? 256 : 512; app.dirty = true; });
+    }
+    {
+        vgui_widget* sec = addSection(matTree, "叶片", false);
+        addChoiceRow(sec, app, "叶形", { "椭圆 oval", "橡叶 oak", "枫叶 maple", "针叶 needle",
+                "鳞叶 scale", "披针 lance", "圆叶 round", "复叶 compound" },
+            [&app]() { return std::clamp(static_cast<int>(app.recipe.leafShape), 0, 7); },
+            [&app](int idx) { app.recipe.leafShape = static_cast<LeafShape>(std::clamp(idx, 0, 7)); app.dirty = true; });
+        tcol(sec, "叶片颜色", &Recipe::leaf);
+        tcol(sec, "新梢颜色", &Recipe::tips);
+        addNumberRow(sec, app, "叶片不透明度", 0.0f, 100.0f, 1.0f,
+            [&app]() { return app.recipe.leafOpacity * 100.0f; },
+            [&app](float v) { app.recipe.leafOpacity = std::clamp(v / 100.0f, 0.0f, 1.0f); app.dirty = true; },
+            "%");
+        tnum(sec, "叶片粗糙度", &Recipe::leafRoughness, 0.0f, 1.0f, 0.01f);
+        tnum(sec, "透光强度", &Recipe::transmission, 0.0f, 3.0f, 0.01f);
+        addNumberRow(sec, app, "秋季进展", 0.0f, 100.0f, 1.0f,
+            [&app]() { return app.recipe.autumn * 100.0f; },
+            [&app](float v) { app.recipe.autumn = std::clamp(v / 100.0f, 0.0f, 1.0f); app.dirty = true; },
+            "%");
+        tcol(sec, "后期颜色", &Recipe::autumnColor);
+        tnum(sec, "叶片扭转", &Recipe::leafTwist, -1.0f, 1.0f, 0.01f);
+        tnum(sec, "叶片折叠", &Recipe::leafFold, -0.45f, 0.65f, 0.01f);
+        tnum(sec, "叶片卷曲", &Recipe::leafCurl, -0.4f, 0.45f, 0.01f);
+        tnum(sec, "叶片杯状", &Recipe::leafCup, -0.45f, 0.55f, 0.01f);
+    }
+    {
+        vgui_widget* sec = addSection(matTree, "叶背与透光", false);
+        tcol(sec, "叶背颜色", &Recipe::underside);
+        tnum(sec, "叶背混合", &Recipe::undersideMix, 0.0f, 1.0f, 0.01f);
+    }
+
+    // —— 材质页 · 植株 ——
+    vgui_widget* matPlant = makePane(matPage);
+    app.matPlantPane = matPlant;
+    {
+        vgui_widget* sec = addSection(matPlant, "植株材质", true);
+        pcol(sec, "叶片颜色", &PlantRecipe::leaf);
+        pcol(sec, "花/梢颜色", &PlantRecipe::tips);
+        pcol(sec, "花心颜色", &PlantRecipe::core);
+    }
+
+    vgui_widget* footer = vgui_widget_add(right, VGUI_PANEL, nullptr);
+    vgui_widget_set_layout(footer, VGUI_LAYOUT_ROW);
+    vgui_widget_set_align_self(footer, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_gap(footer, 5);
+    vgui_widget_set_padding(footer, 0, 2, 0, 0);
+    vgui_widget* btnWind = vgui_widget_add(footer, VGUI_BUTTON, "风效: 开");
+    vgui_widget_set_size(btnWind, 118, 26);
+    vgui_widget* btnGrid = vgui_widget_add(footer, VGUI_BUTTON, "网格: 开");
+    vgui_widget_set_size(btnGrid, 118, 26);
+    vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, "重置视角");
+    vgui_widget_set_size(btnFrame, 118, 26);
+    updateModePanes(app);
+    vgui_widget_on_event(btnCollapse, [](vgui_widget*, const vgui_event* e, void* user) {
+        if (e->type != VGUI_EVENT_CLICK) return;
+        auto* app = static_cast<AppState*>(user);
+        bool anyOpen = false;
+        for (auto& s : gSections) if (s.open) { anyOpen = true; break; }
+        for (auto& s : gSections) {
+            s.open = !anyOpen;
+            vgui_widget_set_visible(s.content, s.open ? 1 : 0);
+            updateSectionHeader(s);
+        }
+        notify(*app, anyOpen ? "已折叠全部分组" : "已展开全部分组");
+    }, &app);
+    auto onResetPreset = [](vgui_widget*, const vgui_event* e, void* user) {
+        if (e->type != VGUI_EVENT_CLICK) return;
+        auto* app = static_cast<AppState*>(user);
+        if (app->plantMode) {
+            app->plant.recipe = plantPreset(app->plant.recipe.name);
+            notify(*app, "已恢复植株预设");
+        } else {
+            app->recipe = app->baseRecipe;
+            notify(*app, "已恢复树种预设");
+        }
+        syncAllParams(*app);
+        frameCamera(*app);
+        app->dirty = true;
+    };
+    vgui_widget_on_event(btnReset, onResetPreset, &app);
+    vgui_widget_on_event(btnResetPlant, onResetPreset, &app);
 
     app.statusLabel = vgui_widget_add(root, VGUI_LABEL, "就绪");
     vgui_widget_set_size(app.statusLabel, 1200, 22);
@@ -818,11 +1549,14 @@ int main(int argc, char** argv) {
         else if (label && std::strcmp(label, "针叶") == 0) idx = 2;
         else if (label && std::strcmp(label, "灌木") == 0) idx = 3;
         else if (label && std::strcmp(label, "植株") == 0) idx = 4;
+        bool wasPlant = app->plantMode;
         app->plantMode = (idx == 4);
         app->libraryFilter = idx;
         for (int i = 0; i < 5; ++i)
             vgui_widget_set_background(app->filterButtons[i], i == idx ? kRgb(42, 96, 74) : kPanel2);
-        if (app->plantMode) app->plant.recipe = plantPreset(plantPresetNames().front());
+        if (app->plantMode && !wasPlant) app->plant.recipe = plantPreset(plantPresetNames().front());
+        updateModePanes(*app);
+        syncAllParams(*app);
         refreshLibrary(*app);
         frameCamera(*app);
         app->dirty = true;
@@ -832,7 +1566,10 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnSeed, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
-        app->recipe.seed = static_cast<uint32_t>(SDL_GetTicks() * 2654435761u % 999983u + 1u);
+        uint32_t seed = static_cast<uint32_t>(SDL_GetTicks() * 2654435761u % 999983u + 1u);
+        if (app->plantMode) app->plant.recipe.seed = seed;
+        else app->recipe.seed = seed;
+        syncAllParams(*app);
         app->dirty = true;
     }, &app);
     vgui_widget_on_event(btnGlb, [](vgui_widget*, const vgui_event* e, void* user) {
@@ -851,7 +1588,7 @@ int main(int argc, char** argv) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         app->showGrid = !app->showGrid;
-        vgui_widget_set_text(w, app->showGrid ? "地面网格: 开" : "地面网格: 关");
+        vgui_widget_set_text(w, app->showGrid ? "网格: 开" : "网格: 关");
         app->dirty = true;
     }, &app);
     vgui_widget_on_event(btnFrame, [](vgui_widget*, const vgui_event* e, void* user) {

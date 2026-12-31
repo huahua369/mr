@@ -6847,6 +6847,7 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
         }
     }
     vegetationUnderside_ = mesh.underside;
+    vegetationMaterial_ = mesh.material;
     vegetationVertexCount_ = static_cast<std::uint32_t>(mesh.vertices.size());
     vegetationIndexCount_ = static_cast<std::uint32_t>(mesh.indices.size());
     vegetationDraws_ = mesh.draws;
@@ -6860,6 +6861,7 @@ void Renderer::clearVegetationMesh()
     vegetationIndexBuffer_.reset();
     vegetationAtlas_.reset();
     vegetationUnderside_ = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
+    vegetationMaterial_ = glm::vec4(1.0f, 0.57f, 1.26f, 0.88f);
     vegetationVertexCount_ = 0;
     vegetationIndexCount_ = 0;
     vegetationDraws_.clear();
@@ -6917,6 +6919,7 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
             draw.isLeaf ? 1.0f : 0.0f);
         uniformsPS.cameraPosition = frameVS.cameraPosition;
         uniformsPS.underColour = vegetationUnderside_;
+        uniformsPS.materialParams = vegetationMaterial_;
         SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
         SDL_PushGPUFragmentUniformData(command, 0, &uniformsPS, sizeof(uniformsPS));
         SDL_DrawGPUIndexedPrimitives(renderPass, draw.indexCount, 1, draw.indexOffset, 0, 0);

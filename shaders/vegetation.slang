@@ -31,6 +31,7 @@ struct VegetationFramePS
     float4 fogParams;      // x: density, y: useBark, z: useLeaf, w: isLeaf
     float4 cameraPosition;
     float4 underColour;    // rgb: underside colour, w: undersideMix
+    float4 materialParams; // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
 };
 
 [[vk::binding(0, 3)]]
@@ -136,12 +137,6 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     const float3 camPos = framePS.cameraPosition.xyz;
     const float isLeaf = framePS.fogParams.w;
 
-    const float ndl = dot(N, L);
-    const float diffuse = max(0.0, ndl);
-    const float wrap = max(0.0, (ndl + 0.35) / 1.35);
-    const float hemi = 0.5 + 0.5 * N.y;
-    const float3 ambient = lerp(framePS.groundColor.rgb, framePS.skyColor.rgb, hemi) * 0.45;
-
     float3 baseCol = input.color.rgb;
     if (framePS.fogParams.z > 0.5)
     {
@@ -154,7 +149,7 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 #else
         const float4 leaf = atlasTex.Sample(atlasSampler, input.uv * float2(1.0, 0.5));
 #endif
-        if (leaf.a < 0.43)
+        if (leaf.a * framePS.materialParams.x < 0.43)
             discard;
         baseCol *= pow(leaf.rgb, float3(2.2, 2.2, 2.2));
         const float undersideMix = framePS.underColour.w;
@@ -168,23 +163,60 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
     else if (framePS.fogParams.y > 0.5)
     {
+        // Baked RGB bark albedo (original o_e texture: grooves / stains / flecks
+        // with slight warm-cool split). The luminance gradient drives a
+        // screen-space bump so grooves catch the sunlight like the original
+        // normal+ORM bark material instead of looking flat.
+        // Bark tiles repeat along the trunk (uv.y spans many tile heights).
+        // Wrap v within the bark half only: v*0.5+0.5 alone would send odd
+        // tiles into the leaf half of the atlas and band the trunk green.
+        const float2 barkUV = float2(input.uv.x, frac(input.uv.y) * 0.5 + 0.5);
+        float4 barkSample;
 #if defined(MR_VULKAN)
-        baseCol *= atlasTex.Sample(input.uv * float2(1.0, 0.5) + float2(0.0, 0.5)).rgb;
+        barkSample = atlasTex.Sample(barkUV);
 #else
-        baseCol *= atlasTex.Sample(atlasSampler,
-            input.uv * float2(1.0, 0.5) + float2(0.0, 0.5)).rgb;
+        barkSample = atlasTex.Sample(atlasSampler, barkUV);
 #endif
+        const float3 bark = barkSample.rgb;
+        baseCol *= bark;
+        const float bh = dot(bark, float3(0.299, 0.587, 0.114));
+        const float3 dpdx = ddx(input.worldPosition);
+        const float3 dpdy = ddy(input.worldPosition);
+        const float dhdx = ddx(bh);
+        const float dhdy = ddy(bh);
+        const float3 r1 = cross(dpdy, N);
+        const float3 r2 = cross(N, dpdx);
+        const float det = dot(dpdx, r1);
+        const float3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
+        N = normalize(abs(det) * N - 0.16 * grad);
     }
+
+    const float ndl = dot(N, L);
+    const float diffuse = max(0.0, ndl);
+    const float wrap = max(0.0, (ndl + 0.35) / 1.35);
+    const float hemi = 0.5 + 0.5 * N.y;
+    const float3 ambient = lerp(framePS.groundColor.rgb, framePS.skyColor.rgb, hemi) * 0.45;
     float3 lit = baseCol * (ambient + framePS.sunColor.rgb * lerp(diffuse, wrap, isLeaf));
+    const float3 V = normalize(camPos - input.worldPosition);
     if (isLeaf > 0.5)
     {
         // Original i1e leaf transmission: mix with sqrt luminance for the
         // soft backlit glow, combining back-face sun and view-aligned rim.
-        const float3 V = normalize(camPos - input.worldPosition);
+        // transmission slider scales the glow around the species default 1.26.
         const float3 transmitted = lerp(baseCol, sqrt(max(float3(0.0, 0.0, 0.0), baseCol)), 0.33);
-        const float back = 0.098 * max(0.0, -ndl) +
-                           0.024 * pow(max(0.0, -dot(V, L)), 4.0);
-        lit += transmitted * framePS.sunColor.rgb * back;
+        const float back = (0.098 * max(0.0, -ndl) +
+                            0.024 * pow(max(0.0, -dot(V, L)), 4.0)) *
+                           (framePS.materialParams.z / 1.26);
+        lit += transmitted * framePS.sunColor.rgb * max(0.0, back);
+    }
+    // Roughness drives a sun specular lobe: smooth bark / waxy leaves catch a
+    // highlight, rough bark and matte leaves stay diffuse.
+    {
+        const float roughness = saturate(isLeaf > 0.5 ? framePS.materialParams.y : framePS.materialParams.w);
+        const float3 H = normalize(L + V);
+        const float specPow = lerp(64.0, 4.0, roughness);
+        const float specInt = (isLeaf > 0.5 ? 0.05 : 0.12) * (1.0 - 0.85 * roughness);
+        lit += framePS.sunColor.rgb * (pow(max(0.0, dot(N, H)), specPow) * specInt);
     }
 
     const float dist = length(camPos - input.worldPosition);

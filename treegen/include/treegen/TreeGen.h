@@ -33,8 +33,10 @@ inline Vec3 radial(float angle) noexcept { return Vec3(std::cos(angle), 0.0f, st
 enum class TreeForm { Broadleaf, Conifer, Shrub };
 enum class LeafShape { Oval, Oak, Maple, Needle, Scale, Lance, Round, Compound };
 enum class TreeHabit { Natural, Sapling, Old, Windswept, Pollarded, Pruned, Storm, Charred };
-// 树皮纹理样式，对应原版 Gk()→Lk 样式表（reticulate 网状 / furrowed 沟壑）
-enum class BarkStyle { Plain, Reticulate, Furrowed };
+// 树皮纹理样式，对应原版 Gk()/s_e()/Lk 的 barkType（reticulate/plate/shaggy/scaly/paper/lace/fibrous/lenticel 等）
+enum class BarkStyle { Plain, Reticulate, Furrowed, Plate, Shaggy, Scaly, Paper, Lace, Fibrous, Lenticel, Smooth, Diamond, Block, Cork };
+BarkStyle barkStyleFromKey(const std::string& key);
+const char* barkStyleKey(BarkStyle style);
 // 叶缘形态，对应原版 margin 枚举（native/entire/serrate/double/scalloped/spiny/wavy）
 enum class LeafMargin { Native, Entire, Serrate, Double, Scalloped, Spiny, Wavy };
 
@@ -123,6 +125,31 @@ struct Recipe {
     float crownUpper = 1.0f;
     float crownFork = 1.0f;
     float crownTip = 0.0f;
+
+    // 树干/树根原版参数（Trunk/Roots 分组）
+    float trunkNoise = 0.0f;       // 主干噪声
+    float trunkNoiseScale = 4.0f;  // 噪声比例
+    float trunkSmooth = 1.0f;      // 路径平滑
+    float surfaceRoots = 0.0f;     // 地表根头
+    float grainTilt = 0.0f;        // 树皮纹理倾斜（原版 grainLean）
+    float weathering = 0.62f;      // 风化强度（原版 weathering）
+    float roughBase = 1.0f;        // 树皮粗糙基部（原版 roughBase）
+    float twigSmooth = 0.39f;      // 细枝平滑（原版 twigSmooth）
+    float barkRoughness = 0.88f;   // 树皮粗糙度（原版 roughness）
+    float curveRes = 1.0f;         // 沿曲线细分倍率
+    float ringRes = 1.0f;          // 环向细分倍率
+    float leafLow = 0.0f;          // 最低叶片百分比 0..100
+    float leafHigh = 100.0f;       // 最高叶片百分比 0..100
+    float leafOpacity = 1.0f;      // 叶片不透明度 0..1
+    float leafRoughness = 0.57f;   // 叶片粗糙度
+    float transmission = 1.26f;    // 透光强度
+    float autumn = 0.0f;           // 秋季进展 0..1（原版 autumn）
+    Vec3 autumnColor{0.72f, 0.36f, 0.08f}; // 后期秋色（原版 autumnColor）
+    int barkRes = 512;             // 树皮贴图分辨率（256/512）
+    int heightMode = 0;            // 0 = natural（按高度缩放冠幅/叶），1 = legacy
+    // 外观基线色（用于颜色选择器相对预设的染色比例）
+    Vec3 leafBase{0.0f};
+    Vec3 tipsBase{0.0f};
 
     BarkStyle barkStyle = BarkStyle::Plain;
     CrownProfile crown;
@@ -221,7 +248,7 @@ Recipe preset(const std::string& name);
 Recipe applyHabit(const Recipe& base, TreeHabit habit);
 GrowthResult simulateGrowth(const Recipe& recipe);
 Recipe modulateByGrowth(const Recipe& base, const GrowthResult& growth);
-TreeModel generateTree(const Recipe& recipe, float detail = 1.0f);
+TreeModel generateTree(const Recipe& recipe, float detail = 1.0f, bool bakeBark = true);
 LodChain buildLodChain(const Recipe& recipe, int levelCount = 3, float detail = 1.0f);
 Impostor bakeImpostor(const TreeModel& model, int size = 128);
 

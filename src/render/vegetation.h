@@ -45,6 +45,8 @@ struct VegetationMesh
     std::uint32_t leafWidth = 0;
     std::uint32_t leafHeight = 0;
     glm::vec4 underside{ 1.0f, 1.0f, 1.0f, 0.0f }; // rgb: underColour, a: undersideMix
+    // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
+    glm::vec4 material{ 1.0f, 0.57f, 1.26f, 0.88f };
     float height = 1.0f;
 };
 

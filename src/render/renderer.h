@@ -3083,6 +3083,7 @@ private:
     gpu::Buffer vegetationIndexBuffer_;
     gpu::Texture vegetationAtlas_;
     glm::vec4 vegetationUnderside_{ 1.0f, 1.0f, 1.0f, 0.0f };
+    glm::vec4 vegetationMaterial_{ 1.0f, 0.57f, 1.26f, 0.88f };
     std::uint32_t vegetationVertexCount_ = 0;
     std::uint32_t vegetationIndexCount_ = 0;
     std::vector<VegetationDraw> vegetationDraws_;

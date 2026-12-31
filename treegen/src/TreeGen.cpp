@@ -194,11 +194,12 @@ float leafLengthScale(LeafShape shape) noexcept {
     }
 }
 
-// —— 树皮纹理系统，对应原版 Gk()→Lk 样式表→o_e() 主纹理函数（§9）——
+// —— 树皮纹理系统，对应原版 Gk()/s_e()/Lk 样式表 → o_e() 主纹理函数（§9）——
 struct BarkSample {
     float relief = 0.0f;  // 几何位移量
     float groove = 0.0f;  // 沟槽明暗
     float stain = 0.0f;   // 色斑
+    float fleck = 0.0f;   // 碎片/剥落亮点
 };
 
 // 三角衰减，对应原版 Ik(a,b)=clamp01(1-|a-round(a)|/b)
@@ -207,41 +208,181 @@ float triFall(float a, float b) noexcept {
     return std::clamp(1.0f - std::fabs(a - std::round(a)) / b, 0.0f, 1.0f);
 }
 
-// reticulate/furrowed 树皮采样（Lk 样式表：across/along/forks/width/checks/rough）
-BarkSample barkSample(float u, float v, BarkStyle style, float grooveScale, float grooveDepth, int seed) {
-    float across = 16.0f, along = 6.0f, forks = 23.0f, width = 0.245f, checks = 0.28f, rough = 0.93f, netD = 2.0f;
-    if (style == BarkStyle::Furrowed) {
-        across = 18.0f; along = 5.0f; forks = 32.0f; width = 0.235f; checks = 0.24f; rough = 0.83f; netD = 0.0f;
+float clamp01(float v) noexcept { return std::clamp(v, 0.0f, 1.0f); }
+
+struct BarkLkParams {
+    float across, along, forks, width, checks, rough;
+};
+
+BarkSample barkSample(float u0, float v0, const Recipe& r, int seed) {
+    const float gs = std::max(0.2f, r.grooveScale);
+    const float gd = r.grooveDepth;
+    // 原版 Gk 前置扰动：drift/grain/chip/grit 四层噪声域扭曲 + grainLean 斜纹
+    float drift = smoothNoise(u0 * 5.0f, v0 * 3.0f, seed + 101) - 0.5f;
+    float grain = smoothNoise(u0 * 15.0f, v0 * 8.0f, seed + 103) - 0.5f;
+    float chip = smoothNoise(u0 * 47.0f, v0 * 31.0f, seed + 107) - 0.5f;
+    float grit = smoothNoise(u0 * 133.0f, v0 * 119.0f, seed + 109) - 0.5f;
+    float x = u0 + 0.061f * drift + 0.024f * grain + 0.009f * chip + 0.003f * grit;
+    x += r.grainTilt * std::sin(kTau * v0) / kTau;
+    float y = v0 + 0.058f * grain + 0.016f * chip + 0.005f * grit;
+    float grainW = smoothNoise(x * 83.0f, y * 14.0f, seed + 13) - 0.5f;
+    float face = smoothNoise(x * 24.0f, y * 5.0f, seed + 11);
+
+    float groove = 0.0f, relief = 0.0f, stain = 0.0f, fleck = 0.0f;
+    const BarkStyle style = r.barkStyle;
+
+    auto genericLk = [&](BarkStyle st) {
+        BarkLkParams p{16.0f, 6.0f, 23.0f, 0.245f, 0.28f, 0.93f};
+        if (st == BarkStyle::Furrowed) p = {18.0f, 5.0f, 32.0f, 0.235f, 0.24f, 0.83f};
+        else if (st == BarkStyle::Plate) p = {14.0f, 7.0f, 32.0f, 0.235f, 0.88f, 1.22f};
+        else if (st == BarkStyle::Shaggy) p = {17.0f, 3.0f, 34.0f, 0.19f, 0.24f, 0.83f};
+        else if (st == BarkStyle::Diamond) p = {13.0f, 5.0f, 16.0f, 0.29f, 0.24f, 0.83f};
+        else if (st == BarkStyle::Block) p = {10.0f, 7.0f, 23.0f, 0.235f, 0.91f, 1.22f};
+        else if (st == BarkStyle::Cork) p = {13.0f, 5.0f, 32.0f, 0.29f, 0.64f, 1.8f};
+        // 原版 Lk 物种覆盖表
+        if (r.name == "Aleppo Pine") p = {11.0f, 5.0f, 28.0f, 0.2f, 0.66f, 1.05f};
+        else if (r.name == "Douglas Fir") p = {10.0f, 3.0f, 26.0f, 0.29f, 0.16f, 1.18f};
+        else if (r.name == "Apricot Tree") p = {15.0f, 9.0f, 23.0f, 0.23f, 0.85f, 1.0f};
+        const bool diam = st == BarkStyle::Diamond;
+        const bool ret = st == BarkStyle::Reticulate;
+        const bool cork = st == BarkStyle::Cork;
+        const bool shag = st == BarkStyle::Shaggy;
+        const bool block = st == BarkStyle::Block;
+        const float m = std::max(1.0f, std::round(p.across / gs));
+        const float al = std::max(1.0f, std::round(p.along / gs));
+        const float h = std::max(1.0f, std::round(p.forks / gs));
+        const float T = p.rough * (0.15f * chip + 0.078f * grit + 0.16f * grainW);
+        const float E = smoothNoise(x * m, y * al, seed + 17) - 0.5f;
+        const float D = diam ? 3.0f * v0 : (ret ? 2.0f * v0 : 0.0f);
+        const float O = x * m + 0.94f * E + T + D + 0.33f * grain;
+        const float kDist = std::fabs(O - std::round(O));
+        const float A = p.width * (1.13f + 0.78f * grain + 0.52f * chip + 0.6f * grainW);
+        const float jf = clamp01(0.78f + 1.55f * (face - 0.5f) + 0.75f * chip);
+        const float Mg = clamp01(1.0f - kDist / std::max(1e-4f, A)) * jf;
+        const float Ng = clamp01(1.0f - std::fabs(kDist - A) / std::max(1e-4f, A)) * jf;
+        const float P = triFall(fract(x * h - D + 1.54f * grain - 0.83f * E + T), diam ? 0.53f : 0.41f) *
+                        clamp01((diam || ret ? 0.8f : 0.54f) - 1.23f * (face - 0.5f) + 0.62f * chip);
+        const float F = smoothNoise(x * m, (y + 0.016f * E) * (block ? 19.0f : 32.0f), seed + 19) +
+                        0.097f * grit + 0.09f * grainW;
+        const float Ic = triFall(F - 0.48f, block ? 0.15f : 0.105f) *
+                         clamp01((block ? 0.82f : 0.64f) + 1.08f * chip - 0.63f * grain);
+        const float L = std::max(Mg, std::max((diam || ret ? 0.97f : 0.63f) * P, p.checks * Ic));
+        const float ee = triFall(grainW + 0.19f * grit, 0.127f) * clamp01(0.5f + grain + chip);
+        groove = clamp01(L + (cork ? 0.42f : 0.2f) * ee);
+        const float z = (shag ? 0.43f : 0.18f) * Ng + 0.23f * grainW + 0.19f * E + 0.17f * p.rough * chip;
+        relief = gd * (z + 0.18f * (face - 0.5f) - 0.64f * groove);
+        stain = 0.17f * grain + 0.12f * drift + 0.12f * grainW + (block ? 0.23f * (F - 0.5f) : 0.0f);
+        fleck = shag ? Ng : Ic * p.checks;
+        if (r.name == "Douglas Fir") {
+            relief += gd * (0.17f * Ng - 0.21f * Mg);
+            fleck = clamp01(Ng + 0.45f * P);
+            stain += 0.17f * Ng - 0.18f * Mg;
+        }
+    };
+
+    switch (style) {
+        case BarkStyle::Reticulate:
+        case BarkStyle::Furrowed:
+        case BarkStyle::Plate:
+        case BarkStyle::Shaggy:
+        case BarkStyle::Diamond:
+        case BarkStyle::Block:
+        case BarkStyle::Cork:
+            genericLk(style);
+            break;
+        case BarkStyle::Scaly: {
+            // 原版 s_e case `scaly`：大片鳞片状剥落 + 横向裂隙
+            float w = smoothNoise(x * 11.0f, y * 3.0f, seed + 31) - 0.5f;
+            float e0 = drift + 0.26f * std::sin(w * kTau);
+            float t = fract(w + 0.39f * fract(e0) * fract(e0) + 0.22f * grain);
+            float T = std::max(triFall(t, 0.26f), 0.62f * triFall(fract(e0), 0.23f));
+            float E = 0.19f * grit + 0.17f * triFall(t - 0.32f, 0.31f);
+            float D = 0.14f * (smoothNoise(x * 2.0f, y * 2.0f, seed + 37) - 0.5f) * 2.0f;
+            groove = clamp01(T);
+            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
+            stain = D;
+            fleck = 0.0f;
+            break;
+        }
+        case BarkStyle::Paper: {
+            // 桦树纸质树皮：横向深色皮孔条带 + 细碎横向短线 + 大块暗斑
+            float bandN = smoothNoise(x * 5.0f, y * 28.0f, seed + 59);
+            float band = smoothstep(0.72f, 0.9f, bandN) * clamp01(0.5f + 0.5f * std::sin(y * kTau * 3.0f + x * 7.0f));
+            float fine = triFall(fract(y * 19.0f + 0.22f * smoothNoise(x * 3.0f, y * 3.0f, seed + 61)), 0.06f) *
+                         smoothstep(0.45f, 0.8f, smoothNoise(x * 13.0f, y * 4.0f, seed + 63));
+            float dark = smoothstep(0.62f, 0.82f, smoothNoise(x * 3.0f, y * 5.0f, seed + 67));
+            groove = clamp01(0.55f * band + 0.65f * fine + 0.45f * dark * dark);
+            relief = gd * (0.05f * (bandN - 0.5f) + 0.04f * grainW - 0.25f * groove);
+            stain = 0.12f * grain + 0.18f * (bandN - 0.5f) - 0.1f * fine;
+            fleck = fine;
+            break;
+        }
+        case BarkStyle::Lace:
+        case BarkStyle::Plain:
+        default: {
+            // 悬铃木/山毛榉斑驳细纹（原版 s_e default `lace` 分支）
+            float i = (smoothNoise(x * 8.0f, y * 7.0f, seed + 71) * 0.55f + 0.3f * grit +
+                       0.14f * grain + 0.09f * chip) * 6.0f;
+            float tick = triFall(fract(i), 0.2f);
+            float l = clamp01((std::round(i) + 0.5f) / 4.0f);
+            float T = tick * 0.115f;
+            float E = 0.062f * l + 0.12f * triFall(fract(i) - 0.27f, 0.2f);
+            float D = (l - 0.45f) * 1.12f;
+            groove = clamp01(T);
+            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
+            stain = D;
+            fleck = l;
+            break;
+        }
+        case BarkStyle::Fibrous: {
+            // 杉/柏类纵向纤维树皮（原版 s_e case `fibrous`）
+            float s = smoothNoise(x * 24.0f, y * 3.0f, seed + 41);
+            float l = smoothNoise(x * 64.0f, y * 8.0f, seed + 43);
+            float p4 = triFall(fract(3.0f * grainW + 0.5f * grain + 0.1f * chip), 0.18f);
+            float T = triFall(s, 0.2f);
+            T = clamp01(T * 0.35f + 0.37f * triFall(l - 0.53f, 0.24f)) + 0.2f * p4;
+            float E = 0.29f * (l - 0.5f) + 0.09f * grit;
+            float D = 0.14f * chip + 0.22f * (l - 0.5f);
+            groove = clamp01(T);
+            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
+            stain = D;
+            fleck = 0.0f;
+            break;
+        }
+        case BarkStyle::Lenticel:
+        case BarkStyle::Smooth: {
+            // 榛/山毛榉类光滑树皮：横向皮孔小点（原版 s_e case `lenticel`/`smooth`）
+            float i = smoothNoise(x * 7.0f, y * 19.0f, seed + 47);
+            float o = smoothNoise(x * 9.0f, y * 83.0f, seed + 49) - 0.5f;
+            float c = style == BarkStyle::Smooth ? 0.3f : 1.0f;
+            float E = c * (0.09f * i + 0.06f * o) + 0.065f * grain;
+            float T = 0.3f * i * c;
+            float D = 0.12f * drift + 0.1f * chip + 0.11f * o - 0.31f * i * c;
+            if (style == BarkStyle::Lenticel) {
+                float dash = triFall(fract(y * 14.0f + 0.3f * smoothNoise(x * 3.0f, y * 3.0f, seed + 53)), 0.08f) *
+                             smoothstep(0.6f, 0.9f, smoothNoise(x * 9.0f, y * 3.0f, seed + 55));
+                T = clamp01(T + dash * 0.35f);
+                D += dash * 0.18f;
+            }
+            groove = clamp01(T);
+            relief = gd * (E - 0.56f * T + 0.1f * (chip - 0.5f));
+            stain = D;
+            fleck = 0.0f;
+            break;
+        }
     }
-    float gs = std::max(0.2f, grooveScale);
-    across = std::round(across / gs);
-    along = std::round(along / gs);
-    forks = std::round(forks / gs);
-    float grain = smoothNoise(u * 7.0f, v * 7.0f, seed + 31);
-    float face = smoothNoise(u * 3.0f, v * 3.0f, seed + 47);
-    float w = smoothNoise(u * 83.0f, v * 14.0f, seed + 5) - 0.5f;
-    float T = rough * 0.16f * w;
-    float E = smoothNoise(u * across, v * along, seed + 11) - 0.5f;
-    float D = netD * v;                                        // reticulate 网状纵向偏移
-    float Ov = u * across + 0.94f * E + T + D + 0.33f * grain;
-    float k = std::fabs(Ov - std::round(Ov));                  // 到最近环沟距离
-    float A = width * (1.13f + 0.78f * grain + 0.6f * w);
-    float jf = std::clamp(0.78f + 1.55f * (face - 0.5f), 0.0f, 1.0f);
-    float Mg = triFall(k, A) * jf;                             // 主沟
-    float Ng = triFall(k - A, A) * jf;                         // 次沟
-    bool ret = style == BarkStyle::Reticulate;
-    float Pc = triFall(fract(u * forks - D + 1.54f * grain - 0.83f * E + T), ret ? 0.41f : 0.41f) *
-               std::clamp((ret ? 0.8f : 0.54f) - 1.23f * (face - 0.5f), 0.0f, 1.0f);  // 纵向网状交叉
-    float F = smoothNoise(u * across, (v + 0.016f * E) * 32.0f, seed + 19) + 0.09f * w;
-    float Ic = triFall(F - 0.48f, 0.105f) * std::clamp(0.64f - 0.63f * grain, 0.0f, 1.0f);  // checks 龟裂
-    float L = std::max({Mg, (ret ? 0.97f : 0.63f) * Pc, checks * Ic});
-    float ee = triFall(w, 0.127f) * std::clamp(0.5f + grain, 0.0f, 1.0f);
-    float groove = std::clamp(L + 0.2f * ee, 0.0f, 1.0f);
-    float zp = (ret ? 0.18f : 0.18f) * Ng + 0.23f * w + 0.19f * E;
-    float relief = grooveDepth * (zp + 0.18f * (face - 0.5f) - 0.64f * groove);
-    float stain = 0.17f * grain + 0.12f * w + 0.23f * (F - 0.5f);
-    return BarkSample{relief, groove, stain};
+
+    // 枝疤/创伤（原版 c_e：recipe.scars 叠加纵向裂口与暗斑）
+    if (r.scars > 0.001f) {
+        float vv = fract(y * 2.7f + 0.35f * (smoothNoise(x * 3.0f, y * 3.0f, seed + 23) - 0.5f));
+        float ridgeLine = triFall(vv, 0.06f) * smoothstep(0.55f, 0.85f, smoothNoise(x * 4.0f, y * 4.0f, seed + 29));
+        groove = clamp01(groove + ridgeLine * r.scars * 0.5f);
+        relief -= gd * ridgeLine * r.scars * 0.35f;
+        stain += ridgeLine * r.scars * 0.25f;
+    }
+    return BarkSample{relief, groove, stain, fleck};
 }
+
 
 struct BuildContext {
     const Recipe& r;
@@ -309,22 +450,44 @@ struct BuildContext {
             raw.push_back(p);
         }
 
-        // 拉普拉斯平滑（主干/主枝/分叉），对应 Me() 中 0.48/0.26/0.26
-        if (depth < 3) {
-            std::vector<Vec3> copy = raw;
-            for (int t = 1; t < segments; ++t) {
-                raw[static_cast<size_t>(t)] = copy[static_cast<size_t>(t)] * 0.48f +
-                                              copy[static_cast<size_t>(t - 1)] * 0.26f +
-                                              copy[static_cast<size_t>(t + 1)] * 0.26f;
+        // 主干噪声（原版 trunkNoise/trunkNoiseScale）：沿路径叠加横向噪声摆动
+        if (depth == 0 && r.trunkNoise > 0.001f) {
+            float amp = len * clamp01(r.trunkNoise) * 0.085f;
+            for (int n = 1; n <= segments; ++n) {
+                float i = static_cast<float>(n) / static_cast<float>(segments);
+                float env = std::sin(kPi * std::min(1.0f, i * 1.15f));
+                float f1 = smoothNoise(i * r.trunkNoiseScale * 1.7f, phase * 0.5f, noiseSeed + 71) - 0.5f;
+                float f2 = smoothNoise(i * r.trunkNoiseScale * 2.9f, phase * 0.5f + 3.0f, noiseSeed + 73) - 0.5f;
+                raw[static_cast<size_t>(n)] += sideRef * (amp * env * f1 * 2.0f) +
+                                               radial(phase + 6.0f * i) * (amp * env * f2 * 1.5f);
             }
         }
 
-        // 主干额外 Catmull-Rom 重采样，对应 Me() 中 !_ 分支
+        // 拉普拉斯平滑（主干/主枝/分叉），对应 Me() 中 0.48/0.26/0.26
+        // trunkSmooth 控制主干/主枝平滑强度，twigSmooth 控制末梢小枝平滑
+        auto laplaceSmooth = [&](float k) {
+            k = clamp01(k);
+            if (k <= 1e-4f) return;
+            std::vector<Vec3> copy = raw;
+            for (int t = 1; t < segments; ++t) {
+                Vec3 avg = copy[static_cast<size_t>(t)] * 0.48f +
+                           copy[static_cast<size_t>(t - 1)] * 0.26f +
+                           copy[static_cast<size_t>(t + 1)] * 0.26f;
+                raw[static_cast<size_t>(t)] = glm::mix(copy[static_cast<size_t>(t)], avg, k);
+            }
+        };
+        if (depth == 0) laplaceSmooth(r.trunkSmooth);
+        else if (depth == 1) laplaceSmooth(0.6f + 0.4f * clamp01(r.trunkSmooth));
+        else if (depth == 2) laplaceSmooth(1.0f);
+        else if (r.twigSmooth > 0.01f) laplaceSmooth(clamp01(r.twigSmooth) * 0.5f);
+
+        // 主干额外 Catmull-Rom 重采样，对应 Me() 中 !_ 分支；curveRes 控制沿曲线细分
         std::vector<Vec3> path;
         if (depth == 0) {
             int target = std::max(8, static_cast<int>(std::round(static_cast<float>(segments) *
                                                                  (level == 3 ? 4.0f : 2.0f) *
-                                                                 std::clamp(detail, 0.35f, 1.0f))));
+                                                                 std::clamp(detail, 0.35f, 1.0f) *
+                                                                 std::clamp(r.curveRes, 0.25f, 2.0f))));
             path = catmullRomResample(raw, target);
         } else {
             path = std::move(raw);
@@ -396,11 +559,12 @@ struct BuildContext {
                 Vec3 pos = path[static_cast<size_t>(e)] + radialDir * (o * mul);
                 if (depth == 0) pos.y = std::max(pos.y, -0.02f * r.radius);
 
-                // 树皮 relief 径向位移（§9.4：min(.019*bs, r*.065)*relief）
+                // 树皮 relief 径向位移（§9.4：min(.019*bs, r*.065)*relief，roughBase 控制基部粗糙度）
                 BarkSample bark;
                 if (r.barkStyle != BarkStyle::Plain) {
-                    bark = barkSample(bu, bv, r.barkStyle, r.grooveScale, r.grooveDepth, noiseSeed);
-                    pos += radialDir * (std::min(0.019f * r.barkScale, o * 0.065f) * bark.relief);
+                    bark = barkSample(bu, bv, r, noiseSeed);
+                    float baseScale = std::clamp(r.roughBase, 0.04f, 1.0f);
+                    pos += radialDir * (std::min(0.019f * r.barkScale * baseScale, o * 0.065f) * bark.relief);
                     if (depth == 0) pos.y = std::max(pos.y, -0.02f * r.radius);
                 }
 
@@ -410,7 +574,7 @@ struct BuildContext {
                 float se = (0.6f + 0.4f * std::min(1.0f, n * 7.0f)) *
                            (0.68f + 0.32f * std::min(1.0f, aboveGround / std::max(0.05f, 0.06f * r.height))) *
                            (1.0f + Bn * 0.49f);
-                float weather = 0.5f * std::max(0.0f, 1.0f - aboveGround / (0.21f * r.height)) *
+                float weather = r.weathering * std::max(0.0f, 1.0f - aboveGround / (0.21f * r.height)) *
                                 (0.6f + 0.4f * std::sin(4.0f * s + phase + 15.0f * n));
                 Vec3 col = r.bark * se * Vec3(1.0f - 0.52f * weather, 1.0f + 0.09f * weather, 1.0f - 0.45f * weather);
                 Vec3 youngRatio = glm::clamp(r.youngBark / glm::max(r.bark, Vec3(0.025f)), Vec3(0.0f), Vec3(5.0f));
@@ -422,8 +586,7 @@ struct BuildContext {
                     float lichen = r.lichen * std::exp(-3.2f * n) * smoothstep(0.35f, 0.75f, lichenNoise);
                     col = glm::mix(col, Vec3(0.49f, 0.54f, 0.42f), lichen * 0.55f);
                 }
-                col *= 1.0f - 0.38f * bark.groove;   // 沟槽明暗
-                col *= 1.0f + 0.35f * bark.stain;    // 色斑
+                // 沟槽/色斑细节由烘焙树皮贴图（RGB）逐像素相乘，顶点色不再重复压暗
 
                 // 法线（§4.5）：ce 径向扰动 + 上倾
                 float ce = 0.12f * std::sin(5.0f * s + 3.0f * n) + 0.10f * std::cos(13.0f * s + 5.0f * n + phase);
@@ -473,8 +636,22 @@ struct BuildContext {
         const float qu = static_cast<float>(quad & 1);
         const float qv = static_cast<float>(quad >> 1);
         uint32_t baseVertex = static_cast<uint32_t>(foliage.mesh.vertices.size());
+        // 颜色选择器染色比例：相对预设基线色，叶基用 leaf，叶尖混入 tips（均可调且即时生效）
+        Vec3 leafMul(1.0f), tipMul(1.0f);
+        if (glm::length(r.leafBase) > 1e-4f)
+            leafMul = glm::clamp(r.leaf / r.leafBase, Vec3(0.2f), Vec3(5.0f));
+        if (glm::length(r.tipsBase) > 1e-4f)
+            tipMul = glm::clamp(r.tips / r.tipsBase, Vec3(0.2f), Vec3(5.0f));
+        // 秋季变色：把叶色比例按 autumn 进度混向 autumnColor/leafBase
+        if (r.autumn > 0.001f && glm::length(r.leafBase) > 1e-4f) {
+            Vec3 autumnMul = glm::clamp(r.autumnColor / r.leafBase, Vec3(0.2f), Vec3(5.0f));
+            float a = clamp01(r.autumn);
+            leafMul = glm::mix(leafMul, autumnMul, a);
+            tipMul = glm::mix(tipMul, autumnMul, a);
+        }
         for (int i = 0; i <= rows; ++i) {
             float p = static_cast<float>(i) / static_cast<float>(rows);
+            Vec3 tintMul = glm::mix(leafMul, tipMul, p * 0.35f);
             for (int j = 0; j <= cols; ++j) {
                 float mm = 2.0f * static_cast<float>(j) / static_cast<float>(cols) - 1.0f;
                 Vec3 pos = base + dir * (length * p) + side * (length * 0.5f * mm);
@@ -492,7 +669,7 @@ struct BuildContext {
                 v.pos = pos;
                 v.normal = safeNormalize(n + side * (mm * (0.41f + r.leafFold + r.leafCup * p) +
                                                      r.leafTwist * p) + dir * ((p - 0.5f) * 0.38f), n);
-                v.color = Vec3(h, h, h);
+                v.color = Vec3(h * tintMul.x, h * tintMul.y, h * tintMul.z);
                 v.uv = Vec2((qu + 0.5f + mm * 0.495f) * 0.5f,
                             (qv + 0.005f + p * 0.99f) * 0.5f);
                 v.wind = Vec4(0.28f + 0.72f * p, fract(tint * 3.17f), r.windFlex, length);
@@ -542,6 +719,11 @@ struct BuildContext {
                                      glm::cross(leafDir, leafSide) * std::sin(spin), Vec3(1.0f, 0.0f, 0.0f));
             float len = baseSize * (1.0f + b() * 0.31f);
             float tint = std::clamp(leafScale * 0.62f + (b() * 0.5f + 0.5f) * 0.38f, 0.0f, 1.0f);
+            // 最低/最高叶片百分比（原版 leafLow/leafHigh 0..100）
+            if (r.leafLow > 0.01f || r.leafHigh < 99.99f) {
+                float yPct = (pos.y + len * 0.3f * leafDir.y) / std::max(0.01f, height) * 100.0f;
+                if (yPct < r.leafLow || yPct > r.leafHigh) continue;
+            }
             // _HANG：x = 自由长度/4（到枝顶悬挂点的沿枝距离 + 叶片半长质心），y = 每枝随机相位
             Vec4 hang(0.0f);
             if (strandPhase >= 0.0f) {
@@ -554,6 +736,43 @@ struct BuildContext {
 };
 
 } // namespace
+
+BarkStyle barkStyleFromKey(const std::string& key) {
+    if (key == "reticulate") return BarkStyle::Reticulate;
+    if (key == "furrowed" || key == "oak") return BarkStyle::Furrowed;
+    if (key == "plate") return BarkStyle::Plate;
+    if (key == "shaggy") return BarkStyle::Shaggy;
+    if (key == "scaly") return BarkStyle::Scaly;
+    if (key == "paper") return BarkStyle::Paper;
+    if (key == "lace" || key == "mottled") return BarkStyle::Lace;
+    if (key == "fibrous") return BarkStyle::Fibrous;
+    if (key == "lenticel") return BarkStyle::Lenticel;
+    if (key == "smooth") return BarkStyle::Smooth;
+    if (key == "diamond") return BarkStyle::Diamond;
+    if (key == "block") return BarkStyle::Block;
+    if (key == "cork") return BarkStyle::Cork;
+    return BarkStyle::Plain;
+}
+
+const char* barkStyleKey(BarkStyle style) {
+    switch (style) {
+        case BarkStyle::Reticulate: return "reticulate";
+        case BarkStyle::Furrowed: return "furrowed";
+        case BarkStyle::Plate: return "plate";
+        case BarkStyle::Shaggy: return "shaggy";
+        case BarkStyle::Scaly: return "scaly";
+        case BarkStyle::Paper: return "paper";
+        case BarkStyle::Lace: return "lace";
+        case BarkStyle::Fibrous: return "fibrous";
+        case BarkStyle::Lenticel: return "lenticel";
+        case BarkStyle::Smooth: return "smooth";
+        case BarkStyle::Diamond: return "diamond";
+        case BarkStyle::Block: return "block";
+        case BarkStyle::Cork: return "cork";
+        default: return "plain";
+    }
+}
+
 
 float Rng::next() noexcept {
     state_ += 0x6D2B79F5u;
@@ -582,7 +801,7 @@ std::vector<std::string> presetNames() {
 Recipe preset(const std::string& name) {
     Recipe r;
     r.name = name;
-    // #rrggbb → 线性 RGB（原版配方色为 sRGB 十六进制）
+    // #rrggbb → 显示空间 RGB（原版配方色为 sRGB 十六进制）
     auto hexColor = [](const char* hex) {
         auto nib = [](char c) -> float {
             if (c >= '0' && c <= '9') return static_cast<float>(c - '0');
@@ -595,113 +814,125 @@ Recipe preset(const std::string& name) {
         float b = (nib(hex[5]) * 16.0f + nib(hex[6])) / 255.0f;
         return Vec3(r, g, b);
     };
-    if (name == "European Oak") {
-        return preset("White Oak");
-    }
-    if (name == "Silver Birch") {
-        return preset("Downy Birch");
-    }
-    if (name == "Sitka Spruce") { // Ct["Sitka Spruce"] St(81512,...)
+    if (name == "European Oak") return preset("White Oak");
+    if (name == "Silver Birch") return preset("Downy Birch");
+    // 通用原版默认结构参数（对应 _3() 生效默认：heightMode natural、twigSmooth .39、groove 1.21/1.19 等）
+    r.barkStyle = BarkStyle::Plate;
+    r.weathering = 0.62f; r.barkRoughness = 0.88f; r.twigSmooth = 0.39f;
+    r.grooveScale = 1.21f; r.grooveDepth = 1.19f; r.scars = 0.38f;
+    r.leafFold = 0.07f; r.leafCurl = 0.06f; r.spots = 0.17f;
+    r.youngBark = hexColor("#b9aa8c");
+    r.underside = hexColor("#d8ebbc"); r.undersideMix = 0.15f; r.transmission = 1.26f;
+    r.margin = LeafMargin::Native; r.toothDepth = 0.05f;
+    if (name == "Sitka Spruce") { // 原版内置预设 _3(Ct["Sitka Spruce"]) 生效值
         r.seed = 81512u;
         r.species = "Picea sitchensis"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
         r.height = 29.0f; r.radius = 0.68f; r.start = 0.115f; r.spread = 0.226f; r.lift = 0.31f;
         r.branches = 52; r.forks = 7; r.bend = 0.082f; r.twist = 0.17f; r.droop = 0.19f;
-        r.density = 1.12f; r.leafSize = 0.182f; r.lean = 0.0f; r.flare = 0.28f;
-        r.bark = Vec3(0.420f, 0.333f, 0.286f); r.youngBark = Vec3(0.52f, 0.42f, 0.34f);
-        r.leaf = Vec3(0.157f, 0.325f, 0.259f); r.tips = Vec3(0.478f, 0.651f, 0.541f);
-        r.ridges = 1.42f; r.barkScale = 0.94f; r.lichen = 0.25f; r.variation = 0.28f;
+        r.density = 1.12f; r.leafSize = 0.182f; r.lean = 0.0f; r.flare = 0.65f;
+        r.bark = hexColor("#6b5549"); r.leaf = hexColor("#285342"); r.tips = hexColor("#7aa68a");
+        r.ridges = 1.42f; r.barkScale = 0.94f; r.lichen = 0.25f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("plate");
         r.crown = CrownProfile{1.0f, {0.89f, 0.96f, 0.66f, 0.35f, 0.052f}, -0.21f, 1.14f, true, 0, 0.0f};
-    } else if (name == "Downy Birch") { // St(81576,...)
+    } else if (name == "Downy Birch") {
         r.seed = 81576u;
         r.species = "Betula pubescens"; r.leafShape = LeafShape::Oval;
         r.height = 14.0f; r.radius = 0.245f; r.start = 0.23f; r.spread = 0.338f; r.lift = 0.73f;
         r.branches = 18; r.forks = 8; r.bend = 0.44f; r.twist = 0.49f; r.droop = 0.42f;
-        r.density = 1.30f; r.leafSize = 0.148f; r.flare = 0.22f;
-        r.ridges = 0.75f; r.barkScale = 0.97f; r.lichen = 0.12f; r.variation = 0.30f;
-        r.bark = Vec3(0.831f, 0.808f, 0.761f); r.youngBark = Vec3(0.88f, 0.86f, 0.80f);
-        r.leaf = Vec3(0.322f, 0.459f, 0.180f); r.tips = Vec3(0.710f, 0.776f, 0.333f);
+        r.density = 1.30f; r.leafSize = 0.148f; r.flare = 0.65f;
+        r.bark = hexColor("#d4cec2"); r.leaf = hexColor("#52752e"); r.tips = hexColor("#b5c655");
+        r.ridges = 0.75f; r.barkScale = 0.97f; r.lichen = 0.12f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("paper");
         r.crown = CrownProfile{0.86f, {0.88f, 0.99f, 0.78f, 0.57f, 0.21f}, 0.09f, 0.79f, false, 0, 0.0f};
-    } else if (name == "Sycamore Maple") { // St(81596,...)
+    } else if (name == "Sycamore Maple") {
         r.seed = 81596u;
         r.species = "Acer pseudoplatanus"; r.leafShape = LeafShape::Maple;
         r.height = 19.0f; r.radius = 0.57f; r.start = 0.25f; r.spread = 0.495f; r.lift = 0.70f;
         r.branches = 19; r.forks = 8; r.bend = 0.31f; r.twist = 0.52f; r.droop = 0.26f;
-        r.density = 1.32f; r.leafSize = 0.21f; r.flare = 0.36f;
-        r.ridges = 1.25f; r.barkScale = 0.82f; r.lichen = 0.46f; r.variation = 0.31f;
-        r.bark = Vec3(0.518f, 0.498f, 0.482f); r.youngBark = Vec3(0.62f, 0.60f, 0.55f);
-        r.leaf = Vec3(0.271f, 0.427f, 0.204f); r.tips = Vec3(0.694f, 0.773f, 0.361f);
+        r.density = 1.32f; r.leafSize = 0.21f; r.flare = 0.65f;
+        r.bark = hexColor("#847f7b"); r.leaf = hexColor("#456d34"); r.tips = hexColor("#b1c55c");
+        r.ridges = 1.25f; r.barkScale = 0.82f; r.lichen = 0.46f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("mottled");
         r.crown = CrownProfile{0.72f, {0.81f, 1.0f, 0.91f, 0.68f, 0.32f}, 0.07f, 0.86f, false, 0, 0.0f};
-    } else if (name == "Aleppo Pine") { // St(81623,...)
+    } else if (name == "Aleppo Pine") {
         r.seed = 81623u;
         r.species = "Pinus halepensis"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
         r.height = 15.0f; r.radius = 0.41f; r.start = 0.60f; r.spread = 0.42f; r.lift = 0.42f;
         r.branches = 17; r.forks = 8; r.bend = 0.42f; r.twist = 0.72f; r.droop = 0.20f;
-        r.density = 1.10f; r.leafSize = 0.27f; r.flare = 0.32f;
-        r.ridges = 1.54f; r.barkScale = 1.29f; r.lichen = 0.14f; r.variation = 0.32f;
-        r.bark = Vec3(0.627f, 0.545f, 0.451f); r.youngBark = Vec3(0.70f, 0.58f, 0.44f);
-        r.leaf = Vec3(0.357f, 0.478f, 0.216f); r.tips = Vec3(0.663f, 0.753f, 0.388f);
+        r.density = 1.10f; r.leafSize = 0.27f; r.lean = 0.13f; r.flare = 0.65f;
+        r.bark = hexColor("#a08b73"); r.leaf = hexColor("#5b7a37"); r.tips = hexColor("#a9c063");
+        r.ridges = 1.54f; r.barkScale = 1.29f; r.lichen = 0.14f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("plate");
         r.crown = CrownProfile{0.88f, {0.66f, 0.92f, 1.0f, 0.88f, 0.52f}, 0.04f, 0.78f, false, 6, 0.8f};
-    } else if (name == "Japanese Cedar") { // St(81631,...)
+    } else if (name == "Japanese Cedar") {
         r.seed = 81631u;
         r.species = "Cryptomeria japonica"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Scale;
         r.height = 27.0f; r.radius = 0.56f; r.start = 0.13f; r.spread = 0.194f; r.lift = 0.43f;
         r.branches = 49; r.forks = 7; r.bend = 0.071f; r.twist = 0.13f; r.droop = 0.11f;
-        r.density = 1.24f; r.leafSize = 0.213f; r.flare = 0.30f;
-        r.ridges = 1.80f; r.barkScale = 1.18f; r.lichen = 0.20f; r.variation = 0.30f;
-        r.bark = Vec3(0.482f, 0.298f, 0.224f); r.youngBark = Vec3(0.56f, 0.38f, 0.28f);
-        r.leaf = Vec3(0.141f, 0.278f, 0.192f); r.tips = Vec3(0.376f, 0.518f, 0.286f);
+        r.density = 1.24f; r.leafSize = 0.213f; r.flare = 0.65f;
+        r.bark = hexColor("#7b4c39"); r.leaf = hexColor("#244731"); r.tips = hexColor("#608449");
+        r.ridges = 1.80f; r.barkScale = 1.18f; r.lichen = 0.20f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("furrowed");
         r.crown = CrownProfile{1.0f, {0.99f, 0.82f, 0.56f, 0.32f, 0.045f}, -0.08f, 1.35f, true, 0, 0.0f};
-    } else if (name == "Weeping Willow") { // 原版内置资产 l3["Weeping Willow"] + Vy["Weeping Willow"]
+    } else if (name == "Weeping Willow") { // 原版物种默认表 l3["Weeping Willow"] + Vy
         r.seed = 137u;
         r.species = "Salix babylonica"; r.leafShape = LeafShape::Lance;
         r.height = 11.0f; r.radius = 0.44f; r.start = 0.21f; r.spread = 0.58f; r.lift = 0.62f;
-        r.branches = 19; r.forks = 8; r.droop = 0.92f;
-        r.density = 1.12f; r.leafSize = 0.21f;
-        r.bark = hexColor("#735741"); r.youngBark = hexColor("#b9aa8c"); // 原版外观默认 youngBark
-        r.leaf = hexColor("#658438"); r.tips = hexColor("#c7d46d");
-        r.curtain = true;
-        r.speciesBaseHeight = 11.0f; // l3 基准高：rge 系数 = 11/11 = 1
-        r.barkStyle = BarkStyle::Reticulate;
-        r.grooveScale = 0.88f; r.grooveDepth = 1.32f; r.lichen = 0.16f; r.scars = 0.37f; // Iy
-        r.leafTwist = 0.29f;                                                            // ti 扭转
-        r.margin = LeafMargin::Serrate; r.toothDepth = 0.031f;                          // 叶缘细锯齿（PD）
-        r.spots = 0.082f;                                                               // 叶面斑点
-        r.underside = hexColor("#c3ce98"); r.undersideMix = 0.5f;                       // zy 叶背
-        r.crownLower = 1.08f; r.crownUpper = 1.05f; r.crownFork = 0.92f; r.crownTip = -0.1f; // Dy
-    } else if (name == "Common Hazel") {
-        r.seed = 81590u;
+        r.branches = 19; r.forks = 8; r.bend = 0.46f; r.twist = 0.54f; r.droop = 0.92f;
+        r.density = 1.12f; r.leafSize = 0.21f; r.lean = 0.0f; r.flare = 0.65f;
+        r.bark = hexColor("#70604b"); r.leaf = hexColor("#658438"); r.tips = hexColor("#c7d46d");
+        r.ridges = 1.0f; r.barkScale = 1.0f; r.lichen = 0.16f; r.variation = 0.6f;
+        r.curtain = true; r.speciesBaseHeight = 11.0f;
+        r.barkStyle = barkStyleFromKey("reticulate");
+        r.grooveScale = 0.88f; r.grooveDepth = 1.32f; r.scars = 0.37f;
+        r.weathering = 0.47f; r.barkRoughness = 0.89f;
+        r.leafTwist = 0.29f; r.margin = LeafMargin::Serrate; r.toothDepth = 0.031f;
+        r.spots = 0.082f; r.leafFold = 0.0f; r.leafCurl = 0.0f; r.transmission = 1.0f;
+        r.underside = hexColor("#c3ce98"); r.undersideMix = 0.5f;
+        r.crownLower = 1.08f; r.crownUpper = 1.05f; r.crownFork = 0.92f; r.crownTip = -0.1f;
+    } else if (name == "Common Hazel") { // 原版物种默认表 l3["Common Hazel"]
+        r.seed = 44097u;
         r.species = "Corylus avellana"; r.form = TreeForm::Shrub; r.leafShape = LeafShape::Round;
-        r.height = 5.2f; r.radius = 0.14f; r.start = 0.08f; r.spread = 0.68f; r.lift = 0.62f;
-        r.branches = 14; r.forks = 6; r.bend = 0.34f; r.twist = 0.52f; r.droop = 0.18f;
-        r.density = 1.35f; r.leafSize = 0.11f; r.flare = 0.15f;
-        r.bark = Vec3(0.42f, 0.34f, 0.26f); r.youngBark = Vec3(0.54f, 0.46f, 0.34f);
-        r.leaf = Vec3(0.22f, 0.42f, 0.15f); r.tips = Vec3(0.55f, 0.68f, 0.28f);
+        r.height = 3.8f; r.radius = 0.0836f; r.start = 0.09f; r.spread = 0.62f; r.lift = 0.87f;
+        r.branches = 13; r.forks = 6; r.bend = 0.46f; r.twist = 0.66f; r.droop = 0.12f;
+        r.density = 1.15f; r.leafSize = 0.305f; r.lean = 0.0f; r.flare = 0.65f;
+        r.bark = hexColor("#81604b"); r.leaf = hexColor("#517b2b"); r.tips = hexColor("#aac558");
+        r.ridges = 0.68f; r.barkScale = 0.79f; r.lichen = 0.156f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("lenticel");
+        r.grooveScale = 1.0f; r.grooveDepth = 1.0f; r.scars = 0.2f;
+        r.weathering = 0.26f; r.barkRoughness = 0.63f;
+        r.spots = 0.21f; r.leafFold = 0.0f; r.leafCurl = 0.0f; r.transmission = 1.0f;
         r.crown = CrownProfile{0.28f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.3f};
-    } else if (name == "Giant Sequoia") { // Ct["Giant Sequoia"] St(9480,...)
+    } else if (name == "Giant Sequoia") { // 原版物种默认表 l3["Giant Sequoia"]
         r.seed = 9480u;
         r.species = "Sequoiadendron giganteum"; r.form = TreeForm::Conifer; r.leafShape = LeafShape::Needle;
         r.height = 30.0f; r.radius = 0.90f; r.start = 0.33f; r.spread = 0.219f; r.lift = 0.34f;
         r.branches = 42; r.forks = 8; r.bend = 0.06f; r.twist = 0.41f; r.droop = 0.19f;
-        r.density = 1.53f; r.leafSize = 0.27f; r.flare = 1.43f; r.ridges = 1.83f; r.barkScale = 1.45f;
-        r.bark = hexColor("#9a5335"); r.leaf = hexColor("#365c40"); r.tips = hexColor("#9db773");
+        r.density = 1.53f; r.leafSize = 0.27f; r.lean = 0.0f; r.flare = 1.43f;
+        r.bark = hexColor("#895640"); r.leaf = hexColor("#365c40"); r.tips = hexColor("#9db773");
+        r.ridges = 1.83f; r.barkScale = 1.45f; r.lichen = 0.08f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("fibrous");
+        r.grooveScale = 1.0f; r.grooveDepth = 1.47f; r.scars = 0.16f;
+        r.weathering = 0.49f; r.barkRoughness = 0.91f;
+        r.spots = 0.12f; r.leafFold = 0.0f; r.leafCurl = 0.0f; r.transmission = 0.51f;
+        r.speciesBaseHeight = 30.0f;
         r.crown = CrownProfile{0.98f, {0.75f, 0.96f, 0.92f, 0.58f, 0.105f}, -0.07f, 0.90f, true, 10, 0.0f};
-        r.barkStyle = BarkStyle::Furrowed;
-        r.scars = 0.25f; r.speciesBaseHeight = 30.0f; // Iy + rge 基准高
-    } else { // White Oak —— Ct["White Oak"] St(81535,...) + Vy["White Oak"]
+    } else { // White Oak —— 原版内置预设 _3(Ct["White Oak"]) 生效值
         r.name = "White Oak";
         r.seed = 81535u;
         r.species = "Quercus robur"; r.leafShape = LeafShape::Oak;
         r.height = 21.0f; r.radius = 0.72f; r.start = 0.25f; r.spread = 0.59f; r.lift = 0.64f;
         r.branches = 17; r.forks = 9; r.bend = 0.27f; r.twist = 0.68f; r.droop = 0.22f;
-        r.density = 1.32f; r.leafSize = 0.201f; r.flare = 0.42f;
-        r.ridges = 1.31f; r.barkScale = 1.09f; r.lichen = 0.32f; r.variation = 0.31f;
-        r.bark = Vec3(0.557f, 0.533f, 0.478f); r.youngBark = hexColor("#776854");
-        r.leaf = Vec3(0.302f, 0.435f, 0.184f); r.tips = Vec3(0.643f, 0.729f, 0.333f);
+        r.density = 1.32f; r.leafSize = 0.201f; r.lean = 0.0f; r.flare = 0.65f;
+        r.bark = hexColor("#8e887a"); r.leaf = hexColor("#4d6f2f"); r.tips = hexColor("#a4ba55");
+        r.ridges = 1.31f; r.barkScale = 1.09f; r.lichen = 0.32f; r.variation = 0.6f;
+        r.barkStyle = barkStyleFromKey("plate");
         r.crown = CrownProfile{0.69f, {0.94f, 1.0f, 0.93f, 0.76f, 0.36f}, 0.13f, 0.61f, false, 0, 0.0f};
-        r.barkStyle = BarkStyle::Furrowed;
-        r.grooveScale = 1.21f; r.grooveDepth = 1.19f; r.scars = 0.38f; // Iy
-        r.leafFold = 0.07f; r.leafCurl = 0.06f; r.spots = 0.17f; // ti（Vy["English Oak"] 等效，White Oak 无独立条目）
     }
+    // heightMode=natural：以预设高度为基准缩放冠幅/叶尺寸/叶密度
+    if (r.speciesBaseHeight <= 1e-3f) r.speciesBaseHeight = r.height;
+    r.leafBase = r.leaf;
+    r.tipsBase = r.tips;
     return r;
 }
 
@@ -823,7 +1054,7 @@ Recipe modulateByGrowth(const Recipe& base, const GrowthResult& g) {
     return r;
 }
 
-TreeModel generateTree(const Recipe& input, float detail) {
+TreeModel generateTree(const Recipe& input, float detail, bool bakeBark) {
     detail = std::clamp(detail, 0.2f, 1.5f);
     Recipe r = input;
     if (r.growth.enabled) r = modulateByGrowth(r, simulateGrowth(input));
@@ -848,28 +1079,28 @@ TreeModel generateTree(const Recipe& input, float detail) {
     if (r.form == TreeForm::Shrub) stem = std::min(stem, 0.42f);
     Vec3 trunkDir(h * r.lean, h * stem, h * r.leanZ);
     float trunkPhase = rng.signedNext() * kPi;
-    int trunkSides = std::max(8, static_cast<int>(std::round(64.0f * lod)));
+    int trunkSides = std::max(8, static_cast<int>(std::round(64.0f * lod * std::clamp(r.ringRes, 0.25f, 2.0f))));
     std::vector<Vec3> trunk = ctx.tube(Vec3(0.0f), trunkDir, r.radius, 36, trunkSides, 0, 0.0f,
                                        r.habit == TreeHabit::Pollarded ? 0.62f : 0.0f, trunkPhase);
 
-    // 表面根系，对应 r1e 中 jn=9 根循环
-    int rootCount = std::max(3, static_cast<int>(std::round(9.0f * std::sqrt(lod))));
+    // 表面根系，对应 r1e 中 jn=9 根循环；surfaceRoots 增强地表根头数量与伸展
+    int rootCount = std::max(3, static_cast<int>(std::round((9.0f + r.surfaceRoots * 7.0f) * std::sqrt(lod))));
     for (int e = 0; e < rootCount; ++e) {
         float ang = (static_cast<float>(e) + 0.16f * ctx.y()) * kTau / static_cast<float>(rootCount);
         float attach = 0.015f + 0.026f * rng.next();
         Vec3 start = samplePath(trunk, attach);
-        float reach = r.radius * (1.72f + r.flare + ctx.y() * 0.48f);
-        Vec3 dir = radial(ang) * reach + Vec3(0.0f, -r.radius * O * 0.63f, 0.0f);
+        float reach = r.radius * (1.72f + r.flare + r.surfaceRoots * 0.85f + ctx.y() * 0.48f);
+        Vec3 dir = radial(ang) * reach + Vec3(0.0f, -r.radius * O * 0.63f * (1.0f + 0.25f * r.surfaceRoots), 0.0f);
         int rsides = std::max(4, static_cast<int>(std::round(10.0f * lod)));
         int rsegs = std::max(3, static_cast<int>(std::round(8.0f * lod)));
-        ctx.tube(start, dir, r.radius * (0.24f + r.flare * 0.21f), rsegs, rsides, 1, -0.06f, 0.0f, ang);
+        ctx.tube(start, dir, r.radius * (0.24f + r.flare * 0.21f + r.surfaceRoots * 0.1f), rsegs, rsides, 1, -0.06f, 0.0f, ang);
     }
 
     // 主枝，对应 r1e 主循环 for(e=0; e<t.branches; e++)
     int branchCount = std::max(1, r.branches);
     float azOffset = rng.signedNext() * kPi;
     float tipR = std::clamp(r.tipRadius, 0.01f, 0.5f);
-    int branchSides = std::max(4, static_cast<int>(std::round(16.0f * lod)));
+    int branchSides = std::max(4, static_cast<int>(std::round(16.0f * lod * (0.5f + 0.5f * std::clamp(r.ringRes, 0.25f, 2.0f)))));
     int branchSegs = std::max(4, static_cast<int>(std::round(12.0f * std::clamp(detail, 0.45f, 1.0f))));
     int forkSides = std::max(3, static_cast<int>(std::round(7.0f * lod)));
     int forkSegs = std::max(3, static_cast<int>(std::round(6.0f * std::clamp(detail, 0.5f, 1.0f))));
@@ -881,7 +1112,7 @@ TreeModel generateTree(const Recipe& input, float detail) {
     // 尺寸缩放 rge（§4）：natural 模式按 height/speciesBaseHeight 缩放冠幅/叶尺寸/叶密度
     // i=height/base；lateral=min(1.65, i^(.51-1))（灌木 .75）、blade=min(1/i,5)、
     // spacing=min(√c, 1.8, max(.18, i^.78))，c=clamp(3600/(branches*forks*gn),1,3.4)
-    if (r.speciesBaseHeight > 1e-3f) {
+    if (r.heightMode == 0 && r.speciesBaseHeight > 1e-3f) {
         float i = r.height / r.speciesBaseHeight;
         if (std::fabs(i - 1.0f) > 1e-4f) {
             bool bush = r.form == TreeForm::Shrub;
@@ -1060,25 +1291,28 @@ TreeModel generateTree(const Recipe& input, float detail) {
     }
 
     // 烘焙树皮纹理（§9：逐像素 o_e 主纹理 → 沟壑明暗/色斑），u/v 双向跨缝混融保证平铺无缝
-    if (detail > 0.95f && r.barkStyle != BarkStyle::Plain) {
-        const int TW = 512, TH = 512, B = 48;
+    if (bakeBark && r.barkStyle != BarkStyle::Plain) {
+        const int TW = std::clamp(r.barkRes, 128, 512), TH = TW;
+        const int B = std::max(8, TW * 3 / 32);
         const int GW = TW + B, GH = TH + B;
         std::vector<unsigned char> gen(static_cast<size_t>(GW) * static_cast<size_t>(GH) * 4);
         const int bakeSeed = static_cast<int>(r.seed % 10007u);
         auto shadeTexel = [&](float u, float v, unsigned char* out) {
-            BarkSample smp = barkSample(u, v, r.barkStyle, r.grooveScale, r.grooveDepth, bakeSeed);
-            // 沟壑深压暗 + 脊部提亮，模拟原版高对比网状树皮
-            float bright = 1.16f - 0.74f * smp.groove;
-            float grain = smoothNoise(u * 91.0f, v * 91.0f, bakeSeed + 61);
-            bright *= 0.92f + 0.16f * grain;
-            // 顶点色已含 r.bark 基色与风化/地衣色相，贴图只烘焙灰度明暗纹理，
-            // 避免 bark 基色在顶点色与贴图间重复相乘导致树干过暗（与原版
-            // bark albedo × 顶点乘子的乘积等价）。
-            float lum = bright * (1.0f + smp.stain * 0.7f);
-            Vec3 col(lum, lum, lum);
-            out[0] = static_cast<unsigned char>(std::clamp(col.r, 0.0f, 1.0f) * 255.0f);
-            out[1] = static_cast<unsigned char>(std::clamp(col.g, 0.0f, 1.0f) * 255.0f);
-            out[2] = static_cast<unsigned char>(std::clamp(col.b, 0.0f, 1.0f) * 255.0f);
+            BarkSample smp = barkSample(u, v, r, bakeSeed);
+            // 原版树皮贴图：RGB 多通道明暗（沟槽压暗、色斑/剥落碎片提亮、冷暖偏色 + 细颗粒）
+            // 顶点色只保留基色/幼枝/地衣/风化，此处输出以 1 为基准的 RGB 乘子，避免二次压暗
+            float bright = 1.12f - 0.82f * smp.groove;
+            float grain = smoothNoise(u * 91.0f, v * 91.0f, bakeSeed + 61) - 0.5f;
+            bright *= 1.0f + 0.10f * grain;
+            float stain = smp.stain;
+            float fleck = smp.fleck;
+            float lum = std::clamp(bright * (1.0f + stain * 0.85f + fleck * 0.35f), 0.04f, 1.7f);
+            Vec3 col(lum * (1.0f + 0.06f * stain + 0.05f * fleck),
+                     lum * (1.0f + 0.02f * stain),
+                     lum * (1.0f - 0.07f * stain - 0.08f * smp.groove + 0.03f * fleck));
+            out[0] = static_cast<unsigned char>(clamp01(col.r) * 255.0f);
+            out[1] = static_cast<unsigned char>(clamp01(col.g) * 255.0f);
+            out[2] = static_cast<unsigned char>(clamp01(col.b) * 255.0f);
             out[3] = 255;
         };
         for (int y = 0; y < GH; ++y) {
@@ -1139,7 +1373,7 @@ LodChain buildLodChain(const Recipe& recipe, int levelCount, float detail) {
     for (int i = 0; i < levelCount; ++i) {
         LodLevel lv;
         lv.factor = factors[static_cast<size_t>(i)];
-        lv.model = generateTree(recipe, std::max(0.2f, detail * lv.factor));
+        lv.model = generateTree(recipe, std::max(0.2f, detail * lv.factor), i == 0);
         lv.distance = recipe.height * (1.8f * std::pow(2.0f, static_cast<float>(i)));
         chain.levels.push_back(std::move(lv));
     }
@@ -1256,6 +1490,17 @@ std::string recipeToJson(const Recipe& r) {
     j["underside"] = vec3ToJson(r.underside);
     j["undersideMix"] = r.undersideMix;
     j["speciesBaseHeight"] = r.speciesBaseHeight;
+    j["trunkNoise"] = r.trunkNoise; j["trunkNoiseScale"] = r.trunkNoiseScale;
+    j["trunkSmooth"] = r.trunkSmooth; j["surfaceRoots"] = r.surfaceRoots;
+    j["grainTilt"] = r.grainTilt; j["weathering"] = r.weathering;
+    j["roughBase"] = r.roughBase; j["twigSmooth"] = r.twigSmooth;
+    j["barkRoughness"] = r.barkRoughness;
+    j["leafOpacity"] = r.leafOpacity; j["leafRoughness"] = r.leafRoughness;
+    j["transmission"] = r.transmission; j["autumn"] = r.autumn;
+    j["autumnColor"] = vec3ToJson(r.autumnColor); j["barkRes"] = r.barkRes;
+    j["curveRes"] = r.curveRes; j["ringRes"] = r.ringRes;
+    j["leafLow"] = r.leafLow; j["leafHigh"] = r.leafHigh;
+    j["heightMode"] = r.heightMode;
     j["crownLower"] = r.crownLower; j["crownUpper"] = r.crownUpper;
     j["crownFork"] = r.crownFork; j["crownTip"] = r.crownTip;
     j["crown"]["stem"] = r.crown.stem;
@@ -1306,6 +1551,26 @@ bool recipeFromJson(const std::string& text, Recipe& out, std::string& error) {
         num("crownFork", r.crownFork); num("crownTip", r.crownTip);
         if (j.contains("curtain")) r.curtain = j["curtain"].get<bool>();
         if (j.contains("barkStyle")) r.barkStyle = static_cast<BarkStyle>(j["barkStyle"].get<int>());
+        if (j.contains("trunkNoise")) r.trunkNoise = j["trunkNoise"].get<float>();
+        if (j.contains("trunkNoiseScale")) r.trunkNoiseScale = j["trunkNoiseScale"].get<float>();
+        if (j.contains("trunkSmooth")) r.trunkSmooth = j["trunkSmooth"].get<float>();
+        if (j.contains("surfaceRoots")) r.surfaceRoots = j["surfaceRoots"].get<float>();
+        if (j.contains("grainTilt")) r.grainTilt = j["grainTilt"].get<float>();
+        if (j.contains("weathering")) r.weathering = j["weathering"].get<float>();
+        if (j.contains("roughBase")) r.roughBase = j["roughBase"].get<float>();
+        if (j.contains("twigSmooth")) r.twigSmooth = j["twigSmooth"].get<float>();
+        if (j.contains("barkRoughness")) r.barkRoughness = j["barkRoughness"].get<float>();
+        if (j.contains("leafOpacity")) r.leafOpacity = j["leafOpacity"].get<float>();
+        if (j.contains("leafRoughness")) r.leafRoughness = j["leafRoughness"].get<float>();
+        if (j.contains("transmission")) r.transmission = j["transmission"].get<float>();
+        if (j.contains("autumn")) r.autumn = j["autumn"].get<float>();
+        if (j.contains("autumnColor")) r.autumnColor = jsonToVec3(j["autumnColor"], r.autumnColor);
+        if (j.contains("barkRes")) r.barkRes = j["barkRes"].get<int>();
+        if (j.contains("curveRes")) r.curveRes = j["curveRes"].get<float>();
+        if (j.contains("ringRes")) r.ringRes = j["ringRes"].get<float>();
+        if (j.contains("leafLow")) r.leafLow = j["leafLow"].get<float>();
+        if (j.contains("leafHigh")) r.leafHigh = j["leafHigh"].get<float>();
+        if (j.contains("heightMode")) r.heightMode = j["heightMode"].get<int>();
         if (j.contains("margin")) r.margin = static_cast<LeafMargin>(j["margin"].get<int>());
         if (j.contains("toothDepth")) r.toothDepth = j["toothDepth"].get<float>();
         if (j.contains("teeth")) r.teeth = j["teeth"].get<int>();
