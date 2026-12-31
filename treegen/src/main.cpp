@@ -780,13 +780,34 @@ struct ChoiceBinding {
 };
 static std::deque<ChoiceBinding> gChoices;
 
-// —— 参数行标签列：按所有标签中实测最宽者统一列宽，避免固定 96px 在长标签或非整数缩放时截断文字 ——
+// —— 参数行标签列：按所有标签中实测最宽者统一列宽，避免固定宽度在长标签或非整数缩放时截断文字 ——
 static std::vector<vgui_widget*> gCaptions;
 static float gCaptionWidth = 96.0f;
 
+// —— 参数行行高：按实际字体行高动态计算。行/编辑框都会把内容裁剪到自身矩形内，
+// 固定 22px 高在本机中文字体行高（约 20~24px，叠加编辑框上下 padding）下会垂直裁字，
+// 因此控件高度取 ceil(行高)+4，编辑框/按钮上下留白压到 2px，使内部文本区不小于行高。——
+static float gRowH = 24.0f;
+static float gRowLineH = 20.0f;
+
+static void ensureRowMetrics(vgui_widget* any) {
+    if (!any) return;
+    vgui_context* ctx = vgui_widget_get_context(any);
+    const float scale = ctx ? std::max(vgui_context_get_ui_scale(ctx), 0.01f) : 1.0f;
+    const float lh = vgui_widget_get_line_height(any) / scale;
+    if (!(lh > 0.0f) || !std::isfinite(lh)) return;
+    gRowLineH = lh;
+    gRowH = std::max(22.0f, std::ceil(lh) + 4.0f);
+}
+
+static void styleRowEdit(vgui_widget* edit) {
+    vgui_widget_set_padding(edit, 6, 2, 6, 2);
+}
+
 static vgui_widget* addRowCaption(vgui_widget* row, const char* label) {
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
-    vgui_widget_set_size(caption, gCaptionWidth, 22);
+    ensureRowMetrics(caption);
+    vgui_widget_set_size(caption, gCaptionWidth, gRowH);
     vgui_widget_set_text_color(caption, kMuted);
     gCaptions.push_back(caption);
     return caption;
@@ -804,7 +825,7 @@ static void finalizeCaptionWidth() {
     }
     gCaptionWidth = std::min(need, 140.0f);
     for (vgui_widget* c : gCaptions) {
-        if (c) vgui_widget_set_size(c, gCaptionWidth, 22);
+        if (c) vgui_widget_set_size(c, gCaptionWidth, gRowH);
     }
 }
 
@@ -837,8 +858,9 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
     vgui_widget* caption = addRowCaption(row, label);
     (void)caption;
     vgui_widget* button = vgui_widget_add(row, VGUI_BUTTON, "");
-    vgui_widget_set_size(button, 180, 22);
-    vgui_widget_set_min_size(button, 120, 22);
+    vgui_widget_set_size(button, 180, gRowH);
+    vgui_widget_set_min_size(button, 120, gRowH);
+    vgui_widget_set_padding(button, 10, 2, 10, 2);
     vgui_widget_set_grow(button, 1.0f);
     gChoices.emplace_back();
     ChoiceBinding* b = &gChoices.back();
@@ -1011,11 +1033,12 @@ static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char*
     vgui_widget* caption = addRowCaption(row, label);
     (void)caption;
     vgui_widget* swatch = vgui_widget_add(row, VGUI_BUTTON, nullptr);
-    vgui_widget_set_size(swatch, 46, 22);
+    vgui_widget_set_size(swatch, 46, gRowH);
     vgui_widget_set_tooltip(swatch, "点击打开色盘");
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, 150, 22);
-    vgui_widget_set_min_size(edit, 96, 22);
+    vgui_widget_set_size(edit, 150, gRowH);
+    vgui_widget_set_min_size(edit, 96, gRowH);
+    styleRowEdit(edit);
     vgui_widget_set_grow(edit, 1.0f);
     gColors.emplace_back();
     ColorBinding* b = &gColors.back();
@@ -1047,24 +1070,25 @@ static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char
     vgui_widget* slider = nullptr;
     if (withSlider) {
         slider = vgui_widget_add(row, VGUI_SLIDER, nullptr);
-        vgui_widget_set_size(slider, hasUnit ? 128.0f : 142.0f, 22);
-        vgui_widget_set_min_size(slider, 56, 22);
+        vgui_widget_set_size(slider, hasUnit ? 128.0f : 142.0f, gRowH);
+        vgui_widget_set_min_size(slider, 56, gRowH);
         vgui_widget_set_grow(slider, 1.0f);
         vgui_widget_set_range(slider, lo, hi);
         vgui_widget_set_step(slider, step);
     }
     // 数值框宽 72：可完整显示 “-0.000” 这类 6 字符负数；无滑块行改为自适应填充。
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, withSlider ? 72.0f : 142.0f, 22.0f);
+    vgui_widget_set_size(edit, withSlider ? 72.0f : 142.0f, gRowH);
+    styleRowEdit(edit);
     if (withSlider) {
-        vgui_widget_set_min_size(edit, 72, 22);
+        vgui_widget_set_min_size(edit, 72, gRowH);
     } else {
-        vgui_widget_set_min_size(edit, 120, 22);
+        vgui_widget_set_min_size(edit, 120, gRowH);
         vgui_widget_set_grow(edit, 1.0f);
     }
     if (hasUnit) {
         vgui_widget* unitLabel = vgui_widget_add(row, VGUI_LABEL, unit);
-        vgui_widget_set_size(unitLabel, 16, 22);
+        vgui_widget_set_size(unitLabel, 16, gRowH);
         vgui_widget_set_text_color(unitLabel, kMuted);
     }
     gParams.emplace_back();
@@ -1129,8 +1153,9 @@ static TextBinding* addTextRow(vgui_widget* parent, AppState& app, const char* l
     vgui_widget* caption = addRowCaption(row, label);
     (void)caption;
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(edit, 180, 22);
-    vgui_widget_set_min_size(edit, 120, 22);
+    vgui_widget_set_size(edit, 180, gRowH);
+    vgui_widget_set_min_size(edit, 120, gRowH);
+    styleRowEdit(edit);
     vgui_widget_set_grow(edit, 1.0f);
     (void)app;
     gTexts.emplace_back();
@@ -1170,8 +1195,10 @@ static void onSectionClick(vgui_widget*, const vgui_event* e, void* user) {
 
 static vgui_widget* addSection(vgui_widget* parent, const char* title, bool open = true) {
     vgui_widget* header = vgui_widget_add(parent, VGUI_BUTTON, nullptr);
-    vgui_widget_set_size(header, 340, 26);
-    vgui_widget_set_min_size(header, 160, 26);
+    ensureRowMetrics(header);
+    vgui_widget_set_size(header, 340, gRowH + 2.0f);
+    vgui_widget_set_min_size(header, 160, gRowH + 2.0f);
+    vgui_widget_set_padding(header, 10, 2, 10, 2);
     vgui_widget_set_align_self(header, VGUI_ALIGN_STRETCH);
     vgui_widget_set_background(header, kRgb(31, 46, 42));
     vgui_widget_set_text_color(header, kAccent);
@@ -1899,30 +1926,37 @@ int main(int argc, char** argv) {
     vgui_widget_set_padding(root, 6, 6, 6, 6);
     vgui_widget_set_gap(root, 6);
     vgui_widget_set_background(root, kPanel);
+    ensureRowMetrics(root);
+    const float toolH = std::max(28.0f, std::ceil(gRowLineH) + 10.0f);
 
     vgui_widget* toolbar = vgui_widget_add(root, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(toolbar, VGUI_LAYOUT_ROW);
     vgui_widget_set_padding(toolbar, 6, 4, 6, 4);
     vgui_widget_set_gap(toolbar, 6);
     vgui_widget* title = vgui_widget_add(toolbar, VGUI_LABEL, "TreeGen · vgui + mr");
-    vgui_widget_set_size(title, 170, 28);
+    vgui_widget_set_size(title, 170, toolH);
     vgui_widget_set_text_color(title, kAccent);
 
     const char* filterNames[5] = { "全部", "阔叶", "针叶", "灌木", "植株" };
     for (int i = 0; i < 5; ++i) {
         vgui_widget* chip = vgui_widget_add(toolbar, VGUI_BUTTON, filterNames[i]);
-        vgui_widget_set_size(chip, 62, 28);
+        vgui_widget_set_size(chip, 62, toolH);
+        vgui_widget_set_padding(chip, 8, 2, 8, 2);
         vgui_widget_set_background(chip, i == 0 ? kRgb(42, 96, 74) : kPanel2);
         app.filterButtons[i] = chip;
     }
     vgui_widget* btnSeed = vgui_widget_add(toolbar, VGUI_BUTTON, "随机种子");
-    vgui_widget_set_size(btnSeed, 84, 28);
+    vgui_widget_set_size(btnSeed, 84, toolH);
+    vgui_widget_set_padding(btnSeed, 8, 2, 8, 2);
     vgui_widget* btnGlb = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 GLB");
-    vgui_widget_set_size(btnGlb, 84, 28);
+    vgui_widget_set_size(btnGlb, 84, toolH);
+    vgui_widget_set_padding(btnGlb, 8, 2, 8, 2);
     vgui_widget* btnObj = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 OBJ");
-    vgui_widget_set_size(btnObj, 84, 28);
+    vgui_widget_set_size(btnObj, 84, toolH);
+    vgui_widget_set_padding(btnObj, 8, 2, 8, 2);
     vgui_widget* btnNative = vgui_widget_add(toolbar, VGUI_BUTTON, "内置库: 关");
-    vgui_widget_set_size(btnNative, 98, 28);
+    vgui_widget_set_size(btnNative, 98, toolH);
+    vgui_widget_set_padding(btnNative, 8, 2, 8, 2);
     updateFilterChips(app);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -1938,7 +1972,8 @@ int main(int argc, char** argv) {
     vgui_widget_set_gap(left, 6);
     vgui_widget_set_background(left, kPanel2);
     app.searchEdit = vgui_widget_add(left, VGUI_EDIT, nullptr);
-    vgui_widget_set_size(app.searchEdit, 288, 30);
+    vgui_widget_set_size(app.searchEdit, 288, gRowH + 6.0f);
+    styleRowEdit(app.searchEdit);
     vgui_edit_set_placeholder(app.searchEdit, "搜索物种…");
     app.libraryList = vgui_widget_add(left, VGUI_LIST, nullptr);
     vgui_widget_set_size(app.libraryList, 288, 600);
@@ -1955,8 +1990,10 @@ int main(int argc, char** argv) {
     vgui_widget_set_gap(right, 4);
     vgui_widget_set_background(right, kPanel2);
     vgui_widget* inspectorTitle = vgui_widget_add(right, VGUI_LABEL, "参数检查器");
+    vgui_widget_set_size(inspectorTitle, 340, gRowH);
     vgui_widget_set_text_color(inspectorTitle, kAccent);
     app.statsLabel = vgui_widget_add(right, VGUI_LABEL, "");
+    vgui_widget_set_size(app.statsLabel, 340, gRowH);
     vgui_widget_set_text_color(app.statsLabel, kMuted);
 
     app.ui = ui;
@@ -2021,9 +2058,11 @@ int main(int argc, char** argv) {
         vgui_widget_set_gap(row, 6);
         vgui_widget_set_padding(row, 4, 2, 4, 2);
         vgui_widget* a = vgui_widget_add(row, VGUI_BUTTON, leftText);
-        vgui_widget_set_size(a, 170, 26);
+        vgui_widget_set_size(a, 170, gRowH + 4.0f);
+        vgui_widget_set_padding(a, 8, 2, 8, 2);
         vgui_widget* b = vgui_widget_add(row, VGUI_BUTTON, rightText);
-        vgui_widget_set_size(b, 170, 26);
+        vgui_widget_set_size(b, 170, gRowH + 4.0f);
+        vgui_widget_set_padding(b, 8, 2, 8, 2);
         if (outLeft) *outLeft = a;
         if (outRight) *outRight = b;
     };
@@ -2165,7 +2204,8 @@ int main(int argc, char** argv) {
         vgui_widget_set_gap(row, 6);
         vgui_widget_set_padding(row, 4, 2, 4, 2);
         btnResetPlant = vgui_widget_add(row, VGUI_BUTTON, "恢复植株预设");
-        vgui_widget_set_size(btnResetPlant, 200, 26);
+        vgui_widget_set_size(btnResetPlant, 200, gRowH + 4.0f);
+        vgui_widget_set_padding(btnResetPlant, 8, 2, 8, 2);
     }
     {
         vgui_widget* sec = addSection(shapePlant, "植株", true);
@@ -2374,11 +2414,14 @@ int main(int argc, char** argv) {
     vgui_widget_set_gap(footer, 5);
     vgui_widget_set_padding(footer, 0, 2, 0, 0);
     vgui_widget* btnWind = vgui_widget_add(footer, VGUI_BUTTON, "风效: 开");
-    vgui_widget_set_size(btnWind, 118, 26);
+    vgui_widget_set_size(btnWind, 118, gRowH + 4.0f);
+    vgui_widget_set_padding(btnWind, 8, 2, 8, 2);
     vgui_widget* btnGrid = vgui_widget_add(footer, VGUI_BUTTON, "网格: 开");
-    vgui_widget_set_size(btnGrid, 118, 26);
+    vgui_widget_set_size(btnGrid, 118, gRowH + 4.0f);
+    vgui_widget_set_padding(btnGrid, 8, 2, 8, 2);
     vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, "重置视角");
-    vgui_widget_set_size(btnFrame, 118, 26);
+    vgui_widget_set_size(btnFrame, 118, gRowH + 4.0f);
+    vgui_widget_set_padding(btnFrame, 8, 2, 8, 2);
     finalizeCaptionWidth();
     syncAllParams(app);
     updateModePanes(app);
@@ -2417,7 +2460,7 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnResetPlant, onResetPreset, &app);
 
     app.statusLabel = vgui_widget_add(root, VGUI_LABEL, "就绪");
-    vgui_widget_set_size(app.statusLabel, 1200, 22);
+    vgui_widget_set_size(app.statusLabel, 1200, gRowH);
     vgui_widget_set_text_color(app.statusLabel, kMuted);
 
     refreshLibrary(app);
