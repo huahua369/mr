@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace treegen {
@@ -55,6 +56,10 @@ struct NativeGrowParams {
     std::string leaf;
     std::string tips;
     double resolution = 0.0;
+    // Full generic override set (applied after the fields above): every setting
+    // key of the native recipe that the editor inspector exposes.
+    std::vector<std::pair<std::string, double>> numbers;
+    std::vector<std::pair<std::string, std::string>> texts;
 };
 
 // Everything needed to render a native plant in mr's vegetation channel.
@@ -74,5 +79,24 @@ struct NativePlantData {
 
 bool nativeGrow(const std::string& species, const NativeGrowParams& params,
                 NativePlantData& out, std::string& error);
+
+// Live editable recipe: one tg_recipe kept across parameter edits so clamping,
+// colour validation and leaf/bark borrowing persist between reads and writes.
+struct NativeRecipeSession;
+
+NativeRecipeSession* nativeSessionCreate(const std::string& species, std::string& error);
+void nativeSessionDestroy(NativeRecipeSession* session);
+// Effective recipe values: only settings that exist for the species are returned.
+struct NativeRecipeState {
+    std::vector<std::pair<std::string, double>> numbers;
+    std::vector<std::pair<std::string, std::string>> texts;
+};
+bool nativeSessionReadAll(const NativeRecipeSession* session, const std::vector<std::string>& numberKeys,
+                          const std::vector<std::string>& textKeys, NativeRecipeState& out, std::string& error);
+bool nativeSessionSetNumber(NativeRecipeSession* session, const std::string& key, double value,
+                            double& actual, std::string& error);
+bool nativeSessionSetText(NativeRecipeSession* session, const std::string& key, const std::string& value,
+                          std::string& error);
+bool nativeGrowSession(const NativeRecipeSession* session, NativePlantData& out, std::string& error);
 
 } // namespace treegen

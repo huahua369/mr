@@ -67,22 +67,16 @@ struct AppState {
     Recipe baseRecipe = preset("European Oak"); // 当前物种预设（生长形态/恢复预设基线）
     PlantModel plant;
     bool plantMode = false;
-    // treegen-native 后端（工具栏「原生库」开关）；开启时忽略 Recipe 预设，直接用原生配方生长。
-    bool nativeMode = false;
+    // treegen-native 后端（默认）；关闭后用内置物种库（Recipe 预设）。
+    bool nativeMode = true;
     std::string nativeSpecies;
     std::string nativeKind;
-    uint32_t nativeSeed = 1;
-    float nativeHeight = 10.0f;
-    float nativeDensity = 1.0f;
-    float nativeLeafSize = 0.1f;
-    bool nativeHasDensity = false;
-    bool nativeHasLeafSize = false;
-    int nativeDetail = 0;   // 0 均衡 balanced / 1 特写 closeup
-    int nativeHabit = 0;    // kNativeHabits 下标
-    int nativeRes = 1;      // 0 256px / 1 512px
-    Vec3 nativeLeafColor{ 0.3f, 0.46f, 0.18f };
-    Vec3 nativeTipsColor{ 0.75f, 0.82f, 0.35f };
-    float nativeBarkDepth = 0.016f;
+    // 当前原生配方的全部有效参数（读自 treegen-native，编辑时写回）。
+    std::unordered_map<std::string, double> nativeNum;
+    std::unordered_map<std::string, std::string> nativeText;
+    std::unordered_map<std::string, bool> nativeHas; // 该键在当前物种配方中存在（控制行显隐）
+    NativeRecipeSession* nativeSession = nullptr; // 与原生配方绑定的持久会话（切换物种时重建）
+    float nativeBarkDepth = 0.016f; // 仅渲染端：树皮 POM 深度
     NativePlantData nativeData;
     bool dirty = true;
     bool windOn = true;
@@ -163,19 +157,271 @@ static std::string lowerAscii(std::string s) {
     return s;
 }
 
-// —— treegen-native 参数表 ——
-struct NativeHabit { const char* key; const char* label; };
-static const NativeHabit kNativeHabits[] = {
-    { "natural", "自然生长 natural" }, { "sapling", "幼树 sapling" }, { "old", "老树 old" },
-    { "windswept", "风袭 windswept" }, { "pollarded", "截顶 pollarded" }, { "pruned", "修剪 pruned" },
-    { "storm", "风暴 storm" }, { "charred", "焦枯 charred" } };
-static const char* kNativeDetailKeys[] = { "balanced", "closeup" };
-static const char* kNativeDetailLabels[] = { "均衡 balanced", "特写 closeup" };
+// —— treegen-native 全参数表（对应原生 recipe.cpp 的可写字段）——
+enum class NKind : uint8_t { Num, Int, Color, Choice, ChoiceNum, Flag, Text };
+struct NativeParamDef {
+    std::string key;
+    std::string label;
+    std::string group;
+    NKind kind = NKind::Num;
+    float lo = 0.0f, hi = 1.0f, step = 0.01f;
+    bool noSlider = false;
+    const char* unit = nullptr;
+    std::vector<std::string> options;
+};
 
-static int nativeHabitIndex(const std::string& key) {
-    for (size_t i = 0; i < std::size(kNativeHabits); ++i)
-        if (key == kNativeHabits[i].key) return static_cast<int>(i);
-    return 0;
+static const std::vector<NativeParamDef>& nativeParamDefs() {
+    static const std::vector<NativeParamDef> defs = [] {
+        std::vector<NativeParamDef> d;
+        auto num = [&d](const char* key, const char* label, const char* group, float lo, float hi, float step,
+                        const char* unit = nullptr, bool noSlider = false) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::Num;
+            p.lo = lo; p.hi = hi; p.step = step; p.unit = unit; p.noSlider = noSlider;
+            d.push_back(std::move(p));
+        };
+        auto integer = [&d](const char* key, const char* label, const char* group, float lo, float hi) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::Int;
+            p.lo = lo; p.hi = hi; p.step = 1.0f;
+            d.push_back(std::move(p));
+        };
+        auto choice = [&d](const char* key, const char* label, const char* group, std::vector<std::string> opts) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::Choice;
+            p.options = std::move(opts);
+            d.push_back(std::move(p));
+        };
+        auto choiceNum = [&d](const char* key, const char* label, const char* group, std::vector<std::string> opts) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::ChoiceNum;
+            p.options = std::move(opts);
+            d.push_back(std::move(p));
+        };
+        auto color = [&d](const char* key, const char* label, const char* group) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::Color;
+            d.push_back(std::move(p));
+        };
+        auto flag = [&d](const char* key, const char* label, const char* group) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::Flag;
+            d.push_back(std::move(p));
+        };
+        auto text = [&d](const char* key, const char* label, const char* group) {
+            NativeParamDef p; p.key = key; p.label = label; p.group = group; p.kind = NKind::Text;
+            d.push_back(std::move(p));
+        };
+
+        // —— 形状页 ——
+        const char* gBasic = "基础";
+        const char* gTrunk = "树干";
+        const char* gBranch = "树枝";
+        const char* gCrown = "叶与树冠";
+        const char* gLeaf = "叶片形状";
+        const char* gOrgan = "花与果";
+        const char* gHerb = "百草与蕨竹";
+        const char* gMatLeaf = "叶片与花果";
+        const char* gBark = "树皮";
+        const char* gMap = "贴图与渲染";
+        const char* gRock = "岩石材质";
+
+        integer("seed", "种子", gBasic, 0.0f, 999999.0f); d.back().noSlider = true; d.back().step = 1.0f;
+        num("height", "高度", gBasic, 0.002f, 100.0f, 0.01f, "m");
+        choice("detail", "网格细节", gBasic, { "balanced", "closeup" });
+        choice("habit", "生长形态", gBasic, { "natural", "sapling", "old", "windswept", "winter", "dead", "charred",
+            "lightning", "storm", "snow", "moss", "pollarded", "pruned", "uprooted", "compact", "spreading", "sparse",
+            "hedge", "fountain", "columnar", "vase", "prostrate", "layered", "cushion", "short", "lush", "dry",
+            "seeded", "unfurling", "young", "ripe", "buds", "peak", "faded" });
+        choice("variant", "变体", gBasic, { "natural", "windswept", "compact", "spreading", "lush", "sparse", "short",
+            "dry", "seeded", "unfurling", "young", "ripe", "buds", "peak", "faded", "hedge", "fractured", "polished", "worn" });
+        choice("heightMode", "高度模式", gBasic, { "natural", "legacy" });
+
+        num("radius", "基部半径", gTrunk, 0.002f, 2.5f, 0.01f, "m");
+        num("lean", "倾斜", gTrunk, -1.0f, 1.0f, 0.01f);
+        num("bend", "弯曲", gTrunk, 0.0f, 2.0f, 0.01f);
+        num("flare", "根颈外扩", gTrunk, 0.0f, 2.5f, 0.01f);
+        num("surfaceRoots", "地表根头", gTrunk, 0.0f, 1.0f, 0.01f);
+        num("trunkNoise", "主干噪声", gTrunk, 0.0f, 2.0f, 0.01f);
+        num("trunkNoiseScale", "噪声比例", gTrunk, 0.25f, 8.0f, 0.01f);
+        num("trunkSmooth", "路径平滑", gTrunk, 0.0f, 1.0f, 0.01f);
+        num("irregularity", "不规则度", gTrunk, 0.0f, 2.0f, 0.01f);
+        num("curveRes", "沿曲线细分", gTrunk, 0.25f, 2.0f, 0.01f);
+        num("ringRes", "环向细分", gTrunk, 0.25f, 2.0f, 0.01f);
+        num("tipRadius", "末梢半径", gTrunk, 0.01f, 0.5f, 0.001f, "m");
+
+        integer("branches", "树枝数", gBranch, 1.0f, 56.0f);
+        integer("forks", "每枝分叉", gBranch, 1.0f, 10.0f);
+        num("start", "冠层起始", gBranch, 0.02f, 0.85f, 0.01f);
+        num("spread", "冠幅", gBranch, 0.05f, 2.5f, 0.01f);
+        num("lift", "主枝上扬", gBranch, 0.0f, 1.5f, 0.01f);
+        num("twist", "扭转", gBranch, 0.0f, 2.0f, 0.01f);
+        num("droop", "枝梢下垂", gBranch, 0.0f, 2.0f, 0.01f);
+
+        num("density", "叶密度", gCrown, 0.0f, 1.8f, 0.01f);
+        num("leafSize", "叶尺寸", gCrown, 0.04f, 0.8f, 0.01f);
+        num("variation", "变化", gCrown, 0.0f, 1.0f, 0.01f);
+        num("veins", "叶脉", gCrown, 0.0f, 1.0f, 0.01f);
+        num("spots", "斑点", gCrown, 0.0f, 1.0f, 0.01f);
+
+        choice("shape", "叶形", gLeaf, { "oak", "maple", "needle", "oval", "pine", "lance", "frond", "compound", "bloom",
+            "palmate", "fan", "scale", "sword", "flame", "redbud", "round", "pleated", "star", "magnolia", "floss",
+            "raceme", "brush", "silk", "tulip", "fern", "wattle", "firebush", "succulent", "paddle", "seagrape",
+            "rhododendron", "apple", "citrus" });
+        text("leafSource", "叶形来源", gLeaf);
+        num("leafWidth", "叶宽", gLeaf, 0.03f, 0.86f, 0.01f);
+        num("leafBend", "叶片弯曲", gLeaf, 0.0f, 0.36f, 0.01f);
+        integer("leafRibs", "叶脉数", gLeaf, 2.0f, 36.0f);
+        integer("leafTeeth", "叶齿数", gLeaf, 0.0f, 42.0f);
+        integer("leafLobes", "裂片数", gLeaf, 3.0f, 11.0f);
+        num("lobeDepth", "裂深", gLeaf, 0.06f, 0.88f, 0.01f);
+        integer("leafPairs", "叶脉对数", gLeaf, 1.0f, 24.0f);
+        integer("pinnae", "羽片数", gLeaf, 0.0f, 16.0f);
+        integer("leafFingers", "裂指数", gLeaf, 3.0f, 35.0f);
+        integer("needleBundle", "针叶束数", gLeaf, 1.0f, 8.0f);
+        num("needleRise", "针叶上扬", gLeaf, 0.05f, 0.8f, 0.01f);
+        integer("scaleRows", "鳞叶行数", gLeaf, 4.0f, 20.0f);
+        choice("leafForm", "叶形样式", gLeaf, { "native", "ellipse", "ovate", "obovate", "lance", "strap", "oblong",
+            "diamond", "triangle", "pointed", "elm", "chestnut", "cordate", "fiddle", "mitten", "lobed", "bilobed", "spoon" });
+        choice("margin", "叶缘", gLeaf, { "native", "entire", "serrate", "double", "scalloped", "spiny", "wavy" });
+        num("toothDepth", "齿深", gLeaf, 0.0f, 0.23f, 0.001f);
+        num("asymmetry", "不对称", gLeaf, -0.23f, 0.23f, 0.001f);
+        num("apex", "叶尖", gLeaf, 0.0f, 0.44f, 0.001f);
+        num("basalNotch", "基部凹", gLeaf, 0.0f, 0.3f, 0.001f);
+        num("splitTip", "叶尖裂", gLeaf, 0.0f, 0.46f, 0.001f);
+        num("taper", "渐尖", gLeaf, -0.65f, 0.65f, 0.001f);
+        choice("venation", "脉序", gLeaf, { "native", "pinnate", "palmate", "parallel", "arcuate", "marginal", "forked" });
+        num("veinWidth", "脉宽", gLeaf, 0.35f, 2.5f, 0.01f);
+        choice("arrangement", "叶序", gLeaf, { "native", "alternate", "opposite", "whorled", "spiral" });
+        integer("whorlSize", "轮生数", gLeaf, 3.0f, 14.0f);
+        num("leafSpacing", "叶间距", gLeaf, 0.55f, 1.8f, 0.01f);
+        choice("terminalLeaf", "顶叶", gLeaf, { "native", "present", "absent" });
+        num("leafCurl", "叶片卷曲", gLeaf, -0.4f, 0.45f, 0.001f);
+        num("leafTwist", "叶片扭转", gLeaf, -1.0f, 1.0f, 0.01f);
+        num("leafFold", "叶片折叠", gLeaf, -0.45f, 0.65f, 0.01f);
+        num("leafCup", "叶片杯状", gLeaf, -0.45f, 0.55f, 0.01f);
+        num("leafAge", "叶片年龄", gLeaf, 0.0f, 1.0f, 0.01f);
+
+        choice("organ", "器官类型", gOrgan, { "native", "none", "flower", "fruit", "cone" });
+        num("organDensity", "花果密度", gOrgan, 0.0f, 0.8f, 0.01f);
+        num("organSize", "花果尺寸", gOrgan, 0.3f, 2.0f, 0.01f);
+
+        integer("stemCount", "茎数", gHerb, 1.0f, 30.0f);
+        num("stemThickness", "茎粗", gHerb, 0.005f, 0.5f, 0.001f, "m");
+        integer("branchCount", "分枝数", gHerb, 1.0f, 60.0f);
+        integer("subBranches", "次分枝", gHerb, 0.0f, 12.0f);
+        integer("bladeCount", "叶片数", gHerb, 1.0f, 40.0f);
+        num("bladeScale", "叶片比例", gHerb, 0.2f, 3.0f, 0.01f);
+        num("coastalExposure", "海岸暴露", gHerb, 0.0f, 1.0f, 0.01f);
+        num("windAngle", "风角", gHerb, 0.0f, 360.0f, 1.0f, "°");
+        num("frondWidth", "蕨叶宽", gHerb, 0.4f, 1.6f, 0.01f);
+        num("frondArch", "蕨叶拱度", gHerb, 0.3f, 1.5f, 0.01f);
+        num("unfurl", "展开度", gHerb, 0.0f, 1.0f, 0.01f);
+        choice("planes", "卡片平面", gHerb, { "flat", "cross", "star", "hash" });
+        flag("prairieMesh", "草地网格", gHerb);
+        flag("sterile", "不育无花", gHerb);
+        flag("arching", "拱形", gHerb);
+
+        // —— 材质页 ——
+        color("leaf", "叶片颜色", gMatLeaf);
+        color("tips", "新梢颜色", gMatLeaf);
+        num("autumn", "秋季进展", gMatLeaf, 0.0f, 1.0f, 0.01f);
+        color("autumnColour", "后期颜色", gMatLeaf);
+        color("underside", "叶背颜色", gMatLeaf);
+        num("undersideMix", "叶背混合", gMatLeaf, 0.0f, 1.0f, 0.01f);
+        num("transmission", "透光强度", gMatLeaf, 0.0f, 3.0f, 0.01f);
+        num("leafOpacity", "叶片不透明度", gMatLeaf, 0.0f, 1.0f, 0.01f);
+        num("leafRoughness", "叶片粗糙度", gMatLeaf, 0.08f, 1.0f, 0.01f);
+        color("organColour", "花果颜色", gMatLeaf);
+
+        color("bark", "基础颜色", gBark);
+        color("youngBark", "嫩树皮", gBark);
+        choice("barkType", "树皮样式", gBark, { "furrowed", "paper", "plate", "mottled", "ringed", "fine", "rainbow",
+            "ironbark", "stringybark", "box", "block", "diamond", "cork", "shaggy", "ribbon", "scroll", "smooth",
+            "lenticel", "satin", "spotted", "scribbly", "lace", "scaly", "fibrous", "reticulate" });
+        text("barkSource", "树皮来源", gBark);
+        num("barkScale", "树皮缩放", gBark, 0.45f, 2.5f, 0.01f);
+        num("ridges", "树皮凹凸", gBark, 0.1f, 2.0f, 0.01f);
+        num("roughness", "树皮粗糙度", gBark, 0.12f, 1.0f, 0.01f);
+        num("grooveScale", "图案缩放", gBark, 0.4f, 2.5f, 0.01f);
+        num("grooveDepth", "沟槽深度", gBark, 0.0f, 2.0f, 0.01f);
+        num("grainLean", "纹理倾斜", gBark, -0.5f, 0.5f, 0.01f);
+        num("peelLift", "剥落翘起", gBark, 0.0f, 1.5f, 0.01f);
+        num("peelAmount", "剥落量", gBark, 0.0f, 1.0f, 0.01f);
+        num("weathering", "风化", gBark, 0.0f, 1.0f, 0.01f);
+        num("lichen", "地衣", gBark, 0.0f, 1.0f, 0.01f);
+        num("scars", "枝疤", gBark, 0.0f, 1.0f, 0.01f);
+        num("barkTransition", "树皮过渡", gBark, 0.04f, 1.0f, 0.01f);
+        num("twigSmooth", "细枝平滑", gBark, 0.0f, 1.0f, 0.01f);
+
+        choiceNum("resolution", "贴图分辨率", gMap, { "128", "256", "512", "1024", "2048", "4096" });
+        choiceNum("barkResolution", "树皮分辨率", gMap, { "0", "256", "512", "1024", "2048", "4096" });
+
+        choice("pattern", "岩石纹理", gRock, { "strata", "karst", "granite", "slate", "column", "folds", "lava", "clasts",
+            "marble", "iron", "pumice", "glass", "schist", "river", "quartz", "chert", "flint", "diorite", "serpentine" });
+        color("matrix", "基质颜色", gRock);
+        color("mineral", "矿物颜色", gRock);
+        num("width", "宽", gRock, 0.3f, 6.0f, 0.01f, "m");
+        num("depth", "深", gRock, 0.3f, 6.0f, 0.01f, "m");
+        num("roundness", "圆度", gRock, 0.0f, 1.0f, 0.01f);
+        num("fractures", "裂隙", gRock, 0.0f, 1.0f, 0.01f);
+        num("layers", "层理", gRock, 0.0f, 1.0f, 0.01f);
+        num("pores", "孔隙", gRock, 0.0f, 1.0f, 0.01f);
+        num("grain", "颗粒", gRock, 0.3f, 3.0f, 0.01f);
+        num("relief", "浮雕起伏", gRock, 0.0f, 2.0f, 0.01f);
+
+        return d;
+    }();
+    return defs;
+}
+
+static const std::vector<std::string>& nativeNumberKeys() {
+    static const std::vector<std::string> keys = [] {
+        std::vector<std::string> v;
+        for (const auto& d : nativeParamDefs())
+            if (d.kind == NKind::Num || d.kind == NKind::Int || d.kind == NKind::Flag || d.kind == NKind::ChoiceNum)
+                v.push_back(d.key);
+        return v;
+    }();
+    return keys;
+}
+static const std::vector<std::string>& nativeTextKeys() {
+    static const std::vector<std::string> keys = [] {
+        std::vector<std::string> v;
+        for (const auto& d : nativeParamDefs())
+            if (d.kind == NKind::Color || d.kind == NKind::Choice || d.kind == NKind::Text) v.push_back(d.key);
+        return v;
+    }();
+    return keys;
+}
+
+static bool parseHexColor(const char* text, Vec3& out);
+
+static double nativeNumVal(const AppState& app, const std::string& key, double fallback = 0.0) {
+    auto it = app.nativeNum.find(key);
+    return it == app.nativeNum.end() ? fallback : it->second;
+}
+static std::string nativeTextVal(const AppState& app, const std::string& key) {
+    auto it = app.nativeText.find(key);
+    return it == app.nativeText.end() ? std::string() : it->second;
+}
+static float nativeHeightOf(const AppState& app) {
+    return static_cast<float>(std::max(0.002, nativeNumVal(app, "height", 10.0)));
+}
+static uint32_t nativeSeedOf(const AppState& app) {
+    return static_cast<uint32_t>(std::lround(std::clamp(nativeNumVal(app, "seed", 1.0), 0.0, 999999.0)));
+}
+static bool nativeHasKey(const AppState& app, const std::string& key) {
+    auto it = app.nativeHas.find(key);
+    return it != app.nativeHas.end() && it->second;
+}
+
+static void refreshNativeState(AppState& app) {
+    NativeRecipeState st;
+    std::string err;
+    if (!nativeSessionReadAll(app.nativeSession, nativeNumberKeys(), nativeTextKeys(), st, err)) {
+        notify(app, "原生配方读取失败: " + err);
+        return;
+    }
+    app.nativeNum.clear();
+    app.nativeText.clear();
+    app.nativeHas.clear();
+    for (const auto& [k, v] : st.numbers) { app.nativeNum[k] = v; app.nativeHas[k] = true; }
+    for (const auto& [k, v] : st.texts) { app.nativeText[k] = v; app.nativeHas[k] = true; }
 }
 
 static std::string colorHex(const Vec3& c) {
@@ -199,7 +445,7 @@ static const char* nativeKindZh(const std::string& kind) {
 
 static void frameCamera(AppState& app) {
     if (app.nativeMode) {
-        const float h = std::max(app.nativeHeight, 0.05f);
+        const float h = std::max(nativeHeightOf(app), 0.05f);
         const bool tall = app.nativeKind == "tree" || app.nativeKind == "shrub";
         if (tall) {
             app.orbitTarget = Vec3(0.0f, h * 0.5f, 0.0f);
@@ -301,23 +547,9 @@ static void rebuildSceneGeometry(AppState& app) {
     std::string error;
     app.sceneLines.clear();
     if (app.nativeMode) {
-        NativeGrowParams np;
-        np.setSeed = true;
-        np.seed = static_cast<double>(app.nativeSeed);
-        np.setHeight = true;
-        np.height = static_cast<double>(app.nativeHeight);
-        np.setDensity = app.nativeHasDensity;
-        np.density = static_cast<double>(app.nativeDensity);
-        np.setLeafSize = app.nativeHasLeafSize;
-        np.leafSize = static_cast<double>(app.nativeLeafSize);
-        np.detail = kNativeDetailKeys[std::clamp(app.nativeDetail, 0, 1)];
-        np.habit = kNativeHabits[std::clamp(app.nativeHabit, 0, static_cast<int>(std::size(kNativeHabits)) - 1)].key;
-        np.leaf = colorHex(app.nativeLeafColor);
-        np.tips = colorHex(app.nativeTipsColor);
-        np.resolution = app.nativeRes == 0 ? 256.0 : 512.0;
         NativePlantData data;
         std::string nativeError;
-        if (!nativeGrow(app.nativeSpecies, np, data, nativeError)) {
+        if (!nativeGrowSession(app.nativeSession, data, nativeError)) {
             notify(app, "原生生长失败: " + nativeError);
             return;
         }
@@ -334,7 +566,7 @@ static void rebuildSceneGeometry(AppState& app) {
         app.nativeData = std::move(data);
         app.renderedTriangles = app.nativeData.wood.triangleCount() + app.nativeData.foliage.triangleCount();
         if (app.showGrid) {
-            const float s = std::max(4.0f, app.nativeHeight * 1.5f);
+            const float s = std::max(4.0f, nativeHeightOf(app) * 1.5f);
             const int n = 16;
             for (int i = -n; i <= n; ++i) {
                 float t = s * static_cast<float>(i) / n;
@@ -353,7 +585,7 @@ static void rebuildSceneGeometry(AppState& app) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
             "%s | 原生·%s | 种子 %u | 部件 %u | %zu 三角形 | 风力 %.2f | treegen-native",
-            app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), app.nativeSeed,
+            app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), nativeSeedOf(app),
             app.nativeData.partCount, app.renderedTriangles, app.windStrength);
         app.status = buf;
         if (app.statusLabel) vgui_widget_set_text(app.statusLabel, buf);
@@ -441,8 +673,8 @@ static void exportCurrent(AppState& app, bool glb) {
     if (app.nativeMode) {
         TreeModel proxy;
         proxy.recipe.name = app.nativeSpecies;
-        proxy.recipe.seed = app.nativeSeed;
-        proxy.recipe.height = app.nativeHeight;
+        proxy.recipe.seed = nativeSeedOf(app);
+        proxy.recipe.height = nativeHeightOf(app);
         proxy.wood = app.nativeData.wood;
         proxy.foliage = app.nativeData.foliage;
         ok = glb ? exportGLB(proxy, path, error) : exportOBJ(proxy, path, error);
@@ -464,10 +696,12 @@ static void exportCurrent(AppState& app, bool glb) {
 static void syncAllParams(AppState& app);
 
 struct ParamBinding {
+    vgui_widget* row = nullptr;
     vgui_widget* slider = nullptr;
     vgui_widget* edit = nullptr;
     std::function<float()> get;
     std::function<void(float)> set;
+    std::function<bool()> visible;
     float lo = 0.0f, hi = 1.0f, step = 0.01f;
     int decimals = 2;
     bool busy = false;
@@ -478,6 +712,7 @@ struct ParamBinding {
         vgui_edit_set_text(edit, buf);
     }
     void sync() {
+        if (visible && row) vgui_widget_set_visible(row, visible() ? 1 : 0);
         if (!get) return;
         float v = std::clamp(get(), lo, hi);
         busy = true;
@@ -492,8 +727,9 @@ struct ParamBinding {
         busy = true;
         set(v);
         busy = false;
-        if (slider) vgui_widget_set_value(slider, v);
-        if (rewriteEdit) writeEdit(v);
+        const float shown = get ? std::clamp(get(), lo, hi) : v;
+        if (slider) vgui_widget_set_value(slider, shown);
+        if (rewriteEdit) writeEdit(shown);
     }
 };
 static std::deque<ParamBinding> gParams;
@@ -522,13 +758,16 @@ static void onParamEdit(vgui_widget* w, const vgui_event* e, void* user) {
 }
 
 struct ChoiceBinding {
+    vgui_widget* row = nullptr;
     vgui_widget* button = nullptr;
     vgui_widget* menu = nullptr;
     std::vector<std::string> labels;
     std::function<int()> get;
     std::function<void(int)> set;
+    std::function<bool()> visible;
     bool busy = false;
     void sync() {
+        if (visible && row) vgui_widget_set_visible(row, visible() ? 1 : 0);
         if (!button || !get || labels.empty()) return;
         int idx = std::clamp(get(), 0, static_cast<int>(labels.size()) - 1);
         busy = true;
@@ -557,7 +796,8 @@ static void onChoiceButton(vgui_widget*, const vgui_event* e, void* user) {
 }
 
 static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const char* label,
-    std::vector<std::string> labels, std::function<int()> get, std::function<void(int)> set) {
+    std::vector<std::string> labels, std::function<int()> get, std::function<void(int)> set,
+    std::function<bool()> visible = {}) {
     vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
     vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
@@ -571,10 +811,12 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
     vgui_widget_set_size(button, 206, 22);
     gChoices.emplace_back();
     ChoiceBinding* b = &gChoices.back();
+    b->row = row;
     b->button = button;
     b->labels = std::move(labels);
     b->get = std::move(get);
     b->set = std::move(set);
+    b->visible = std::move(visible);
     b->menu = vgui_widget_create(app.ui, VGUI_MENU, nullptr);
     for (size_t i = 0; i < b->labels.size(); ++i) {
         vgui_item_id id = vgui_menu_add_item(b->menu, b->labels[i].c_str());
@@ -612,13 +854,16 @@ static bool parseHexColor(const char* text, Vec3& out) {
 }
 
 struct ColorBinding {
+    vgui_widget* row = nullptr;
     vgui_widget* swatch = nullptr;
     vgui_widget* edit = nullptr;
     vgui_widget* menu = nullptr;
     std::function<Vec3()> get;
     std::function<void(const Vec3&)> set;
+    std::function<bool()> visible;
     bool busy = false;
     void sync() {
+        if (visible && row) vgui_widget_set_visible(row, visible() ? 1 : 0);
         if (!get) return;
         Vec3 c = get();
         int r = static_cast<int>(std::lround(std::clamp(c.x, 0.0f, 1.0f) * 255.0f));
@@ -675,7 +920,7 @@ static void onColorEdit(vgui_widget* w, const vgui_event* e, void* user) {
 }
 
 static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char* label,
-    std::function<Vec3()> get, std::function<void(const Vec3&)> set) {
+    std::function<Vec3()> get, std::function<void(const Vec3&)> set, std::function<bool()> visible = {}) {
     vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
     vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
@@ -691,10 +936,12 @@ static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char*
     vgui_widget_set_size(edit, 98, 22);
     gColors.emplace_back();
     ColorBinding* b = &gColors.back();
+    b->row = row;
     b->swatch = swatch;
     b->edit = edit;
     b->get = std::move(get);
     b->set = std::move(set);
+    b->visible = std::move(visible);
     b->menu = vgui_widget_create(app.ui, VGUI_MENU, nullptr);
     static const char* kPalette[] = {
         "#8e887a", "#70604b", "#d4cec2", "#b9aa8c", "#81604b", "#895640",
@@ -714,7 +961,7 @@ static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char*
 
 static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char* label,
     float lo, float hi, float step, std::function<float()> get, std::function<void(float)> set,
-    const char* unit = nullptr, bool withSlider = true) {
+    const char* unit = nullptr, bool withSlider = true, std::function<bool()> visible = {}) {
     (void)app;
     vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
@@ -741,10 +988,12 @@ static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char
     }
     gParams.emplace_back();
     ParamBinding* b = &gParams.back();
+    b->row = row;
     b->slider = slider;
     b->edit = edit;
     b->get = std::move(get);
     b->set = std::move(set);
+    b->visible = std::move(visible);
     b->lo = lo;
     b->hi = hi;
     b->step = step;
@@ -758,11 +1007,69 @@ static ParamBinding* addNumberRow(vgui_widget* parent, AppState& app, const char
     return b;
 }
 
+struct TextBinding {
+    vgui_widget* row = nullptr;
+    vgui_widget* edit = nullptr;
+    std::function<std::string()> get;
+    std::function<bool(const std::string&)> set; // false: 拒绝并还原显示
+    std::function<bool()> visible;
+    bool busy = false;
+    void sync() {
+        if (visible && row) vgui_widget_set_visible(row, visible() ? 1 : 0);
+        if (!edit || !get) return;
+        busy = true;
+        vgui_edit_set_text(edit, get().c_str());
+        busy = false;
+    }
+};
+static std::deque<TextBinding> gTexts;
+
+static void onTextEdit(vgui_widget* w, const vgui_event* e, void* user) {
+    auto* b = static_cast<TextBinding*>(user);
+    if (!b || b->busy) return;
+    if (e->type == VGUI_EVENT_CANCEL) { b->sync(); return; }
+    if (e->type != VGUI_EVENT_SUBMIT) return;
+    const char* text = vgui_edit_get_text(w);
+    std::string value = text ? text : "";
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+    if (value.empty() || !b->set || !b->set(value)) { b->sync(); return; }
+    b->sync();
+}
+
+static TextBinding* addTextRow(vgui_widget* parent, AppState& app, const char* label,
+    std::function<std::string()> get, std::function<bool(const std::string&)> set,
+    std::function<bool()> visible = {}) {
+    vgui_widget* row = vgui_widget_add(parent, VGUI_PANEL, nullptr);
+    vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+    vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+    vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_padding(row, 4, 1, 4, 1);
+    vgui_widget_set_gap(row, 5);
+    vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
+    vgui_widget_set_size(caption, 104, 22);
+    vgui_widget_set_text_color(caption, kMuted);
+    vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
+    vgui_widget_set_size(edit, 206, 22);
+    (void)app;
+    gTexts.emplace_back();
+    TextBinding* b = &gTexts.back();
+    b->row = row;
+    b->edit = edit;
+    b->get = std::move(get);
+    b->set = std::move(set);
+    b->visible = std::move(visible);
+    b->sync();
+    vgui_widget_on_event(edit, onTextEdit, b);
+    return b;
+}
+
 struct Section {
     vgui_widget* header = nullptr;
     vgui_widget* content = nullptr;
     std::string title;
     bool open = true;
+    bool nativeOwned = false;
+    std::vector<vgui_widget*> rows;
 };
 static std::deque<Section> gSections;
 
@@ -801,11 +1108,46 @@ static vgui_widget* addSection(vgui_widget* parent, const char* title, bool open
     return content;
 }
 
+static std::vector<std::pair<std::string, ParamBinding*>> gNativeParamRows;
+
+static void nativeKindRange(const std::string& kind, const std::string& key, float& lo, float& hi) {
+    if (key == "height") {
+        if (kind == "tree") { lo = 1.0f; hi = 100.0f; }
+        else if (kind == "shrub") { lo = 0.15f; hi = 6.0f; }
+        else if (kind == "nature") { lo = 0.002f; hi = 40.0f; }
+        else if (kind == "rock") { lo = 0.005f; hi = 12.0f; }
+        else { lo = 0.08f; hi = 3.0f; }
+    } else if (key == "radius") {
+        if (kind == "tree") { lo = 0.02f; hi = 2.5f; }
+        else { lo = 0.002f; hi = 0.2f; }
+    } else if (key == "spread") {
+        if (kind == "fern" || kind == "crop") { lo = 0.08f; hi = 2.4f; }
+        else if (kind == "nature") { lo = 0.25f; hi = 2.5f; }
+        else { lo = 0.05f; hi = 1.5f; }
+    }
+}
+
 static void syncAllParams(AppState& app) {
-    (void)app;
+    for (auto& [key, b] : gNativeParamRows) {
+        float lo = b->lo, hi = b->hi;
+        nativeKindRange(app.nativeKind, key, lo, hi);
+        if (lo != b->lo || hi != b->hi) {
+            b->lo = lo;
+            b->hi = hi;
+            if (b->slider) vgui_widget_set_range(b->slider, lo, hi);
+        }
+    }
     for (auto& b : gParams) b.sync();
     for (auto& c : gChoices) c.sync();
     for (auto& c : gColors) c.sync();
+    for (auto& t : gTexts) t.sync();
+    for (auto& s : gSections) {
+        if (!s.nativeOwned) continue;
+        bool any = false;
+        for (vgui_widget* w : s.rows) if (vgui_widget_get_visible(w)) { any = true; break; }
+        vgui_widget_set_visible(s.header, any ? 1 : 0);
+        vgui_widget_set_visible(s.content, (any && s.open) ? 1 : 0);
+    }
 }
 
 static void updateModePanes(AppState& app) {
@@ -1137,7 +1479,7 @@ static int runSelftest(const std::string& fontSpec) {
         gp.seed = defaults.seed;
         gp.setHeight = true;
         gp.height = defaults.height;
-        gp.detail = kNativeDetailKeys[0];
+        gp.detail = "balanced";
         gp.habit = "natural";
         gp.leaf = defaults.leaf;
         gp.tips = defaults.tips;
@@ -1160,9 +1502,26 @@ static int runSelftest(const std::string& fontSpec) {
         };
         bool meshOk = grew && !data.wood.vertices.empty() && !data.foliage.vertices.empty() &&
             finiteMesh(data.wood) && finiteMesh(data.foliage) && data.partCount >= 2;
-        bool nativeOk = catOk && hasOak && hasBirch && defaultsOk && texOk && meshOk;
-        std::printf("原生库: 目录=%zu oak=%d birch=%d 默认=%d 生长=%d 贴图=%d 网格=%d | %s\n",
-                    catalog.size(), hasOak, hasBirch, defaultsOk, grew, texOk, meshOk,
+        // 全参数读写：所有 UI 字段键都能从原生读取，数值可写回并读回
+        bool stateOk = false;
+        {
+            NativeRecipeState st;
+            std::string e2;
+            NativeRecipeSession* sess = nativeSessionCreate("Silver Birch", e2);
+            stateOk = sess != nullptr;
+            if (sess) {
+                stateOk = stateOk && nativeSessionReadAll(sess, nativeNumberKeys(), nativeTextKeys(), st, e2) &&
+                    st.numbers.size() >= 50 && st.texts.size() >= 15;
+                double actual = 0.0;
+                stateOk = stateOk && nativeSessionSetNumber(sess, "height", 7.5, actual, e2) &&
+                    std::fabs(actual - 7.5) < 0.01;
+                stateOk = stateOk && nativeSessionSetText(sess, "barkType", "paper", e2);
+                nativeSessionDestroy(sess);
+            }
+        }
+        bool nativeOk = catOk && hasOak && hasBirch && defaultsOk && texOk && meshOk && stateOk;
+        std::printf("原生库: 目录=%zu oak=%d birch=%d 默认=%d 生长=%d 贴图=%d 网格=%d 参数=%d | %s\n",
+                    catalog.size(), hasOak, hasBirch, defaultsOk, grew, texOk, meshOk, stateOk,
                     nativeOk ? "OK" : "FAIL");
         ok = ok && nativeOk;
     }
@@ -1188,29 +1547,64 @@ static std::string nativeKindOf(const std::string& name) {
     return "";
 }
 
-// 读取原生物种默认配方，写入编辑器状态（切换原生物种时调用）
+// 读取原生物种默认配方，写入编辑器状态（切换原生物种 / 回到原生模式时调用）
 static void applyNativeDefaults(AppState& app, const std::string& name) {
-    NativeRecipeDefaults d;
-    std::string err;
-    if (!nativeRecipeDefaults(name, d, err)) {
-        notify(app, "原生物种配方读取失败: " + err);
-        return;
-    }
     app.nativeSpecies = name;
     app.nativeKind = nativeKindOf(name);
-    app.nativeSeed = static_cast<uint32_t>(std::lround(std::clamp(d.seed, 0.0, 999999.0)));
-    app.nativeHeight = static_cast<float>(std::max(0.01, d.height));
-    app.nativeDensity = d.hasDensity ? static_cast<float>(d.density) : 1.0f;
-    app.nativeLeafSize = d.hasLeafSize ? static_cast<float>(d.leafSize) : 0.1f;
-    app.nativeHasDensity = d.hasDensity;
-    app.nativeHasLeafSize = d.hasLeafSize;
-    app.nativeDetail = d.detail == "closeup" ? 1 : 0;
-    // 草本在 balanced 下只是一张整株绘画卡片，编辑器中默认用 closeup 才是 3D 植株
-    if (app.nativeKind != "tree" && app.nativeKind != "shrub") app.nativeDetail = 1;
-    app.nativeHabit = nativeHabitIndex(d.habit);
-    app.nativeRes = d.resolution >= 512.0 ? 1 : 0;
-    if (!parseHexColor(d.leaf.c_str(), app.nativeLeafColor)) app.nativeLeafColor = Vec3(0.3f, 0.46f, 0.18f);
-    if (!parseHexColor(d.tips.c_str(), app.nativeTipsColor)) app.nativeTipsColor = Vec3(0.75f, 0.82f, 0.35f);
+    nativeSessionDestroy(app.nativeSession);
+    std::string err;
+    app.nativeSession = nativeSessionCreate(name, err);
+    if (!app.nativeSession) {
+        app.nativeNum.clear(); app.nativeText.clear(); app.nativeHas.clear();
+        notify(app, "原生配方创建失败: " + err);
+        return;
+    }
+    refreshNativeState(app);
+    // 草本在 balanced 下只是一张整株绘画卡片，编辑器中默认用 closeup 才是 3D 植株。
+    if (app.nativeKind != "tree" && app.nativeKind != "shrub" &&
+        nativeTextVal(app, "detail") == "balanced" &&
+        nativeSessionSetText(app.nativeSession, "detail", "closeup", err)) {
+        app.nativeText["detail"] = "closeup";
+        app.nativeHas["detail"] = true;
+    }
+}
+
+static float setNativeNumber(AppState& app, const std::string& key, float value) {
+    double actual = static_cast<double>(value);
+    std::string err;
+    if (!nativeSessionSetNumber(app.nativeSession, key, static_cast<double>(value), actual, err)) {
+        notify(app, "设置失败(" + key + "): " + err);
+        return static_cast<float>(nativeNumVal(app, key, value));
+    }
+    app.nativeNum[key] = actual;
+    app.nativeHas[key] = true;
+    app.dirty = true;
+    return static_cast<float>(actual);
+}
+
+static bool setNativeText(AppState& app, const std::string& key, const std::string& value, bool refreshAll) {
+    std::string err;
+    if (!nativeSessionSetText(app.nativeSession, key, value, err)) {
+        notify(app, "设置失败(" + key + "): " + err);
+        return false;
+    }
+    app.nativeText[key] = value;
+    app.nativeHas[key] = true;
+    if (refreshAll) {
+        // 叶形/树皮借用会连带改动大量字段，重新读取整份配方；其余保持编辑器当前值。
+        const std::string keepDetail = key == "detail" ? std::string() : nativeTextVal(app, "detail");
+        refreshNativeState(app);
+        if (!keepDetail.empty() && key != "detail") {
+            if (nativeTextVal(app, "detail") != keepDetail &&
+                nativeSessionSetText(app.nativeSession, "detail", keepDetail, err)) {
+                app.nativeText["detail"] = keepDetail;
+                app.nativeHas["detail"] = true;
+            }
+        }
+        syncAllParams(app);
+    }
+    app.dirty = true;
+    return true;
 }
 
 static bool nativeFilterPass(const std::string& kind, int filter) {
@@ -1405,6 +1799,14 @@ int main(int argc, char** argv) {
     app.plantDir = findPlantDir(exeDir);
     app.renderer = &renderer;
     app.viewport = viewport;
+    // 默认原生模式：启动即载入默认物种（English Oak）的完整配方
+    {
+        std::string pick;
+        const auto& cat = nativeSpeciesCatalog();
+        for (const auto& s : cat) if (s.name == "English Oak") { pick = s.name; break; }
+        if (pick.empty() && !cat.empty()) pick = cat.front().name;
+        if (!pick.empty()) applyNativeDefaults(app, pick);
+    }
     frameCamera(app);
 
     // ---- vgui tree ----
@@ -1437,8 +1839,9 @@ int main(int argc, char** argv) {
     vgui_widget_set_size(btnGlb, 84, 28);
     vgui_widget* btnObj = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 OBJ");
     vgui_widget_set_size(btnObj, 84, 28);
-    vgui_widget* btnNative = vgui_widget_add(toolbar, VGUI_BUTTON, "原生库: 关");
+    vgui_widget* btnNative = vgui_widget_add(toolbar, VGUI_BUTTON, "内置库: 关");
     vgui_widget_set_size(btnNative, 98, 28);
+    updateFilterChips(app);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
     vgui_widget_set_grow(mainRow, 1.0f);
@@ -1779,55 +2182,108 @@ int main(int argc, char** argv) {
         pcol(sec, "花心颜色", &PlantRecipe::core);
     }
 
-    // —— 形状页 · 原生（treegen-native） ——
+    // —— 形状页 / 材质页 · 原生（treegen-native）：全部可写配方参数 ——
     vgui_widget* shapeNative = makePane(shapePage);
     app.shapeNativePane = shapeNative;
-    {
-        vgui_widget* sec = addSection(shapeNative, "原生配方 treegen-native", true);
-        std::vector<std::string> habitLabels;
-        for (const auto& h : kNativeHabits) habitLabels.emplace_back(h.label);
-        addChoiceRow(sec, app, "生长形态", habitLabels,
-            [&app]() { return app.nativeHabit; },
-            [&app](int idx) {
-                app.nativeHabit = std::clamp(idx, 0, static_cast<int>(std::size(kNativeHabits)) - 1);
-                app.dirty = true;
-            });
-        addNumberRow(sec, app, "种子", 0, 999999, 1,
-            [&app]() { return static_cast<float>(app.nativeSeed); },
-            [&app](float v) { app.nativeSeed = static_cast<uint32_t>(std::lround(v)); app.dirty = true; },
-            nullptr, false);
-        addNumberRow(sec, app, "高度", 0.02f, 120.0f, 0.01f,
-            [&app]() { return app.nativeHeight; },
-            [&app](float v) { app.nativeHeight = v; app.dirty = true; }, "m");
-        addNumberRow(sec, app, "叶密度", 0.0f, 2.5f, 0.01f,
-            [&app]() { return app.nativeDensity; },
-            [&app](float v) { app.nativeDensity = v; app.dirty = true; });
-        addNumberRow(sec, app, "叶尺寸", 0.02f, 0.8f, 0.01f,
-            [&app]() { return app.nativeLeafSize; },
-            [&app](float v) { app.nativeLeafSize = v; app.dirty = true; });
-        std::vector<std::string> detailLabels = { kNativeDetailLabels[0], kNativeDetailLabels[1] };
-        addChoiceRow(sec, app, "网格细节", detailLabels,
-            [&app]() { return app.nativeDetail; },
-            [&app](int idx) { app.nativeDetail = std::clamp(idx, 0, 1); app.dirty = true; });
-        addChoiceRow(sec, app, "纹理分辨率", { "256 px", "512 px" },
-            [&app]() { return app.nativeRes; },
-            [&app](int idx) { app.nativeRes = std::clamp(idx, 0, 1); app.dirty = true; });
-    }
-
-    // —— 材质页 · 原生 ——
     vgui_widget* matNative = makePane(matPage);
     app.matNativePane = matNative;
     {
-        vgui_widget* sec = addSection(matNative, "原生材质", true);
-        addColorRow(sec, app, "叶片颜色",
-            [&app]() { return app.nativeLeafColor; },
-            [&app](const Vec3& c) { app.nativeLeafColor = c; app.dirty = true; });
-        addColorRow(sec, app, "新梢颜色",
-            [&app]() { return app.nativeTipsColor; },
-            [&app](const Vec3& c) { app.nativeTipsColor = c; app.dirty = true; });
-        addNumberRow(sec, app, "树皮凹凸深度", 0.0f, 0.05f, 0.001f,
-            [&app]() { return app.nativeBarkDepth; },
-            [&app](float v) { app.nativeBarkDepth = v; app.dirty = true; });
+        auto sectionFor = [](vgui_widget* parent, const char* title, bool open) -> Section* {
+            addSection(parent, title, open);
+            Section* s = &gSections.back();
+            s->nativeOwned = true;
+            return s;
+        };
+        auto isMatGroup = [](const std::string& g) {
+            return g == "叶片与花果" || g == "树皮" || g == "贴图与渲染" || g == "岩石材质";
+        };
+        const size_t defCount = nativeParamDefs().size();
+        Section* curSec = nullptr;
+        std::string currentGroup;
+        for (size_t di = 0; di < defCount; ++di) {
+            const std::string key = nativeParamDefs()[di].key;
+            const std::string group = nativeParamDefs()[di].group;
+            if (group != currentGroup) {
+                currentGroup = group;
+                const bool open = group == "基础" || group == "叶片形状" || group == "叶片与花果" || group == "树皮";
+                curSec = sectionFor(isMatGroup(group) ? matNative : shapeNative, group.c_str(), open);
+            }
+            auto vis = [&app, key]() { return nativeHasKey(app, key); };
+            const NKind kind = nativeParamDefs()[di].kind;
+            if (kind == NKind::Num || kind == NKind::Int) {
+                ParamBinding* b = addNumberRow(curSec->content, app, nativeParamDefs()[di].label.c_str(),
+                    nativeParamDefs()[di].lo, nativeParamDefs()[di].hi, nativeParamDefs()[di].step,
+                    [&app, key]() { return static_cast<float>(nativeNumVal(app, key)); },
+                    [&app, key](float v) { (void)setNativeNumber(app, key, v); },
+                    nativeParamDefs()[di].unit, !nativeParamDefs()[di].noSlider, vis);
+                curSec->rows.push_back(b->row);
+                gNativeParamRows.emplace_back(key, b);
+            } else if (kind == NKind::Flag) {
+                ChoiceBinding* c = addChoiceRow(curSec->content, app, nativeParamDefs()[di].label.c_str(),
+                    { "关", "开" },
+                    [&app, key]() { return nativeNumVal(app, key, 0.0) >= 0.5 ? 1 : 0; },
+                    [&app, key](int idx) { (void)setNativeNumber(app, key, idx ? 1.0f : 0.0f); }, vis);
+                curSec->rows.push_back(c->row);
+            } else if (kind == NKind::Color) {
+                ColorBinding* cbind = addColorRow(curSec->content, app, nativeParamDefs()[di].label.c_str(),
+                    [&app, key]() {
+                        Vec3 c(0.5f, 0.5f, 0.5f);
+                        parseHexColor(nativeTextVal(app, key).c_str(), c);
+                        return c;
+                    },
+                    [&app, key](const Vec3& c) { (void)setNativeText(app, key, colorHex(c), false); }, vis);
+                curSec->rows.push_back(cbind->row);
+            } else if (kind == NKind::Choice) {
+                const std::vector<std::string> opts = nativeParamDefs()[di].options;
+                ChoiceBinding* c = addChoiceRow(curSec->content, app, nativeParamDefs()[di].label.c_str(), opts,
+                    [&app, di]() {
+                        const auto& d = nativeParamDefs()[di];
+                        const std::string cur = nativeTextVal(app, d.key);
+                        for (size_t i = 0; i < d.options.size(); ++i) if (d.options[i] == cur) return static_cast<int>(i);
+                        return 0;
+                    },
+                    [&app, di](int idx) {
+                        const auto& d = nativeParamDefs()[di];
+                        if (idx < 0 || idx >= static_cast<int>(d.options.size())) return;
+                        setNativeText(app, d.key, d.options[static_cast<size_t>(idx)], true);
+                    }, vis);
+                curSec->rows.push_back(c->row);
+            } else if (kind == NKind::ChoiceNum) {
+                std::vector<std::string> opts = nativeParamDefs()[di].options;
+                ChoiceBinding* c = addChoiceRow(curSec->content, app, nativeParamDefs()[di].label.c_str(), opts,
+                    [&app, di]() {
+                        const auto& d = nativeParamDefs()[di];
+                        const double cur = nativeNumVal(app, d.key);
+                        int best = 0;
+                        double bestD = 1e300;
+                        for (size_t i = 0; i < d.options.size(); ++i) {
+                            const double ov = std::atof(d.options[i].c_str());
+                            const double diff = std::fabs(ov - cur);
+                            if (diff < bestD) { bestD = diff; best = static_cast<int>(i); }
+                        }
+                        return best;
+                    },
+                    [&app, di](int idx) {
+                        const auto& d = nativeParamDefs()[di];
+                        if (idx < 0 || idx >= static_cast<int>(d.options.size())) return;
+                        (void)setNativeNumber(app, d.key, static_cast<float>(std::atof(d.options[static_cast<size_t>(idx)].c_str())));
+                    }, vis);
+                curSec->rows.push_back(c->row);
+            } else { // Text
+                TextBinding* tb = addTextRow(curSec->content, app, nativeParamDefs()[di].label.c_str(),
+                    [&app, key]() { return nativeTextVal(app, key); },
+                    [&app, key](const std::string& v) { return setNativeText(app, key, v, true); }, vis);
+                curSec->rows.push_back(tb->row);
+            }
+        }
+        Section* mapSec = nullptr;
+        for (auto& s : gSections) if (s.nativeOwned && s.title == "贴图与渲染") mapSec = &s;
+        if (mapSec) {
+            ParamBinding* b = addNumberRow(mapSec->content, app, "树皮凹凸深度", 0.0f, 0.05f, 0.001f,
+                [&app]() { return app.nativeBarkDepth; },
+                [&app](float v) { app.nativeBarkDepth = v; app.dirty = true; });
+            mapSec->rows.push_back(b->row);
+        }
     }
 
     vgui_widget* footer = vgui_widget_add(right, VGUI_PANEL, nullptr);
@@ -1841,13 +2297,16 @@ int main(int argc, char** argv) {
     vgui_widget_set_size(btnGrid, 118, 26);
     vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, "重置视角");
     vgui_widget_set_size(btnFrame, 118, 26);
+    syncAllParams(app);
     updateModePanes(app);
     vgui_widget_on_event(btnCollapse, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         bool anyOpen = false;
-        for (auto& s : gSections) if (s.open) { anyOpen = true; break; }
+        for (auto& s : gSections)
+            if (s.open && vgui_widget_get_visible(s.header)) { anyOpen = true; break; }
         for (auto& s : gSections) {
+            if (!vgui_widget_get_visible(s.header)) continue; // 无可见参数的原生分组不参与
             s.open = !anyOpen;
             vgui_widget_set_visible(s.content, s.open ? 1 : 0);
             updateSectionHeader(s);
@@ -1857,7 +2316,10 @@ int main(int argc, char** argv) {
     auto onResetPreset = [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
-        if (app->plantMode) {
+        if (app->nativeMode) {
+            applyNativeDefaults(*app, app->nativeSpecies);
+            notify(*app, "已恢复原生默认配方: " + app->nativeSpecies);
+        } else if (app->plantMode) {
             app->plant.recipe = plantPreset(app->plant.recipe.name);
             notify(*app, "已恢复植株预设");
         } else {
@@ -1912,31 +2374,27 @@ int main(int argc, char** argv) {
         app->nativeMode = !app->nativeMode;
         app->libraryFilter = 0;
         app->plantMode = false;
-        if (app->nativeMode) {
-            if (app->nativeSpecies.empty()) {
-                const auto& cat = nativeSpeciesCatalog();
-                std::string pick = cat.empty() ? std::string() : cat.front().name;
-                for (const auto& s : cat) if (s.name == "English Oak") { pick = s.name; break; }
-                if (!pick.empty()) applyNativeDefaults(*app, pick);
-            } else {
-                applyNativeDefaults(*app, app->nativeSpecies);
-            }
+        if (app->nativeMode && (app->nativeSpecies.empty() || app->nativeNum.empty())) {
+            const auto& cat = nativeSpeciesCatalog();
+            std::string pick = cat.empty() ? std::string() : cat.front().name;
+            for (const auto& s : cat) if (s.name == "English Oak") { pick = s.name; break; }
+            if (!pick.empty()) applyNativeDefaults(*app, pick);
         }
-        vgui_widget_set_text(w, app->nativeMode ? "原生库: 开" : "原生库: 关");
+        vgui_widget_set_text(w, app->nativeMode ? "内置库: 关" : "内置库: 开");
         updateFilterChips(*app);
         updateModePanes(*app);
         syncAllParams(*app);
         refreshLibrary(*app);
         frameCamera(*app);
         app->dirty = true;
-        notify(*app, app->nativeMode ? ("已切换到原生库: " + app->nativeSpecies) : std::string("已切回内置物种库"));
+        notify(*app, app->nativeMode ? ("已切回原生库: " + app->nativeSpecies) : std::string("已切换到内置物种库"));
     }, &app);
 
     vgui_widget_on_event(btnSeed, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         uint32_t seed = static_cast<uint32_t>(SDL_GetTicks() * 2654435761u % 999983u + 1u);
-        if (app->nativeMode) app->nativeSeed = seed;
+        if (app->nativeMode) { (void)setNativeNumber(*app, "seed", static_cast<float>(seed)); }
         else if (app->plantMode) app->plant.recipe.seed = seed;
         else app->recipe.seed = seed;
         syncAllParams(*app);
@@ -1994,7 +2452,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (e->type == VGUI_EVENT_MOUSE_WHEEL) {
-            const float h = app.nativeMode ? app.nativeHeight
+            const float h = app.nativeMode ? nativeHeightOf(app)
                 : (app.plantMode ? app.plant.recipe.height : app.recipe.height);
             const bool tall = app.nativeMode ? (app.nativeKind == "tree" || app.nativeKind == "shrub")
                                              : !app.plantMode;
@@ -2085,7 +2543,7 @@ int main(int argc, char** argv) {
         view.enabled = true;
         view.fovY = glm::radians(45.0f);
         view.nearPlane = 0.05f;
-        view.farPlane = std::max(400.0f, (app.nativeMode ? app.nativeHeight : app.recipe.height) * 12.0f);
+        view.farPlane = std::max(400.0f, (app.nativeMode ? nativeHeightOf(app) : app.recipe.height) * 12.0f);
         view.position = glm::vec3(eye.x, eye.y, eye.z);
         view.target = glm::vec3(app.orbitTarget.x, app.orbitTarget.y, app.orbitTarget.z);
         view.up = glm::vec3(0.0f, 1.0f, 0.0f);
@@ -2093,7 +2551,7 @@ int main(int argc, char** argv) {
         // 原版 gM.updateWind：草本植株的 tgStrength 先乘 min(1, height*.55)，
         // 着色器内的 sway 再乘一次 min(1, height*.55)，叶颤则用缩放后的 tgStrength。
         const bool nativeTall = app.nativeKind == "tree" || app.nativeKind == "shrub";
-        const float herbHeight = app.nativeMode ? (nativeTall ? 1.0f : app.nativeHeight)
+        const float herbHeight = app.nativeMode ? (nativeTall ? 1.0f : nativeHeightOf(app))
                                                 : app.plant.recipe.height;
         const bool herb = app.nativeMode ? !nativeTall : app.plantMode;
         const float windForce = app.windOn
@@ -2113,7 +2571,7 @@ int main(int argc, char** argv) {
         if (app.nativeMode) {
             std::snprintf(stats, sizeof(stats),
                 "%s | 原生·%s | 种子 %u | %zu 三角形 | %.0f FPS | treegen-native",
-                app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), app.nativeSeed,
+                app.nativeSpecies.c_str(), nativeKindZh(app.nativeKind), nativeSeedOf(app),
                 app.renderedTriangles, app.fps);
         } else {
             std::snprintf(stats, sizeof(stats),
@@ -2130,6 +2588,8 @@ int main(int argc, char** argv) {
     }
 
     if (vpUser.texture) vgui_texture_destroy(vpUser.texture);
+    nativeSessionDestroy(app.nativeSession);
+    app.nativeSession = nullptr;
     renderer.clearVegetationMesh();
     renderer.destroyViewport(viewport, error);
     renderer.shutdown();
