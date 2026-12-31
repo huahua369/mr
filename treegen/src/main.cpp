@@ -8,6 +8,7 @@
 #include "treegen/TreeGen.h"
 #include "treegen/PlantGen.h"
 #include "treegen/NativeGen.h"
+#include "NativePathFields.h"
 #include "NativeSpeciesTypes.h"
 
 #include "core/log.h"
@@ -411,12 +412,9 @@ static uint32_t nativeSeedOf(const AppState& app) {
     return static_cast<uint32_t>(std::lround(std::clamp(nativeNumVal(app, "seed", 1.0), 0.0, 999999.0)));
 }
 static bool nativeHasKey(const AppState& app, const std::string& key) {
-    // organ* 仅在上游 growTree 路径（tree / shrub）参与生成；
-    // nature（含浆果、真菌、枯落物等）、rock 与花草类走 growNature / growRock / growPatch，
-    // 完全不读 organ / organDensity / organSize / organColour，修改它们不会有任何效果。
-    if (key == "organ" || key == "organDensity" || key == "organSize" || key == "organColour") {
-        if (app.nativeKind != "tree" && app.nativeKind != "shrub") return false;
-    }
+    // 上游按 asset/plantKind 分派到 growTree/growPatch/growNature/growRock 四条路径，
+    // 每条路径只读取 Recipe 的部分字段；不在当前路径白名单中的键改了也不会生效。
+    if (!treegen::nativePathAllows(treegen::nativePathOf(app.nativeKind), key)) return false;
     auto it = app.nativeHas.find(key);
     return it != app.nativeHas.end() && it->second;
 }
@@ -1266,7 +1264,7 @@ static std::deque<Section> gSections;
 static vgui_widget* gOrganHint = nullptr;
 
 static void updateSectionHeader(Section& s) {
-    std::string text = (s.open ? "▼ " : "▶ ") + s.title;
+    std::string text = (s.open ? "▼ " : "» ") + s.title;
     vgui_widget_set_text(s.header, text.c_str());
 }
 
@@ -1336,9 +1334,16 @@ static void syncAllParams(AppState& app) {
     for (auto& c : gColors) c.sync();
     for (auto& t : gTexts) t.sync();
     if (gOrganHint) {
-        if (app.nativeKind != "tree" && app.nativeKind != "shrub") {
-            vgui_widget_set_text(gOrganHint, "花果由原生配方固定；颜色请调「新梢颜色」");
+        const auto path = treegen::nativePathOf(app.nativeKind);
+        if (path == treegen::NativePath::Rock) {
+            vgui_widget_set_visible(gOrganHint, 0);
+        } else if (path != treegen::NativePath::Tree) {
+            vgui_widget_set_visible(gOrganHint, 1);
+            vgui_widget_set_text(gOrganHint, path == treegen::NativePath::Nature
+                ? "花果由原生配方固定；颜色请调「新梢颜色」"
+                : "花部由原生配方固定；颜色请调「新梢颜色」");
         } else {
+            vgui_widget_set_visible(gOrganHint, 1);
             const std::string organ = nativeTextVal(app, "organ");
             const bool active = organ == "flower" || organ == "fruit" || organ == "cone";
             vgui_widget_set_text(gOrganHint, active
