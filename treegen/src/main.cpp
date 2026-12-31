@@ -411,6 +411,12 @@ static uint32_t nativeSeedOf(const AppState& app) {
     return static_cast<uint32_t>(std::lround(std::clamp(nativeNumVal(app, "seed", 1.0), 0.0, 999999.0)));
 }
 static bool nativeHasKey(const AppState& app, const std::string& key) {
+    // organ* 仅在上游 growTree 路径（tree / shrub）参与生成；
+    // nature（含浆果、真菌、枯落物等）、rock 与花草类走 growNature / growRock / growPatch，
+    // 完全不读 organ / organDensity / organSize / organColour，修改它们不会有任何效果。
+    if (key == "organ" || key == "organDensity" || key == "organSize" || key == "organColour") {
+        if (app.nativeKind != "tree" && app.nativeKind != "shrub") return false;
+    }
     auto it = app.nativeHas.find(key);
     return it != app.nativeHas.end() && it->second;
 }
@@ -1330,11 +1336,15 @@ static void syncAllParams(AppState& app) {
     for (auto& c : gColors) c.sync();
     for (auto& t : gTexts) t.sync();
     if (gOrganHint) {
-        const std::string organ = nativeTextVal(app, "organ");
-        const bool active = organ == "flower" || organ == "fruit" || organ == "cone";
-        vgui_widget_set_text(gOrganHint, active
-            ? "花果已启用：可调整密度/尺寸/颜色"
-            : "器官类型设为 flower/fruit/cone 才生效");
+        if (app.nativeKind != "tree" && app.nativeKind != "shrub") {
+            vgui_widget_set_text(gOrganHint, "花果由原生配方固定；颜色请调「新梢颜色」");
+        } else {
+            const std::string organ = nativeTextVal(app, "organ");
+            const bool active = organ == "flower" || organ == "fruit" || organ == "cone";
+            vgui_widget_set_text(gOrganHint, active
+                ? "花果已启用：可调整密度/尺寸/颜色"
+                : "器官类型设为 flower/fruit/cone 才生效");
+        }
     }
     for (auto& s : gSections) {
         if (!s.nativeOwned) continue;
@@ -2504,6 +2514,7 @@ int main(int argc, char** argv) {
                     vgui_widget_set_align_self(gOrganHint, VGUI_ALIGN_STRETCH);
                     vgui_widget_set_padding(gOrganHint, 4, 0, 4, 0);
                     vgui_widget_set_text_color(gOrganHint, kMuted);
+                    curSec->rows.push_back(gOrganHint);
                 }
             } else if (kind == NKind::ChoiceNum) {
                 std::vector<std::string> opts = nativeParamDefs()[di].options;
