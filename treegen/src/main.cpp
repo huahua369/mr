@@ -1863,6 +1863,8 @@ int main(int argc, char** argv) {
 
     // ---- vgui backend: window + SDL_GPUDevice ----
     app_mgr* backend = new app_mgr();
+    // UI 的 2D 矢量上下文按 8x MSAA 创建；设备不支持时后端向下钳制
+    backend->msaa_samples = 8;
     font_familys_t* familys = new_font_family(backend->font_ctx,
         "Segoe UI,Microsoft YaHei,Tahoma,Arial", nullptr);
     ovg_ctx_cb* cb = new_ctx_cb();
@@ -1875,6 +1877,10 @@ int main(int argc, char** argv) {
         std::cerr << "vgui window creation failed\n";
         return 1;
     }
+    const int uiMsaa = backend->samplecount == SDL_GPU_SAMPLECOUNT_8 ? 8
+                     : backend->samplecount == SDL_GPU_SAMPLECOUNT_4 ? 4
+                     : backend->samplecount == SDL_GPU_SAMPLECOUNT_2 ? 2 : 1;
+    std::cerr << "UI MSAA: " << uiMsaa << "x\n";
     int W = 1440, H = 900;
     SDL_GetWindowSizeInPixels(form->window, &W, &H);
 
