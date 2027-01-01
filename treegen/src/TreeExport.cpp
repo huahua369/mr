@@ -1,15 +1,56 @@
 #include "treegen/TreeGen.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <nlohmann/json.hpp>
 #include <sstream>
+
+// Self-contained PNG encoding (the header ships its own deflate); STB_IMAGE_WRITE_STATIC
+// keeps the symbols internal so linking vgui (which already embeds stb_image_write)
+// cannot collide with this translation unit.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4244 4267 4456 4457 4505 4702 4706 4996)
+#endif
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 namespace treegen {
 
 namespace {
 
 using json = nlohmann::json;
+
+constexpr int kTargetArrayBuffer = 34962;
+constexpr int kTargetElementArrayBuffer = 34963;
+constexpr int kFilterLinear = 9729;
+constexpr int kFilterLinearMipmapLinear = 9987;
+constexpr int kWrapRepeat = 10497;
+constexpr int kWrapClampToEdge = 33071;
+
+float clamp01(float v) noexcept {
+    if (!std::isfinite(v)) return 0.0f;
+    return std::clamp(v, 0.0f, 1.0f);
+}
+
+bool encodePng(const unsigned char* rgba, int w, int h, std::vector<unsigned char>& out) {
+    out.clear();
+    if (!rgba || w <= 0 || h <= 0) return false;
+    auto write = [](void* ctx, void* data, int size) {
+        auto* dst = static_cast<std::vector<unsigned char>*>(ctx);
+        const auto* src = static_cast<const unsigned char*>(data);
+        dst->insert(dst->end(), src, src + size);
+    };
+    if (!stbi_write_png_to_func(write, &out, w, h, 4, rgba, w * 4)) return false;
+    return !out.empty();
+}
 
 struct GlbBuffer {
     std::vector<uint8_t> data;
@@ -23,21 +64,26 @@ struct GlbBuffer {
         data.insert(data.end(), p, p + bytes);
         return offset;
     }
-    int addView(size_t offset, size_t length, int target) {
+    int addView(size_t offset, size_t length, int target = 0) {
         int id = static_cast<int>(bufferViews.size());
         json v = {{"buffer", 0}, {"byteOffset", offset}, {"byteLength", length}};
         if (target) v["target"] = target;
         bufferViews.push_back(v);
         return id;
     }
-    int addAccessor(const std::vector<float>& values, int type, int components,
+    // `components` is the number of floats per element; glTF's accessor `type` is
+    // derived from it so a POSITION/NORMAL/COLOR_0 VEC3 is never declared VEC4.
+    int addAccessor(const std::vector<float>& values, int components,
                     const std::array<float, 3>* min = nullptr,
                     const std::array<float, 3>* max = nullptr) {
-        size_t offset = append(values.data(), values.size() * sizeof(float));
-        int view = addView(offset, values.size() * sizeof(float), 34962);
+        if (components < 1 || components > 4) throw std::runtime_error("bad accessor components");
         static constexpr const char* kType[] = {"SCALAR", "VEC2", "VEC3", "VEC4"};
-        json a = {{"bufferView", view}, {"componentType", 5126}, {"count", values.size() / static_cast<size_t>(components)},
-                  {"type", kType[type]}};
+        size_t offset = append(values.data(), values.size() * sizeof(float));
+        int view = addView(offset, values.size() * sizeof(float), kTargetArrayBuffer);
+        json a = {{"bufferView", view},
+                  {"componentType", 5126},
+                  {"count", values.size() / static_cast<size_t>(components)},
+                  {"type", kType[components - 1]}};
         if (min && max) { a["min"] = *min; a["max"] = *max; }
         int id = static_cast<int>(accessors.size());
         accessors.push_back(a);
@@ -48,7 +94,7 @@ struct GlbBuffer {
         size_t offset = data.size();
         const auto* p = reinterpret_cast<const uint8_t*>(values.data());
         data.insert(data.end(), p, p + values.size() * sizeof(uint32_t));
-        int view = addView(offset, values.size() * sizeof(uint32_t), 34963);
+        int view = addView(offset, values.size() * sizeof(uint32_t), kTargetElementArrayBuffer);
         int id = static_cast<int>(accessors.size());
         accessors.push_back({{"bufferView", view}, {"componentType", 5125},
                              {"count", values.size()}, {"type", "SCALAR"}});
@@ -56,36 +102,52 @@ struct GlbBuffer {
     }
 };
 
-json buildPrimitive(GlbBuffer& buf, const Mesh& mesh) {
+// glTF consumers expect unit NORMAL values; some native parts (sawn/broken
+// ends) carry zero-length normals that strict loaders reject.
+void unitNormal(const Vec3& n, float out[3]) noexcept {
+    const float len2 = n.x * n.x + n.y * n.y + n.z * n.z;
+    if (!std::isfinite(len2) || len2 < 1e-12f) {
+        out[0] = 0.0f; out[1] = 1.0f; out[2] = 0.0f;
+        return;
+    }
+    const float inv = 1.0f / std::sqrt(len2);
+    out[0] = n.x * inv; out[1] = n.y * inv; out[2] = n.z * inv;
+}
+
+json buildPrimitive(GlbBuffer& buf, const Mesh& mesh, int material, bool withUv) {
     std::vector<float> pos, nor, col, uv, wind;
     pos.reserve(mesh.vertices.size() * 3);
     nor.reserve(mesh.vertices.size() * 3);
     col.reserve(mesh.vertices.size() * 3);
-    uv.reserve(mesh.vertices.size() * 2);
+    if (withUv) uv.reserve(mesh.vertices.size() * 2);
     wind.reserve(mesh.vertices.size() * 4);
     std::array<float, 3> lo{1e30f, 1e30f, 1e30f};
     std::array<float, 3> hi{-1e30f, -1e30f, -1e30f};
     for (const auto& v : mesh.vertices) {
+        float nrm[3];
+        unitNormal(v.normal, nrm);
         pos.insert(pos.end(), {v.pos.x, v.pos.y, v.pos.z});
         for (int c = 0; c < 3; ++c) {
             lo[static_cast<size_t>(c)] = std::min(lo[static_cast<size_t>(c)], v.pos[c]);
             hi[static_cast<size_t>(c)] = std::max(hi[static_cast<size_t>(c)], v.pos[c]);
         }
-        nor.insert(nor.end(), {v.normal.x, v.normal.y, v.normal.z});
-        col.insert(col.end(), {v.color.x, v.color.y, v.color.z});
-        uv.insert(uv.end(), {v.uv.x, v.uv.y});
+        nor.insert(nor.end(), {nrm[0], nrm[1], nrm[2]});
+        // glTF 2.0 requires COLOR_0 floats in [0, 1]; the forest shader's vertex
+        // colours are lighting multipliers that can exceed 1 on bright bark/leaves.
+        col.insert(col.end(), {clamp01(v.color.x), clamp01(v.color.y), clamp01(v.color.z)});
+        if (withUv) uv.insert(uv.end(), {v.uv.x, v.uv.y});
         wind.insert(wind.end(), {v.wind.x, v.wind.y, v.wind.z, v.wind.w});
     }
     if (pos.empty()) { lo = {0, 0, 0}; hi = {0, 0, 0}; }
-    int aPos = buf.addAccessor(pos, 3, 3, &lo, &hi);
-    int aNor = buf.addAccessor(nor, 3, 3);
-    int aCol = buf.addAccessor(col, 3, 3);
-    int aUv = buf.addAccessor(uv, 1, 2);
-    int aWind = buf.addAccessor(wind, 3, 4);
+    int aPos = buf.addAccessor(pos, 3, &lo, &hi);
+    int aNor = buf.addAccessor(nor, 3);
+    int aCol = buf.addAccessor(col, 3);
+    int aWind = buf.addAccessor(wind, 4);
     int aIdx = buf.addIndices(mesh.indices);
-    return {{"attributes", {{"POSITION", aPos}, {"NORMAL", aNor}, {"COLOR_0", aCol},
-                            {"TEXCOORD_0", aUv}, {"_WIND", aWind}}},
-            {"indices", aIdx}, {"mode", 4}};
+    json attributes = {{"POSITION", aPos}, {"NORMAL", aNor}, {"COLOR_0", aCol}, {"_WIND", aWind}};
+    if (withUv) attributes["TEXCOORD_0"] = buf.addAccessor(uv, 2);
+    return {{"attributes", attributes},
+            {"indices", aIdx}, {"material", material}, {"mode", 4}};
 }
 
 } // namespace
@@ -93,17 +155,91 @@ json buildPrimitive(GlbBuffer& buf, const Mesh& mesh) {
 bool exportGLB(const TreeModel& model, const std::string& path, std::string& error) {
     try {
         GlbBuffer buf;
-        json primitives = json::array();
-        if (!model.wood.vertices.empty()) {
-            json p = buildPrimitive(buf, model.wood);
-            p["material"] = 0;
-            primitives.push_back(p);
+
+        // One mesh per part: Wood and Foliage are separate nodes so the tree is
+        // not drawn twice through a shared mesh. Materials are only emitted for
+        // the parts that actually exist (no dangling Leaves material on a flower).
+        const bool hasWood = !model.wood.vertices.empty();
+        const bool hasLeaf = !model.foliage.vertices.empty();
+
+        // Embedded textures: bark albedo tiles (REPEAT) and the leaf atlas
+        // (CLAMP_TO_EDGE, alpha coverage drives the cutout).
+        json images = json::array();
+        json textures = json::array();
+        json samplers = json::array();
+        auto ensureSampler = [&](int wrap) {
+            for (size_t i = 0; i < samplers.size(); ++i)
+                if (samplers[i]["wrapS"].get<int>() == wrap) return static_cast<int>(i);
+            samplers.push_back({{"magFilter", kFilterLinear},
+                                {"minFilter", kFilterLinearMipmapLinear},
+                                {"wrapS", wrap}, {"wrapT", wrap}});
+            return static_cast<int>(samplers.size()) - 1;
+        };
+        auto embedTexture = [&](const std::vector<unsigned char>& rgba, int w, int h,
+                                const char* name, int wrap) -> int {
+            if (w <= 0 || h <= 0) return -1;
+            const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            if (rgba.size() < need) return -1;
+            std::vector<unsigned char> png;
+            if (!encodePng(rgba.data(), w, h, png)) return -1;
+            size_t offset = buf.append(png.data(), png.size());
+            int view = buf.addView(offset, png.size());
+            int image = static_cast<int>(images.size());
+            images.push_back({{"name", name}, {"mimeType", "image/png"}, {"bufferView", view}});
+            int texture = static_cast<int>(textures.size());
+            textures.push_back({{"sampler", ensureSampler(wrap)}, {"source", image}});
+            return texture;
+        };
+        const int barkTexture = hasWood ? embedTexture(model.barkTex, model.barkTexW, model.barkTexH,
+                                                       "BarkAlbedo", kWrapRepeat) : -1;
+        const int leafTexture = hasLeaf ? embedTexture(model.leafTex, model.leafTexW, model.leafTexH,
+                                                       "LeafAtlas", kWrapClampToEdge) : -1;
+
+        json barkMaterial = {
+            {"name", "Bark"},
+            {"doubleSided", true},
+            {"pbrMetallicRoughness", {{"baseColorFactor", {1.0f, 1.0f, 1.0f, 1.0f}},
+                                      {"metallicFactor", 0.0f}, {"roughnessFactor", 0.92f}}}
+        };
+        if (barkTexture >= 0)
+            barkMaterial["pbrMetallicRoughness"]["baseColorTexture"] = {{"index", barkTexture}};
+        json leafMaterial = {
+            {"name", "Leaves"},
+            {"doubleSided", true},
+            {"pbrMetallicRoughness", {{"baseColorFactor", {1.0f, 1.0f, 1.0f, 1.0f}},
+                                      {"metallicFactor", 0.0f}, {"roughnessFactor", 0.72f}}}
+        };
+        if (leafTexture >= 0) {
+            leafMaterial["pbrMetallicRoughness"]["baseColorTexture"] = {{"index", leafTexture}};
+            leafMaterial["alphaMode"] = "MASK";
+            leafMaterial["alphaCutoff"] = 0.5f;
         }
-        if (!model.foliage.vertices.empty()) {
-            json p = buildPrimitive(buf, model.foliage);
-            p["material"] = 1;
-            primitives.push_back(p);
+        json materials = json::array();
+        int woodMaterial = -1, leafMaterialIndex = -1;
+        if (hasWood) {
+            woodMaterial = static_cast<int>(materials.size());
+            materials.push_back(barkMaterial);
         }
+        if (hasLeaf) {
+            leafMaterialIndex = static_cast<int>(materials.size());
+            materials.push_back(leafMaterial);
+        }
+
+        json meshes = json::array();
+        int woodMesh = -1, leafMesh = -1;
+        if (hasWood) {
+            woodMesh = static_cast<int>(meshes.size());
+            meshes.push_back({{"name", "Wood"},
+                              {"primitives", json::array({buildPrimitive(buf, model.wood, woodMaterial,
+                                                                         barkTexture >= 0)})}});
+        }
+        if (hasLeaf) {
+            leafMesh = static_cast<int>(meshes.size());
+            meshes.push_back({{"name", "Foliage"},
+                              {"primitives", json::array({buildPrimitive(buf, model.foliage, leafMaterialIndex,
+                                                                         leafTexture >= 0)})}});
+        }
+
         json extras = {{"generator", "treegen-cpp"}, {"recipe", json::parse(recipeToJson(model.recipe))}};
         json caps = json::array();
         for (const auto& c : model.colliders) {
@@ -112,27 +248,35 @@ bool exportGLB(const TreeModel& model, const std::string& path, std::string& err
         }
         extras["colliders"] = caps;
 
+        json nodes = json::array();
+        json children = json::array();
+        nodes.push_back({{"name", model.recipe.name}, {"extras", extras}});
+        if (woodMesh >= 0) {
+            children.push_back(static_cast<int>(nodes.size()));
+            nodes.push_back({{"name", "Wood"}, {"mesh", woodMesh}});
+        }
+        if (leafMesh >= 0) {
+            children.push_back(static_cast<int>(nodes.size()));
+            nodes.push_back({{"name", "Foliage"}, {"mesh", leafMesh}});
+        }
+        if (!children.empty()) nodes[0]["children"] = children;
+
         json gltf = {
             {"asset", {{"version", "2.0"}, {"generator", "TreeGen C++ core"}}},
             {"scene", 0},
             {"scenes", json::array({{{"nodes", json::array({0})}}})},
-            {"nodes", json::array({
-                {{"name", model.recipe.name}, {"children", json::array({1, 2})}, {"extras", extras}},
-                {{"name", "Wood"}, {"mesh", 0}},
-                {{"name", "Foliage"}, {"mesh", 0}}
-            })},
-            {"meshes", json::array({{{"name", model.recipe.name}, {"primitives", primitives}}})},
-            {"materials", json::array({
-                {{"name", "Bark"}, {"pbrMetallicRoughness", {{"baseColorFactor", {1, 1, 1, 1}},
-                  {"metallicFactor", 0.0f}, {"roughnessFactor", 0.92f}}}},
-                {{"name", "Leaves"}, {"doubleSided", true},
-                 {"pbrMetallicRoughness", {{"baseColorFactor", {1, 1, 1, 1}},
-                  {"metallicFactor", 0.0f}, {"roughnessFactor", 0.72f}}}}
-            })},
+            {"nodes", nodes},
+            {"meshes", meshes},
+            {"materials", materials},
             {"buffers", json::array({{{"byteLength", buf.data.size()}}})},
             {"bufferViews", buf.bufferViews},
             {"accessors", buf.accessors}
         };
+        if (!images.empty()) gltf["images"] = images;
+        if (!textures.empty()) {
+            gltf["textures"] = textures;
+            gltf["samplers"] = samplers;
+        }
 
         std::vector<uint8_t> jsonBytes;
         {

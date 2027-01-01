@@ -217,6 +217,10 @@ struct TreeModel {
     std::vector<unsigned char> barkHeightTex;
     int barkTexW = 0;
     int barkTexH = 0;
+    // 叶片图集（RGBA8，sRGB 颜色 + 覆盖率 alpha），导出 GLB 时作为叶片贴图嵌入
+    std::vector<unsigned char> leafTex;
+    int leafTexW = 0;
+    int leafTexH = 0;
     size_t triangleCount() const noexcept { return wood.triangleCount() + foliage.triangleCount(); }
 };
 

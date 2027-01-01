@@ -752,15 +752,29 @@ static void exportCurrent(AppState& app) {
         proxy.recipe.height = nativeHeightOf(app);
         proxy.wood = app.nativeData.wood;
         proxy.foliage = app.nativeData.foliage;
+        proxy.barkTex = app.nativeData.barkTex;
+        proxy.barkTexW = app.nativeData.barkW;
+        proxy.barkTexH = app.nativeData.barkH;
+        proxy.leafTex = app.nativeData.leafTex;
+        proxy.leafTexW = app.nativeData.leafW;
+        proxy.leafTexH = app.nativeData.leafH;
         ok = exportGLB(proxy, path, error);
     } else if (app.plantMode) {
         TreeModel proxy;
         proxy.recipe = preset("European Oak");
         proxy.wood = app.plant.wood;
         proxy.foliage = app.plant.foliage;
+        LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir, app.plant.recipe.name);
+        proxy.leafTex = leaf.data;
+        proxy.leafTexW = leaf.w;
+        proxy.leafTexH = leaf.h;
         ok = exportGLB(proxy, path, error);
     } else {
         TreeModel model = generateTree(app.recipe, 1.0f);
+        LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
+        model.leafTex = leaf.data;
+        model.leafTexW = leaf.w;
+        model.leafTexH = leaf.h;
         ok = exportGLB(model, path, error);
     }
     notify(app, ok ? ("已导出 " + path) : ("导出失败: " + error));
