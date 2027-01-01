@@ -272,5 +272,12 @@
   "鳞片 scaly": "Scaly",
   "齿深": "Tooth depth",
   "[%1] %2": "[%1] %2",
-  "器官类型设为 花 / 果 / 球果 才生效": "Set organ type to Flower / Fruit / Cone to take effect"
+  "器官类型设为 花 / 果 / 球果 才生效": "Set organ type to Flower / Fruit / Cone to take effect",
+  "立地环境": "Site",
+  "土壤": "Soil",
+  "地形": "Terrain",
+  "降水/周": "Rain / week",
+  "阳光": "Sunlight",
+  "土壤肥力": "Fertility",
+  "光线方向": "Light direction"
 }

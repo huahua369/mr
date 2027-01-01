@@ -6,6 +6,8 @@
 //   rocks/  -> growRock（asset=rock）
 // 未出现在对应路径白名单中的配方键即使可写也不会影响输出。
 // 例外：nature 路径的 fruit / bloom 来自本仓库 fork（huahua369/treegen-native）的游戏阶段参数。
+// 例外：soil / terrain / water / sun / fertility / lightAngle 来自本仓库 fork 的立地环境模块
+//（src/environment.cpp，在 grow() 分发前统一施加，tree 与 patch 路径均消费，nature / rock 不消费）。
 #pragma once
 #include <algorithm>
 #include <iterator>
@@ -34,7 +36,7 @@ inline bool nativePathAllows(NativePath path, std::string_view key) {
                 "leafSize", "leafSource", "leafSpacing", "leafTeeth", "leafTwist", "leafWidth", "lean", "lichen",
                 "lift", "lobeDepth", "margin", "needleBundle", "needleRise", "organ", "organColour", "organDensity",
                 "organSize", "peelAmount", "peelLift", "pinnae", "planes", "radius", "resolution", "ridges",
-                "ringRes", "roughness", "scaleRows", "scars", "seed", "shape", "splitTip", "spots",
+                "ringRes", "roughness", "scaleRows", "scars",                 "seed", "shape", "fertility", "lightAngle", "soil", "terrain", "sun", "water", "splitTip", "spots",
                 "spread", "start", "surfaceRoots", "taper", "terminalLeaf", "tipRadius", "tips", "toothDepth",
                 "trunkNoise", "trunkNoiseScale", "trunkSmooth", "twigSmooth", "twist", "variant", "variation", "veinWidth",
                 "veins", "venation", "weathering", "whorlSize", "width", "windAngle", "youngBark",
@@ -43,9 +45,9 @@ inline bool nativePathAllows(NativePath path, std::string_view key) {
         }
         case NativePath::Patch: {
             static constexpr std::string_view kKeys[] = {
-                "arching", "density", "frondArch", "frondWidth", "height", "leaf", "leafRoughness", "lean",
-                "planes", "resolution", "roughness", "seed", "spots", "spread", "tips", "unfurl",
-                "variant", "variation", "veins", "width",
+                "arching", "density", "fertility", "frondArch", "frondWidth", "height", "leaf", "leafRoughness", "lean",
+                "lightAngle", "planes", "resolution", "roughness", "seed", "soil", "spots", "spread", "sun", "terrain",
+                "tips", "unfurl", "variant", "variation", "veins", "water", "width",
             };
             return std::ranges::find(kKeys, key) != std::end(kKeys);
         }

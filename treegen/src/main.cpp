@@ -372,6 +372,15 @@ static const std::vector<NativeParamDef>& nativeParamDefs() {
             "dry", "seeded", "unfurling", "young", "ripe", "buds", "peak", "faded", "hedge", "fractured", "polished", "worn" });
         choice("heightMode", "高度模式", gBasic, { "natural", "legacy" });
 
+        // —— 立地环境：土壤/地形/降水/阳光/肥力/光向，默认值即上游的“通常立地”，不改变原有生长 ——
+        const char* gSite = "立地环境";
+        choice("soil", "土壤", gSite, { "loam", "sand", "clay", "gravel", "litter", "mud" });
+        choice("terrain", "地形", gSite, { "level", "slope", "mound", "hollow" });
+        num("water", "降水/周", gSite, 0.0f, 300.0f, 1.0f, "mm");
+        num("sun", "阳光", gSite, 0.0f, 1.0f, 0.01f);
+        num("fertility", "土壤肥力", gSite, 0.0f, 1.0f, 0.01f);
+        num("lightAngle", "光线方向", gSite, 0.0f, 360.0f, 1.0f, "°");
+
         num("radius", "基部半径", gTrunk, 0.002f, 2.5f, 0.01f, "m");
         num("lean", "倾斜", gTrunk, -1.0f, 1.0f, 0.01f);
         num("bend", "弯曲", gTrunk, 0.0f, 2.0f, 0.01f);
