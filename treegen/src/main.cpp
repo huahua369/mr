@@ -1771,8 +1771,51 @@ static std::string nativeTypeOf(const std::string& name) {
     return "tree";
 }
 
-// 读取原生物种默认配方，写入编辑器状态（切换原生物种 / 回到原生模式时调用）
-static void applyNativeDefaults(AppState& app, const std::string& name) {
+// 每个条目最近一次编辑后的状态：切换离开时保存，切回来时恢复；点「恢复预设」时清除。
+// 内置树/植株直接缓存整份配方（含未暴露给 UI 的字段）；原生配方缓存读回的全部键值。
+struct NativeEditSnapshot {
+    std::unordered_map<std::string, double> numbers;
+    std::unordered_map<std::string, std::string> texts;
+};
+static std::unordered_map<std::string, NativeEditSnapshot> gNativeEdits;
+static std::unordered_map<std::string, Recipe> gBuiltinTreeEdits;
+static std::unordered_map<std::string, PlantRecipe> gBuiltinPlantEdits;
+
+static void saveCurrentEdits(AppState& app) {
+    if (app.nativeMode) {
+        if (!app.nativeSpecies.empty() && app.nativeSession)
+            gNativeEdits[app.nativeSpecies] = { app.nativeNum, app.nativeText };
+    } else if (app.plantMode) {
+        if (!app.plant.recipe.name.empty())
+            gBuiltinPlantEdits[app.plant.recipe.name] = app.plant.recipe;
+    } else if (!app.recipe.name.empty()) {
+        gBuiltinTreeEdits[app.recipe.name] = app.recipe;
+    }
+}
+
+static void restoreNativeSnapshot(AppState& app, const NativeEditSnapshot& snap) {
+    std::string err;
+    // leafSource / barkSource 被写入时会借用供体的叶形/树皮字段（顺带改写一批键），
+    // 必须先写它们，再用快照里的其余字段覆盖，才能准确还原保存时那份配方。
+    for (const char* key : { "leafSource", "barkSource" }) {
+        auto it = snap.texts.find(key);
+        if (it != snap.texts.end())
+            (void)nativeSessionSetText(app.nativeSession, key, it->second, err);
+    }
+    for (const auto& [key, value] : snap.texts) {
+        if (key == "leafSource" || key == "barkSource") continue;
+        (void)nativeSessionSetText(app.nativeSession, key, value, err);
+    }
+    for (const auto& [key, value] : snap.numbers) {
+        double actual = value;
+        (void)nativeSessionSetNumber(app.nativeSession, key, value, actual, err);
+    }
+    refreshNativeState(app);
+}
+
+// 读取原生物种默认配方，写入编辑器状态（切换原生物种 / 回到原生模式时调用）；
+// restoreSaved 为真且该物种有缓存编辑状态时，恢复缓存而不是默认配方。
+static void applyNativeDefaults(AppState& app, const std::string& name, bool restoreSaved = false) {
     app.nativeSpecies = name;
     app.nativeKind = nativeKindOf(name);
     app.nativeType = nativeTypeOf(name);
@@ -1785,6 +1828,13 @@ static void applyNativeDefaults(AppState& app, const std::string& name) {
         return;
     }
     refreshNativeState(app);
+    if (restoreSaved) {
+        auto it = gNativeEdits.find(name);
+        if (it != gNativeEdits.end()) {
+            restoreNativeSnapshot(app, it->second);
+            return;
+        }
+    }
     // 草本在 balanced 下只是一张整株绘画卡片，编辑器中默认用 closeup 才是 3D 植株。
     if (app.nativeKind != "tree" && app.nativeKind != "shrub" &&
         nativeTextVal(app, "detail") == "balanced" &&
@@ -1931,12 +1981,21 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
     if (idx < 0 || static_cast<size_t>(idx) >= app.visibleNames.size()) return;
     const std::string name = app.visibleNames[static_cast<size_t>(idx)];
     const uint8_t src = app.visibleSrc[static_cast<size_t>(idx)];
+    const bool same = (src == 0 && app.nativeMode && app.nativeSpecies == name) ||
+                      (src == 1 && !app.nativeMode && !app.plantMode && app.recipe.name == name) ||
+                      (src == 2 && !app.nativeMode && app.plantMode && app.plant.recipe.name == name);
+    if (same) {
+        notify(app, "当前已是该条目: " + name);
+        return;
+    }
+    // 离开当前条目前保存它的编辑状态，之后切回来时恢复
+    saveCurrentEdits(app);
     if (src == 0) {
         // 原生物种：切换回原生模式（与内置库共存，按条目来源自动切换）
         const bool wasNative = app.nativeMode;
         app.nativeMode = true;
         app.plantMode = false;
-        applyNativeDefaults(app, name);
+        applyNativeDefaults(app, name, true);
         syncAllParams(app);
         updateModePanes(app);
         frameCamera(app);
@@ -1946,7 +2005,8 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
     }
     app.nativeMode = false;
     if (src == 2) {
-        app.plant.recipe = plantPreset(name);
+        auto it = gBuiltinPlantEdits.find(name);
+        app.plant.recipe = it != gBuiltinPlantEdits.end() ? it->second : plantPreset(name);
         app.recipe.name = app.plant.recipe.name;
         app.recipe.species = app.plant.recipe.name;
         app.recipe.height = app.plant.recipe.height;
@@ -1955,7 +2015,8 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
     } else {
         app.plantMode = false;
         app.baseRecipe = preset(name);
-        app.recipe = app.baseRecipe;
+        auto it = gBuiltinTreeEdits.find(name);
+        app.recipe = it != gBuiltinTreeEdits.end() ? it->second : app.baseRecipe;
         notify(app, "已切换内置树种: " + std::string(presetZhName(name)));
     }
     updateModePanes(app);
@@ -2629,12 +2690,15 @@ int main(int argc, char** argv) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         if (app->nativeMode) {
+            gNativeEdits.erase(app->nativeSpecies);
             applyNativeDefaults(*app, app->nativeSpecies);
             notify(*app, "已恢复原生默认配方: " + app->nativeSpecies);
         } else if (app->plantMode) {
+            gBuiltinPlantEdits.erase(app->plant.recipe.name);
             app->plant.recipe = plantPreset(app->plant.recipe.name);
             notify(*app, "已恢复植株预设");
         } else {
+            gBuiltinTreeEdits.erase(app->recipe.name);
             app->recipe = app->baseRecipe;
             notify(*app, "已恢复树种预设");
         }
