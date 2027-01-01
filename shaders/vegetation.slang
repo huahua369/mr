@@ -8,7 +8,7 @@ struct VegetationFrameVS
 {
     float4x4 viewProjection;
     float4 windParams;     // x: time, y: force, z: height, w: isLeaf
-    float4 breeze;         // xy: wind direction
+    float4 breeze;         // xy: wind direction, z: leaf flutter scale, w: flutter offset (Hz)
     float4 sunDir;         // xyz: normalized light direction
     float4 sunColor;       // rgb
     float4 skyColor;       // rgb
@@ -149,11 +149,15 @@ VSOutput VSMain(VSInput input)
             0.047 * sin(2.45 * time + input.position.y + offset));
 
         // Leaf flutter (leaf cards only,枝干网格无此属性).
+        // breeze.z scales the flutter amplitude; breeze.w shifts every
+        // card's flutter frequency by that many hertz (0 keeps the original
+        // 8..15 rad/s rate, i.e. 1.27..2.39 Hz).
+        const float flutter = max(frameVS.breeze.z, 0.0);
         const float phase = 6.283185 * input.wind.y + offset;
-        const float rate = 8.0 + input.wind.z * 7.0;
+        const float rate = 8.0 + input.wind.z * 7.0 + frameVS.breeze.w * 6.283185;
         const float t = time * rate + phase;
         const float tip = isLeaf > 0.5 ? input.wind.x * input.wind.x *
-            input.wind.w * force * (0.055 + 0.13 * input.wind.z) : 0.0;
+            input.wind.w * force * flutter * (0.055 + 0.13 * input.wind.z) : 0.0;
         // Second harmonic at 1.71 * rate; phase is NOT scaled by the harmonic.
         const float wave = sin(t) + 0.34 * sin(1.71 * rate * time + 2.71 * phase);
         transformed += tip * (0.78 + 0.27 * gust) *

@@ -6948,11 +6948,14 @@ void Renderer::clearVegetationMesh()
     vegetationDraws_.clear();
 }
 
-void Renderer::setVegetationWind(float time, float force, glm::vec2 breeze)
+void Renderer::setVegetationWind(float time, float force, glm::vec2 breeze,
+    float flutter, float flutterHz)
 {
     vegetationTime_ = time;
     vegetationForce_ = force;
     vegetationBreeze_ = breeze;
+    vegetationFlutter_ = flutter;
+    vegetationFlutterHz_ = flutterHz;
 }
 
 void Renderer::setVegetationLighting(glm::vec3 sunDir, glm::vec3 sunColor,
@@ -14749,7 +14752,7 @@ void Renderer::renderContent(
         shader::VegetationFrameVS vegVS{};
         vegVS.viewProjection = viewProjection;
         vegVS.windParams = glm::vec4(vegetationTime_, vegetationForce_, vegetationHeight_, 0.0f);
-        vegVS.breeze = glm::vec4(vegetationBreeze_, 0.0f, 0.0f);
+        vegVS.breeze = glm::vec4(vegetationBreeze_, vegetationFlutter_, vegetationFlutterHz_);
         vegVS.sunDir = glm::vec4(glm::normalize(vegetationSunDir_), 0.0f);
         vegVS.sunColor = glm::vec4(vegetationSunColor_, 1.0f);
         vegVS.skyColor = glm::vec4(vegetationSkyColor_, 1.0f);

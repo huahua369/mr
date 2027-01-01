@@ -413,7 +413,8 @@ public:
     // TreeGenStudio vegetation channel (memory-uploaded mesh, wind + bark).
     bool setVegetationMesh(const VegetationMesh& mesh, std::string& error);
     void clearVegetationMesh();
-    void setVegetationWind(float time, float force, glm::vec2 breeze);
+    void setVegetationWind(float time, float force, glm::vec2 breeze,
+        float flutter = 1.0f, float flutterHz = 0.0f);
     void setVegetationLighting(glm::vec3 sunDir, glm::vec3 sunColor,
         glm::vec3 skyColor, glm::vec3 groundColor, glm::vec3 fogColor,
         float fogDensity);
@@ -3092,6 +3093,8 @@ private:
     float vegetationTime_ = 0.0f;
     float vegetationForce_ = 0.75f;
     glm::vec2 vegetationBreeze_{ 1.0f, 0.0f };
+    float vegetationFlutter_ = 1.0f;   // leaf flutter amplitude multiplier
+    float vegetationFlutterHz_ = 0.0f; // extra flutter frequency offset (Hz)
     glm::vec3 vegetationSunDir_{ 0.46f, 0.78f, 0.42f };
     glm::vec3 vegetationSunColor_{ 1.15f, 1.08f, 0.95f };
     glm::vec3 vegetationSkyColor_{ 0.62f, 0.74f, 0.92f };

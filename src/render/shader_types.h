@@ -21,7 +21,7 @@ struct VegetationFrameVS
 {
     glm::mat4 viewProjection;
     glm::vec4 windParams;     // x: time, y: force, z: height, w: isLeaf
-    glm::vec4 breeze;         // xy: wind direction
+    glm::vec4 breeze;         // xy: wind direction, z: leaf flutter scale, w: flutter offset (Hz)
     glm::vec4 sunDir;
     glm::vec4 sunColor;
     glm::vec4 skyColor;

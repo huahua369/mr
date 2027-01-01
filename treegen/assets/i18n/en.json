@@ -279,5 +279,15 @@
   "降水/周": "Rain / week",
   "阳光": "Sunlight",
   "土壤肥力": "Fertility",
-  "光线方向": "Light direction"
+  "光线方向": "Light direction",
+  "风效": "Wind",
+  "着色器风效": "Shader wind",
+  "强度": "Strength",
+  "速度": "Speed",
+  "方向": "Direction",
+  "叶片颤动": "Leaf flutter",
+  "小蝶发率": "Small flutter rate",
+  "调整预览网格上的风效（GLB 导出不含风效动画）": "Adjusts wind on the preview mesh (GLB export carries no wind animation)",
+  "摇摆 0.27 / 0.39 Hz · 颤动 1.27–2.39 Hz": "Sway 0.27 / 0.39 Hz · flutter 1.27–2.39 Hz",
+  "小蝶发率叠加在颤动频率上，0 表示保持原频率": "Small flutter rate offsets the flutter frequency; 0 keeps the original"
 }

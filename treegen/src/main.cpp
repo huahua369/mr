@@ -88,8 +88,11 @@ struct AppState {
     bool windOn = true;
     bool showGrid = true;
     bool showColliders = false;
-    float windStrength = 0.55f;
-    float windDir = 25.0f;
+    float windStrength = 0.78f;   // 强度（原版着色器风效默认 0.78）
+    float windSpeed = 1.0f;       // 速度：缩放风效时间倍率
+    float windDir = 0.0f;         // 方向（度）
+    float windFlutter = 1.0f;     // 叶片颤动倍率
+    float windFlutterHz = 0.0f;   // 小蝶发率：颤动频率附加偏移（Hz，0=原频率）
     float detailLevel = 1.0f;
     float time = 0.0f;
     float fps = 60.0f;
@@ -117,7 +120,7 @@ struct AppState {
     vgui_widget* statusLabel = nullptr;
     vgui_widget* statsLabel = nullptr;
     vgui_widget* tabs = nullptr;           // 形状/材质页签（切语言需重设标题）
-    vgui_item_id shapeTab = 0, matTab = 0;
+    vgui_item_id shapeTab = 0, matTab = 0, windTab = 0;
     vgui_widget* btnLang = nullptr;        // 语言下拉按钮（当前语言 + ▼）
     vgui_widget* langMenu = nullptr;       // 语言下拉菜单（简体中文 / English）
     vgui_widget* footerWind = nullptr;     // 底栏开关（文本组合，切语言需重设）
@@ -2261,6 +2264,7 @@ static void applyLanguageTexts(AppState& app) {
     if (app.tabs) {
         vgui_tab_set_title(app.tabs, app.shapeTab, tr("形状"));
         vgui_tab_set_title(app.tabs, app.matTab, tr("材质"));
+        vgui_tab_set_title(app.tabs, app.windTab, tr("风效"));
     }
     if (app.searchEdit) vgui_edit_set_placeholder(app.searchEdit, tr("搜索物种…"));
     if (app.footerWind) vgui_widget_set_text(app.footerWind, app.windOn ? tr("风效: 开") : tr("风效: 关"));
@@ -2519,11 +2523,14 @@ int main(int argc, char** argv) {
     };
     vgui_widget* shapePage = makePage();
     vgui_widget* matPage = makePage();
+    vgui_widget* windPage = makePage();
     app.tabs = tabs;
     app.shapeTab = vgui_tab_add(tabs, tr("形状"), shapePage);
     app.matTab = vgui_tab_add(tabs, tr("材质"), matPage);
+    app.windTab = vgui_tab_add(tabs, tr("风效"), windPage);
     vgui_tab_set_closeable(tabs, app.shapeTab, 0);
     vgui_tab_set_closeable(tabs, app.matTab, 0);
+    vgui_tab_set_closeable(tabs, app.windTab, 0);
 
     auto tnum = [&app](vgui_widget* parent, const char* label, float Recipe::* member,
         float lo, float hi, float step, const char* unit = nullptr, bool withSlider = true) {
@@ -2689,17 +2696,6 @@ int main(int argc, char** argv) {
         tnum(sec, "沿曲线细分", &Recipe::curveRes, 0.25f, 2.0f, 0.01f);
         tnum(sec, "环向细分", &Recipe::ringRes, 0.25f, 2.0f, 0.01f);
     }
-    {
-        vgui_widget* sec = addSection(shapeTree, "场景与风效", false);
-        addNumberRow(sec, app, "风力", 0.0f, 2.0f, 0.01f,
-            [&app]() { return app.windStrength; },
-            [&app](float v) { app.windStrength = v; },
-            nullptr, true);
-        addNumberRow(sec, app, "风向", 0.0f, 360.0f, 1.0f,
-            [&app]() { return app.windDir; },
-            [&app](float v) { app.windDir = v; },
-            "°", true);
-    }
 
     // —— 形状页 · 植株 ——
     vgui_widget* shapePlant = makePane(shapePage);
@@ -2823,6 +2819,41 @@ int main(int argc, char** argv) {
     app.shapeNativePane = shapeNative;
     vgui_widget* matNative = makePane(matPage);
     app.matNativePane = matNative;
+
+    // —— 风效页 · 着色器风效（对全部模式生效；原版 HTML 面板 5 参数） ——
+    {
+        vgui_widget* windPane = makePane(windPage);
+        vgui_widget* sec = addSection(windPane, "着色器风效", true);
+        addNumberRow(sec, app, "强度", 0.0f, 2.0f, 0.01f,
+            [&app]() { return app.windStrength; },
+            [&app](float v) { app.windStrength = v; });
+        addNumberRow(sec, app, "速度", 0.0f, 4.0f, 0.01f,
+            [&app]() { return app.windSpeed; },
+            [&app](float v) { app.windSpeed = v; });
+        addNumberRow(sec, app, "方向", 0.0f, 360.0f, 1.0f,
+            [&app]() { return app.windDir; },
+            [&app](float v) { app.windDir = v; },
+            "°");
+        addNumberRow(sec, app, "叶片颤动", 0.0f, 2.0f, 0.01f,
+            [&app]() { return app.windFlutter; },
+            [&app](float v) { app.windFlutter = v; });
+        addNumberRow(sec, app, "小蝶发率", 0.0f, 10.0f, 0.1f,
+            [&app]() { return app.windFlutterHz; },
+            [&app](float v) { app.windFlutterHz = v; },
+            "Hz");
+        auto addHint = [](vgui_widget* parent, const char* key) {
+            vgui_widget* l = vgui_widget_add(parent, VGUI_LABEL, tr(key));
+            vgui_widget_set_text_key(l, key);
+            ensureRowMetrics(l);
+            vgui_widget_set_size(l, 340, gRowH);
+            vgui_widget_set_align_self(l, VGUI_ALIGN_STRETCH);
+            vgui_widget_set_padding(l, 4, 0, 4, 0);
+            vgui_widget_set_text_color(l, kMuted);
+        };
+        addHint(sec, "调整预览网格上的风效（GLB 导出不含风效动画）");
+        addHint(sec, "摇摆 0.27 / 0.39 Hz · 颤动 1.27–2.39 Hz");
+        addHint(sec, "小蝶发率叠加在颤动频率上，0 表示保持原频率");
+    }
     // 原生物种参数很多，顶部同样提供折叠/恢复默认入口（此前 onResetPreset 有 nativeMode 分支但没有按钮可达）
     vgui_widget* btnCollapseNative = nullptr;
     vgui_widget* btnResetNative = nullptr;
@@ -3134,7 +3165,7 @@ int main(int argc, char** argv) {
         float dt = std::clamp(static_cast<float>((now - last) / 1e9), 0.001f, 0.1f);
         last = now;
         app.fps = app.fps * 0.9f + (1.0f / dt) * 0.1f;
-        if (app.windOn) app.time += dt;
+        if (app.windOn) app.time += dt * app.windSpeed;
         if (backend->get_event() < 0 || form->pending_close) running = false;
 
         int nw = 0, nh = 0;
@@ -3202,7 +3233,8 @@ int main(int argc, char** argv) {
             ? app.windStrength * (herb ? std::min(1.0f, herbHeight * 0.55f) : 1.0f)
             : 0.0f;
         renderer.setVegetationWind(app.time, windForce,
-            glm::vec2(std::cos(glm::radians(app.windDir)), std::sin(glm::radians(app.windDir))));
+            glm::vec2(std::cos(glm::radians(app.windDir)), std::sin(glm::radians(app.windDir))),
+            app.windFlutter, app.windFlutterHz);
         bool rendered = renderer.renderViewport(*viewport, error);
         if (!rendered || !renderer.waitViewport(error)) {
             std::cerr << "viewport render failed: " << error << "\n";
