@@ -67,6 +67,18 @@ constexpr uint32_t kPanel = kRgb(19, 27, 25);
 constexpr uint32_t kPanel2 = kRgb(25, 36, 33);
 constexpr uint32_t kMuted = kRgb(134, 156, 144);
 
+// —— 网格 LOD（原版 Tree LOD）：每级一份 CPU 侧上传网格，切换时整份上传 ——
+struct LodSlot {
+    mr::VegetationMesh mesh;
+    size_t triangles = 0;
+    bool ready = false;
+};
+constexpr int kLodLevels = 3;
+// 几何密度系数：LOD0 = 完整模型；LOD1/LOD2 逐级降低木质细分（ringRes/curveRes）
+// 与叶片密度（density）。原版 full 档的理论系数为 0.228 / 0.052，上游几何有
+// 0.25 的细分下限与叶片下限，这里取实测可达的 0.55 / 0.27（三角面约 55% / 27%）。
+constexpr float kLodFactors[kLodLevels] = { 1.0f, 0.55f, 0.27f };
+
 struct AppState {
     Recipe recipe = preset("European Oak");
     Recipe baseRecipe = preset("European Oak"); // 当前物种预设（生长形态/恢复预设基线）
@@ -93,6 +105,20 @@ struct AppState {
     float windDir = 0.0f;         // 方向（度）
     float windFlutter = 1.0f;     // 叶片颤动倍率
     float windFlutterHz = 0.0f;   // 小蝶发率：颤动频率附加偏移（Hz，0=原频率）
+    // —— 网格 LOD（原版 Tree LOD）——
+    std::vector<LodSlot> lodSlots;   // 支持 LOD 时固定 kLodLevels 项；slots[0] 每次重建后就绪
+    bool lodEligible = false;        // 当前模型支持多级 LOD（原生乔木/灌木、内置树种）
+    int lodActive = 0;               // 自动/强制选择得到的当前层级（同时作滞回状态）
+    int lodShown = -1;               // 已上传到渲染器的层级；-1 表示重建后尚未上传
+    float lodScreenPx = 0.0f;        // 最近一帧投影树高（像素）
+    int lodMode = 0;                 // 0 默认·预算（按三角形数推导阈值） 1 屏幕像素
+    float lodHighPx = 480.0f;        // LOD 0 → 1 阈值（px）
+    float lodLowPx = 140.0f;         // LOD 1 → 2 阈值（px）
+    float lodHysteresis = 10.0f;     // 滞回（%）
+    int lodForce = 0;                // 0 自动；1..3 强制 LOD 0..2
+    vgui_widget* lodStatus = nullptr; // 「LOD 0 / 1 / 2: … · 切换: … px」状态行
+    vgui_widget* lodNow = nullptr;    // 「当前 LOD … · 屏幕高度 … px」状态行
+    std::string lodStatusText, lodNowText; // 上次写入的文本（每帧比对，变了才写控件）
     float detailLevel = 1.0f;
     float time = 0.0f;
     float fps = 60.0f;
@@ -120,7 +146,7 @@ struct AppState {
     vgui_widget* statusLabel = nullptr;
     vgui_widget* statsLabel = nullptr;
     vgui_widget* tabs = nullptr;           // 形状/材质页签（切语言需重设标题）
-    vgui_item_id shapeTab = 0, matTab = 0, windTab = 0;
+    vgui_item_id shapeTab = 0, matTab = 0, windTab = 0, lodTab = 0;
     vgui_widget* btnLang = nullptr;        // 语言下拉按钮（当前语言 + ▼）
     vgui_widget* langMenu = nullptr;       // 语言下拉菜单（简体中文 / English）
     vgui_widget* footerWind = nullptr;     // 底栏开关（文本组合，切语言需重设）
@@ -772,6 +798,138 @@ static LeafAtlasEntry& plantAtlasFor(const std::string& plantDir, const std::str
     return e;
 }
 
+// —— 网格 LOD（原版 Tree LOD）——
+// 原版 pF：按投影树高（px）在降序阈值间切档；滞回只作用于回到更细层级，
+// 避免在阈值附近来回抖动。
+static int lodPickLevel(const float* thresholds, int thresholdCount, float hysteresisPct,
+                        float screenPx, int current) {
+    int level = std::clamp(current, 0, thresholdCount);
+    while (level < thresholdCount && screenPx < thresholds[level]) ++level;
+    while (level > 0 && screenPx >= thresholds[level - 1] * (1.0f + hysteresisPct / 100.0f)) --level;
+    return level;
+}
+
+// 阈值（像素，降序）：默认·预算模式按 LOD0 三角形数推导（原版 fF：
+// l = clamp((tris/1e5)^0.22, .7, 1.35)，阈值 58% / 6% 视口高）；屏幕像素模式直用滑块。
+static void lodThresholdPx(const AppState& app, float viewportH, float* out) {
+    if (app.lodMode == 0) {
+        const float tris = app.lodSlots.empty() ? 0.0f : static_cast<float>(app.lodSlots[0].triangles);
+        const float l = std::clamp(std::pow(std::max(tris, 1.0f) / 100000.0f, 0.22f), 0.7f, 1.35f);
+        out[0] = 0.58f * l * viewportH;
+        out[1] = 0.06f * l * viewportH;
+    } else {
+        out[0] = std::max(app.lodHighPx, app.lodLowPx + 1.0f);
+        out[1] = app.lodLowPx;
+    }
+}
+
+// 内置树种的叶片/树皮材质参数（与 rebuildSceneGeometry 共用，避免两处漂移）
+static void builtinTreeMaterial(const AppState& app, glm::vec4& underside, glm::vec4& material) {
+    const Vec3 under = app.recipe.underside;
+    underside = glm::vec4(std::pow(under.x, 2.2f), std::pow(under.y, 2.2f),
+                          std::pow(under.z, 2.2f), app.recipe.undersideMix);
+    // material.w 现在承载原版 POM 深度：barkDepth = (H1.has(barkType) ? .022 : .011) * ridges
+    const BarkStyle bs = app.recipe.barkStyle;
+    const bool deepBark = bs == BarkStyle::Reticulate || bs == BarkStyle::Furrowed ||
+        bs == BarkStyle::Plate || bs == BarkStyle::Shaggy || bs == BarkStyle::Scaly ||
+        bs == BarkStyle::Fibrous || bs == BarkStyle::Diamond || bs == BarkStyle::Block ||
+        bs == BarkStyle::Cork;
+    const float barkDepth = (deepBark ? 0.022f : 0.011f) * app.recipe.ridges;
+    material = glm::vec4(app.recipe.leafOpacity, app.recipe.leafRoughness,
+                         app.recipe.transmission, barkDepth);
+}
+
+// 生成并缓存某一级 LOD 网格。LOD1/LOD2 只在真正切到该档时才生成：参数编辑
+// 默认视角下只付 LOD0 的代价，缩放/强制切换后再按需补生成。
+static bool ensureLodSlot(AppState& app, int level) {
+    if (!app.lodEligible || level < 0 || level >= static_cast<int>(app.lodSlots.size())) return false;
+    LodSlot& slot = app.lodSlots[static_cast<size_t>(level)];
+    if (slot.ready) return true;
+    if (app.nativeMode) {
+        if (!app.nativeSession) return false;
+        NativePlantData data;
+        std::string error;
+        if (!nativeGrowLod(app.nativeSession, kLodFactors[level], data, error)) {
+            notify(app, trf("LOD 生成失败: %1", error));
+            return false;
+        }
+        // 贴图不随 LOD 变（树皮/叶图集只取决于物种与外观参数）：共用 LOD0 的。
+        const NativePlantData& tex = app.nativeData;
+        slot.mesh = toVegetationMesh(data.wood, data.foliage, tex.barkTex, tex.barkAuxTex,
+            tex.barkHeightTex, tex.barkW, tex.barkH, tex.leafTex, tex.leafW, tex.leafH,
+            glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth),
+            tex.height, data.cutWood, tex.cutTex, tex.cutW, tex.cutH, false);
+        slot.triangles = data.wood.triangleCount() + data.foliage.triangleCount();
+    } else {
+        TreeModel model = generateTree(app.recipe, std::max(0.2f, app.detailLevel * kLodFactors[level]));
+        LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
+        glm::vec4 underside, material;
+        builtinTreeMaterial(app, underside, material);
+        slot.mesh = toVegetationMesh(model.wood, model.foliage, model.barkTex, model.barkAuxTex,
+            model.barkHeightTex, model.barkTexW, model.barkTexH, leaf.data, leaf.w, leaf.h,
+            underside, material, app.recipe.height);
+        slot.triangles = model.triangleCount();
+    }
+    slot.ready = !slot.mesh.vertices.empty();
+    return slot.ready;
+}
+
+// 每帧按当前相机投影树高选档并上传对应网格（原版 mF.update + pF），并刷新
+// LOD 页状态行。身高按竖直投影近似：px = h * (vh/2) / (tan(fov/2) * dist)。
+static void updateLodFrame(AppState& app, float viewportH, float fovY, float distance, float height) {
+    const bool ready = app.lodEligible && app.lodSlots.size() == static_cast<size_t>(kLodLevels);
+    float thrPx[kLodLevels - 1] = { 0.0f, 0.0f };
+    if (ready) {
+        const float f = 1.0f / std::tan(fovY * 0.5f);
+        const float px = height * f * (viewportH * 0.5f) / std::max(distance, 0.05f);
+        app.lodScreenPx = px;
+        lodThresholdPx(app, viewportH, thrPx);
+        int target = 0;
+        if (app.lodForce > 0) {
+            target = std::clamp(app.lodForce - 1, 0, kLodLevels - 1);
+        } else {
+            target = lodPickLevel(thrPx, kLodLevels - 1, app.lodHysteresis, px, app.lodActive);
+        }
+        app.lodActive = target;
+        if (app.lodShown != target && ensureLodSlot(app, target)) {
+            std::string error;
+            if (app.renderer->setVegetationMesh(app.lodSlots[static_cast<size_t>(target)].mesh, error)) {
+                app.lodShown = target;
+                app.renderedTriangles = app.lodSlots[static_cast<size_t>(target)].triangles;
+            } else {
+                notify(app, trf("原生树体上传失败: %1", error));
+            }
+        }
+    }
+    if (!app.lodStatus && !app.lodNow) return;
+    std::string status, now;
+    if (ready) {
+        auto triText = [&app](int level) -> std::string {
+            const LodSlot& s = app.lodSlots[static_cast<size_t>(level)];
+            if (s.ready) return std::to_string(s.triangles);
+            return level == app.lodActive ? std::string("…") : std::string("-");
+        };
+        // 两行拆开：三角形数一行、阈值/屏幕高度/当前档一行，340px 标签宽内不截断
+        const std::string tri = triText(0) + "/" + triText(1) + "/" + triText(2);
+        status = trf("LOD 0/1/2: %1", tri);
+        char thrText[64];
+        std::snprintf(thrText, sizeof(thrText), "%.0f/%.0f", thrPx[0], thrPx[1]);
+        char pxText[32];
+        std::snprintf(pxText, sizeof(pxText), "%.0f", app.lodScreenPx);
+        now = trf("切换 %1 px · 屏幕 %2 px · LOD %3", thrText, pxText, std::to_string(app.lodActive));
+    } else {
+        status = tr("仅树木与灌木支持多级 LOD");
+    }
+    if (app.lodStatus && status != app.lodStatusText) {
+        app.lodStatusText = status;
+        vgui_widget_set_text(app.lodStatus, status.c_str());
+    }
+    if (app.lodNow && now != app.lodNowText) {
+        app.lodNowText = now;
+        vgui_widget_set_text(app.lodNow, now.c_str());
+    }
+}
+
 static void rebuildSceneGeometry(AppState& app) {
     if (!app.renderer) return;
     std::string error;
@@ -790,12 +948,30 @@ static void rebuildSceneGeometry(AppState& app) {
             data.leafTex, data.leafW, data.leafH, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
             glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth), data.height,
             data.cutWood, data.cutTex, data.cutW, data.cutH, false);
-        if (!app.renderer->setVegetationMesh(vm, error)) {
-            notify(app, trf("原生树体上传失败: %1", error));
-            return;
-        }
         app.nativeData = std::move(data);
-        app.renderedTriangles = app.nativeData.wood.triangleCount() + app.nativeData.foliage.triangleCount();
+        const size_t tris0 = app.nativeData.wood.triangleCount() + app.nativeData.foliage.triangleCount();
+        // 乔木/灌木走 3 级网格 LOD：LOD0 就绪，LOD1/LOD2 切到时再生成；上传交给每帧的
+        // updateLodFrame，避免重建时先传 LOD0 又立刻换档的重复上传。
+        const bool treeLike = app.nativeKind == "tree" || app.nativeKind == "shrub";
+        if (treeLike) {
+            app.lodEligible = true;
+            app.lodSlots.assign(kLodLevels, LodSlot{});
+            app.lodSlots[0].mesh = std::move(vm);
+            app.lodSlots[0].triangles = tris0;
+            app.lodSlots[0].ready = true;
+            app.lodShown = -1;
+            app.renderedTriangles = tris0;
+        } else {
+            app.lodEligible = false;
+            app.lodSlots.clear();
+            app.lodShown = 0;
+            app.lodActive = 0;
+            if (!app.renderer->setVegetationMesh(vm, error)) {
+                notify(app, trf("原生树体上传失败: %1", error));
+                return;
+            }
+            app.renderedTriangles = tris0;
+        }
         if (app.showGrid) {
             const float s = std::max(4.0f, nativeHeightOf(app) * 1.5f);
             const int n = 16;
@@ -833,29 +1009,26 @@ static void rebuildSceneGeometry(AppState& app) {
             notify(app, trf("植株上传失败: %1", error));
             return;
         }
+        app.lodEligible = false;
+        app.lodSlots.clear();
+        app.lodShown = 0;
+        app.lodActive = 0;
         app.renderedTriangles = app.plant.triangleCount();
     } else {
         TreeModel model = generateTree(app.recipe, app.detailLevel);
         LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
-        Vec3 under = app.recipe.underside;
-        glm::vec4 underside(std::pow(under.x, 2.2f), std::pow(under.y, 2.2f),
-                            std::pow(under.z, 2.2f), app.recipe.undersideMix);
-        // material.w 现在承载原版 POM 深度：barkDepth = (H1.has(barkType) ? .022 : .011) * ridges
-        const BarkStyle bs = app.recipe.barkStyle;
-        const bool deepBark = bs == BarkStyle::Reticulate || bs == BarkStyle::Furrowed ||
-            bs == BarkStyle::Plate || bs == BarkStyle::Shaggy || bs == BarkStyle::Scaly ||
-            bs == BarkStyle::Fibrous || bs == BarkStyle::Diamond || bs == BarkStyle::Block ||
-            bs == BarkStyle::Cork;
-        const float barkDepth = (deepBark ? 0.022f : 0.011f) * app.recipe.ridges;
-        glm::vec4 material(app.recipe.leafOpacity, app.recipe.leafRoughness,
-                           app.recipe.transmission, barkDepth);
+        glm::vec4 underside, material;
+        builtinTreeMaterial(app, underside, material);
         mr::VegetationMesh vm = toVegetationMesh(model.wood, model.foliage,
             model.barkTex, model.barkAuxTex, model.barkHeightTex, model.barkTexW, model.barkTexH,
             leaf.data, leaf.w, leaf.h, underside, material, app.recipe.height);
-        if (!app.renderer->setVegetationMesh(vm, error)) {
-            notify(app, trf("树体上传失败: %1", error));
-            return;
-        }
+        // 内置树种同样走 3 级 LOD（detailLevel 乘档位系数），上传交给每帧 updateLodFrame。
+        app.lodEligible = true;
+        app.lodSlots.assign(kLodLevels, LodSlot{});
+        app.lodSlots[0].mesh = std::move(vm);
+        app.lodSlots[0].triangles = model.triangleCount();
+        app.lodSlots[0].ready = true;
+        app.lodShown = -1;
         app.renderedTriangles = model.triangleCount();
         if (app.showGrid) {
             const float s = std::max(4.0f, app.recipe.height * 1.5f);
@@ -940,6 +1113,88 @@ static void exportCurrent(AppState& app) {
         ok = exportGLB(model, path, error);
     }
     notify(app, ok ? trf("已导出 %1", path) : trf("导出失败: %1", error));
+}
+
+// 导出 LOD 包（对齐原版 Export LOD bundle）：treegen_lod_bundle/ 下 3 个 GLB
+// （LOD0/1/2，各自内嵌贴图）+ lod.json（档位系数、三角面数、阈值设置）。
+static void exportLodBundle(AppState& app) {
+    if (!app.lodEligible) {
+        notify(app, tr("当前模型不支持 LOD 导出"));
+        return;
+    }
+    namespace fs = std::filesystem;
+    const std::string dir = "treegen_lod_bundle";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const char* files[kLodLevels] = { "lod0.glb", "lod1.glb", "lod2.glb" };
+    size_t tris[kLodLevels] = { 0, 0, 0 };
+    const std::string species = app.nativeMode ? app.nativeSpecies : app.recipe.name;
+    for (int i = 0; i < kLodLevels; ++i) {
+        TreeModel model;
+        if (app.nativeMode) {
+            NativePlantData d;
+            std::string err;
+            if (!nativeGrowLod(app.nativeSession, kLodFactors[i], d, err)) {
+                notify(app, trf("LOD 导出失败: %1", err));
+                return;
+            }
+            model.recipe.name = app.nativeSpecies;
+            model.recipe.seed = nativeSeedOf(app);
+            model.recipe.height = nativeHeightOf(app);
+            model.wood = std::move(d.wood);
+            model.foliage = std::move(d.foliage);
+            model.cutWood = std::move(d.cutWood);
+            // 贴图与外观无关 LOD 层级，统一取 LOD0 的（内嵌进每个 GLB）
+            model.barkTex = app.nativeData.barkTex;
+            model.barkTexW = app.nativeData.barkW;
+            model.barkTexH = app.nativeData.barkH;
+            model.leafTex = app.nativeData.leafTex;
+            model.leafTexW = app.nativeData.leafW;
+            model.leafTexH = app.nativeData.leafH;
+            model.cutTex = app.nativeData.cutTex;
+            model.cutTexW = app.nativeData.cutW;
+            model.cutTexH = app.nativeData.cutH;
+        } else {
+            model = generateTree(app.recipe, std::max(0.2f, app.detailLevel * kLodFactors[i]));
+            LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
+            model.leafTex = leaf.data;
+            model.leafTexW = leaf.w;
+            model.leafTexH = leaf.h;
+        }
+        tris[i] = model.triangleCount();
+        std::string err;
+        if (!exportGLB(model, dir + "/" + files[i], err)) {
+            notify(app, trf("LOD 导出失败: %1", err));
+            return;
+        }
+    }
+    nlohmann::json j;
+    j["kind"] = "treegen-lod-bundle";
+    j["version"] = 1;
+    j["species"] = species;
+    j["seed"] = app.nativeMode ? nativeSeedOf(app) : app.recipe.seed;
+    j["controls"] = {
+        { "mode", app.lodMode == 0 ? "budget" : "pixels" },
+        { "highPx", app.lodHighPx },
+        { "lowPx", app.lodLowPx },
+        { "hysteresisPct", app.lodHysteresis },
+    };
+    nlohmann::json levels = nlohmann::json::array();
+    for (int i = 0; i < kLodLevels; ++i) {
+        levels.push_back({ { "level", i }, { "file", files[i] },
+            { "factor", static_cast<double>(std::lround(kLodFactors[i] * 1000.0f)) / 1000.0 },
+            { "triangles", tris[i] } });
+    }
+    j["levels"] = levels;
+    j["note"] = "LOD factors scale ringRes/curveRes/density (native tree/shrub) or tree detail (built-in presets); "
+                "textures are embedded per GLB. Switch levels by projected tree height with hysteresis.";
+    std::ofstream f(dir + "/lod.json");
+    if (!f) {
+        notify(app, trf("LOD 导出失败: %1", "cannot write lod.json"));
+        return;
+    }
+    f << j.dump(2);
+    notify(app, trf("LOD 包已导出: %1（3 个 GLB + lod.json）", dir));
 }
 
 // —— 参数面板绑定：数字框 + 滑块双向同步、下拉、颜色、折叠分组 ——
@@ -1482,6 +1737,18 @@ static vgui_widget* addSection(vgui_widget* parent, const char* title, bool open
     return content;
 }
 
+// 分节内的说明行：弱化颜色、换行高度、绑定 i18n key（可随语言切换重刷）
+static vgui_widget* addHintLabel(vgui_widget* parent, const char* key) {
+    vgui_widget* l = vgui_widget_add(parent, VGUI_LABEL, tr(key));
+    vgui_widget_set_text_key(l, key);
+    ensureRowMetrics(l);
+    vgui_widget_set_size(l, 340, gRowH);
+    vgui_widget_set_align_self(l, VGUI_ALIGN_STRETCH);
+    vgui_widget_set_padding(l, 4, 0, 4, 0);
+    vgui_widget_set_text_color(l, kMuted);
+    return l;
+}
+
 static std::vector<std::pair<std::string, ParamBinding*>> gNativeParamRows;
 
 static void nativeKindRange(const std::string& kind, const std::string& key, float& lo, float& hi) {
@@ -1912,9 +2179,37 @@ static int runSelftest(const std::string& fontSpec) {
                 nativeSessionDestroy(sess);
             }
         }
-        bool nativeOk = catOk && hasOak && hasBirch && defaultsOk && texOk && meshOk && stateOk;
-        std::printf("原生库: 目录=%zu oak=%d birch=%d 默认=%d 生长=%d 贴图=%d 网格=%d 参数=%d | %s\n",
-                    catalog.size(), hasOak, hasBirch, defaultsOk, grew, texOk, meshOk, stateOk,
+        // 网格 LOD：原生三级几何密度递减 + 按投影高度的阈值选择与滞回
+        bool lodChainOk = false;
+        {
+            float thr[2] = { 480.0f, 140.0f };
+            bool pickOk = lodPickLevel(thr, 2, 10.0f, 700.0f, 0) == 0 &&
+                          lodPickLevel(thr, 2, 10.0f, 400.0f, 0) == 1 &&
+                          lodPickLevel(thr, 2, 10.0f, 100.0f, 1) == 2 &&
+                          // 滞回：从粗档回到细档需要超过阈值 10%
+                          lodPickLevel(thr, 2, 10.0f, 500.0f, 1) == 1 &&
+                          lodPickLevel(thr, 2, 10.0f, 530.0f, 1) == 0 &&
+                          lodPickLevel(thr, 2, 10.0f, 150.0f, 2) == 2 &&
+                          lodPickLevel(thr, 2, 10.0f, 160.0f, 2) == 1;
+            std::string e3;
+            NativeRecipeSession* lsess = nativeSessionCreate("Silver Birch", e3);
+            size_t tri[3] = { 0, 0, 0 };
+            bool grewAll = lsess != nullptr;
+            for (int i = 0; i < 3 && grewAll; ++i) {
+                NativePlantData d;
+                grewAll = nativeGrowLod(lsess, kLodFactors[i], d, e3) &&
+                          !d.wood.vertices.empty() && !d.foliage.vertices.empty();
+                tri[i] = d.wood.triangleCount() + d.foliage.triangleCount();
+            }
+            if (lsess) nativeSessionDestroy(lsess);
+            const bool decOk = grewAll && tri[0] > tri[1] && tri[1] > tri[2];
+            lodChainOk = pickOk && grewAll && decOk;
+            std::printf("网格 LOD: 阈值与滞回=%d 递减=%d (%zu > %zu > %zu)\n",
+                        pickOk, decOk, tri[0], tri[1], tri[2]);
+        }
+        bool nativeOk = catOk && hasOak && hasBirch && defaultsOk && texOk && meshOk && stateOk && lodChainOk;
+        std::printf("原生库: 目录=%zu oak=%d birch=%d 默认=%d 生长=%d 贴图=%d 网格=%d 参数=%d LOD=%d | %s\n",
+                    catalog.size(), hasOak, hasBirch, defaultsOk, grew, texOk, meshOk, stateOk, lodChainOk,
                     nativeOk ? "OK" : "FAIL");
         ok = ok && nativeOk;
     }
@@ -2216,6 +2511,7 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
         app.nativeMode = true;
         app.plantMode = false;
         applyNativeDefaults(app, name, true);
+        app.lodActive = 0; // 切物种后 LOD 从最细档重新按滞回选择
         syncAllParams(app);
         updateModePanes(app);
         frameCamera(app);
@@ -2240,6 +2536,7 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
         notify(app, trf("已切换内置树种: %1", presetZhName(name)));
     }
     updateModePanes(app);
+    app.lodActive = 0;
     syncAllParams(app);
     frameCamera(app);
     app.dirty = true;
@@ -2265,7 +2562,11 @@ static void applyLanguageTexts(AppState& app) {
         vgui_tab_set_title(app.tabs, app.shapeTab, tr("形状"));
         vgui_tab_set_title(app.tabs, app.matTab, tr("材质"));
         vgui_tab_set_title(app.tabs, app.windTab, tr("风效"));
+        vgui_tab_set_title(app.tabs, app.lodTab, tr("LOD"));
     }
+    // LOD 状态行是动态文本：清掉缓存，下一帧按新语言重写
+    app.lodStatusText.clear();
+    app.lodNowText.clear();
     if (app.searchEdit) vgui_edit_set_placeholder(app.searchEdit, tr("搜索物种…"));
     if (app.footerWind) vgui_widget_set_text(app.footerWind, app.windOn ? tr("风效: 开") : tr("风效: 关"));
     if (app.footerGrid) vgui_widget_set_text(app.footerGrid, app.showGrid ? tr("网格: 开") : tr("网格: 关"));
@@ -2524,13 +2825,16 @@ int main(int argc, char** argv) {
     vgui_widget* shapePage = makePage();
     vgui_widget* matPage = makePage();
     vgui_widget* windPage = makePage();
+    vgui_widget* lodPage = makePage();
     app.tabs = tabs;
     app.shapeTab = vgui_tab_add(tabs, tr("形状"), shapePage);
     app.matTab = vgui_tab_add(tabs, tr("材质"), matPage);
     app.windTab = vgui_tab_add(tabs, tr("风效"), windPage);
+    app.lodTab = vgui_tab_add(tabs, tr("LOD"), lodPage);
     vgui_tab_set_closeable(tabs, app.shapeTab, 0);
     vgui_tab_set_closeable(tabs, app.matTab, 0);
     vgui_tab_set_closeable(tabs, app.windTab, 0);
+    vgui_tab_set_closeable(tabs, app.lodTab, 0);
 
     auto tnum = [&app](vgui_widget* parent, const char* label, float Recipe::* member,
         float lo, float hi, float step, const char* unit = nullptr, bool withSlider = true) {
@@ -2854,6 +3158,49 @@ int main(int argc, char** argv) {
         addHint(sec, "摇摆 0.27 / 0.39 Hz · 颤动 1.27–2.39 Hz");
         addHint(sec, "小蝶发率叠加在颤动频率上，0 表示保持原频率");
     }
+    // —— LOD 页 · 树木 LOD（原版 Tree LOD：3 级网格 + 投影高度阈值 + 滞回） ——
+    vgui_widget* btnLodReset = nullptr;
+    vgui_widget* btnLodBundle = nullptr;
+    {
+        vgui_widget* lodPane = makePane(lodPage);
+        vgui_widget* sec = addSection(lodPane, "树木 LOD", true);
+        addChoiceRow(sec, app, "切换方式", { "默认·预算", "屏幕像素" },
+            [&app]() { return app.lodMode; },
+            [&app](int idx) { app.lodMode = std::clamp(idx, 0, 1); });
+        addNumberRow(sec, app, "LOD 0 → 1", 2.0f, 8192.0f, 1.0f,
+            [&app]() { return app.lodHighPx; },
+            [&app](float v) { app.lodHighPx = v; },
+            "px");
+        addNumberRow(sec, app, "LOD 1 → 2", 1.0f, 8191.0f, 1.0f,
+            [&app]() { return app.lodLowPx; },
+            [&app](float v) { app.lodLowPx = v; },
+            "px");
+        addNumberRow(sec, app, "滞回", 0.0f, 30.0f, 1.0f,
+            [&app]() { return app.lodHysteresis; },
+            [&app](float v) { app.lodHysteresis = v; },
+            "%");
+        addChoiceRow(sec, app, "显示层级", { "自动", "LOD 0", "LOD 1", "LOD 2" },
+            [&app]() { return app.lodForce; },
+            [&app](int idx) { app.lodForce = std::clamp(idx, 0, kLodLevels); });
+        // 状态行由 updateLodFrame 每帧按需刷新（动态文本，不走 text_key 绑定）
+        app.lodStatus = vgui_widget_add(sec, VGUI_LABEL, "");
+        ensureRowMetrics(app.lodStatus);
+        vgui_widget_set_size(app.lodStatus, 340, gRowH);
+        vgui_widget_set_align_self(app.lodStatus, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_padding(app.lodStatus, 4, 0, 4, 0);
+        vgui_widget_set_text_color(app.lodStatus, kAccent);
+        app.lodNow = vgui_widget_add(sec, VGUI_LABEL, "");
+        ensureRowMetrics(app.lodNow);
+        vgui_widget_set_size(app.lodNow, 340, gRowH);
+        vgui_widget_set_align_self(app.lodNow, VGUI_ALIGN_STRETCH);
+        vgui_widget_set_padding(app.lodNow, 4, 0, 4, 0);
+        vgui_widget_set_text_color(app.lodNow, kMuted);
+        addHintLabel(sec, "按投影树高切档，滞回防抖");
+        addHintLabel(sec, "默认·预算：按三角形数取阈值");
+        addHintLabel(sec, "屏幕像素：使用上面两个 px 阈值");
+        addHintLabel(sec, "LOD1/2 逐级减木质细分与叶片");
+        addActionRow(lodPane, "重置 LOD", "导出 LOD 包", &btnLodReset, &btnLodBundle);
+    }
     // 原生物种参数很多，顶部同样提供折叠/恢复默认入口（此前 onResetPreset 有 nativeMode 分支但没有按钮可达）
     vgui_widget* btnCollapseNative = nullptr;
     vgui_widget* btnResetNative = nullptr;
@@ -3095,6 +3442,21 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnFrame, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type == VGUI_EVENT_CLICK) frameCamera(*static_cast<AppState*>(user));
     }, &app);
+    vgui_widget_on_event(btnLodReset, [](vgui_widget*, const vgui_event* e, void* user) {
+        if (e->type != VGUI_EVENT_CLICK) return;
+        auto* app = static_cast<AppState*>(user);
+        app->lodMode = 0;
+        app->lodHighPx = 480.0f;
+        app->lodLowPx = 140.0f;
+        app->lodHysteresis = 10.0f;
+        app->lodForce = 0;
+        app->lodActive = 0;
+        syncAllParams(*app);
+        notify(*app, tr("已重置 LOD 设置"));
+    }, &app);
+    vgui_widget_on_event(btnLodBundle, [](vgui_widget*, const vgui_event* e, void* user) {
+        if (e->type == VGUI_EVENT_CLICK) exportLodBundle(*static_cast<AppState*>(user));
+    }, &app);
     vgui_widget_on_text(app.searchEdit, onSearchTextChanged, &app);
     vgui_widget_on_event(app.searchEdit, [](vgui_widget* w, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_VALUE_CHANGED && e->type != VGUI_EVENT_TEXT) return;
@@ -3128,7 +3490,9 @@ int main(int argc, char** argv) {
             const bool tall = app.nativeMode ? (app.nativeKind == "tree" || app.nativeKind == "shrub")
                                              : !app.plantMode;
             const float lo = tall ? h * 0.25f : std::max(0.08f, h * 0.6f);
-            const float hi = tall ? h * 8.0f : h * 14.0f;
+            // 乔木/灌木最大拉远到 20 倍株高：足以让树在视口里缩到 <6% 高度，
+            // 自动 LOD 的 LOD 1→2 档（默认·预算的 6% 视口高阈值）也能用滚轮触达。
+            const float hi = tall ? h * 20.0f : h * 14.0f;
             app.orbitDistance = std::clamp(app.orbitDistance * (1.0f - e->wheel_y * 0.1f), lo, hi);
             return 1;
         }
@@ -3219,6 +3583,8 @@ int main(int argc, char** argv) {
         const float camHeight = app.nativeMode ? nativeHeightOf(app)
             : (app.plantMode ? app.plant.recipe.height : app.recipe.height);
         view.farPlane = std::max(400.0f, camHeight * 12.0f);
+        // 网格 LOD：按本帧相机投影树高选档并上传（须在 renderViewport 之前）
+        updateLodFrame(app, static_cast<float>(vh), view.fovY, dist, camHeight);
         view.position = glm::vec3(eye.x, eye.y, eye.z);
         view.target = glm::vec3(app.orbitTarget.x, app.orbitTarget.y, app.orbitTarget.z);
         view.up = glm::vec3(0.0f, 1.0f, 0.0f);

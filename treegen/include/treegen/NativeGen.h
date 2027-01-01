@@ -104,4 +104,11 @@ bool nativeSessionSetText(NativeRecipeSession* session, const std::string& key, 
                           std::string& error);
 bool nativeGrowSession(const NativeRecipeSession* session, NativePlantData& out, std::string& error);
 
+// Mesh LOD level of the same recipe: grows a copy of the session recipe with the
+// geometry density knobs scaled by factor (ringRes / curveRes / density), so the
+// silhouette, colours and textures stay the species' own while branches and
+// leaves get sparser as factor shrinks. factor 1 reproduces the full model.
+bool nativeGrowLod(const NativeRecipeSession* session, float factor,
+                   NativePlantData& out, std::string& error);
+
 } // namespace treegen

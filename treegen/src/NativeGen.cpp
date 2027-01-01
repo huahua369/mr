@@ -265,4 +265,38 @@ bool nativeGrowSession(const NativeRecipeSession* session, NativePlantData& out,
     return ok;
 }
 
+bool nativeGrowLod(const NativeRecipeSession* session, float factor,
+                   NativePlantData& out, std::string& error) {
+    out = NativePlantData{};
+    if (!session || !session->recipe) { error = "empty recipe session"; return false; }
+    tg_recipe* recipe = nullptr;
+    if (tg_recipe_copy(session->recipe, &recipe) != TG_OK || !recipe) {
+        const char* msg = tg_last_error();
+        error = msg ? msg : "tg_recipe_copy failed";
+        return false;
+    }
+    const double f = std::clamp(static_cast<double>(factor), 0.1, 1.0);
+    // ringRes / curveRes clamp at 0.25 upstream, density at 0: keep the clamps
+    // explicit so a recipe already at the floor keeps its own value.
+    auto scale = [&](const char* key, double floorValue) {
+        double v = 1.0;
+        if (tg_recipe_get_number(recipe, key, &v) != TG_OK) return;
+        (void)tg_recipe_set_number(recipe, key, std::max(floorValue, v * f));
+    };
+    scale("ringRes", 0.25);
+    scale("curveRes", 0.25);
+    scale("density", 0.0);
+    tg_plant* plant = nullptr;
+    if (tg_grow(recipe, &plant) != TG_OK || !plant) {
+        const char* msg = tg_last_error();
+        error = msg ? msg : "tg_grow failed";
+        tg_recipe_destroy(recipe);
+        return false;
+    }
+    const bool ok = convertPlant(recipe, plant, out, error);
+    tg_plant_destroy(plant);
+    tg_recipe_destroy(recipe);
+    return ok;
+}
+
 } // namespace treegen
