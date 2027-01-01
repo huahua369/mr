@@ -27,10 +27,11 @@ struct VegetationFrameVS
     glm::vec4 skyColor;
     glm::vec4 groundColor;
     glm::vec4 fogColor;
-    glm::vec4 fogParams;      // x: fog density, y: useBark, z: origin offset
+    glm::vec4 fogParams;      // x: fog density, y: useBark, z: origin offset, w: impostor billboard
     glm::vec4 cameraPosition;
+    glm::vec4 cameraRight;    // xyz: camera-right vector (impostor billboard)
 };
-static_assert(sizeof(VegetationFrameVS) == 208, "VegetationFrameVS drifted from 208 B");
+static_assert(sizeof(VegetationFrameVS) == 224, "VegetationFrameVS drifted from 224 B");
 
 // Fragment-side companion uniform (space3, b0) for shaders/vegetation.slang.
 // SDL_GPU push uniforms are stage-local, so the lighting terms read by PSMain

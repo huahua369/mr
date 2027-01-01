@@ -16,6 +16,7 @@ struct VegetationFrameVS
     float4 fogColor;       // rgb
     float4 fogParams;      // x: density, y: useBark, z: origin offset, w: unused
     float4 cameraPosition; // xyz
+    float4 cameraRight;    // xyz: camera-right vector (impostor billboard)
 };
 
 [[vk::binding(0, 1)]]
@@ -137,7 +138,18 @@ VSOutput VSMain(VSInput input)
 
     float3 transformed = input.position;
     float3 n = input.normal;
-    if (force > 0.0001)
+    if (frameVS.fogParams.w > 0.5)
+    {
+        // 2-triangle billboard impostor: local x is the horizontal offset,
+        // y the height; face the camera around the vertical axis so the trunk
+        // stays upright.
+        const float3 right = normalize(float3(frameVS.cameraRight.x, 0.0,
+            frameVS.cameraRight.z) + float3(1e-5, 0.0, 1e-5));
+        transformed = float3(right.x * input.position.x, input.position.y,
+            right.z * input.position.x);
+        n = normalize(float3(-right.z, 0.0, right.x));
+    }
+    else if (force > 0.0001)
     {
         const float gust = sin(1.72 * time + offset +
             dot(input.position.xz, float2(0.35, 0.22)));
@@ -195,6 +207,22 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     const float3 camPos = framePS.cameraPosition.xyz;
     const float isLeaf = framePS.fogParams.w;
     const float3 V = normalize(camPos - input.worldPosition);
+
+    if (framePS.channelFlags.y > 0.5)
+    {
+        // Baked 2-triangle billboard impostor: the atlas stores the lit colour
+        // in sRGB (baked with the same sun/sky palette as the meshes); decode
+        // it and keep fog and pre-invert ACES like the regular branches.
+        const float4 imp = sampleAtlas(float2(input.uv.x, input.uv.y * (1.0 / 3.0)));
+        if (imp.a < 0.35)
+            discard;
+        const float3 baked = pow(max(imp.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+        const float dist = length(camPos - input.worldPosition);
+        const float fog = 1.0 - exp(-pow(dist * framePS.fogParams.x, 1.6));
+        const float3 fogLinear = pow(max(framePS.fogColor.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+        const float3 linear = lerp(baked, fogLinear, clamp(fog, 0.0, 1.0));
+        return float4(inverseAcesFilm(linear), 1.0);
+    }
 
     float3 baseCol = input.color.rgb;
     if (framePS.channelFlags.x > 0.5)

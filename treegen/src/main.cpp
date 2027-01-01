@@ -73,11 +73,16 @@ struct LodSlot {
     size_t triangles = 0;
     bool ready = false;
 };
-constexpr int kLodLevels = 3;
+constexpr int kLodMeshLevels = 3;          // LOD 0 / 1 / 2 网格级
+constexpr int kLodLevels = 4;              // 含第 4 级「替代模型」（2 三角形广告牌）
+constexpr int kLodImpostor = kLodLevels - 1;
 // 几何密度系数：LOD0 = 完整模型；LOD1/LOD2 逐级降低木质细分（ringRes/curveRes）
 // 与叶片密度（density）。原版 full 档的理论系数为 0.228 / 0.052，上游几何有
 // 0.25 的细分下限与叶片下限，这里取实测可达的 0.55 / 0.27（三角面约 55% / 27%）。
-constexpr float kLodFactors[kLodLevels] = { 1.0f, 0.55f, 0.27f };
+constexpr float kLodFactors[kLodMeshLevels] = { 1.0f, 0.55f, 0.27f };
+// 原版「Switch buffer」选项：切回更细层级所需的额外屏幕高度百分比。
+constexpr float kLodHysteresisValues[8] = { 0.0f, 5.0f, 8.0f, 10.0f, 15.0f, 20.0f, 25.0f, 30.0f };
+constexpr float kLodHysteresisDefault = 8.0f;
 
 struct AppState {
     Recipe recipe = preset("European Oak");
@@ -105,20 +110,26 @@ struct AppState {
     float windDir = 0.0f;         // 方向（度）
     float windFlutter = 1.0f;     // 叶片颤动倍率
     float windFlutterHz = 0.0f;   // 小蝶发率：颤动频率附加偏移（Hz，0=原频率）
-    // —— 网格 LOD（原版 Tree LOD）——
+    // —— 网格 LOD（原版 Level of detail：网格级 0..2 + 2 三角形替代模型）——
     std::vector<LodSlot> lodSlots;   // 支持 LOD 时固定 kLodLevels 项；slots[0] 每次重建后就绪
     bool lodEligible = false;        // 当前模型支持多级 LOD（原生乔木/灌木、内置树种）
-    int lodActive = 0;               // 自动/强制选择得到的当前层级（同时作滞回状态）
+    int lodActive = 0;               // 自动/预览选择得到的当前层级（同时作滞回状态）
     int lodShown = -1;               // 已上传到渲染器的层级；-1 表示重建后尚未上传
-    float lodScreenPx = 0.0f;        // 最近一帧投影树高（像素）
-    int lodMode = 0;                 // 0 默认·预算（按三角形数推导阈值） 1 屏幕像素
-    float lodHighPx = 480.0f;        // LOD 0 → 1 阈值（px）
-    float lodLowPx = 140.0f;         // LOD 1 → 2 阈值（px）
-    float lodHysteresis = 10.0f;     // 滞回（%）
-    int lodForce = 0;                // 0 自动；1..3 强制 LOD 0..2
-    vgui_widget* lodStatus = nullptr; // 「LOD 0 / 1 / 2: … · 切换: … px」状态行
-    vgui_widget* lodNow = nullptr;    // 「当前 LOD … · 屏幕高度 … px」状态行
-    std::string lodStatusText, lodNowText; // 上次写入的文本（每帧比对，变了才写控件）
+    float lodScreenPct = 0.0f;       // 最近一帧投影树高（视口高度百分比）
+    // 「低于」阈值（视口高度百分比），对应 LOD 1 / LOD 2 / 替代模型；逐级递减。
+    int lodBelow[3] = { 59, 19, 6 };
+    bool lodAuto = true;             // 自动平衡（按 LOD0 三角形数推导，同原版 fF）
+    float lodHysteresis = kLodHysteresisDefault; // 切换缓冲（%）
+    int lodForce = 0;                // 0 跟随相机（自动）；1..4 预览 LOD 0..2 / 替代模型
+    vgui_widget* lodPreviewBtns[kLodLevels]{}; // 预览列按钮
+    vgui_widget* lodTriLabels[kLodLevels]{};   // 三角形列标签
+    vgui_widget* lodBelowEdits[3]{};           // 低于列数值框（LOD1/LOD2/替代模型）
+    vgui_widget* lodBalanceBtn = nullptr;      // 自动平衡
+    vgui_widget* lodFollowBtn = nullptr;       // 跟随相机
+    int lodUiBtn[kLodLevels] = { -1, -1, -1, -1 };
+    long long lodUiTri[kLodLevels] = { -1, -1, -1, -1 };
+    int lodUiBelow[3] = { -1, -1, -1 };
+    int lodUiFollow = -1;
     float detailLevel = 1.0f;
     float time = 0.0f;
     float fps = 60.0f;
@@ -798,29 +809,248 @@ static LeafAtlasEntry& plantAtlasFor(const std::string& plantDir, const std::str
     return e;
 }
 
-// —— 网格 LOD（原版 Tree LOD）——
-// 原版 pF：按投影树高（px）在降序阈值间切档；滞回只作用于回到更细层级，
-// 避免在阈值附近来回抖动。
+// —— 网格 LOD（原版 Level of detail / fF + pF）——
+// 阈值是「视口高度百分比」（原版 mF.update 的 c = h*scale*50*proj[5]/dist）。
+// pF：按投影树高在降序阈值间切档；滞回只作用于回到更细层级，避免阈值附近抖动。
 static int lodPickLevel(const float* thresholds, int thresholdCount, float hysteresisPct,
-                        float screenPx, int current) {
+                        float screenPct, int current) {
     int level = std::clamp(current, 0, thresholdCount);
-    while (level < thresholdCount && screenPx < thresholds[level]) ++level;
-    while (level > 0 && screenPx >= thresholds[level - 1] * (1.0f + hysteresisPct / 100.0f)) --level;
+    while (level < thresholdCount && screenPct < thresholds[level]) ++level;
+    while (level > 0 && screenPct >= thresholds[level - 1] * (1.0f + hysteresisPct / 100.0f)) --level;
     return level;
 }
 
-// 阈值（像素，降序）：默认·预算模式按 LOD0 三角形数推导（原版 fF：
-// l = clamp((tris/1e5)^0.22, .7, 1.35)，阈值 58% / 6% 视口高）；屏幕像素模式直用滑块。
-static void lodThresholdPx(const AppState& app, float viewportH, float* out) {
-    if (app.lodMode == 0) {
-        const float tris = app.lodSlots.empty() ? 0.0f : static_cast<float>(app.lodSlots[0].triangles);
-        const float l = std::clamp(std::pow(std::max(tris, 1.0f) / 100000.0f, 0.22f), 0.7f, 1.35f);
-        out[0] = 0.58f * l * viewportH;
-        out[1] = 0.06f * l * viewportH;
-    } else {
-        out[0] = std::max(app.lodHighPx, app.lodLowPx + 1.0f);
-        out[1] = app.lodLowPx;
+// 自动平衡（原版 fF 默认阈值，count=3 且带替代模型）：e = 58*l，t = 6，
+// 阈值[i] = round(e * (t/e)^(i/(c-1))) = [round(58l), round(sqrt(58l*6)), 6]。
+// l = clamp((LOD0 三角形数 / 1e5)^0.22, 0.7, 1.35)。
+static void lodComputeAuto(const AppState& app, int out[3]) {
+    const float tris = app.lodSlots.empty() ? 0.0f : static_cast<float>(app.lodSlots[0].triangles);
+    const float l = std::clamp(std::pow(std::max(tris, 1.0f) / 100000.0f, 0.22f), 0.7f, 1.35f);
+    const float e = 58.0f * l;
+    out[0] = static_cast<int>(std::lround(e));
+    out[1] = static_cast<int>(std::lround(std::sqrt(e * 6.0f)));
+    out[2] = 6;
+}
+
+static std::string lodFormatTri(long long n) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%lld", n);
+    const std::string raw(buf);
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 3);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (i > 0 && (raw.size() - i) % 3 == 0) out.push_back(',');
+        out.push_back(raw[i]);
     }
+    return out;
+}
+
+// 植被通道日光调色板（与主渲染 setVegetationLighting 共用同一组常量）。
+static const glm::vec3 kVegSunDir = glm::normalize(glm::vec3(0.0f, 1.0f, 0.45f));
+static const glm::vec3 kVegSunColor(1.0f, 0.94f, 0.78f);
+static const glm::vec3 kVegSkyColor(0.46f, 0.64f, 0.86f);
+static const glm::vec3 kVegGroundColor(0.22f, 0.26f, 0.19f);
+static const glm::vec3 kVegLightCal(0.68f, 0.58f, 0.47f);
+
+// 替代模型（原版 Impostor）：把 LOD0 网格按正面正交投影 CPU 光栅化成 RGBA 图集，
+// 渲染成 2 三角形相机朝向广告牌（高度 2 三角形与状态栏计数一致）。
+struct BakedImpostor {
+    int size = 0;
+    float halfExtent = 1.0f;
+    float height = 1.0f;
+    std::vector<uint8_t> rgba;
+};
+
+static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int size) {
+    BakedImpostor img;
+    img.size = std::max(8, size);
+    img.rgba.assign(static_cast<size_t>(img.size) * img.size * 4u, 0);
+    if (mesh.vertices.empty() || mesh.indices.empty()) return img;
+    float maxY = 0.0f, maxR = 0.0f;
+    for (const mr::VegetationVertex& v : mesh.vertices) {
+        maxY = std::max(maxY, v.position.y);
+        maxR = std::max(maxR, std::max(std::fabs(v.position.x), std::fabs(v.position.z)));
+    }
+    img.height = std::max(maxY, 0.1f);
+    img.halfExtent = std::max(std::max(maxR * 1.08f, img.height * 0.25f), 0.05f);
+    const int S = img.size;
+    auto proj = [&](const glm::vec3& p, float& sx, float& sy) {
+        sx = (p.x / (2.0f * img.halfExtent) + 0.5f) * static_cast<float>(S);
+        sy = (1.0f - p.y / img.height) * static_cast<float>(S);
+    };
+    // 光照模型与主渲染共用 kVeg* 常量（见文件上方）。
+    // 线性空间均值：贴图按 sRGB（pow 2.2）解码后取 alpha 合格像素的平均色。
+    auto avgTexLinear = [](const std::vector<uint8_t>& tex, uint32_t tw, uint32_t th,
+                           float minAlpha, const glm::vec3& fallback) -> glm::vec3 {
+        if (tex.empty() || !tw || !th || tex.size() < static_cast<size_t>(tw) * th * 4u)
+            return fallback;
+        double sum[3] = { 0.0, 0.0, 0.0 };
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < tex.size(); i += 4) {
+            if (tex[i + 3] < minAlpha) continue;
+            for (int ch = 0; ch < 3; ++ch) {
+                const double v = tex[i + static_cast<size_t>(ch)] / 255.0;
+                sum[ch] += std::pow(v, 2.2);
+            }
+            ++n;
+        }
+        if (!n) return fallback;
+        return glm::vec3(static_cast<float>(sum[0] / n),
+                         static_cast<float>(sum[1] / n),
+                         static_cast<float>(sum[2] / n));
+    };
+    const glm::vec3 barkAvg = avgTexLinear(mesh.barkTex, mesh.barkWidth, mesh.barkHeight, 1.0f,
+                                           glm::vec3(1.0f));
+    const glm::vec3 leafAvg = avgTexLinear(mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 128.0f,
+                                           glm::vec3(1.0f));
+    const glm::vec3 cutAvg = avgTexLinear(mesh.cutTex, mesh.cutWidth, mesh.cutHeight, 1.0f,
+                                          glm::vec3(1.0f));
+    // wood=true 走树皮枝干的 GGX 近似（ambient + N·L 直射 + lightCal 校准），
+    // wood=false 走叶片/切面的 wrap 漫反射 + 透光近似，与植被着色器逐项对应。
+    auto raster = [&](uint32_t first, uint32_t count, float opacity,
+                      const glm::vec3& albedoAvg, bool wood) {
+        for (uint32_t t = first; t + 2 < first + count; t += 3) {
+            const mr::VegetationVertex& va = mesh.vertices[mesh.indices[t]];
+            const mr::VegetationVertex& vb = mesh.vertices[mesh.indices[t + 1]];
+            const mr::VegetationVertex& vc = mesh.vertices[mesh.indices[t + 2]];
+            float ax, ay, bx, by, cx, cy;
+            proj(va.position, ax, ay);
+            proj(vb.position, bx, by);
+            proj(vc.position, cx, cy);
+            const float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+            if (std::fabs(area) < 1e-6f) continue;
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({ ax, bx, cx }))));
+            const int x1 = std::min(S - 1, static_cast<int>(std::ceil(std::max({ ax, bx, cx }))));
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ ay, by, cy }))));
+            const int y1 = std::min(S - 1, static_cast<int>(std::ceil(std::max({ ay, by, cy }))));
+            if (x0 > x1 || y0 > y1) continue;
+            const float inv = 1.0f / area;
+            const glm::vec3 albedo =
+                (glm::vec3(va.color) + glm::vec3(vb.color) + glm::vec3(vc.color)) / 3.0f * albedoAvg;
+            glm::vec3 n = glm::vec3(va.normal) + glm::vec3(vb.normal) + glm::vec3(vc.normal);
+            const float nl = std::sqrt(glm::dot(n, n));
+            n = nl > 1e-6f ? n / nl : glm::vec3(0.0f, 1.0f, 0.0f);
+            const float ndl = glm::dot(n, kVegSunDir);
+            const glm::vec3 ambient =
+                glm::mix(kVegGroundColor, kVegSkyColor, 0.5f + 0.5f * n.y) * 0.45f;
+            glm::vec3 col;
+            if (wood) {
+                col = albedo * (ambient + kVegSunColor * std::max(0.0f, ndl)) * kVegLightCal;
+            } else {
+                const float wrap = std::max(0.0f, (ndl + 0.35f) / 1.35f);
+                col = albedo * (ambient + kVegSunColor * wrap);
+                const float back = 0.098f * std::max(0.0f, -ndl);
+                col += glm::mix(albedo, glm::sqrt(glm::max(albedo, glm::vec3(0.0f))), 0.33f) *
+                    kVegSunColor * back;
+            }
+            // 存 sRGB 编码字节，着色器按 pow 2.2 解码回线性。
+            col = glm::pow(glm::clamp(col, glm::vec3(0.0f), glm::vec3(1.0f)),
+                           glm::vec3(1.0f / 2.2f));
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const float px = static_cast<float>(x) + 0.5f;
+                    const float py = static_cast<float>(y) + 0.5f;
+                    const float w0 = ((bx - px) * (cy - py) - (cx - px) * (by - py)) * inv;
+                    const float w1 = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv;
+                    const float w2 = 1.0f - w0 - w1;
+                    if (w0 < -0.002f || w1 < -0.002f || w2 < -0.002f) continue;
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(S) +
+                                        static_cast<size_t>(x)) * 4u;
+                    const float oldA = img.rgba[idx + 3] / 255.0f;
+                    const float outA = opacity + oldA * (1.0f - opacity);
+                    if (outA < 1e-4f) continue;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float old = img.rgba[idx + static_cast<size_t>(ch)] / 255.0f;
+                        const float mixed = (col[ch] * opacity + old * oldA * (1.0f - opacity)) / outA;
+                        img.rgba[idx + static_cast<size_t>(ch)] =
+                            static_cast<uint8_t>(std::clamp(mixed, 0.0f, 1.0f) * 255.0f);
+                    }
+                    img.rgba[idx + 3] = static_cast<uint8_t>(std::clamp(outA, 0.0f, 1.0f) * 255.0f);
+                }
+            }
+        }
+    };
+    for (const mr::VegetationDraw& d : mesh.draws) {
+        if (d.indexOffset >= mesh.indices.size()) continue;
+        const uint32_t count = std::min<uint32_t>(d.indexCount,
+            static_cast<uint32_t>(mesh.indices.size() - d.indexOffset));
+        glm::vec3 albedoAvg(1.0f);
+        bool wood = true;
+        if (d.useCut) { albedoAvg = cutAvg; wood = false; }
+        else if (d.useBark) albedoAvg = barkAvg;
+        else if (d.useLeaf) { albedoAvg = leafAvg; wood = false; }
+        raster(d.indexOffset, count, d.isLeaf ? 0.85f : 1.0f, albedoAvg, wood);
+    }
+    // 3x3 膨胀（两遍）：补上叶片卡片镂空处的针孔与细缝，避免远处出现透空裂纹。
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::vector<uint8_t> copy = img.rgba;
+        for (int y = 1; y < S - 1; ++y) {
+            for (int x = 1; x < S - 1; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(S) +
+                                    static_cast<size_t>(x)) * 4u;
+                if (copy[idx + 3] > 0) continue;
+                int count = 0;
+                glm::vec3 sum(0.0f);
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const size_t k = (static_cast<size_t>(y + dy) * static_cast<size_t>(S) +
+                                          static_cast<size_t>(x + dx)) * 4u;
+                        if (copy[k + 3] > 0) {
+                            sum += glm::vec3(copy[k], copy[k + 1], copy[k + 2]) / 255.0f;
+                            ++count;
+                        }
+                    }
+                }
+                if (count >= 5) {
+                    const glm::vec3 c = sum / static_cast<float>(count);
+                    for (int ch = 0; ch < 3; ++ch)
+                        img.rgba[idx + static_cast<size_t>(ch)] =
+                            static_cast<uint8_t>(std::clamp(c[ch], 0.0f, 1.0f) * 255.0f);
+                    img.rgba[idx + 3] = 160;
+                }
+            }
+        }
+    }
+    return img;
+}
+
+static mr::VegetationMesh makeImpostorMesh(const BakedImpostor& img) {
+    mr::VegetationMesh out;
+    if (img.rgba.empty()) return out;
+    const float w = img.halfExtent, h = img.height;
+    auto addV = [&out](float x, float y, float u, float v) {
+        mr::VegetationVertex vtx;
+        vtx.position = glm::vec3(x, y, 0.0f);
+        vtx.normal = glm::vec3(0.0f, 0.0f, 1.0f);
+        vtx.color = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
+        vtx.uv = glm::vec2(u, v);
+        vtx.wind = glm::vec4(0.0f);
+        vtx.hang = glm::vec4(0.0f);
+        out.vertices.push_back(vtx);
+    };
+    // 半纹素内缩：植被图集按 512 高单带回读且采样器为 repeat，UV 贴到 0/1
+    // 边界会与相邻带（树皮/切面）做双线性混色，在广告牌顶边拉出一条白线。
+    const float eps = 0.5f / 512.0f;
+    addV(-w, 0.0f, eps, 1.0f - eps);
+    addV(w, 0.0f, 1.0f - eps, 1.0f - eps);
+    addV(w, h, 1.0f - eps, eps);
+    addV(-w, h, eps, eps);
+    out.indices = { 0, 1, 2, 0, 2, 3 };
+    mr::VegetationDraw d;
+    d.indexOffset = 0;
+    d.indexCount = 6;
+    d.isLeaf = false;
+    d.useBark = false;
+    d.useLeaf = true;
+    d.useCut = false;
+    out.draws.push_back(d);
+    out.leafTex = img.rgba;
+    out.leafWidth = static_cast<uint32_t>(img.size);
+    out.leafHeight = static_cast<uint32_t>(img.size);
+    out.underside = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
+    out.material = glm::vec4(1.0f, 0.57f, 1.26f, 0.0f);
+    out.height = h;
+    return out;
 }
 
 // 内置树种的叶片/树皮材质参数（与 rebuildSceneGeometry 共用，避免两处漂移）
@@ -839,12 +1069,21 @@ static void builtinTreeMaterial(const AppState& app, glm::vec4& underside, glm::
                          app.recipe.transmission, barkDepth);
 }
 
-// 生成并缓存某一级 LOD 网格。LOD1/LOD2 只在真正切到该档时才生成：参数编辑
-// 默认视角下只付 LOD0 的代价，缩放/强制切换后再按需补生成。
+// 生成并缓存某一级 LOD 网格。LOD1/LOD2/替代模型只在真正切到该档时才生成：
+// 参数编辑默认视角下只付 LOD0 的代价，缩放/预览后再按需补生成。
 static bool ensureLodSlot(AppState& app, int level) {
     if (!app.lodEligible || level < 0 || level >= static_cast<int>(app.lodSlots.size())) return false;
     LodSlot& slot = app.lodSlots[static_cast<size_t>(level)];
     if (slot.ready) return true;
+    if (level == kLodImpostor) {
+        if (app.lodSlots.empty() || !app.lodSlots[0].ready) return false;
+        const BakedImpostor img = bakeImpostorFromMesh(app.lodSlots[0].mesh, 256);
+        slot.mesh = makeImpostorMesh(img);
+        slot.triangles = 2;
+        slot.ready = !slot.mesh.vertices.empty();
+        return slot.ready;
+    }
+    if (level >= kLodMeshLevels) return false;
     if (app.nativeMode) {
         if (!app.nativeSession) return false;
         NativePlantData data;
@@ -874,21 +1113,86 @@ static bool ensureLodSlot(AppState& app, int level) {
     return slot.ready;
 }
 
-// 每帧按当前相机投影树高选档并上传对应网格（原版 mF.update + pF），并刷新
-// LOD 页状态行。身高按竖直投影近似：px = h * (vh/2) / (tan(fov/2) * dist)。
-static void updateLodFrame(AppState& app, float viewportH, float fovY, float distance, float height) {
+// 刷新 LOD 表：预览按钮高亮、三角形数（千分位）、低于百分比输入框、跟随相机按钮。
+static void lodRefreshUi(AppState& app) {
     const bool ready = app.lodEligible && app.lodSlots.size() == static_cast<size_t>(kLodLevels);
-    float thrPx[kLodLevels - 1] = { 0.0f, 0.0f };
+    for (int i = 0; i < kLodLevels; ++i) {
+        vgui_widget* b = app.lodPreviewBtns[i];
+        if (b) {
+            const int active = (ready && i == app.lodActive) ? 1 : 0;
+            if (app.lodUiBtn[i] != active) {
+                app.lodUiBtn[i] = active;
+                vgui_widget_set_background(b, active ? kRgb(32, 74, 58) : kRgb(28, 41, 38));
+                vgui_widget_set_text_color(b, active ? kAccent : kRgb(190, 204, 196));
+                vgui_widget_set_border(b, active ? kAccent : kRgb(46, 64, 58), 1.0f);
+            }
+        }
+        vgui_widget* lbl = app.lodTriLabels[i];
+        if (lbl) {
+            long long tri = -2; // -2：不可用；-1：尚未生成
+            if (ready) {
+                if (i == kLodImpostor) tri = 2;
+                else if (app.lodSlots[static_cast<size_t>(i)].ready)
+                    tri = static_cast<long long>(app.lodSlots[static_cast<size_t>(i)].triangles);
+            }
+            if (app.lodUiTri[i] != tri) {
+                app.lodUiTri[i] = tri;
+                const std::string text = tri >= 0 ? lodFormatTri(tri) : std::string("—");
+                vgui_widget_set_text(lbl, text.c_str());
+            }
+        }
+    }
+    for (int j = 0; j < 3; ++j) {
+        vgui_widget* e = app.lodBelowEdits[j];
+        if (!e) continue;
+        const int v = ready ? app.lodBelow[j] : -1;
+        if (app.lodUiBelow[j] != v) {
+            app.lodUiBelow[j] = v;
+            if (v >= 0) {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "%d", v);
+                vgui_edit_set_text(e, buf);
+            } else {
+                vgui_edit_set_text(e, "—");
+            }
+        }
+    }
+    if (app.lodFollowBtn) {
+        const int following = (app.lodForce == 0) ? 1 : 0;
+        if (app.lodUiFollow != following) {
+            app.lodUiFollow = following;
+            vgui_widget_set_background(app.lodFollowBtn, following ? kRgb(42, 96, 74) : kRgb(33, 48, 44));
+            vgui_widget_set_text_color(app.lodFollowBtn, following ? kAccent : kRgb(190, 204, 196));
+        }
+    }
+}
+
+// 模型重建后重置 LOD 状态：自动平衡阈值 + 回到跟随相机 + 从头选档。
+static void lodResetForModel(AppState& app) {
+    app.lodAuto = true;
+    lodComputeAuto(app, app.lodBelow);
+    app.lodForce = 0;
+    app.lodActive = 0;
+    lodRefreshUi(app);
+}
+
+// 每帧按当前相机投影树高选档并上传对应网格（原版 mF.update + pF），并刷新 LOD 表。
+// 树高按竖直投影近似为视口高度百分比：pct = height * 50 / (tan(fov/2) * dist)。
+static void updateLodFrame(AppState& app, float viewportH, float fovY, float distance, float height) {
+    (void)viewportH;
+    const bool ready = app.lodEligible && app.lodSlots.size() == static_cast<size_t>(kLodLevels);
     if (ready) {
         const float f = 1.0f / std::tan(fovY * 0.5f);
-        const float px = height * f * (viewportH * 0.5f) / std::max(distance, 0.05f);
-        app.lodScreenPx = px;
-        lodThresholdPx(app, viewportH, thrPx);
+        const float pct = height * f * 50.0f / std::max(distance, 0.05f);
+        app.lodScreenPct = pct;
+        const float thr[3] = { static_cast<float>(app.lodBelow[0]),
+                               static_cast<float>(app.lodBelow[1]),
+                               static_cast<float>(app.lodBelow[2]) };
         int target = 0;
         if (app.lodForce > 0) {
             target = std::clamp(app.lodForce - 1, 0, kLodLevels - 1);
         } else {
-            target = lodPickLevel(thrPx, kLodLevels - 1, app.lodHysteresis, px, app.lodActive);
+            target = lodPickLevel(thr, 3, app.lodHysteresis, pct, app.lodActive);
         }
         app.lodActive = target;
         if (app.lodShown != target && ensureLodSlot(app, target)) {
@@ -901,32 +1205,81 @@ static void updateLodFrame(AppState& app, float viewportH, float fovY, float dis
             }
         }
     }
-    if (!app.lodStatus && !app.lodNow) return;
-    std::string status, now;
-    if (ready) {
-        auto triText = [&app](int level) -> std::string {
-            const LodSlot& s = app.lodSlots[static_cast<size_t>(level)];
-            if (s.ready) return std::to_string(s.triangles);
-            return level == app.lodActive ? std::string("…") : std::string("-");
-        };
-        // 两行拆开：三角形数一行、阈值/屏幕高度/当前档一行，340px 标签宽内不截断
-        const std::string tri = triText(0) + "/" + triText(1) + "/" + triText(2);
-        status = trf("LOD 0/1/2: %1", tri);
-        char thrText[64];
-        std::snprintf(thrText, sizeof(thrText), "%.0f/%.0f", thrPx[0], thrPx[1]);
-        char pxText[32];
-        std::snprintf(pxText, sizeof(pxText), "%.0f", app.lodScreenPx);
-        now = trf("切换 %1 px · 屏幕 %2 px · LOD %3", thrText, pxText, std::to_string(app.lodActive));
+    lodRefreshUi(app);
+}
+
+
+// —— LOD 表事件绑定（预览按钮 / 「低于」数值框 / 自动平衡 / 跟随相机）——
+struct LodPreviewBinding { AppState* app; int level; };
+static std::deque<LodPreviewBinding> gLodPreviews;
+static void onLodPreviewClick(vgui_widget*, const vgui_event* e, void* user) {
+    if (e->type != VGUI_EVENT_CLICK) return;
+    auto* b = static_cast<LodPreviewBinding*>(user);
+    if (!b || !b->app->lodEligible) return;
+    // 点预览即离开自动跟随，固定显示该级别（原版 Preview 表格行）。
+    b->app->lodForce = b->level + 1;
+    lodRefreshUi(*b->app);
+}
+
+struct LodBelowBinding { AppState* app; int index; };
+static std::deque<LodBelowBinding> gLodBelows;
+static void onLodBelowEdit(vgui_widget* w, const vgui_event* e, void* user) {
+    auto* b = static_cast<LodBelowBinding*>(user);
+    if (!b) return;
+    AppState& app = *b->app;
+    const int j = b->index;
+    if (e->type == VGUI_EVENT_CANCEL) {
+        app.lodUiBelow[j] = -2;
+        lodRefreshUi(app);
+        return;
+    }
+    if (e->type != VGUI_EVENT_SUBMIT) return;
+    if (!app.lodEligible) {
+        app.lodUiBelow[j] = -2;
+        lodRefreshUi(app);
+        return;
+    }
+    const char* txt = vgui_edit_get_text(w);
+    char* end = nullptr;
+    const long v = txt ? std::strtol(txt, &end, 10) : 0;
+    bool ok = txt && end && end != txt && v >= 1 && v <= 100;
+    if (ok) {
+        const int next = (j < 2) ? app.lodBelow[j + 1] : 0;
+        const int prev = (j > 0) ? app.lodBelow[j - 1] : 101;
+        ok = v > next && v < prev;
+    }
+    if (!ok) {
+        notify(app, tr("百分比需在 1–100 之间且逐级递减"));
+        app.lodUiBelow[j] = -2;
+        lodRefreshUi(app);
+        return;
+    }
+    app.lodBelow[j] = static_cast<int>(v);
+    app.lodAuto = false;
+    app.lodUiBelow[0] = app.lodUiBelow[1] = app.lodUiBelow[2] = -2;
+    lodRefreshUi(app);
+}
+
+struct LodButtonBinding { AppState* app; int action; }; // 0 自动平衡 1 跟随相机
+static std::deque<LodButtonBinding> gLodButtons;
+static void onLodAction(vgui_widget*, const vgui_event* e, void* user) {
+    if (e->type != VGUI_EVENT_CLICK) return;
+    auto* b = static_cast<LodButtonBinding*>(user);
+    if (!b) return;
+    AppState& app = *b->app;
+    if (!app.lodEligible) return;
+    if (b->action == 0) {
+        app.lodAuto = true;
+        lodComputeAuto(app, app.lodBelow);
+        app.lodUiBelow[0] = app.lodUiBelow[1] = app.lodUiBelow[2] = -2;
+        lodRefreshUi(app);
     } else {
-        status = tr("仅树木与灌木支持多级 LOD");
-    }
-    if (app.lodStatus && status != app.lodStatusText) {
-        app.lodStatusText = status;
-        vgui_widget_set_text(app.lodStatus, status.c_str());
-    }
-    if (app.lodNow && now != app.lodNowText) {
-        app.lodNowText = now;
-        vgui_widget_set_text(app.lodNow, now.c_str());
+        if (app.lodForce == 0) {
+            app.lodForce = std::clamp(app.lodActive + 1, 1, kLodLevels);
+        } else {
+            app.lodForce = 0;
+        }
+        lodRefreshUi(app);
     }
 }
 
@@ -961,11 +1314,15 @@ static void rebuildSceneGeometry(AppState& app) {
             app.lodSlots[0].ready = true;
             app.lodShown = -1;
             app.renderedTriangles = tris0;
+            lodResetForModel(app);
         } else {
             app.lodEligible = false;
             app.lodSlots.clear();
             app.lodShown = 0;
             app.lodActive = 0;
+            app.lodForce = 0;
+            app.lodAuto = true;
+            lodRefreshUi(app);
             if (!app.renderer->setVegetationMesh(vm, error)) {
                 notify(app, trf("原生树体上传失败: %1", error));
                 return;
@@ -1013,6 +1370,9 @@ static void rebuildSceneGeometry(AppState& app) {
         app.lodSlots.clear();
         app.lodShown = 0;
         app.lodActive = 0;
+        app.lodForce = 0;
+        app.lodAuto = true;
+        lodRefreshUi(app);
         app.renderedTriangles = app.plant.triangleCount();
     } else {
         TreeModel model = generateTree(app.recipe, app.detailLevel);
@@ -1022,7 +1382,7 @@ static void rebuildSceneGeometry(AppState& app) {
         mr::VegetationMesh vm = toVegetationMesh(model.wood, model.foliage,
             model.barkTex, model.barkAuxTex, model.barkHeightTex, model.barkTexW, model.barkTexH,
             leaf.data, leaf.w, leaf.h, underside, material, app.recipe.height);
-        // 内置树种同样走 3 级 LOD（detailLevel 乘档位系数），上传交给每帧 updateLodFrame。
+        // 内置树种同样走 3 级 LOD + 替代模型（detailLevel 乘档位系数），上传交给每帧 updateLodFrame。
         app.lodEligible = true;
         app.lodSlots.assign(kLodLevels, LodSlot{});
         app.lodSlots[0].mesh = std::move(vm);
@@ -1030,6 +1390,7 @@ static void rebuildSceneGeometry(AppState& app) {
         app.lodSlots[0].ready = true;
         app.lodShown = -1;
         app.renderedTriangles = model.triangleCount();
+        lodResetForModel(app);
         if (app.showGrid) {
             const float s = std::max(4.0f, app.recipe.height * 1.5f);
             const int n = 16;
@@ -1126,10 +1487,10 @@ static void exportLodBundle(AppState& app) {
     const std::string dir = "treegen_lod_bundle";
     std::error_code ec;
     fs::create_directories(dir, ec);
-    const char* files[kLodLevels] = { "lod0.glb", "lod1.glb", "lod2.glb" };
-    size_t tris[kLodLevels] = { 0, 0, 0 };
+    const char* files[kLodMeshLevels] = { "lod0.glb", "lod1.glb", "lod2.glb" };
+    size_t tris[kLodMeshLevels] = { 0, 0, 0 };
     const std::string species = app.nativeMode ? app.nativeSpecies : app.recipe.name;
-    for (int i = 0; i < kLodLevels; ++i) {
+    for (int i = 0; i < kLodMeshLevels; ++i) {
         TreeModel model;
         if (app.nativeMode) {
             NativePlantData d;
@@ -1174,20 +1535,25 @@ static void exportLodBundle(AppState& app) {
     j["species"] = species;
     j["seed"] = app.nativeMode ? nativeSeedOf(app) : app.recipe.seed;
     j["controls"] = {
-        { "mode", app.lodMode == 0 ? "budget" : "pixels" },
-        { "highPx", app.lodHighPx },
-        { "lowPx", app.lodLowPx },
+        { "thresholdsPct", { app.lodBelow[0], app.lodBelow[1], app.lodBelow[2] } },
+        { "autoBalanced", app.lodAuto },
         { "hysteresisPct", app.lodHysteresis },
+        { "preview", app.lodForce == 0 ? "follow" : "manual" },
     };
     nlohmann::json levels = nlohmann::json::array();
-    for (int i = 0; i < kLodLevels; ++i) {
+    for (int i = 0; i < kLodMeshLevels; ++i) {
         levels.push_back({ { "level", i }, { "file", files[i] },
             { "factor", static_cast<double>(std::lround(kLodFactors[i] * 1000.0f)) / 1000.0 },
             { "triangles", tris[i] } });
     }
     j["levels"] = levels;
+    j["impostor"] = {
+        { "level", kLodImpostor }, { "system", "billboard" }, { "triangles", 2 },
+        { "belowPct", app.lodBelow[2] },
+    };
     j["note"] = "LOD factors scale ringRes/curveRes/density (native tree/shrub) or tree detail (built-in presets); "
-                "textures are embedded per GLB. Switch levels by projected tree height with hysteresis.";
+                "textures are embedded per GLB. The impostor is a 2-triangle billboard baked from LOD0 in the editor. "
+                "Switch levels below the listed percentage of the viewport height with hysteresis.";
     std::ofstream f(dir + "/lod.json");
     if (!f) {
         notify(app, trf("LOD 导出失败: %1", "cannot write lod.json"));
@@ -2179,18 +2545,31 @@ static int runSelftest(const std::string& fontSpec) {
                 nativeSessionDestroy(sess);
             }
         }
-        // 网格 LOD：原生三级几何密度递减 + 按投影高度的阈值选择与滞回
+        // 网格 LOD：原生三级几何密度递减 + 百分比阈值四档选择（含替代模型）与滞回
         bool lodChainOk = false;
         {
-            float thr[2] = { 480.0f, 140.0f };
-            bool pickOk = lodPickLevel(thr, 2, 10.0f, 700.0f, 0) == 0 &&
-                          lodPickLevel(thr, 2, 10.0f, 400.0f, 0) == 1 &&
-                          lodPickLevel(thr, 2, 10.0f, 100.0f, 1) == 2 &&
-                          // 滞回：从粗档回到细档需要超过阈值 10%
-                          lodPickLevel(thr, 2, 10.0f, 500.0f, 1) == 1 &&
-                          lodPickLevel(thr, 2, 10.0f, 530.0f, 1) == 0 &&
-                          lodPickLevel(thr, 2, 10.0f, 150.0f, 2) == 2 &&
-                          lodPickLevel(thr, 2, 10.0f, 160.0f, 2) == 1;
+            // 原版 fF 默认阈值：109,304 三角形 -> l=1.0198 -> 59 / 19 / 6 %
+            int autoThr[3] = { 0, 0, 0 };
+            {
+                AppState probe;
+                probe.lodSlots.assign(1, LodSlot{});
+                probe.lodSlots[0].triangles = 109304;
+                lodComputeAuto(probe, autoThr);
+            }
+            const bool autoOk = autoThr[0] == 59 && autoThr[1] == 19 && autoThr[2] == 6;
+            float thr[3] = { 59.0f, 19.0f, 6.0f };
+            const bool pickOk = lodPickLevel(thr, 3, 8.0f, 70.0f, 0) == 0 &&
+                          lodPickLevel(thr, 3, 8.0f, 50.0f, 0) == 1 &&
+                          lodPickLevel(thr, 3, 8.0f, 21.0f, 1) == 1 &&
+                          lodPickLevel(thr, 3, 8.0f, 15.0f, 1) == 2 &&
+                          lodPickLevel(thr, 3, 8.0f, 5.0f, 2) == 3 &&
+                          // 滞回：从粗档回到细档需要超过阈值 8%
+                          lodPickLevel(thr, 3, 8.0f, 60.0f, 1) == 1 &&
+                          lodPickLevel(thr, 3, 8.0f, 64.0f, 1) == 0 &&
+                          lodPickLevel(thr, 3, 8.0f, 20.0f, 2) == 2 &&
+                          lodPickLevel(thr, 3, 8.0f, 22.0f, 2) == 1 &&
+                          lodPickLevel(thr, 3, 8.0f, 6.3f, 3) == 3 &&
+                          lodPickLevel(thr, 3, 8.0f, 6.6f, 3) == 2;
             std::string e3;
             NativeRecipeSession* lsess = nativeSessionCreate("Silver Birch", e3);
             size_t tri[3] = { 0, 0, 0 };
@@ -2203,9 +2582,9 @@ static int runSelftest(const std::string& fontSpec) {
             }
             if (lsess) nativeSessionDestroy(lsess);
             const bool decOk = grewAll && tri[0] > tri[1] && tri[1] > tri[2];
-            lodChainOk = pickOk && grewAll && decOk;
-            std::printf("网格 LOD: 阈值与滞回=%d 递减=%d (%zu > %zu > %zu)\n",
-                        pickOk, decOk, tri[0], tri[1], tri[2]);
+            lodChainOk = autoOk && pickOk && grewAll && decOk;
+            std::printf("网格 LOD: 自动阈值=%d 阈值与滞回=%d 递减=%d (%zu > %zu > %zu)\n",
+                        autoOk, pickOk, decOk, tri[0], tri[1], tri[2]);
         }
         bool nativeOk = catOk && hasOak && hasBirch && defaultsOk && texOk && meshOk && stateOk && lodChainOk;
         std::printf("原生库: 目录=%zu oak=%d birch=%d 默认=%d 生长=%d 贴图=%d 网格=%d 参数=%d LOD=%d | %s\n",
@@ -2565,8 +2944,6 @@ static void applyLanguageTexts(AppState& app) {
         vgui_tab_set_title(app.tabs, app.lodTab, tr("LOD"));
     }
     // LOD 状态行是动态文本：清掉缓存，下一帧按新语言重写
-    app.lodStatusText.clear();
-    app.lodNowText.clear();
     if (app.searchEdit) vgui_edit_set_placeholder(app.searchEdit, tr("搜索物种…"));
     if (app.footerWind) vgui_widget_set_text(app.footerWind, app.windOn ? tr("风效: 开") : tr("风效: 关"));
     if (app.footerGrid) vgui_widget_set_text(app.footerGrid, app.showGrid ? tr("网格: 开") : tr("网格: 关"));
@@ -2679,10 +3056,10 @@ int main(int argc, char** argv) {
     }
     renderer.setPresentMode(mr::PresentMode::Host);
     // Same daylight palette as the original TreeGenStudio OpenGL shader.
-    const glm::vec3 vegSunDir = glm::normalize(glm::vec3(0.0f, 1.0f, 0.45f));
-    const glm::vec3 vegSunColor(1.0f, 0.94f, 0.78f);
-    const glm::vec3 vegSkyColor(0.46f, 0.64f, 0.86f);
-    const glm::vec3 vegGroundColor(0.22f, 0.26f, 0.19f);
+    const glm::vec3 vegSunDir = kVegSunDir;
+    const glm::vec3 vegSunColor = kVegSunColor;
+    const glm::vec3 vegSkyColor = kVegSkyColor;
+    const glm::vec3 vegGroundColor = kVegGroundColor;
     const glm::vec3 vegFogColor = glm::mix(vegSkyColor, glm::vec3(0.70f, 0.78f, 0.80f), 0.28f);
     renderer.setVegetationLighting(vegSunDir, vegSunColor, vegSkyColor,
         vegGroundColor, vegFogColor, 0.0035f);
@@ -3158,47 +3535,104 @@ int main(int argc, char** argv) {
         addHint(sec, "摇摆 0.27 / 0.39 Hz · 颤动 1.27–2.39 Hz");
         addHint(sec, "小蝶发率叠加在颤动频率上，0 表示保持原频率");
     }
-    // —— LOD 页 · 树木 LOD（原版 Tree LOD：3 级网格 + 投影高度阈值 + 滞回） ——
+    // —— LOD 页 · 细节层级（参考原版 Level of detail：预览 / 三角形 / 低于 表格） ——
     vgui_widget* btnLodReset = nullptr;
     vgui_widget* btnLodBundle = nullptr;
     {
         vgui_widget* lodPane = makePane(lodPage);
-        vgui_widget* sec = addSection(lodPane, "树木 LOD", true);
-        addChoiceRow(sec, app, "切换方式", { "默认·预算", "屏幕像素" },
-            [&app]() { return app.lodMode; },
-            [&app](int idx) { app.lodMode = std::clamp(idx, 0, 1); });
-        addNumberRow(sec, app, "LOD 0 → 1", 2.0f, 8192.0f, 1.0f,
-            [&app]() { return app.lodHighPx; },
-            [&app](float v) { app.lodHighPx = v; },
-            "px");
-        addNumberRow(sec, app, "LOD 1 → 2", 1.0f, 8191.0f, 1.0f,
-            [&app]() { return app.lodLowPx; },
-            [&app](float v) { app.lodLowPx = v; },
-            "px");
-        addNumberRow(sec, app, "滞回", 0.0f, 30.0f, 1.0f,
-            [&app]() { return app.lodHysteresis; },
-            [&app](float v) { app.lodHysteresis = v; },
-            "%");
-        addChoiceRow(sec, app, "显示层级", { "自动", "LOD 0", "LOD 1", "LOD 2" },
-            [&app]() { return app.lodForce; },
-            [&app](int idx) { app.lodForce = std::clamp(idx, 0, kLodLevels); });
-        // 状态行由 updateLodFrame 每帧按需刷新（动态文本，不走 text_key 绑定）
-        app.lodStatus = vgui_widget_add(sec, VGUI_LABEL, "");
-        ensureRowMetrics(app.lodStatus);
-        vgui_widget_set_size(app.lodStatus, 340, gRowH);
-        vgui_widget_set_align_self(app.lodStatus, VGUI_ALIGN_STRETCH);
-        vgui_widget_set_padding(app.lodStatus, 4, 0, 4, 0);
-        vgui_widget_set_text_color(app.lodStatus, kAccent);
-        app.lodNow = vgui_widget_add(sec, VGUI_LABEL, "");
-        ensureRowMetrics(app.lodNow);
-        vgui_widget_set_size(app.lodNow, 340, gRowH);
-        vgui_widget_set_align_self(app.lodNow, VGUI_ALIGN_STRETCH);
-        vgui_widget_set_padding(app.lodNow, 4, 0, 4, 0);
-        vgui_widget_set_text_color(app.lodNow, kMuted);
-        addHintLabel(sec, "按投影树高切档，滞回防抖");
-        addHintLabel(sec, "默认·预算：按三角形数取阈值");
-        addHintLabel(sec, "屏幕像素：使用上面两个 px 阈值");
-        addHintLabel(sec, "LOD1/2 逐级减木质细分与叶片");
+        vgui_widget* sec = addSection(lodPane, "细节层级", true);
+        const float kColPreview = 118.0f, kColTri = 100.0f, kColBelow = 92.0f;
+        {
+            vgui_widget* head = vgui_widget_add(sec, VGUI_PANEL, nullptr);
+            vgui_widget_set_layout(head, VGUI_LAYOUT_ROW);
+            vgui_widget_set_align_items(head, VGUI_ALIGN_CENTER);
+            vgui_widget_set_align_self(head, VGUI_ALIGN_STRETCH);
+            vgui_widget_set_padding(head, 4, 2, 4, 0);
+            vgui_widget_set_gap(head, 4);
+            auto header = [&head](const char* key, float w, float alignX) {
+                vgui_widget* l = vgui_widget_add(head, VGUI_LABEL, tr(key));
+                vgui_widget_set_text_key(l, key);
+                ensureRowMetrics(l);
+                vgui_widget_set_size(l, w, gRowH);
+                vgui_widget_set_padding(l, 6, 0, 6, 0);
+                vgui_widget_set_text_color(l, kMuted);
+                vgui_widget_set_text_align(l, alignX, 0.5f);
+                return l;
+            };
+            header("预览", kColPreview, 0.0f);
+            header("三角形", kColTri, 1.0f);
+            header("低于", kColBelow, 1.0f);
+        }
+        const char* rowKeys[kLodLevels] = { "LOD 0", "LOD 1", "LOD 2", "替代模型" };
+        for (int i = 0; i < kLodLevels; ++i) {
+            vgui_widget* row = vgui_widget_add(sec, VGUI_PANEL, nullptr);
+            vgui_widget_set_layout(row, VGUI_LAYOUT_ROW);
+            vgui_widget_set_align_items(row, VGUI_ALIGN_CENTER);
+            vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
+            vgui_widget_set_padding(row, 4, 1, 4, 1);
+            vgui_widget_set_gap(row, 4);
+            vgui_widget* btn = vgui_widget_add(row, VGUI_BUTTON, tr(rowKeys[i]));
+            vgui_widget_set_text_key(btn, rowKeys[i]);
+            vgui_widget_set_size(btn, kColPreview, gRowH + 8.0f);
+            vgui_widget_set_padding(btn, 8, 2, 8, 2);
+            vgui_widget_set_rounding(btn, 10.0f);
+            vgui_widget_set_background(btn, kRgb(28, 41, 38));
+            vgui_widget_set_text_color(btn, kRgb(190, 204, 196));
+            vgui_widget_set_border(btn, kRgb(46, 64, 58), 1.0f);
+            app.lodPreviewBtns[i] = btn;
+            gLodPreviews.push_back({ &app, i });
+            vgui_widget_on_event(btn, onLodPreviewClick, &gLodPreviews.back());
+
+            vgui_widget* tri = vgui_widget_add(row, VGUI_LABEL, "—");
+            ensureRowMetrics(tri);
+            vgui_widget_set_size(tri, kColTri, gRowH);
+            vgui_widget_set_padding(tri, 4, 0, 8, 0);
+            vgui_widget_set_text_align(tri, 1.0f, 0.5f);
+            vgui_widget_set_text_color(tri, kRgb(226, 235, 230));
+            app.lodTriLabels[i] = tri;
+
+            if (i == 0) {
+                vgui_widget* base = vgui_widget_add(row, VGUI_LABEL, tr("基数"));
+                vgui_widget_set_text_key(base, "基数");
+                ensureRowMetrics(base);
+                vgui_widget_set_size(base, kColBelow, gRowH);
+                vgui_widget_set_padding(base, 4, 0, 8, 0);
+                vgui_widget_set_text_align(base, 1.0f, 0.5f);
+                vgui_widget_set_text_color(base, kRgb(226, 235, 230));
+            } else {
+                vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, "0");
+                vgui_widget_set_size(edit, 68, gRowH);
+                vgui_widget_set_min_size(edit, 46, gRowH);
+                styleRowEdit(edit);
+                vgui_widget_set_text_align(edit, 1.0f, 0.5f);
+                app.lodBelowEdits[i - 1] = edit;
+                gLodBelows.push_back({ &app, i - 1 });
+                vgui_widget_on_event(edit, onLodBelowEdit, &gLodBelows.back());
+                vgui_widget* pct = vgui_widget_add(row, VGUI_LABEL, "%");
+                ensureRowMetrics(pct);
+                vgui_widget_set_size(pct, 18, gRowH);
+                vgui_widget_set_text_color(pct, kMuted);
+            }
+        }
+        addHintLabel(sec, "当树占据视口高度低于所列百分比时切换。");
+        addHintLabel(sec, "替代模型为正面烘焙的 2 三角形广告牌。");
+        vgui_widget* btnLodBalance = nullptr;
+        vgui_widget* btnLodFollow = nullptr;
+        addActionRow(sec, "自动平衡", "跟随相机", &btnLodBalance, &btnLodFollow);
+        gLodButtons.push_back({ &app, 0 });
+        vgui_widget_on_event(btnLodBalance, onLodAction, &gLodButtons.back());
+        gLodButtons.push_back({ &app, 1 });
+        vgui_widget_on_event(btnLodFollow, onLodAction, &gLodButtons.back());
+        app.lodBalanceBtn = btnLodBalance;
+        app.lodFollowBtn = btnLodFollow;
+        addChoiceRow(sec, app, "切换缓冲", { "0%", "5%", "8%", "10%", "15%", "20%", "25%", "30%" },
+            [&app]() {
+                int idx = 0;
+                for (int i = 0; i < 8; ++i)
+                    if (std::fabs(app.lodHysteresis - kLodHysteresisValues[i]) < 0.01f) idx = i;
+                return idx;
+            },
+            [&app](int idx) { app.lodHysteresis = kLodHysteresisValues[std::clamp(idx, 0, 7)]; });
         addActionRow(lodPane, "重置 LOD", "导出 LOD 包", &btnLodReset, &btnLodBundle);
     }
     // 原生物种参数很多，顶部同样提供折叠/恢复默认入口（此前 onResetPreset 有 nativeMode 分支但没有按钮可达）
@@ -3445,13 +3879,14 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnLodReset, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
-        app->lodMode = 0;
-        app->lodHighPx = 480.0f;
-        app->lodLowPx = 140.0f;
-        app->lodHysteresis = 10.0f;
+        app->lodAuto = true;
+        lodComputeAuto(*app, app->lodBelow);
+        app->lodHysteresis = kLodHysteresisDefault;
         app->lodForce = 0;
         app->lodActive = 0;
+        app->lodUiBelow[0] = app->lodUiBelow[1] = app->lodUiBelow[2] = -2;
         syncAllParams(*app);
+        lodRefreshUi(*app);
         notify(*app, tr("已重置 LOD 设置"));
     }, &app);
     vgui_widget_on_event(btnLodBundle, [](vgui_widget*, const vgui_event* e, void* user) {
@@ -3492,7 +3927,7 @@ int main(int argc, char** argv) {
             const float lo = tall ? h * 0.25f : std::max(0.08f, h * 0.6f);
             // 乔木/灌木最大拉远到 20 倍株高：足以让树在视口里缩到 <6% 高度，
             // 自动 LOD 的 LOD 1→2 档（默认·预算的 6% 视口高阈值）也能用滚轮触达。
-            const float hi = tall ? h * 20.0f : h * 14.0f;
+            const float hi = tall ? h * 32.0f : h * 14.0f;
             app.orbitDistance = std::clamp(app.orbitDistance * (1.0f - e->wheel_y * 0.1f), lo, hi);
             return 1;
         }
@@ -3584,6 +4019,13 @@ int main(int argc, char** argv) {
             : (app.plantMode ? app.plant.recipe.height : app.recipe.height);
         view.farPlane = std::max(400.0f, camHeight * 12.0f);
         // 网格 LOD：按本帧相机投影树高选档并上传（须在 renderViewport 之前）
+        // LOD 页可见时提前生成 LOD1/LOD2，让表格三角形数立即完整（未打开时仍懒生成）。
+        if (app.lodEligible && app.tabs && vgui_tab_get_active(app.tabs) == app.lodTab &&
+            app.lodSlots.size() == static_cast<size_t>(kLodLevels)) {
+            for (int li = 1; li < kLodMeshLevels; ++li) {
+                if (!app.lodSlots[static_cast<size_t>(li)].ready) ensureLodSlot(app, li);
+            }
+        }
         updateLodFrame(app, static_cast<float>(vh), view.fovY, dist, camHeight);
         view.position = glm::vec3(eye.x, eye.y, eye.z);
         view.target = glm::vec3(app.orbitTarget.x, app.orbitTarget.y, app.orbitTarget.z);

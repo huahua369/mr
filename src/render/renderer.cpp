@@ -6989,8 +6989,13 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         if (!draw.indexCount) {
             continue;
         }
+        // A sole 4-vertex / 2-triangle leaf draw is the camera-facing billboard
+        // impostor uploaded by TreeGenStudio's LOD chain.
+        const bool impostor = vegetationVertexCount_ == 4 && vegetationDraws_.size() == 1 &&
+            draw.indexCount == 6 && draw.useLeaf && !draw.useBark && !draw.useCut;
         shader::VegetationFrameVS uniforms = frameVS;
         uniforms.windParams.w = draw.isLeaf ? 1.0f : 0.0f;
+        uniforms.fogParams.w = impostor ? 1.0f : 0.0f;
         shader::VegetationFramePS uniformsPS;
         uniformsPS.sunDir = glm::vec4(glm::normalize(vegetationSunDir_), 0.0f);
         uniformsPS.sunColor = glm::vec4(vegetationSunColor_, 1.0f);
@@ -7005,7 +7010,7 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         uniformsPS.underColour = vegetationUnderside_;
         uniformsPS.materialParams = vegetationMaterial_;
         uniformsPS.channelFlags = glm::vec4(
-            draw.useCut && vegetationAtlas_ ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+            draw.useCut && vegetationAtlas_ ? 1.0f : 0.0f, impostor ? 1.0f : 0.0f, 0.0f, 0.0f);
         SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
         SDL_PushGPUFragmentUniformData(command, 0, &uniformsPS, sizeof(uniformsPS));
         SDL_DrawGPUIndexedPrimitives(renderPass, draw.indexCount, 1, draw.indexOffset, 0, 0);
@@ -14760,6 +14765,14 @@ void Renderer::renderContent(
         vegVS.fogColor = glm::vec4(vegetationFogColor_, 1.0f);
         vegVS.fogParams = glm::vec4(vegetationFogDensity_, 0.0f, 0.0f, 0.0f);
         vegVS.cameraPosition = glm::vec4(cameraPosition, 1.0f);
+        {
+            const glm::mat4 invVP = glm::inverse(viewProjection);
+            glm::vec3 camRight = glm::vec3(invVP[0]);
+            camRight.y = 0.0f;
+            camRight = glm::dot(camRight, camRight) > 1e-8f
+                ? glm::normalize(camRight) : glm::vec3(1.0f, 0.0f, 0.0f);
+            vegVS.cameraRight = glm::vec4(camRight, 0.0f);
+        }
         drawVegetation(command, renderPass, vegVS);
     }
 
