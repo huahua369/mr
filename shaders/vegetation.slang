@@ -364,10 +364,11 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 
     const float dist = length(camPos - input.worldPosition);
     const float fog = 1.0 - exp(-pow(dist * framePS.fogParams.x, 1.6));
-    // The original OpenGL shader wrote display-referred sRGB straight to the
-    // framebuffer; mr's HDR chain applies ACES + linearToSrgb afterwards, so
-    // convert the display-referred result back to linear before returning.
-    const float3 display = lerp(lit, framePS.fogColor.rgb, clamp(fog, 0.0, 1.0));
-    const float3 linear = pow(saturate(display), float3(2.2, 2.2, 2.2));
-    return float4(linear, input.color.a);
+    // lit is scene-linear here (the leaf atlas was decoded with pow 2.2 above).
+    // Like the bark branch, the original viewer drew the lit colour without a
+    // tone curve, so pre-invert mr's ACES fit instead of feeding it through the
+    // tone curve's dark toe (which crushed shaded leaves to near black).
+    const float3 fogLinear = pow(max(framePS.fogColor.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+    const float3 linear = lerp(lit, fogLinear, clamp(fog, 0.0, 1.0));
+    return float4(inverseAcesFilm(linear), input.color.a);
 }
