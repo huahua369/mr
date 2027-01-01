@@ -98,17 +98,18 @@ struct AppState {
     std::string plantDir;
     Vec3 orbitTarget{ 0.0f, 8.0f, 0.0f };
     float orbitYaw = 0.62f, orbitPitch = 0.14f, orbitDistance = 30.0f;
-    int libraryFilter = 0; // 0 全部 1 阔叶 2 针叶 3 灌木 4 植株
+    int libraryFilter = 0; // 0 全部 1 乔木 2 灌木 3 花草 4 林下 5 内置
     std::string searchQuery;
     std::vector<std::string> visibleNames;
-    std::vector<std::string> visibleKinds; // 与 visibleNames 一一对应（原生模式类别标签）
+    std::vector<std::string> visibleKinds; // 与 visibleNames 一一对应（原生物种细分类型 / 内置条目类别）
+    std::vector<uint8_t> visibleSrc;       // 与 visibleNames 一一对应：0 原生 1 内置树种 2 内置植株
     bool libraryBusy = false; // 刷新列表时忽略 vgui 触发的选择通知
     bool cameraDrag = false;
     int dragButton = 1;
     float dragLastX = 0.0f, dragLastY = 0.0f;
     // vgui widgets
     vgui_context* ui = nullptr;
-    vgui_widget* filterButtons[5]{};
+    vgui_widget* filterButtons[6]{};
     vgui_widget* libraryList = nullptr;
     vgui_widget* searchEdit = nullptr;
     vgui_widget* viewportWidget = nullptr;
@@ -1746,14 +1747,12 @@ static int runSelftest(const std::string& fontSpec) {
     return ok ? 0 : 1;
 }
 
-static const char* kBuiltinFilterLabels[5] = { "全部", "阔叶", "针叶", "灌木", "植株" };
-static const char* kNativeFilterLabels[5] = { "全部", "乔木", "灌木", "花草", "林下" };
+static const char* kFilterLabels[6] = { "全部", "乔木", "灌木", "花草", "林下", "内置" };
 
 static void updateFilterChips(AppState& app) {
-    const char* const* labels = app.nativeMode ? kNativeFilterLabels : kBuiltinFilterLabels;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (!app.filterButtons[i]) continue;
-        vgui_widget_set_text(app.filterButtons[i], labels[i]);
+        vgui_widget_set_text(app.filterButtons[i], kFilterLabels[i]);
         vgui_widget_set_background(app.filterButtons[i], i == app.libraryFilter ? kRgb(42, 96, 74) : kPanel2);
     }
 }
@@ -1833,12 +1832,14 @@ static bool setNativeText(AppState& app, const std::string& key, const std::stri
     return true;
 }
 
+// 统一筛选：原生与内置条目共用五个类别芯片（0 全部 1 乔木 2 灌木 3 花草 4 林下 5 内置）
 static bool nativeFilterPass(const std::string& kind, int filter) {
     switch (filter) {
     case 1: return kind == "tree";
     case 2: return kind == "shrub";
     case 3: return kind == "flower" || kind == "fern" || kind == "crop";
     case 4: return kind == "grass" || kind == "nature" || kind == "rock";
+    case 5: return false; // 内置芯片只显示内置条目
     default: return true;
     }
 }
@@ -1852,48 +1853,61 @@ static void refreshLibrary(AppState& app) {
     vgui_list_clear(app.libraryList);
     app.visibleNames.clear();
     app.visibleKinds.clear();
+    app.visibleSrc.clear();
     const std::string query = lowerAscii(app.searchQuery);
-    if (app.nativeMode) {
-        const auto& catalog = nativeSpeciesCatalog();
-        for (uint32_t i = 0; i < catalog.size(); ++i) {
-            const auto& s = catalog[i];
-            if (!nativeFilterPass(s.kind, app.libraryFilter)) continue;
-            const std::string tag = treegen::nativeSpeciesType(i);
-            if (!query.empty()) {
-                std::string hay = lowerAscii(s.name + " " + s.kind + " " + tag + " "
-                    + presetZhName(s.name) + " " + nativeTypeAliases(tag));
-                if (hay.find(query) == std::string::npos) continue;
-            }
-            app.visibleNames.push_back(s.name);
-            app.visibleKinds.push_back(tag);
+    // 原生库 2137 物种
+    const auto& catalog = nativeSpeciesCatalog();
+    for (uint32_t i = 0; i < catalog.size(); ++i) {
+        const auto& s = catalog[i];
+        if (!nativeFilterPass(s.kind, app.libraryFilter)) continue;
+        const std::string tag = treegen::nativeSpeciesType(i);
+        if (!query.empty()) {
+            std::string hay = lowerAscii(s.name + " " + s.kind + " " + tag + " "
+                + presetZhName(s.name) + " " + nativeTypeAliases(tag));
+            if (hay.find(query) == std::string::npos) continue;
         }
-    } else if (app.plantMode) {
-        for (const auto& n : plantPresetNames()) app.visibleNames.push_back(n);
-    } else {
-        for (const auto& n : presetNames()) {
-            Recipe pr = preset(n);
-            bool conifer = pr.form == TreeForm::Conifer || pr.crown.spire;
-            bool pass = app.libraryFilter == 0 ||
-                (app.libraryFilter == 1 && !conifer && pr.form == TreeForm::Broadleaf) ||
-                (app.libraryFilter == 2 && conifer) ||
-                (app.libraryFilter == 3 && pr.form == TreeForm::Shrub);
-            if (!pass) continue;
-            if (!query.empty()) {
-                std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhName(n));
-                if (hay.find(query) == std::string::npos) continue;
-            }
-            app.visibleNames.push_back(n);
+        app.visibleNames.push_back(s.name);
+        app.visibleKinds.push_back(tag);
+        app.visibleSrc.push_back(0);
+    }
+    // 内置库（树种预设 + 植株预设）作为选项与原生库共存，标签以 [内置] 区分
+    for (const auto& n : presetNames()) {
+        Recipe pr = preset(n);
+        bool pass = app.libraryFilter == 0 || app.libraryFilter == 5 ||
+            (app.libraryFilter == 1 && pr.form != TreeForm::Shrub) ||
+            (app.libraryFilter == 2 && pr.form == TreeForm::Shrub);
+        if (!pass) continue;
+        if (!query.empty()) {
+            std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhName(n) + " 内置 builtin");
+            if (hay.find(query) == std::string::npos) continue;
         }
+        app.visibleNames.push_back(n);
+        app.visibleKinds.push_back(pr.form == TreeForm::Shrub ? "shrub" : "tree");
+        app.visibleSrc.push_back(1);
+    }
+    for (const auto& n : plantPresetNames()) {
+        bool pass = app.libraryFilter == 0 || app.libraryFilter == 3 || app.libraryFilter == 5;
+        if (!pass) continue;
+        if (!query.empty()) {
+            std::string hay = lowerAscii(n + " " + presetZhName(n) + " 内置 植株 builtin plant");
+            if (hay.find(query) == std::string::npos) continue;
+        }
+        app.visibleNames.push_back(n);
+        app.visibleKinds.push_back("plant");
+        app.visibleSrc.push_back(2);
     }
     for (size_t i = 0; i < app.visibleNames.size(); ++i) {
         const std::string& n = app.visibleNames[i];
-        std::string label = presetZhName(n);
-        if (app.nativeMode && i < app.visibleKinds.size())
-            label = std::string("[") + nativeTypeZh(app.visibleKinds[i]) + "] " + label;
+        const uint8_t src = app.visibleSrc[i];
+        std::string label;
+        if (src == 0) label = std::string("[") + nativeTypeZh(app.visibleKinds[i]) + "] " + presetZhName(n);
+        else if (src == 1) label = std::string("[内置] ") + presetZhName(n);
+        else label = std::string("[内置·植株] ") + presetZhName(n);
         vgui_item_id id = vgui_list_add_item(app.libraryList,
             label.c_str(), reinterpret_cast<void*>(i + 1));
-        bool selected = app.nativeMode ? (app.nativeSpecies == n)
-            : ((!app.plantMode && app.recipe.name == n) || (app.plantMode && app.plant.recipe.name == n));
+        bool selected = src == 0 ? (app.nativeMode && app.nativeSpecies == n)
+            : src == 1 ? (!app.nativeMode && !app.plantMode && app.recipe.name == n)
+                       : (!app.nativeMode && app.plantMode && app.plant.recipe.name == n);
         if (selected) vgui_list_select(app.libraryList, id, 1);
     }
     app.libraryBusy = wasBusy;
@@ -1915,27 +1929,38 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
     intptr_t idx = reinterpret_cast<intptr_t>(user) - 1;
     if (idx < 0 || static_cast<size_t>(idx) >= app.visibleNames.size()) return;
     const std::string name = app.visibleNames[static_cast<size_t>(idx)];
-    if (app.nativeMode) {
+    const uint8_t src = app.visibleSrc[static_cast<size_t>(idx)];
+    if (src == 0) {
+        // 原生物种：切换回原生模式（与内置库共存，按条目来源自动切换）
+        const bool wasNative = app.nativeMode;
+        app.nativeMode = true;
+        app.plantMode = false;
         applyNativeDefaults(app, name);
         syncAllParams(app);
+        updateModePanes(app);
         frameCamera(app);
         app.dirty = true;
-        notify(app, "已切换原生物种: " + name);
+        notify(app, wasNative ? "已切换原生物种: " + name : "已切换到原生库: " + name);
         return;
     }
-    if (app.plantMode) {
+    app.nativeMode = false;
+    if (src == 2) {
         app.plant.recipe = plantPreset(name);
         app.recipe.name = app.plant.recipe.name;
         app.recipe.species = app.plant.recipe.name;
         app.recipe.height = app.plant.recipe.height;
+        app.plantMode = true;
+        notify(app, "已切换内置植株: " + std::string(presetZhName(name)));
     } else {
+        app.plantMode = false;
         app.baseRecipe = preset(name);
         app.recipe = app.baseRecipe;
+        notify(app, "已切换内置树种: " + std::string(presetZhName(name)));
     }
+    updateModePanes(app);
     syncAllParams(app);
     frameCamera(app);
     app.dirty = true;
-    notify(app, "已切换物种: " + std::string(presetZhName(name)));
 }
 
 } // namespace
@@ -2080,11 +2105,11 @@ int main(int argc, char** argv) {
     vgui_widget_set_size(title, 170, toolH);
     vgui_widget_set_text_color(title, kAccent);
 
-    const char* filterNames[5] = { "全部", "阔叶", "针叶", "灌木", "植株" };
-    for (int i = 0; i < 5; ++i) {
+    const char* filterNames[6] = { "全部", "乔木", "灌木", "花草", "林下", "内置" };
+    for (int i = 0; i < 6; ++i) {
         vgui_widget* chip = vgui_widget_add(toolbar, VGUI_BUTTON, filterNames[i]);
-        vgui_widget_set_size(chip, 62, toolH);
-        vgui_widget_set_padding(chip, 8, 2, 8, 2);
+        vgui_widget_set_size(chip, 56, toolH);
+        vgui_widget_set_padding(chip, 6, 2, 6, 2);
         vgui_widget_set_background(chip, i == 0 ? kRgb(42, 96, 74) : kPanel2);
         app.filterButtons[i] = chip;
     }
@@ -2097,9 +2122,6 @@ int main(int argc, char** argv) {
     vgui_widget* btnObj = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 OBJ");
     vgui_widget_set_size(btnObj, 84, toolH);
     vgui_widget_set_padding(btnObj, 8, 2, 8, 2);
-    vgui_widget* btnNative = vgui_widget_add(toolbar, VGUI_BUTTON, "内置库: 关");
-    vgui_widget_set_size(btnNative, 98, toolH);
-    vgui_widget_set_padding(btnNative, 8, 2, 8, 2);
     updateFilterChips(app);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -2634,44 +2656,12 @@ int main(int argc, char** argv) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         int idx = 0;
-        for (int i = 0; i < 5; ++i) if (app->filterButtons[i] == widget) { idx = i; break; }
+        for (int i = 0; i < 6; ++i) if (app->filterButtons[i] == widget) { idx = i; break; }
         app->libraryFilter = idx;
         updateFilterChips(*app);
-        if (app->nativeMode) {
-            refreshLibrary(*app);
-            return;
-        }
-        bool wasPlant = app->plantMode;
-        app->plantMode = (idx == 4);
-        if (app->plantMode && !wasPlant) app->plant.recipe = plantPreset(plantPresetNames().front());
-        updateModePanes(*app);
-        syncAllParams(*app);
         refreshLibrary(*app);
-        frameCamera(*app);
-        app->dirty = true;
     };
-    for (int i = 0; i < 5; ++i) vgui_widget_on_event(app.filterButtons[i], onFilter, &app);
-    vgui_widget_on_event(btnNative, [](vgui_widget* w, const vgui_event* e, void* user) {
-        if (e->type != VGUI_EVENT_CLICK) return;
-        auto* app = static_cast<AppState*>(user);
-        app->nativeMode = !app->nativeMode;
-        app->libraryFilter = 0;
-        app->plantMode = false;
-        if (app->nativeMode && (app->nativeSpecies.empty() || app->nativeNum.empty())) {
-            const auto& cat = nativeSpeciesCatalog();
-            std::string pick = cat.empty() ? std::string() : cat.front().name;
-            for (const auto& s : cat) if (s.name == "English Oak") { pick = s.name; break; }
-            if (!pick.empty()) applyNativeDefaults(*app, pick);
-        }
-        vgui_widget_set_text(w, app->nativeMode ? "内置库: 关" : "内置库: 开");
-        updateFilterChips(*app);
-        updateModePanes(*app);
-        syncAllParams(*app);
-        refreshLibrary(*app);
-        frameCamera(*app);
-        app->dirty = true;
-        notify(*app, app->nativeMode ? ("已切回原生库: " + app->nativeSpecies) : std::string("已切换到内置物种库"));
-    }, &app);
+    for (int i = 0; i < 6; ++i) vgui_widget_on_event(app.filterButtons[i], onFilter, &app);
 
     vgui_widget_on_event(btnSeed, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
