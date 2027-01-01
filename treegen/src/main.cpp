@@ -34,6 +34,7 @@
 #include <vgui/editor/color_picker.h>
 #include <vgui/vgui.h>
 #include <glm/glm.hpp>
+#include <nlohmann/json.hpp>
 #include <stb_image.h>
 
 #include <algorithm>
@@ -115,6 +116,12 @@ struct AppState {
     vgui_widget* viewportWidget = nullptr;
     vgui_widget* statusLabel = nullptr;
     vgui_widget* statsLabel = nullptr;
+    vgui_widget* tabs = nullptr;           // 形状/材质页签（切语言需重设标题）
+    vgui_item_id shapeTab = 0, matTab = 0;
+    vgui_widget* btnLang = nullptr;        // 语言切换按钮
+    vgui_widget* footerWind = nullptr;     // 底栏开关（文本组合，切语言需重设）
+    vgui_widget* footerGrid = nullptr;
+    vgui_widget* footerFrame = nullptr;
     vgui_widget* shapeTreePane = nullptr;
     vgui_widget* shapePlantPane = nullptr;
     vgui_widget* matTreePane = nullptr;
@@ -132,7 +139,95 @@ static void notify(AppState& app, const std::string& msg) {
     if (app.statusLabel) vgui_widget_set_text(app.statusLabel, msg.c_str());
 }
 
-static const char* presetZhName(const std::string& name) {
+// —— i18n：加载 assets/i18n/{zh-CN,en}.json，接入 vgui 内置的文本 key 绑定机制 ——
+// key 一律使用界面源中文串。vgui_context_translate() 缺 key 时回退 "en" 表、最后
+// 原样返回 key，因此漏翻译只会显示中文原文，不会显示裸 key 或崩溃。
+// vgui_widget_set_text_key() 绑定的控件会在 set_language() 时自动重刷文本；
+// 组合文本（分节标题/下拉按钮/状态栏等）由 applyLanguageTexts() 手动重刷。
+static vgui_context* gI18nCtx = nullptr;
+
+static bool i18nEn() {
+    return gI18nCtx && std::string_view(vgui_context_get_language(gI18nCtx)) == "en";
+}
+
+static const char* tr(const char* key) {
+    if (!gI18nCtx) return key;
+    return vgui_context_translate(gI18nCtx, key);
+}
+static std::string tr(const std::string& key) { return tr(key.c_str()); }
+
+static std::string trSub(std::string s, size_t idx, const std::string& v) {
+    const std::string tok = "%" + std::to_string(idx);
+    const size_t pos = s.find(tok);
+    if (pos == std::string::npos) return s;
+    return s.substr(0, pos) + v + s.substr(pos + tok.size());
+}
+template <typename... Args>
+static std::string trf(const char* key, const Args&... args) {
+    std::string s = tr(key);
+    size_t i = 0;
+    ((s = trSub(std::move(s), ++i, std::string(args))), ...);
+    return s;
+}
+
+static std::string systemLanguage() {
+#ifdef _WIN32
+    // 中文系统默认简体中文，其余默认英文
+    if (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE) return "zh-CN";
+    return "en";
+#else
+    return "en";
+#endif
+}
+
+static std::string findI18nDir(const std::string& exeDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> candidates{ fs::path(exeDir) / "i18n" };
+    fs::path dir = fs::weakly_canonical(fs::path(exeDir), ec);
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        const fs::path parent = depth == 0 ? dir : dir.parent_path();
+        if (parent.empty()) break;
+        candidates.push_back(parent / "i18n");
+        candidates.push_back(parent / "treegen" / "assets" / "i18n");
+        dir = parent;
+    }
+    for (const fs::path& p : candidates) {
+        if (fs::exists(p / "zh-CN.json", ec))
+            return fs::weakly_canonical(p, ec).generic_string();
+    }
+    return {};
+}
+
+static std::string loadI18n(vgui_context* ui, const std::string& dir) {
+    gI18nCtx = ui;
+    namespace fs = std::filesystem;
+    auto registerTable = [&](const char* lang, const fs::path& file) {
+        std::error_code ec;
+        if (!fs::exists(file, ec)) return;
+        try {
+            std::ifstream in(file, std::ios::binary);
+            if (!in) return;
+            nlohmann::json j = nlohmann::json::parse(in);
+            if (!j.is_object()) return;
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (!it.value().is_string()) continue;
+                const std::string text = it.value().get<std::string>();
+                vgui_context_set_string(ui, lang, it.key().c_str(), text.c_str());
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "i18n load failed: " << file.generic_string() << ": " << e.what() << "\n";
+        }
+    };
+    registerTable("zh-CN", fs::path(dir) / "zh-CN.json");
+    registerTable("en", fs::path(dir) / "en.json");
+    const std::string lang = systemLanguage();
+    vgui_context_set_language(ui, lang.c_str());
+    return lang;
+}
+
+// 内置预设英文名 → 中文名（原始映射，搜索索引始终用它保证中文可检索）
+static const char* presetZhRaw(const std::string& name) {
     if (name == "White Oak" || name == "European Oak") return "夏栎（欧洲橡树）";
     if (name == "Sitka Spruce") return "西加云杉";
     if (name == "Downy Birch" || name == "Silver Birch") return "毛桦";
@@ -150,13 +245,19 @@ static const char* presetZhName(const std::string& name) {
     return name.c_str();
 }
 
+// 展示用预设名：英文模式直接显示英文名，中文模式显示中文映射
+static const char* presetZhName(const std::string& name) {
+    if (i18nEn()) return name.c_str();
+    return presetZhRaw(name);
+}
+
 static const char* formLabel(TreeForm f) {
     switch (f) {
-    case TreeForm::Broadleaf: return "阔叶";
-    case TreeForm::Conifer: return "针叶";
-    case TreeForm::Shrub: return "灌木";
+    case TreeForm::Broadleaf: return tr("阔叶");
+    case TreeForm::Conifer: return tr("针叶");
+    case TreeForm::Shrub: return tr("灌木");
     }
-    return "阔叶";
+    return tr("阔叶");
 }
 
 static std::string lowerAscii(std::string s) {
@@ -428,7 +529,7 @@ static void refreshNativeState(AppState& app) {
     NativeRecipeState st;
     std::string err;
     if (!nativeSessionReadAll(app.nativeSession, nativeNumberKeys(), nativeTextKeys(), st, err)) {
-        notify(app, "原生配方读取失败: " + err);
+        notify(app, trf("原生配方读取失败: %1", err));
         return;
     }
     app.nativeNum.clear();
@@ -446,40 +547,41 @@ static std::string colorHex(const Vec3& c) {
 }
 
 // 全量 2137 个物种的细分类型中文标签，来源见 NativeSpeciesTypes.h
+// 细分类型显示名：key 即中文标签，en 表提供英文翻译（缺 key 时回显中文）
 static const char* nativeTypeZh(const std::string& type) {
-    if (type == "tree") return "乔木";
-    if (type == "shrub") return "灌木";
-    if (type == "flower") return "花卉";
-    if (type == "fern") return "蕨类";
-    if (type == "crop") return "作物";
-    if (type == "grass") return "草类";
-    if (type == "rock") return "岩石";
-    if (type == "herb") return "草本";
-    if (type == "succulent") return "多肉";
-    if (type == "epiphyte") return "附生";
-    if (type == "tropical") return "热带";
-    if (type == "aquatic") return "水生";
-    if (type == "cactus") return "仙人掌";
-    if (type == "fungus") return "真菌";
-    if (type == "debris") return "枯落物";
-    if (type == "scrub") return "灌丛";
-    if (type == "bamboo") return "竹类";
-    if (type == "marsh") return "沼泽";
-    if (type == "climber") return "藤本";
-    if (type == "berry") return "浆果";
-    if (type == "shore") return "滨岸";
-    if (type == "reef") return "礁栖";
-    if (type == "plantation") return "栽培";
-    if (type == "ornamental") return "观赏";
-    if (type == "carnivorous") return "食虫";
-    if (type == "moss") return "苔藓";
-    if (type == "landscaping") return "园林";
-    if (type == "marine") return "海洋";
-    if (type == "lichen") return "地衣";
-    if (type == "broadleaf") return "阔叶树";
-    if (type == "conifer") return "针叶树";
-    if (type == "liverwort") return "苔类";
-    return "植物";
+    if (type == "tree") return tr("乔木");
+    if (type == "shrub") return tr("灌木");
+    if (type == "flower") return tr("花卉");
+    if (type == "fern") return tr("蕨类");
+    if (type == "crop") return tr("作物");
+    if (type == "grass") return tr("草类");
+    if (type == "rock") return tr("岩石");
+    if (type == "herb") return tr("草本");
+    if (type == "succulent") return tr("多肉");
+    if (type == "epiphyte") return tr("附生");
+    if (type == "tropical") return tr("热带");
+    if (type == "aquatic") return tr("水生");
+    if (type == "cactus") return tr("仙人掌");
+    if (type == "fungus") return tr("真菌");
+    if (type == "debris") return tr("枯落物");
+    if (type == "scrub") return tr("灌丛");
+    if (type == "bamboo") return tr("竹类");
+    if (type == "marsh") return tr("沼泽");
+    if (type == "climber") return tr("藤本");
+    if (type == "berry") return tr("浆果");
+    if (type == "shore") return tr("滨岸");
+    if (type == "reef") return tr("礁栖");
+    if (type == "plantation") return tr("栽培");
+    if (type == "ornamental") return tr("观赏");
+    if (type == "carnivorous") return tr("食虫");
+    if (type == "moss") return tr("苔藓");
+    if (type == "landscaping") return tr("园林");
+    if (type == "marine") return tr("海洋");
+    if (type == "lichen") return tr("地衣");
+    if (type == "broadleaf") return tr("阔叶树");
+    if (type == "conifer") return tr("针叶树");
+    if (type == "liverwort") return tr("苔类");
+    return tr("植物");
 }
 
 // 中文搜索别名：覆盖全部细分类型；nature 下的类型都带「自然物 自然」以便整体检索
@@ -633,7 +735,7 @@ static void rebuildSceneGeometry(AppState& app) {
         NativePlantData data;
         std::string nativeError;
         if (!nativeGrowSession(app.nativeSession, data, nativeError)) {
-            notify(app, "原生生长失败: " + nativeError);
+            notify(app, trf("原生生长失败: %1", nativeError));
             return;
         }
         // 原生顶点色即原版顶点色（已含树皮/叶片亮度），贴图为原版烘焙的 sRGB 图片；
@@ -644,7 +746,7 @@ static void rebuildSceneGeometry(AppState& app) {
             glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth), data.height,
             data.cutWood, data.cutTex, data.cutW, data.cutH, false);
         if (!app.renderer->setVegetationMesh(vm, error)) {
-            notify(app, "原生树体上传失败: " + error);
+            notify(app, trf("原生树体上传失败: %1", error));
             return;
         }
         app.nativeData = std::move(data);
@@ -683,7 +785,7 @@ static void rebuildSceneGeometry(AppState& app) {
             glm::vec4(1.0f, 0.57f, 1.26f, 0.88f), app.plant.recipe.height,
             Mesh{}, {}, 0, 0, true);
         if (!app.renderer->setVegetationMesh(vm, error)) {
-            notify(app, "植株上传失败: " + error);
+            notify(app, trf("植株上传失败: %1", error));
             return;
         }
         app.renderedTriangles = app.plant.triangleCount();
@@ -706,7 +808,7 @@ static void rebuildSceneGeometry(AppState& app) {
             model.barkTex, model.barkAuxTex, model.barkHeightTex, model.barkTexW, model.barkTexH,
             leaf.data, leaf.w, leaf.h, underside, material, app.recipe.height);
         if (!app.renderer->setVegetationMesh(vm, error)) {
-            notify(app, "树体上传失败: " + error);
+            notify(app, trf("树体上传失败: %1", error));
             return;
         }
         app.renderedTriangles = model.triangleCount();
@@ -792,7 +894,7 @@ static void exportCurrent(AppState& app) {
         model.leafTexH = leaf.h;
         ok = exportGLB(model, path, error);
     }
-    notify(app, ok ? ("已导出 " + path) : ("导出失败: " + error));
+    notify(app, ok ? trf("已导出 %1", path) : trf("导出失败: %1", error));
 }
 
 // —— 参数面板绑定：数字框 + 滑块双向同步、下拉、颜色、折叠分组 ——
@@ -875,7 +977,7 @@ struct ChoiceBinding {
         if (!button || !get || labels.empty()) return;
         int idx = std::clamp(get(), 0, static_cast<int>(labels.size()) - 1);
         busy = true;
-        std::string text = labels[static_cast<size_t>(idx)] + "  ▼";
+        std::string text = tr(labels[static_cast<size_t>(idx)]) + "  ▼";
         vgui_widget_set_text(button, text.c_str());
         busy = false;
     }
@@ -908,6 +1010,7 @@ static void styleRowEdit(vgui_widget* edit) {
 
 static vgui_widget* addRowCaption(vgui_widget* row, const char* label) {
     vgui_widget* caption = vgui_widget_add(row, VGUI_LABEL, label);
+    vgui_widget_set_text_key(caption, label); // i18n：key 即中文标签，切语言自动重刷
     ensureRowMetrics(caption);
     vgui_widget_set_size(caption, gCaptionWidth, gRowH);
     vgui_widget_set_text_color(caption, kMuted);
@@ -969,7 +1072,7 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
         vgui_context* bctx = vgui_widget_get_context(button);
         const float bscale = bctx ? std::max(vgui_context_get_ui_scale(bctx), 0.01f) : 1.0f;
         for (const auto& l : labels) {
-            const std::string t = l + "  ▼";
+            const std::string t = tr(l) + "  ▼";
             widestLabel = std::max(widestLabel, std::ceil(vgui_widget_measure_text(button, t.c_str()) / bscale));
         }
     }
@@ -987,7 +1090,7 @@ static ChoiceBinding* addChoiceRow(vgui_widget* parent, AppState& app, const cha
     b->visible = std::move(visible);
     b->menu = vgui_widget_create(app.ui, VGUI_MENU, nullptr);
     for (size_t i = 0; i < b->labels.size(); ++i) {
-        vgui_item_id id = vgui_menu_add_item(b->menu, b->labels[i].c_str());
+        vgui_item_id id = vgui_menu_add_item(b->menu, tr(b->labels[i]).c_str());
         vgui_menu_set_item_user(b->menu, id, reinterpret_cast<void*>(i));
     }
     vgui_menu_on_activate(b->menu, onChoiceActivate, b);
@@ -1149,7 +1252,7 @@ static ColorBinding* addColorRow(vgui_widget* parent, AppState& app, const char*
     (void)caption;
     vgui_widget* swatch = vgui_widget_add(row, VGUI_BUTTON, nullptr);
     vgui_widget_set_size(swatch, 46, gRowH);
-    vgui_widget_set_tooltip(swatch, "点击打开色盘");
+    vgui_widget_set_tooltip(swatch, tr("点击打开色盘"));
     vgui_widget* edit = vgui_widget_add(row, VGUI_EDIT, nullptr);
     vgui_widget_set_size(edit, 150, gRowH);
     vgui_widget_set_min_size(edit, 96, gRowH);
@@ -1298,7 +1401,7 @@ static std::deque<Section> gSections;
 static vgui_widget* gOrganHint = nullptr;
 
 static void updateSectionHeader(Section& s) {
-    std::string text = (s.open ? "▼ " : "» ") + s.title;
+    std::string text = (s.open ? "▼ " : "» ") + tr(s.title);
     vgui_widget_set_text(s.header, text.c_str());
 }
 
@@ -1375,16 +1478,16 @@ static void syncAllParams(AppState& app) {
             vgui_widget_set_visible(gOrganHint, 1);
             vgui_widget_set_text(gOrganHint, path == treegen::NativePath::Nature
                 ? (app.nativeType == "berry"
-                       ? "生长阶段：结果密度 0 为营养期；开花占比 1 为盛花期；成熟转色调「新梢颜色」"
-                       : "花果由原生配方固定；颜色请调「新梢颜色」")
-                : "花部由原生配方固定；颜色请调「新梢颜色」");
+                       ? tr("生长阶段：结果密度 0 为营养期；开花占比 1 为盛花期；成熟转色调「新梢颜色」")
+                       : tr("花果由原生配方固定；颜色请调「新梢颜色」"))
+                : tr("花部由原生配方固定；颜色请调「新梢颜色」"));
         } else {
             vgui_widget_set_visible(gOrganHint, 1);
             const std::string organ = nativeTextVal(app, "organ");
             const bool active = organ == "flower" || organ == "fruit" || organ == "cone";
             vgui_widget_set_text(gOrganHint, active
-                ? "花果已启用：可调整密度/尺寸/颜色"
-                : "器官类型设为 flower/fruit/cone 才生效");
+                ? tr("花果已启用：可调整密度/尺寸/颜色")
+                : tr("器官类型设为 flower/fruit/cone 才生效"));
         }
     }
     for (auto& s : gSections) {
@@ -1776,11 +1879,21 @@ static int runSelftest(const std::string& fontSpec) {
 }
 
 static const char* kFilterLabels[6] = { "全部", "乔木", "灌木", "花草", "林下", "内置" };
+static float gChipH = 28.0f; // 芯片高度（创建工具栏时记录，切语言加宽时沿用）
 
 static void updateFilterChips(AppState& app) {
     for (int i = 0; i < 6; ++i) {
         if (!app.filterButtons[i]) continue;
-        vgui_widget_set_text(app.filterButtons[i], kFilterLabels[i]);
+        vgui_widget_set_text(app.filterButtons[i], tr(kFilterLabels[i]));
+        // 英文标签比中文宽（Flowers/Undergrowth…）：按实测文本加宽芯片，
+        // 避免固定 56px 时相邻芯片文字重叠。
+        vgui_context* ctx = vgui_widget_get_context(app.filterButtons[i]);
+        const float scale = ctx ? std::max(vgui_context_get_ui_scale(ctx), 0.01f) : 1.0f;
+        const char* t = vgui_widget_get_text(app.filterButtons[i]);
+        const float need = t && *t
+            ? std::ceil(vgui_widget_measure_text(app.filterButtons[i], t) / scale) + 14.0f
+            : 56.0f;
+        vgui_widget_set_size(app.filterButtons[i], std::max(56.0f, need), gChipH);
         vgui_widget_set_background(app.filterButtons[i], i == app.libraryFilter ? kRgb(42, 96, 74) : kPanel2);
     }
 }
@@ -1852,7 +1965,7 @@ static void applyNativeDefaults(AppState& app, const std::string& name, bool res
     app.nativeSession = nativeSessionCreate(name, err);
     if (!app.nativeSession) {
         app.nativeNum.clear(); app.nativeText.clear(); app.nativeHas.clear();
-        notify(app, "原生配方创建失败: " + err);
+        notify(app, trf("原生配方创建失败: %1", err));
         return;
     }
     refreshNativeState(app);
@@ -1876,7 +1989,7 @@ static float setNativeNumber(AppState& app, const std::string& key, float value)
     double actual = static_cast<double>(value);
     std::string err;
     if (!nativeSessionSetNumber(app.nativeSession, key, static_cast<double>(value), actual, err)) {
-        notify(app, "设置失败(" + key + "): " + err);
+        notify(app, trf("设置失败(%1): %2", key, err));
         return static_cast<float>(nativeNumVal(app, key, value));
     }
     app.nativeNum[key] = actual;
@@ -1888,7 +2001,7 @@ static float setNativeNumber(AppState& app, const std::string& key, float value)
 static bool setNativeText(AppState& app, const std::string& key, const std::string& value, bool refreshAll) {
     std::string err;
     if (!nativeSessionSetText(app.nativeSession, key, value, err)) {
-        notify(app, "设置失败(" + key + "): " + err);
+        notify(app, trf("设置失败(%1): %2", key, err));
         return false;
     }
     app.nativeText[key] = value;
@@ -1941,7 +2054,7 @@ static void refreshLibrary(AppState& app) {
         const std::string tag = treegen::nativeSpeciesType(i);
         if (!query.empty()) {
             std::string hay = lowerAscii(s.name + " " + s.kind + " " + tag + " "
-                + presetZhName(s.name) + " " + nativeTypeAliases(tag));
+                + presetZhRaw(s.name) + " " + nativeTypeAliases(tag));
             if (hay.find(query) == std::string::npos) continue;
         }
         app.visibleNames.push_back(s.name);
@@ -1957,7 +2070,7 @@ static void refreshLibrary(AppState& app) {
             (app.libraryFilter == 2 && pr.form == TreeForm::Shrub);
         if (!pass) continue;
         if (!query.empty()) {
-            std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhName(n) + " 内置 树种 builtin");
+            std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhRaw(n) + " 内置 树种 builtin");
             if (hay.find(query) == std::string::npos) continue;
         }
         app.visibleNames.push_back(n);
@@ -1968,7 +2081,7 @@ static void refreshLibrary(AppState& app) {
         bool pass = app.libraryFilter == 0 || app.libraryFilter == 3 || app.libraryFilter == 5;
         if (!pass) continue;
         if (!query.empty()) {
-            std::string hay = lowerAscii(n + " " + presetZhName(n) + " 内置 植株 builtin plant");
+            std::string hay = lowerAscii(n + " " + presetZhRaw(n) + " 内置 植株 builtin plant");
             if (hay.find(query) == std::string::npos) continue;
         }
         app.visibleNames.push_back(n);
@@ -1979,9 +2092,9 @@ static void refreshLibrary(AppState& app) {
         const std::string& n = app.visibleNames[i];
         const uint8_t src = app.visibleSrc[i];
         std::string label;
-        if (src == 0) label = std::string("[") + nativeTypeZh(app.visibleKinds[i]) + "] " + presetZhName(n);
-        else if (src == 1) label = std::string("[内置·树种] ") + presetZhName(n);
-        else label = std::string("[内置·植株] ") + presetZhName(n);
+        if (src == 0) label = trf("[%1] %2", nativeTypeZh(app.visibleKinds[i]), presetZhName(n));
+        else if (src == 1) label = trf("[内置·树种] %1", presetZhName(n));
+        else label = trf("[内置·植株] %1", presetZhName(n));
         vgui_item_id id = vgui_list_add_item(app.libraryList,
             label.c_str(), reinterpret_cast<void*>(i + 1));
         bool selected = src == 0 ? (app.nativeMode && app.nativeSpecies == n)
@@ -2013,7 +2126,7 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
                       (src == 1 && !app.nativeMode && !app.plantMode && app.recipe.name == name) ||
                       (src == 2 && !app.nativeMode && app.plantMode && app.plant.recipe.name == name);
     if (same) {
-        notify(app, "当前已是该条目: " + name);
+        notify(app, trf("当前已是该条目: %1", name));
         return;
     }
     // 离开当前条目前保存它的编辑状态，之后切回来时恢复
@@ -2028,7 +2141,7 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
         updateModePanes(app);
         frameCamera(app);
         app.dirty = true;
-        notify(app, wasNative ? "已切换原生物种: " + name : "已切换到原生库: " + name);
+        notify(app, wasNative ? trf("已切换原生物种: %1", name) : trf("已切换到原生库: %1", name));
         return;
     }
     app.nativeMode = false;
@@ -2039,18 +2152,60 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
         app.recipe.species = app.plant.recipe.name;
         app.recipe.height = app.plant.recipe.height;
         app.plantMode = true;
-        notify(app, "已切换内置植株: " + std::string(presetZhName(name)));
+        notify(app, trf("已切换内置植株: %1", presetZhName(name)));
     } else {
         app.plantMode = false;
         app.baseRecipe = preset(name);
         auto it = gBuiltinTreeEdits.find(name);
         app.recipe = it != gBuiltinTreeEdits.end() ? it->second : app.baseRecipe;
-        notify(app, "已切换内置树种: " + std::string(presetZhName(name)));
+        notify(app, trf("已切换内置树种: %1", presetZhName(name)));
     }
     updateModePanes(app);
     syncAllParams(app);
     frameCamera(app);
     app.dirty = true;
+}
+
+// 语言切换后手动重刷的组合文本：vgui 只自动重刷 set_text_key 绑定的控件，
+// 分节标题/下拉按钮/菜单项/提示行/列表条目等拼装文本在这里统一重刷。
+static void applyLanguageTexts(AppState& app) {
+    for (auto& s : gSections) updateSectionHeader(s);
+    for (auto& c : gChoices) {
+        if (c.menu) {
+            const int count = vgui_menu_get_count(c.menu);
+            for (int i = 0; i < count && i < static_cast<int>(c.labels.size()); ++i) {
+                vgui_item_id id = vgui_menu_get_item_at(c.menu, i);
+                if (id) vgui_menu_set_item_text(c.menu, id, tr(c.labels[static_cast<size_t>(i)]).c_str());
+            }
+        }
+        c.sync();
+    }
+    for (auto& c : gColors)
+        if (c.swatch) vgui_widget_set_tooltip(c.swatch, tr("点击打开色盘"));
+    if (app.tabs) {
+        vgui_tab_set_title(app.tabs, app.shapeTab, tr("形状"));
+        vgui_tab_set_title(app.tabs, app.matTab, tr("材质"));
+    }
+    if (app.searchEdit) vgui_edit_set_placeholder(app.searchEdit, tr("搜索物种…"));
+    if (app.footerWind) vgui_widget_set_text(app.footerWind, app.windOn ? tr("风效: 开") : tr("风效: 关"));
+    if (app.footerGrid) vgui_widget_set_text(app.footerGrid, app.showGrid ? tr("网格: 开") : tr("网格: 关"));
+    if (app.btnLang) {
+        // 按钮显示可切换到的目标语言
+        vgui_widget_set_text(app.btnLang, i18nEn() ? "中文" : "English");
+    }
+    updateFilterChips(app);   // 芯片文本
+    syncAllParams(app);       // 花果提示行
+    finalizeCaptionWidth();   // 英文标签宽度可能不同，重测统一列宽
+    refreshLibrary(app);      // 列表条目（细分类型/预设中文名随语言变化）
+}
+
+static void toggleLanguage(AppState& app) {
+    if (!gI18nCtx) return;
+    const std::string cur = vgui_context_get_language(gI18nCtx);
+    const std::string next = (cur == "en") ? "zh-CN" : "en";
+    vgui_context_set_language(gI18nCtx, next.c_str()); // vgui 自动重刷所有 text_key 绑定
+    applyLanguageTexts(app);
+    notify(app, next == "zh-CN" ? tr("语言：简体中文") : tr("语言：English"));
 }
 
 } // namespace
@@ -2160,6 +2315,9 @@ int main(int argc, char** argv) {
     vgui_context* ui = vgui_create(familys, 14.0f);
     vgui_context_set_size(ui, W, H);
     form->sync_ui_scale(true);
+    // i18n：加载 zh-CN / en 双语文本表并按系统语言激活（须在建 UI 前注册）
+    const std::string i18nLang = loadI18n(ui, findI18nDir(exeDir));
+    std::cerr << "UI language: " << i18nLang << "\n";
 
     AppState app;
     app.leafDir = findLeafDir(exeDir);
@@ -2186,6 +2344,7 @@ int main(int argc, char** argv) {
     vgui_widget_set_background(root, kPanel);
     ensureRowMetrics(root);
     const float toolH = std::max(28.0f, std::ceil(gRowLineH) + 10.0f);
+    gChipH = toolH;
 
     vgui_widget* toolbar = vgui_widget_add(root, VGUI_PANEL, nullptr);
     vgui_widget_set_layout(toolbar, VGUI_LAYOUT_ROW);
@@ -2197,18 +2356,23 @@ int main(int argc, char** argv) {
 
     const char* filterNames[6] = { "全部", "乔木", "灌木", "花草", "林下", "内置" };
     for (int i = 0; i < 6; ++i) {
-        vgui_widget* chip = vgui_widget_add(toolbar, VGUI_BUTTON, filterNames[i]);
+        vgui_widget* chip = vgui_widget_add(toolbar, VGUI_BUTTON, tr(filterNames[i]));
         vgui_widget_set_size(chip, 56, toolH);
         vgui_widget_set_padding(chip, 6, 2, 6, 2);
         vgui_widget_set_background(chip, i == 0 ? kRgb(42, 96, 74) : kPanel2);
         app.filterButtons[i] = chip;
     }
-    vgui_widget* btnSeed = vgui_widget_add(toolbar, VGUI_BUTTON, "随机种子");
+    vgui_widget* btnSeed = vgui_widget_add(toolbar, VGUI_BUTTON, tr("随机种子"));
+    vgui_widget_set_text_key(btnSeed, "随机种子");
     vgui_widget_set_size(btnSeed, 84, toolH);
     vgui_widget_set_padding(btnSeed, 8, 2, 8, 2);
-    vgui_widget* btnGlb = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 GLB");
+    vgui_widget* btnGlb = vgui_widget_add(toolbar, VGUI_BUTTON, tr("导出 GLB"));
+    vgui_widget_set_text_key(btnGlb, "导出 GLB");
     vgui_widget_set_size(btnGlb, 84, toolH);
     vgui_widget_set_padding(btnGlb, 8, 2, 8, 2);
+    app.btnLang = vgui_widget_add(toolbar, VGUI_BUTTON, "English");
+    vgui_widget_set_size(app.btnLang, 84, toolH);
+    vgui_widget_set_padding(app.btnLang, 8, 2, 8, 2);
     updateFilterChips(app);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -2227,7 +2391,7 @@ int main(int argc, char** argv) {
     app.searchEdit = vgui_widget_add(left, VGUI_EDIT, nullptr);
     vgui_widget_set_size(app.searchEdit, 288, gRowH + 6.0f);
     styleRowEdit(app.searchEdit);
-    vgui_edit_set_placeholder(app.searchEdit, "搜索物种…");
+    vgui_edit_set_placeholder(app.searchEdit, tr("搜索物种…"));
     app.libraryList = vgui_widget_add(left, VGUI_LIST, nullptr);
     vgui_widget_set_grow(app.libraryList, 1.0f);
     vgui_widget_set_align_self(app.libraryList, VGUI_ALIGN_STRETCH);
@@ -2245,7 +2409,8 @@ int main(int argc, char** argv) {
     vgui_widget_set_padding(right, 8, 8, 8, 8);
     vgui_widget_set_gap(right, 4);
     vgui_widget_set_background(right, kPanel2);
-    vgui_widget* inspectorTitle = vgui_widget_add(right, VGUI_LABEL, "参数检查器");
+    vgui_widget* inspectorTitle = vgui_widget_add(right, VGUI_LABEL, tr("参数检查器"));
+    vgui_widget_set_text_key(inspectorTitle, "参数检查器");
     vgui_widget_set_size(inspectorTitle, 340, gRowH);
     vgui_widget_set_text_color(inspectorTitle, kAccent);
     app.statsLabel = vgui_widget_add(right, VGUI_LABEL, "");
@@ -2268,10 +2433,11 @@ int main(int argc, char** argv) {
     };
     vgui_widget* shapePage = makePage();
     vgui_widget* matPage = makePage();
-    vgui_item_id shapeTab = vgui_tab_add(tabs, "形状", shapePage);
-    vgui_item_id matTab = vgui_tab_add(tabs, "材质", matPage);
-    vgui_tab_set_closeable(tabs, shapeTab, 0);
-    vgui_tab_set_closeable(tabs, matTab, 0);
+    app.tabs = tabs;
+    app.shapeTab = vgui_tab_add(tabs, tr("形状"), shapePage);
+    app.matTab = vgui_tab_add(tabs, tr("材质"), matPage);
+    vgui_tab_set_closeable(tabs, app.shapeTab, 0);
+    vgui_tab_set_closeable(tabs, app.matTab, 0);
 
     auto tnum = [&app](vgui_widget* parent, const char* label, float Recipe::* member,
         float lo, float hi, float step, const char* unit = nullptr, bool withSlider = true) {
@@ -2314,9 +2480,11 @@ int main(int argc, char** argv) {
         vgui_widget_set_gap(row, 6);
         vgui_widget_set_padding(row, 4, 2, 4, 2);
         vgui_widget* a = vgui_widget_add(row, VGUI_BUTTON, leftText);
+        vgui_widget_set_text_key(a, leftText);
         vgui_widget_set_size(a, 170, gRowH + 4.0f);
         vgui_widget_set_padding(a, 8, 2, 8, 2);
         vgui_widget* b = vgui_widget_add(row, VGUI_BUTTON, rightText);
+        vgui_widget_set_text_key(b, rightText);
         vgui_widget_set_size(b, 170, gRowH + 4.0f);
         vgui_widget_set_padding(b, 8, 2, 8, 2);
         if (outLeft) *outLeft = a;
@@ -2459,7 +2627,8 @@ int main(int argc, char** argv) {
         vgui_widget_set_align_self(row, VGUI_ALIGN_STRETCH);
         vgui_widget_set_gap(row, 6);
         vgui_widget_set_padding(row, 4, 2, 4, 2);
-        btnResetPlant = vgui_widget_add(row, VGUI_BUTTON, "恢复植株预设");
+        btnResetPlant = vgui_widget_add(row, VGUI_BUTTON, tr("恢复植株预设"));
+        vgui_widget_set_text_key(btnResetPlant, "恢复植株预设");
         vgui_widget_set_size(btnResetPlant, 200, gRowH + 4.0f);
         vgui_widget_set_padding(btnResetPlant, 8, 2, 8, 2);
     }
@@ -2683,13 +2852,17 @@ int main(int argc, char** argv) {
     vgui_widget_set_align_self(footer, VGUI_ALIGN_STRETCH);
     vgui_widget_set_gap(footer, 5);
     vgui_widget_set_padding(footer, 0, 2, 0, 0);
-    vgui_widget* btnWind = vgui_widget_add(footer, VGUI_BUTTON, "风效: 开");
+    vgui_widget* btnWind = vgui_widget_add(footer, VGUI_BUTTON, tr("风效: 开"));
+    app.footerWind = btnWind;
     vgui_widget_set_size(btnWind, 118, gRowH + 4.0f);
     vgui_widget_set_padding(btnWind, 8, 2, 8, 2);
-    vgui_widget* btnGrid = vgui_widget_add(footer, VGUI_BUTTON, "网格: 开");
+    vgui_widget* btnGrid = vgui_widget_add(footer, VGUI_BUTTON, tr("网格: 开"));
+    app.footerGrid = btnGrid;
     vgui_widget_set_size(btnGrid, 118, gRowH + 4.0f);
     vgui_widget_set_padding(btnGrid, 8, 2, 8, 2);
-    vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, "重置视角");
+    vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, tr("重置视角"));
+    app.footerFrame = btnFrame;
+    vgui_widget_set_text_key(btnFrame, "重置视角");
     vgui_widget_set_size(btnFrame, 118, gRowH + 4.0f);
     vgui_widget_set_padding(btnFrame, 8, 2, 8, 2);
     finalizeCaptionWidth();
@@ -2707,7 +2880,7 @@ int main(int argc, char** argv) {
             vgui_widget_set_visible(s.content, s.open ? 1 : 0);
             updateSectionHeader(s);
         }
-        notify(*app, anyOpen ? "已折叠全部分组" : "已展开全部分组");
+        notify(*app, anyOpen ? tr("已折叠全部分组") : tr("已展开全部分组"));
     };
     vgui_widget_on_event(btnCollapse, onCollapseAll, &app);
     vgui_widget_on_event(btnCollapseNative, onCollapseAll, &app);
@@ -2717,15 +2890,15 @@ int main(int argc, char** argv) {
         if (app->nativeMode) {
             gNativeEdits.erase(app->nativeSpecies);
             applyNativeDefaults(*app, app->nativeSpecies);
-            notify(*app, "已恢复原生默认配方: " + app->nativeSpecies);
+            notify(*app, trf("已恢复原生默认配方: %1", app->nativeSpecies));
         } else if (app->plantMode) {
             gBuiltinPlantEdits.erase(app->plant.recipe.name);
             app->plant.recipe = plantPreset(app->plant.recipe.name);
-            notify(*app, "已恢复植株预设");
+            notify(*app, tr("已恢复植株预设"));
         } else {
             gBuiltinTreeEdits.erase(app->recipe.name);
             app->recipe = app->baseRecipe;
-            notify(*app, "已恢复树种预设");
+            notify(*app, tr("已恢复树种预设"));
         }
         syncAllParams(*app);
         frameCamera(*app);
@@ -2735,7 +2908,7 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnResetPlant, onResetPreset, &app);
     vgui_widget_on_event(btnResetNative, onResetPreset, &app);
 
-    app.statusLabel = vgui_widget_add(root, VGUI_LABEL, "就绪");
+    app.statusLabel = vgui_widget_add(root, VGUI_LABEL, tr("就绪"));
     vgui_widget_set_size(app.statusLabel, 1200, gRowH);
     vgui_widget_set_text_color(app.statusLabel, kMuted);
 
@@ -2773,17 +2946,20 @@ int main(int argc, char** argv) {
     vgui_widget_on_event(btnGlb, [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type == VGUI_EVENT_CLICK) exportCurrent(*static_cast<AppState*>(user));
     }, &app);
+    vgui_widget_on_event(app.btnLang, [](vgui_widget*, const vgui_event* e, void* user) {
+        if (e->type == VGUI_EVENT_CLICK) toggleLanguage(*static_cast<AppState*>(user));
+    }, &app);
     vgui_widget_on_event(btnWind, [](vgui_widget* w, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         app->windOn = !app->windOn;
-        vgui_widget_set_text(w, app->windOn ? "风效: 开" : "风效: 关");
+        vgui_widget_set_text(w, app->windOn ? tr("风效: 开") : tr("风效: 关"));
     }, &app);
     vgui_widget_on_event(btnGrid, [](vgui_widget* w, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         app->showGrid = !app->showGrid;
-        vgui_widget_set_text(w, app->showGrid ? "网格: 开" : "网格: 关");
+        vgui_widget_set_text(w, app->showGrid ? tr("网格: 开") : tr("网格: 关"));
         app->dirty = true;
     }, &app);
     vgui_widget_on_event(btnFrame, [](vgui_widget*, const vgui_event* e, void* user) {
@@ -2936,21 +3112,25 @@ int main(int argc, char** argv) {
             vpUser.source = viewport->color.get();
         }
 
-        char stats[256];
+        char fpsText[16];
+        std::snprintf(fpsText, sizeof(fpsText), "%.0f", app.fps);
+        char triText[24];
+        std::snprintf(triText, sizeof(triText), "%zu", app.renderedTriangles);
+        char seedText[16];
         if (app.nativeMode) {
-            std::snprintf(stats, sizeof(stats),
-                "%s | 原生·%s | 种子 %u | %zu 三角形 | %.0f FPS | treegen-native",
-                app.nativeSpecies.c_str(), nativeTypeZh(app.nativeType), nativeSeedOf(app),
-                app.renderedTriangles, app.fps);
+            std::snprintf(seedText, sizeof(seedText), "%u", nativeSeedOf(app));
+            const std::string stats = trf("%1 | 原生·%2 | 种子 %3 | %4 三角形 | %5 FPS | treegen-native",
+                app.nativeSpecies, nativeTypeZh(app.nativeType), seedText, triText, fpsText);
+            vgui_widget_set_text(app.statsLabel, stats.c_str());
         } else {
-            std::snprintf(stats, sizeof(stats),
-                "%s | %s | 种子 %u | %zu 三角形 | %.0f FPS | vgui + mr",
-                app.plantMode ? app.plant.recipe.name.c_str() : presetZhName(app.recipe.name),
-                app.plantMode ? "植株" : formLabel(app.recipe.form),
-                app.plantMode ? app.plant.recipe.seed : app.recipe.seed,
-                app.renderedTriangles, app.fps);
+            std::snprintf(seedText, sizeof(seedText), "%u",
+                app.plantMode ? app.plant.recipe.seed : app.recipe.seed);
+            const std::string stats = trf("%1 | %2 | 种子 %3 | %4 三角形 | %5 FPS | vgui + mr",
+                app.plantMode ? app.plant.recipe.name : std::string(presetZhName(app.recipe.name)),
+                app.plantMode ? tr("植株") : formLabel(app.recipe.form),
+                seedText, triText, fpsText);
+            vgui_widget_set_text(app.statsLabel, stats.c_str());
         }
-        vgui_widget_set_text(app.statsLabel, stats);
 
         frames.draw_all();
         frames.end_frame();
