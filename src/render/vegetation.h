@@ -29,6 +29,7 @@ struct VegetationDraw
     bool isLeaf = false;
     bool useBark = false;
     bool useLeaf = false;
+    bool useCut = false; // cut-end ring band (sawn / broken limb ends)
 };
 
 // A single generated tree or herb, uploaded directly from memory (no glTF
@@ -46,6 +47,9 @@ struct VegetationMesh
     std::vector<std::uint8_t> leafTex;   // RGBA8, 4-quadrant leaf atlas
     std::uint32_t leafWidth = 0;
     std::uint32_t leafHeight = 0;
+    std::vector<std::uint8_t> cutTex;    // RGBA8, sawn / broken end ring atlas
+    std::uint32_t cutWidth = 0;
+    std::uint32_t cutHeight = 0;
     glm::vec4 underside{ 1.0f, 1.0f, 1.0f, 0.0f }; // rgb: underColour, a: undersideMix
     // x: leafOpacity, y: leafRoughness, z: transmission, w: barkPOM depth
     glm::vec4 material{ 1.0f, 0.57f, 1.26f, 0.88f };

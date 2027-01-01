@@ -32,15 +32,17 @@ struct VegetationFramePS
     float4 cameraPosition;
     float4 underColour;    // rgb: underside colour, w: undersideMix
     float4 materialParams; // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
+    float4 channelFlags;   // x: useCut (third atlas band: cut-end ring pictures)
 };
 
 [[vk::binding(0, 3)]]
 ConstantBuffer<VegetationFramePS> framePS : register(b0, space3);
 
-// Combined 512x1024 atlas: upper half (v 0..0.5) is the original 4-quadrant
-// leaf albedo+alpha, lower half (v 0.5..1) is the baked bark albedo with the
-// POM height in its alpha channel. Companion aux atlas (same layout) holds
-// bark normal.xy / roughness / AO in the lower half.
+// Combined 512x1536 atlas in three bands: band 0 (v 0..1/3) is the leaf /
+// plant atlas albedo+alpha, band 1 (v 1/3..2/3) is the baked bark albedo with
+// the POM height in its alpha channel, band 2 (v 2/3..1) holds the sawn /
+// broken limb-end ring pictures. Companion aux atlas (same layout) holds bark
+// normal.xy / roughness / AO in band 1.
 #if defined(MR_VULKAN)
 [[vk::binding(0, 2)]]
 Sampler2D<float4> atlasTex;
@@ -79,12 +81,12 @@ float4 sampleAux(float2 uv)
 #endif
 }
 
-// Bark tile space (input.uv, repeating every 1 unit) -> lower half of the atlas.
-// Inset by half a texel so bilinear never bleeds into the leaf half at v = 1.
+// Bark tile space (input.uv, repeating every 1 unit) -> middle band (v 1/3..2/3).
+// Inset by half a texel so bilinear never bleeds into the neighbouring bands.
 float2 barkAtlasUV(float2 tile)
 {
     const float v = frac(tile.y);
-    return float2(tile.x, clamp(0.5 + 0.5 * v, 0.5005, 0.9995));
+    return float2(tile.x, clamp(1.0 / 3.0 + v / 3.0, 0.334, 0.666));
 }
 
 float4 sampleBarkTile(float2 tile)
@@ -191,16 +193,23 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     const float3 V = normalize(camPos - input.worldPosition);
 
     float3 baseCol = input.color.rgb;
-    if (framePS.fogParams.z > 0.5)
+    if (framePS.channelFlags.x > 0.5)
+    {
+        // Sawn / broken limb ends carry their own ring picture in band 2.
+        const float2 cutUV = float2(input.uv.x, 2.0 / 3.0 + input.uv.y * (1.0 / 3.0));
+        const float4 cut = sampleAtlas(cutUV);
+        baseCol = pow(cut.rgb, float3(2.2, 2.2, 2.2)) * input.color.rgb;
+    }
+    else if (framePS.fogParams.z > 0.5)
     {
         // Original TreeGen bakes the 4-quadrant leaf atlas in sRGB and cuts
         // holes at alpha < 0.43; vertex colour carries only the brightness
         // multiplier, so the leaf silhouette, veins, teeth and spots come
-        // straight from the atlas.
+        // straight from the atlas. Band 0 occupies the first third of the atlas.
 #if defined(MR_VULKAN)
-        const float4 leaf = atlasTex.Sample(input.uv * float2(1.0, 0.5));
+        const float4 leaf = atlasTex.Sample(input.uv * float2(1.0, 1.0 / 3.0));
 #else
-        const float4 leaf = atlasTex.Sample(atlasSampler, input.uv * float2(1.0, 0.5));
+        const float4 leaf = atlasTex.Sample(atlasSampler, input.uv * float2(1.0, 1.0 / 3.0));
 #endif
         if (leaf.a * framePS.materialParams.x < 0.43)
             discard;

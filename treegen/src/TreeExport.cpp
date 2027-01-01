@@ -156,14 +156,19 @@ bool exportGLB(const TreeModel& model, const std::string& path, std::string& err
     try {
         GlbBuffer buf;
 
-        // One mesh per part: Wood and Foliage are separate nodes so the tree is
-        // not drawn twice through a shared mesh. Materials are only emitted for
-        // the parts that actually exist (no dangling Leaves material on a flower).
+        // One mesh per part: Wood, Foliage (leaves / plant atlas) and CutWood
+        // (sawn / broken limb ends with their own ring picture) are separate
+        // nodes so the tree is not drawn twice through a shared mesh. Materials
+        // are only emitted for the parts that actually exist (no dangling
+        // Leaves material on a flower).
         const bool hasWood = !model.wood.vertices.empty();
         const bool hasLeaf = !model.foliage.vertices.empty();
+        const bool hasCut = !model.cutWood.vertices.empty();
 
-        // Embedded textures: bark albedo tiles (REPEAT) and the leaf atlas
-        // (CLAMP_TO_EDGE, alpha coverage drives the cutout).
+        // Embedded textures: bark albedo tiles (REPEAT), the leaf / plant atlas
+        // (CLAMP_TO_EDGE, alpha coverage drives the cutout) and the cut-end ring
+        // atlas. Herbaceous plants have no bark: their stems sample the plant
+        // atlas, so the atlas is embedded whenever the wood mesh needs it too.
         json images = json::array();
         json textures = json::array();
         json samplers = json::array();
@@ -190,19 +195,25 @@ bool exportGLB(const TreeModel& model, const std::string& path, std::string& err
             textures.push_back({{"sampler", ensureSampler(wrap)}, {"source", image}});
             return texture;
         };
-        const int barkTexture = hasWood ? embedTexture(model.barkTex, model.barkTexW, model.barkTexH,
-                                                       "BarkAlbedo", kWrapRepeat) : -1;
-        const int leafTexture = hasLeaf ? embedTexture(model.leafTex, model.leafTexW, model.leafTexH,
-                                                       "LeafAtlas", kWrapClampToEdge) : -1;
+        const bool wantLeafTex = hasLeaf || (hasWood && model.woodUsesLeafTex);
+        const bool wantBarkTex = hasWood && !model.woodUsesLeafTex;
+        const int barkTexture = wantBarkTex ? embedTexture(model.barkTex, model.barkTexW, model.barkTexH,
+                                                           "BarkAlbedo", kWrapRepeat) : -1;
+        const int leafTexture = wantLeafTex ? embedTexture(model.leafTex, model.leafTexW, model.leafTexH,
+                                                           "LeafAtlas", kWrapClampToEdge) : -1;
+        const int cutTexture = hasCut ? embedTexture(model.cutTex, model.cutTexW, model.cutTexH,
+                                                     "CutWoodAlbedo", kWrapClampToEdge) : -1;
 
-        json barkMaterial = {
-            {"name", "Bark"},
+        json woodMaterial = {
+            {"name", model.woodUsesLeafTex ? "Stems" : "Bark"},
             {"doubleSided", true},
             {"pbrMetallicRoughness", {{"baseColorFactor", {1.0f, 1.0f, 1.0f, 1.0f}},
-                                      {"metallicFactor", 0.0f}, {"roughnessFactor", 0.92f}}}
+                                      {"metallicFactor", 0.0f},
+                                      {"roughnessFactor", model.woodUsesLeafTex ? 0.86f : 0.92f}}}
         };
-        if (barkTexture >= 0)
-            barkMaterial["pbrMetallicRoughness"]["baseColorTexture"] = {{"index", barkTexture}};
+        const int woodTexture = model.woodUsesLeafTex ? leafTexture : barkTexture;
+        if (woodTexture >= 0)
+            woodMaterial["pbrMetallicRoughness"]["baseColorTexture"] = {{"index", woodTexture}};
         json leafMaterial = {
             {"name", "Leaves"},
             {"doubleSided", true},
@@ -214,30 +225,48 @@ bool exportGLB(const TreeModel& model, const std::string& path, std::string& err
             leafMaterial["alphaMode"] = "MASK";
             leafMaterial["alphaCutoff"] = 0.5f;
         }
+        json cutMaterial = {
+            {"name", "CutWood"},
+            {"doubleSided", true},
+            {"pbrMetallicRoughness", {{"baseColorFactor", {1.0f, 1.0f, 1.0f, 1.0f}},
+                                      {"metallicFactor", 0.0f}, {"roughnessFactor", 0.9f}}}
+        };
+        if (cutTexture >= 0)
+            cutMaterial["pbrMetallicRoughness"]["baseColorTexture"] = {{"index", cutTexture}};
         json materials = json::array();
-        int woodMaterial = -1, leafMaterialIndex = -1;
+        int woodMaterialIndex = -1, leafMaterialIndex = -1, cutMaterialIndex = -1;
         if (hasWood) {
-            woodMaterial = static_cast<int>(materials.size());
-            materials.push_back(barkMaterial);
+            woodMaterialIndex = static_cast<int>(materials.size());
+            materials.push_back(woodMaterial);
         }
         if (hasLeaf) {
             leafMaterialIndex = static_cast<int>(materials.size());
             materials.push_back(leafMaterial);
         }
+        if (hasCut) {
+            cutMaterialIndex = static_cast<int>(materials.size());
+            materials.push_back(cutMaterial);
+        }
 
         json meshes = json::array();
-        int woodMesh = -1, leafMesh = -1;
+        int woodMesh = -1, leafMesh = -1, cutMesh = -1;
         if (hasWood) {
             woodMesh = static_cast<int>(meshes.size());
             meshes.push_back({{"name", "Wood"},
-                              {"primitives", json::array({buildPrimitive(buf, model.wood, woodMaterial,
-                                                                         barkTexture >= 0)})}});
+                              {"primitives", json::array({buildPrimitive(buf, model.wood, woodMaterialIndex,
+                                                                         woodTexture >= 0)})}});
         }
         if (hasLeaf) {
             leafMesh = static_cast<int>(meshes.size());
             meshes.push_back({{"name", "Foliage"},
                               {"primitives", json::array({buildPrimitive(buf, model.foliage, leafMaterialIndex,
                                                                          leafTexture >= 0)})}});
+        }
+        if (hasCut) {
+            cutMesh = static_cast<int>(meshes.size());
+            meshes.push_back({{"name", "CutWood"},
+                              {"primitives", json::array({buildPrimitive(buf, model.cutWood, cutMaterialIndex,
+                                                                         cutTexture >= 0)})}});
         }
 
         json extras = {{"generator", "treegen-cpp"}, {"recipe", json::parse(recipeToJson(model.recipe))}};
@@ -258,6 +287,10 @@ bool exportGLB(const TreeModel& model, const std::string& path, std::string& err
         if (leafMesh >= 0) {
             children.push_back(static_cast<int>(nodes.size()));
             nodes.push_back({{"name", "Foliage"}, {"mesh", leafMesh}});
+        }
+        if (cutMesh >= 0) {
+            children.push_back(static_cast<int>(nodes.size()));
+            nodes.push_back({{"name", "CutWood"}, {"mesh", cutMesh}});
         }
         if (!children.empty()) nodes[0]["children"] = children;
 

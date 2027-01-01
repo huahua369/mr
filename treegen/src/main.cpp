@@ -555,9 +555,12 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
     const std::vector<uint8_t>& barkTex, const std::vector<uint8_t>& barkAuxTex,
     const std::vector<uint8_t>& barkHeightTex, int barkW, int barkH,
     const std::vector<uint8_t>& leafTex, int leafW, int leafH,
-    const glm::vec4& underside, const glm::vec4& material, float height) {
+    const glm::vec4& underside, const glm::vec4& material, float height,
+    const Mesh& cutWood = Mesh{}, const std::vector<uint8_t>& cutTex = {},
+    int cutW = 0, int cutH = 0, bool woodLeafAtlas = false) {
     mr::VegetationMesh out;
-    auto append = [&out](const Mesh& m, bool leaf, bool bark, bool useLeaf) {
+    auto append = [&out](const Mesh& m, bool leaf, bool bark, bool useLeaf, bool useCut) {
+        if (m.indices.empty()) return;
         const uint32_t base = static_cast<uint32_t>(out.vertices.size());
         out.vertices.reserve(out.vertices.size() + m.vertices.size());
         for (const Vertex& v : m.vertices) {
@@ -573,10 +576,12 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
         const uint32_t indexOffset = static_cast<uint32_t>(out.indices.size());
         out.indices.reserve(out.indices.size() + m.indices.size());
         for (uint32_t idx : m.indices) out.indices.push_back(base + idx);
-        out.draws.push_back({ indexOffset, static_cast<uint32_t>(m.indices.size()), leaf, bark, useLeaf });
+        out.draws.push_back({ indexOffset, static_cast<uint32_t>(m.indices.size()), leaf, bark, useLeaf, useCut });
     };
-    append(wood, false, !barkTex.empty(), false);
-    append(foliage, true, false, !leafTex.empty());
+    // 草本植株没有树皮：没给树皮贴图但给了植株图集时，茎管（wood）采样图集
+    append(wood, false, !barkTex.empty(), woodLeafAtlas && !leafTex.empty(), false);
+    append(cutWood, false, false, false, true);
+    append(foliage, true, false, !leafTex.empty(), false);
     out.barkTex = barkTex;
     out.barkAuxTex = barkAuxTex;
     out.barkHeightTex = barkHeightTex;
@@ -585,6 +590,9 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
     out.leafTex = leafTex;
     out.leafWidth = static_cast<uint32_t>(leafW);
     out.leafHeight = static_cast<uint32_t>(leafH);
+    out.cutTex = cutTex;
+    out.cutWidth = static_cast<uint32_t>(cutW);
+    out.cutHeight = static_cast<uint32_t>(cutH);
     out.underside = underside;
     out.material = material;
     out.height = height;
@@ -633,7 +641,8 @@ static void rebuildSceneGeometry(AppState& app) {
         mr::VegetationMesh vm = toVegetationMesh(data.wood, data.foliage,
             data.barkTex, data.barkAuxTex, data.barkHeightTex, data.barkW, data.barkH,
             data.leafTex, data.leafW, data.leafH, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
-            glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth), data.height);
+            glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth), data.height,
+            data.cutWood, data.cutTex, data.cutW, data.cutH, false);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "原生树体上传失败: " + error);
             return;
@@ -671,7 +680,8 @@ static void rebuildSceneGeometry(AppState& app) {
         LeafAtlasEntry& leaf = plantAtlasFor(app.plantDir, app.plant.recipe.name);
         mr::VegetationMesh vm = toVegetationMesh(app.plant.wood, app.plant.foliage,
             {}, {}, {}, 0, 0, leaf.data, leaf.w, leaf.h, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
-            glm::vec4(1.0f, 0.57f, 1.26f, 0.88f), app.plant.recipe.height);
+            glm::vec4(1.0f, 0.57f, 1.26f, 0.88f), app.plant.recipe.height,
+            Mesh{}, {}, 0, 0, true);
         if (!app.renderer->setVegetationMesh(vm, error)) {
             notify(app, "植株上传失败: " + error);
             return;
@@ -751,6 +761,7 @@ static void exportCurrent(AppState& app) {
         proxy.recipe.seed = nativeSeedOf(app);
         proxy.recipe.height = nativeHeightOf(app);
         proxy.wood = app.nativeData.wood;
+        proxy.cutWood = app.nativeData.cutWood;
         proxy.foliage = app.nativeData.foliage;
         proxy.barkTex = app.nativeData.barkTex;
         proxy.barkTexW = app.nativeData.barkW;
@@ -758,6 +769,9 @@ static void exportCurrent(AppState& app) {
         proxy.leafTex = app.nativeData.leafTex;
         proxy.leafTexW = app.nativeData.leafW;
         proxy.leafTexH = app.nativeData.leafH;
+        proxy.cutTex = app.nativeData.cutTex;
+        proxy.cutTexW = app.nativeData.cutW;
+        proxy.cutTexH = app.nativeData.cutH;
         ok = exportGLB(proxy, path, error);
     } else if (app.plantMode) {
         TreeModel proxy;
@@ -768,6 +782,7 @@ static void exportCurrent(AppState& app) {
         proxy.leafTex = leaf.data;
         proxy.leafTexW = leaf.w;
         proxy.leafTexH = leaf.h;
+        proxy.woodUsesLeafTex = true; // 草本植株无树皮：茎管采样植株图集
         ok = exportGLB(proxy, path, error);
     } else {
         TreeModel model = generateTree(app.recipe, 1.0f);

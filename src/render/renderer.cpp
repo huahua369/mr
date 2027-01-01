@@ -6822,60 +6822,103 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
         clearVegetationMesh();
         return false;
     }
-    const Uint32 kHalf = 512;
-    if ((mesh.barkWidth && mesh.barkHeight) || (mesh.leafWidth && mesh.leafHeight)) {
-        std::vector<std::uint8_t> atlas(static_cast<std::size_t>(kHalf) * kHalf * 2u * 4u, 255);
-        auto blit = [&](const std::vector<std::uint8_t>& src, Uint32 w, Uint32 h, Uint32 yOff) {
-            if (!w || !h || src.size() < static_cast<std::size_t>(w) * h * 4u) return;
-            const Uint32 copyW = std::min(w, kHalf), copyH = std::min(h, kHalf);
-            for (Uint32 y = 0; y < copyH; ++y)
-                std::memcpy(atlas.data() + (static_cast<std::size_t>(yOff + y) * kHalf) * 4u,
-                            src.data() + static_cast<std::size_t>(y) * w * 4u,
-                            static_cast<std::size_t>(copyW) * 4u);
+    // Three-band atlas: band 0 leaf / plant atlas, band 1 bark albedo (+ POM
+    // height in alpha), band 2 cut-end ring pictures. Companion aux atlas keeps
+    // bark normal.xy / roughness / AO in band 1; the other bands stay neutral.
+    constexpr Uint32 kBand = 512;
+    constexpr Uint32 kBandCount = 3;
+    const Uint32 kAtlasH = kBand * kBandCount;
+    if ((mesh.barkWidth && mesh.barkHeight) || (mesh.leafWidth && mesh.leafHeight) ||
+        (mesh.cutWidth && mesh.cutHeight)) {
+        std::vector<std::uint8_t> atlas(static_cast<std::size_t>(kBand) * kAtlasH * 4u, 255);
+        // Bilinear resample into one 512x512 band so 128/256/1024/2048 sources
+        // keep their 0..1 UV mapping instead of being cropped.
+        auto blitBand = [&](std::vector<std::uint8_t>& dst, const std::vector<std::uint8_t>& src,
+                            Uint32 sw, Uint32 sh, Uint32 band) {
+            if (!sw || !sh || src.size() < static_cast<std::size_t>(sw) * sh * 4u) return;
+            const std::size_t base = static_cast<std::size_t>(band) * kBand * kBand * 4u;
+            if (sw == kBand && sh == kBand) {
+                std::memcpy(dst.data() + base, src.data(), static_cast<std::size_t>(kBand) * kBand * 4u);
+                return;
+            }
+            for (Uint32 y = 0; y < kBand; ++y) {
+                const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(sh) / kBand - 0.5f;
+                const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, static_cast<int>(sh) - 1);
+                const int y1 = std::min(y0 + 1, static_cast<int>(sh) - 1);
+                const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+                for (Uint32 x = 0; x < kBand; ++x) {
+                    const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(sw) / kBand - 0.5f;
+                    const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, static_cast<int>(sw) - 1);
+                    const int x1 = std::min(x0 + 1, static_cast<int>(sw) - 1);
+                    const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                    const std::uint8_t* p00 = src.data() + (static_cast<std::size_t>(y0) * sw + x0) * 4u;
+                    const std::uint8_t* p10 = src.data() + (static_cast<std::size_t>(y0) * sw + x1) * 4u;
+                    const std::uint8_t* p01 = src.data() + (static_cast<std::size_t>(y1) * sw + x0) * 4u;
+                    const std::uint8_t* p11 = src.data() + (static_cast<std::size_t>(y1) * sw + x1) * 4u;
+                    std::uint8_t* o = dst.data() + base + (static_cast<std::size_t>(y) * kBand + x) * 4u;
+                    for (int c = 0; c < 4; ++c) {
+                        const float top = static_cast<float>(p00[c]) +
+                                          (static_cast<float>(p10[c]) - p00[c]) * fx;
+                        const float bot = static_cast<float>(p01[c]) +
+                                          (static_cast<float>(p11[c]) - p01[c]) * fx;
+                        o[c] = static_cast<std::uint8_t>(
+                            std::clamp(top + (bot - top) * fy + 0.5f, 0.0f, 255.0f));
+                    }
+                }
+            }
         };
-        blit(mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 0);
-        blit(mesh.barkTex, mesh.barkWidth, mesh.barkHeight, kHalf);
-        // POM height rides in the bark-half alpha channel (unused once alphaTest=0).
-        if (!mesh.barkHeightTex.empty() && mesh.barkWidth && mesh.barkHeight) {
-            const Uint32 copyW = std::min(mesh.barkWidth, kHalf);
-            const Uint32 copyH = std::min(mesh.barkHeight, kHalf);
-            for (Uint32 y = 0; y < copyH; ++y) {
-                for (Uint32 x = 0; x < copyW; ++x) {
-                    atlas[((static_cast<std::size_t>(kHalf + y) * kHalf) + x) * 4u + 3u] =
-                        mesh.barkHeightTex[static_cast<std::size_t>(y) * mesh.barkWidth + x];
+        blitBand(atlas, mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 0);
+        blitBand(atlas, mesh.barkTex, mesh.barkWidth, mesh.barkHeight, 1);
+        blitBand(atlas, mesh.cutTex, mesh.cutWidth, mesh.cutHeight, 2);
+        // POM height rides in the bark band's alpha channel (unused once alphaTest=0).
+        if (!mesh.barkHeightTex.empty() && mesh.barkWidth && mesh.barkHeight &&
+            mesh.barkHeightTex.size() >= static_cast<std::size_t>(mesh.barkWidth) * mesh.barkHeight) {
+            const Uint32 sw = mesh.barkWidth, sh = mesh.barkHeight;
+            for (Uint32 y = 0; y < kBand; ++y) {
+                const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(sh) / kBand - 0.5f;
+                const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, static_cast<int>(sh) - 1);
+                const int y1 = std::min(y0 + 1, static_cast<int>(sh) - 1);
+                const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+                for (Uint32 x = 0; x < kBand; ++x) {
+                    const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(sw) / kBand - 0.5f;
+                    const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, static_cast<int>(sw) - 1);
+                    const int x1 = std::min(x0 + 1, static_cast<int>(sw) - 1);
+                    const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                    const float h00 = mesh.barkHeightTex[static_cast<std::size_t>(y0) * sw + x0];
+                    const float h10 = mesh.barkHeightTex[static_cast<std::size_t>(y0) * sw + x1];
+                    const float h01 = mesh.barkHeightTex[static_cast<std::size_t>(y1) * sw + x0];
+                    const float h11 = mesh.barkHeightTex[static_cast<std::size_t>(y1) * sw + x1];
+                    const float top = h00 + (h10 - h00) * fx;
+                    const float bot = h01 + (h11 - h01) * fx;
+                    const float h = std::clamp(top + (bot - top) * fy + 0.5f, 0.0f, 255.0f);
+                    atlas[((static_cast<std::size_t>(kBand + y) * kBand) + x) * 4u + 3u] =
+                        static_cast<std::uint8_t>(h);
                 }
             }
         }
         if (!device_->createTextureWithPixels(
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                kHalf,
-                kHalf * 2u,
+                kBand,
+                kAtlasH,
                 atlas.data(),
                 vegetationAtlas_,
                 error)) {
             clearVegetationMesh();
             return false;
         }
-        // Companion atlas: lower half = bark aux (normal.xy, roughness, AO);
-        // upper half stays a neutral flat normal so sampling never leaves range.
-        std::vector<std::uint8_t> auxAtlas(static_cast<std::size_t>(kHalf) * kHalf * 2u * 4u, 255);
+        // Companion atlas: band 1 = bark aux (normal.xy, roughness, AO); the
+        // leaf and cut bands stay a neutral flat normal.
+        std::vector<std::uint8_t> auxAtlas(static_cast<std::size_t>(kBand) * kAtlasH * 4u, 255);
         for (std::size_t p = 0; p < auxAtlas.size(); p += 4u) {
             auxAtlas[p] = 128u; auxAtlas[p + 1] = 128u; auxAtlas[p + 2] = 255u; auxAtlas[p + 3] = 255u;
         }
-        if (!mesh.barkAuxTex.empty()) {
-            const Uint32 aw = mesh.barkWidth, ah = mesh.barkHeight;
-            const Uint32 copyW = std::min(aw, kHalf), copyH = std::min(ah, kHalf);
-            for (Uint32 y = 0; y < copyH; ++y)
-                std::memcpy(auxAtlas.data() + (static_cast<std::size_t>(kHalf + y) * kHalf) * 4u,
-                            mesh.barkAuxTex.data() + static_cast<std::size_t>(y) * aw * 4u,
-                            static_cast<std::size_t>(copyW) * 4u);
-        }
+        blitBand(auxAtlas, mesh.barkAuxTex, mesh.barkWidth, mesh.barkHeight, 1);
         if (!device_->createTextureWithPixels(
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                kHalf,
-                kHalf * 2u,
+                kBand,
+                kAtlasH,
                 auxAtlas.data(),
                 vegetationAux_,
                 error)) {
@@ -6958,6 +7001,8 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         uniformsPS.cameraPosition = frameVS.cameraPosition;
         uniformsPS.underColour = vegetationUnderside_;
         uniformsPS.materialParams = vegetationMaterial_;
+        uniformsPS.channelFlags = glm::vec4(
+            draw.useCut && vegetationAtlas_ ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
         SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
         SDL_PushGPUFragmentUniformData(command, 0, &uniformsPS, sizeof(uniformsPS));
         SDL_DrawGPUIndexedPrimitives(renderPass, draw.indexCount, 1, draw.indexOffset, 0, 0);

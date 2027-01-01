@@ -64,7 +64,10 @@ struct NativeGrowParams {
 
 // Everything needed to render a native plant in mr's vegetation channel.
 struct NativePlantData {
-    Mesh wood;    // is_leaf == 0 parts (main wood + any sawn / broken ends)
+    Mesh wood;    // is_leaf == 0 parts sharing the main bark picture
+    // is_leaf == 0 parts carrying a picture of their own (sawn / broken limb
+    // ends from habits such as dead, charred, lightning, storm, pollarded)
+    Mesh cutWood;
     Mesh foliage; // is_leaf == 1 parts
     std::vector<uint8_t> barkTex;     // RGBA8 sRGB albedo (first wood part)
     std::vector<uint8_t> barkAuxTex;  // RGBA8 linear: r/g = normal x/y, b = roughness, a = AO
@@ -72,6 +75,8 @@ struct NativePlantData {
     int barkW = 0, barkH = 0;
     std::vector<uint8_t> leafTex; // RGBA8 sRGB + coverage alpha (first leaf part)
     int leafW = 0, leafH = 0;
+    std::vector<uint8_t> cutTex;  // RGBA8 sRGB (first extra wood part: ring atlas)
+    int cutW = 0, cutH = 0;
     uint32_t partCount = 0;
     uint32_t woodParts = 0;
     float height = 1.0f;

@@ -221,6 +221,14 @@ struct TreeModel {
     std::vector<unsigned char> leafTex;
     int leafTexW = 0;
     int leafTexH = 0;
+    // 草本植株没有树皮：茎管（wood）采样植株图集（leafTex）而非树皮贴图
+    bool woodUsesLeafTex = false;
+    // 断枝/截顶端面（原生 habit = dead/charred/lightning/storm/pollarded 等）：
+    // 上游把它们放在独立部件里并自带年轮贴图，导出时单独成网格与材质
+    Mesh cutWood;
+    std::vector<unsigned char> cutTex;
+    int cutTexW = 0;
+    int cutTexH = 0;
     size_t triangleCount() const noexcept { return wood.triangleCount() + foliage.triangleCount(); }
 };
 

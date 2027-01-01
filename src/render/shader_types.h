@@ -46,8 +46,9 @@ struct VegetationFramePS
     glm::vec4 cameraPosition;
     glm::vec4 underColour;    // rgb: underside colour, w: undersideMix
     glm::vec4 materialParams; // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
+    glm::vec4 channelFlags;   // x: useCut (third atlas band: cut-end rings)
 };
-static_assert(sizeof(VegetationFramePS) == 144, "VegetationFramePS drifted from 144 B");
+static_assert(sizeof(VegetationFramePS) == 160, "VegetationFramePS drifted from 160 B");
 
 // Sprite batch vertex uniform (M13-01 E1). right and up are the camera basis
 // of the view that records the frame, so a viewport's sprite batch faces that

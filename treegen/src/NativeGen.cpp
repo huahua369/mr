@@ -46,9 +46,57 @@ bool convertPlant(const tg_recipe* recipe, tg_plant* plant, NativePlantData& out
         if (tg_plant_part(plant, pi, &part) != TG_OK) continue;
         const bool leaf = part.is_leaf != 0;
         if (!leaf) ++out.woodParts;
-        Mesh& dst = leaf ? out.foliage : out.wood;
-        const uint32_t base = static_cast<uint32_t>(dst.vertices.size());
-        dst.vertices.reserve(dst.vertices.size() + part.vertex_count);
+
+        const uint32_t w = part.colour.width, h = part.colour.height;
+        const bool hasImage = w && h && part.colour.texels;
+        // Upstream emits one bark picture and one leaf picture for the plant;
+        // any further wood part (the sawn/broken ends of lopped limbs from
+        // habits like dead, charred, lightning, storm or pollarded) carries a
+        // ring picture of its own and must stay a separate mesh + texture.
+        Mesh* dst = nullptr;
+        if (leaf) {
+            if (hasImage && out.leafTex.empty()) {
+                out.leafW = static_cast<int>(w);
+                out.leafH = static_cast<int>(h);
+                out.leafTex.assign(part.colour.texels, part.colour.texels + static_cast<size_t>(w) * h * 4u);
+            }
+            dst = &out.foliage;
+        } else if (hasImage && out.barkTex.empty()) {
+            const size_t texels = static_cast<size_t>(w) * h;
+            out.barkW = static_cast<int>(w);
+            out.barkH = static_cast<int>(h);
+            out.barkTex.assign(part.colour.texels, part.colour.texels + texels * 4u);
+            out.barkAuxTex.resize(texels * 4u);
+            out.barkHeightTex.resize(texels);
+            const bool hasNormal = part.normal.texels && part.normal.width == w && part.normal.height == h;
+            const bool hasOrm = part.orm.texels && part.orm.width == w && part.orm.height == h;
+            for (size_t i = 0; i < texels; ++i) {
+                const uint8_t* nm = hasNormal ? part.normal.texels + i * 4u : nullptr;
+                const uint8_t* om = hasOrm ? part.orm.texels + i * 4u : nullptr;
+                out.barkAuxTex[i * 4u + 0u] = nm ? nm[0] : 128u; // normal x
+                out.barkAuxTex[i * 4u + 1u] = nm ? nm[1] : 128u; // normal y
+                out.barkAuxTex[i * 4u + 2u] = om ? om[1] : 255u; // roughness (orm.g)
+                out.barkAuxTex[i * 4u + 3u] = om ? om[0] : 255u; // occlusion (orm.r)
+                out.barkHeightTex[i] = om ? om[3] : 255u;        // height (orm.a)
+            }
+            dst = &out.wood;
+        } else if (hasImage &&
+                   !(static_cast<int>(w) == out.barkW && static_cast<int>(h) == out.barkH &&
+                     std::memcmp(part.colour.texels, out.barkTex.data(),
+                                 static_cast<size_t>(w) * h * 4u) == 0)) {
+            if (out.cutTex.empty()) {
+                out.cutW = static_cast<int>(w);
+                out.cutH = static_cast<int>(h);
+                out.cutTex.assign(part.colour.texels, part.colour.texels + static_cast<size_t>(w) * h * 4u);
+            }
+            dst = &out.cutWood;
+        } else {
+            dst = &out.wood;
+        }
+
+        Mesh& target = *dst;
+        const uint32_t base = static_cast<uint32_t>(target.vertices.size());
+        target.vertices.reserve(target.vertices.size() + part.vertex_count);
         for (uint32_t i = 0; i < part.vertex_count; ++i) {
             Vertex v;
             v.pos = Vec3(part.positions[i * 3u], part.positions[i * 3u + 1u], part.positions[i * 3u + 2u]);
@@ -60,39 +108,12 @@ bool convertPlant(const tg_recipe* recipe, tg_plant* plant, NativePlantData& out
             v.wind = Vec4(0.0f);
             v.hang = Vec4(0.0f);
             v.skin = 0.0f; // mature bark: POM / detail enabled
-            dst.vertices.push_back(v);
+            target.vertices.push_back(v);
             if (v.pos.y > maxY) maxY = v.pos.y;
         }
-        dst.indices.reserve(dst.indices.size() + part.index_count);
+        target.indices.reserve(target.indices.size() + part.index_count);
         for (uint32_t i = 0; i < part.index_count; ++i)
-            dst.indices.push_back(base + part.indices[i]);
-
-        const uint32_t w = part.colour.width, h = part.colour.height;
-        if (w && h && part.colour.texels) {
-            if (!leaf && out.barkTex.empty()) {
-                const size_t texels = static_cast<size_t>(w) * h;
-                out.barkW = static_cast<int>(w);
-                out.barkH = static_cast<int>(h);
-                out.barkTex.assign(part.colour.texels, part.colour.texels + texels * 4u);
-                out.barkAuxTex.resize(texels * 4u);
-                out.barkHeightTex.resize(texels);
-                const bool hasNormal = part.normal.texels && part.normal.width == w && part.normal.height == h;
-                const bool hasOrm = part.orm.texels && part.orm.width == w && part.orm.height == h;
-                for (size_t i = 0; i < texels; ++i) {
-                    const uint8_t* nm = hasNormal ? part.normal.texels + i * 4u : nullptr;
-                    const uint8_t* om = hasOrm ? part.orm.texels + i * 4u : nullptr;
-                    out.barkAuxTex[i * 4u + 0u] = nm ? nm[0] : 128u; // normal x
-                    out.barkAuxTex[i * 4u + 1u] = nm ? nm[1] : 128u; // normal y
-                    out.barkAuxTex[i * 4u + 2u] = om ? om[1] : 255u; // roughness (orm.g)
-                    out.barkAuxTex[i * 4u + 3u] = om ? om[0] : 255u; // occlusion (orm.r)
-                    out.barkHeightTex[i] = om ? om[3] : 255u;        // height (orm.a)
-                }
-            } else if (leaf && out.leafTex.empty()) {
-                out.leafW = static_cast<int>(w);
-                out.leafH = static_cast<int>(h);
-                out.leafTex.assign(part.colour.texels, part.colour.texels + static_cast<size_t>(w) * h * 4u);
-            }
-        }
+            target.indices.push_back(base + part.indices[i]);
     }
 
     out.height = recipeHeight > 0.0 ? static_cast<float>(recipeHeight) : (maxY > 0.0f ? maxY : 1.0f);
