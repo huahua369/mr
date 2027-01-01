@@ -2479,6 +2479,10 @@ int main(int argc, char** argv) {
     app.shapeNativePane = shapeNative;
     vgui_widget* matNative = makePane(matPage);
     app.matNativePane = matNative;
+    // 原生物种参数很多，顶部同样提供折叠/恢复默认入口（此前 onResetPreset 有 nativeMode 分支但没有按钮可达）
+    vgui_widget* btnCollapseNative = nullptr;
+    vgui_widget* btnResetNative = nullptr;
+    addActionRow(shapeNative, "全部折叠", "恢复原生配方", &btnCollapseNative, &btnResetNative);
     {
         auto sectionFor = [](vgui_widget* parent, const char* title, bool open) -> Section* {
             addSection(parent, title, open);
@@ -2605,7 +2609,7 @@ int main(int argc, char** argv) {
     finalizeCaptionWidth();
     syncAllParams(app);
     updateModePanes(app);
-    vgui_widget_on_event(btnCollapse, [](vgui_widget*, const vgui_event* e, void* user) {
+    auto onCollapseAll = [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
         bool anyOpen = false;
@@ -2618,7 +2622,9 @@ int main(int argc, char** argv) {
             updateSectionHeader(s);
         }
         notify(*app, anyOpen ? "已折叠全部分组" : "已展开全部分组");
-    }, &app);
+    };
+    vgui_widget_on_event(btnCollapse, onCollapseAll, &app);
+    vgui_widget_on_event(btnCollapseNative, onCollapseAll, &app);
     auto onResetPreset = [](vgui_widget*, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
         auto* app = static_cast<AppState*>(user);
@@ -2638,6 +2644,7 @@ int main(int argc, char** argv) {
     };
     vgui_widget_on_event(btnReset, onResetPreset, &app);
     vgui_widget_on_event(btnResetPlant, onResetPreset, &app);
+    vgui_widget_on_event(btnResetNative, onResetPreset, &app);
 
     app.statusLabel = vgui_widget_add(root, VGUI_LABEL, "就绪");
     vgui_widget_set_size(app.statusLabel, 1200, gRowH);
