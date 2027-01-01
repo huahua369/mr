@@ -1937,6 +1937,40 @@ static std::string nativeKindOf(const std::string& name) {
     return "";
 }
 
+// 固定宽度按钮注册表：英文文本比中文宽，切语言后按当前文本自适应加宽防止溢出。
+// registerFitButton 在创建按钮时登记（minW 为中文下的原始宽度），refitButtons 在切语言后统一重测。
+struct FitButton { vgui_widget* w; float minW; float h; float padX; };
+static std::vector<FitButton> gFitButtons;
+static void registerFitButton(vgui_widget* w, float minW, float h, float padX) {
+    if (w) gFitButtons.push_back({w, minW, h, padX});
+}
+static void refitButtons() {
+    for (const FitButton& fb : gFitButtons) {
+        if (!fb.w) continue;
+        vgui_context* ctx = vgui_widget_get_context(fb.w);
+        const float scale = ctx ? std::max(vgui_context_get_ui_scale(ctx), 0.01f) : 1.0f;
+        const char* t = vgui_widget_get_text(fb.w);
+        const float need = t && *t
+            ? std::ceil(vgui_widget_measure_text(fb.w, t) / scale) + fb.padX * 2.0f
+            : fb.minW;
+        vgui_widget_set_size(fb.w, std::max(fb.minW, need), fb.h);
+    }
+    // 参数下拉按钮：按当前语言重测所有选项的最宽标签（含下拉箭头与左右 padding），更新最小宽度
+    for (auto& c : gChoices) {
+        if (!c.button || c.labels.empty()) continue;
+        vgui_context* ctx = vgui_widget_get_context(c.button);
+        const float scale = ctx ? std::max(vgui_context_get_ui_scale(ctx), 0.01f) : 1.0f;
+        float widestLabel = 0.0f;
+        for (const auto& l : c.labels) {
+            const std::string t = std::string(tr(l.c_str())) + "  ▼";
+            widestLabel = std::max(widestLabel, std::ceil(vgui_widget_measure_text(c.button, t.c_str()) / scale));
+        }
+        const float minBtnW = std::max(120.0f, widestLabel + 24.0f);
+        vgui_widget_set_min_size(c.button, minBtnW, gRowH);
+        if (minBtnW > 180.0f) vgui_widget_set_size(c.button, minBtnW, gRowH);
+    }
+}
+
 // 细分类型：目录顺序与 tg_species_name 一致，按名称查表得到上游真实类型
 static std::string nativeTypeOf(const std::string& name) {
     const auto& catalog = nativeSpeciesCatalog();
@@ -2227,6 +2261,7 @@ static void applyLanguageTexts(AppState& app) {
         vgui_widget_set_text(app.btnLang, i18nEn() ? "English  ▼" : "简体中文  ▼");
     }
     updateFilterChips(app);   // 芯片文本
+    refitButtons();           // 固定宽度按钮与参数下拉按钮按新语言文本自适应加宽
     syncAllParams(app);       // 花果提示行
     finalizeCaptionWidth();   // 英文标签宽度可能不同，重测统一列宽
     refreshLibrary(app);      // 列表条目（细分类型/预设中文名随语言变化）
@@ -2397,13 +2432,16 @@ int main(int argc, char** argv) {
     vgui_widget_set_text_key(btnSeed, "随机种子");
     vgui_widget_set_size(btnSeed, 84, toolH);
     vgui_widget_set_padding(btnSeed, 8, 2, 8, 2);
+    registerFitButton(btnSeed, 84, toolH, 8);
     vgui_widget* btnGlb = vgui_widget_add(toolbar, VGUI_BUTTON, tr("导出 GLB"));
     vgui_widget_set_text_key(btnGlb, "导出 GLB");
     vgui_widget_set_size(btnGlb, 84, toolH);
     vgui_widget_set_padding(btnGlb, 8, 2, 8, 2);
+    registerFitButton(btnGlb, 84, toolH, 8);
     app.btnLang = vgui_widget_add(toolbar, VGUI_BUTTON, i18nEn() ? "English  ▼" : "简体中文  ▼");
     vgui_widget_set_size(app.btnLang, 104, toolH);
     vgui_widget_set_padding(app.btnLang, 8, 2, 8, 2);
+    registerFitButton(app.btnLang, 104, toolH, 8);
     // 语言下拉菜单：语言名固定用各自语言书写，不经过翻译表
     app.langMenu = vgui_widget_create(ui, VGUI_MENU, nullptr);
     {
@@ -2522,10 +2560,12 @@ int main(int argc, char** argv) {
         vgui_widget_set_text_key(a, leftText);
         vgui_widget_set_size(a, 170, gRowH + 4.0f);
         vgui_widget_set_padding(a, 8, 2, 8, 2);
+        registerFitButton(a, 170, gRowH + 4.0f, 8);
         vgui_widget* b = vgui_widget_add(row, VGUI_BUTTON, rightText);
         vgui_widget_set_text_key(b, rightText);
         vgui_widget_set_size(b, 170, gRowH + 4.0f);
         vgui_widget_set_padding(b, 8, 2, 8, 2);
+        registerFitButton(b, 170, gRowH + 4.0f, 8);
         if (outLeft) *outLeft = a;
         if (outRight) *outRight = b;
     };
@@ -2670,6 +2710,7 @@ int main(int argc, char** argv) {
         vgui_widget_set_text_key(btnResetPlant, "恢复植株预设");
         vgui_widget_set_size(btnResetPlant, 200, gRowH + 4.0f);
         vgui_widget_set_padding(btnResetPlant, 8, 2, 8, 2);
+        registerFitButton(btnResetPlant, 200, gRowH + 4.0f, 8);
     }
     {
         vgui_widget* sec = addSection(shapePlant, "植株", true);
@@ -2895,15 +2936,18 @@ int main(int argc, char** argv) {
     app.footerWind = btnWind;
     vgui_widget_set_size(btnWind, 118, gRowH + 4.0f);
     vgui_widget_set_padding(btnWind, 8, 2, 8, 2);
+    registerFitButton(btnWind, 118, gRowH + 4.0f, 8);
     vgui_widget* btnGrid = vgui_widget_add(footer, VGUI_BUTTON, tr("网格: 开"));
     app.footerGrid = btnGrid;
     vgui_widget_set_size(btnGrid, 118, gRowH + 4.0f);
     vgui_widget_set_padding(btnGrid, 8, 2, 8, 2);
+    registerFitButton(btnGrid, 118, gRowH + 4.0f, 8);
     vgui_widget* btnFrame = vgui_widget_add(footer, VGUI_BUTTON, tr("重置视角"));
     app.footerFrame = btnFrame;
     vgui_widget_set_text_key(btnFrame, "重置视角");
     vgui_widget_set_size(btnFrame, 118, gRowH + 4.0f);
     vgui_widget_set_padding(btnFrame, 8, 2, 8, 2);
+    registerFitButton(btnFrame, 118, gRowH + 4.0f, 8);
     finalizeCaptionWidth();
     syncAllParams(app);
     updateModePanes(app);
