@@ -2822,7 +2822,11 @@ int main(int argc, char** argv) {
         view.enabled = true;
         view.fovY = glm::radians(45.0f);
         view.nearPlane = 0.05f;
-        view.farPlane = std::max(400.0f, (app.nativeMode ? nativeHeightOf(app) : app.recipe.height) * 12.0f);
+        // 内置植株的高度以 plant.recipe 为准（app.recipe.height 只是切换时拷了一次副本，
+        // 之后拉高植株不会同步）；原生模式读会话实时值，内置树种读当前配方。
+        const float camHeight = app.nativeMode ? nativeHeightOf(app)
+            : (app.plantMode ? app.plant.recipe.height : app.recipe.height);
+        view.farPlane = std::max(400.0f, camHeight * 12.0f);
         view.position = glm::vec3(eye.x, eye.y, eye.z);
         view.target = glm::vec3(app.orbitTarget.x, app.orbitTarget.y, app.orbitTarget.z);
         view.up = glm::vec3(0.0f, 1.0f, 0.0f);
