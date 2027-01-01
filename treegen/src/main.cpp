@@ -74,8 +74,9 @@ struct LodSlot {
     bool ready = false;
 };
 constexpr int kLodMeshLevels = 3;          // LOD 0 / 1 / 2 网格级
-constexpr int kLodLevels = 4;              // 含第 4 级「替代模型」（2 三角形广告牌）
+constexpr int kLodLevels = 4;              // 含第 4 级「替代模型」（八面体 8 面）
 constexpr int kLodImpostor = kLodLevels - 1;
+constexpr int kLodImpostorTriangles = 8;   // 八面体 8 面（4 方位 × 上/下）
 // 几何密度系数：LOD0 = 完整模型；LOD1/LOD2 逐级降低木质细分（ringRes/curveRes）
 // 与叶片密度（density）。原版 full 档的理论系数为 0.228 / 0.052，上游几何有
 // 0.25 的细分下限与叶片下限，这里取实测可达的 0.55 / 0.27（三角面约 55% / 27%）。
@@ -110,7 +111,7 @@ struct AppState {
     float windDir = 0.0f;         // 方向（度）
     float windFlutter = 1.0f;     // 叶片颤动倍率
     float windFlutterHz = 0.0f;   // 小蝶发率：颤动频率附加偏移（Hz，0=原频率）
-    // —— 网格 LOD（原版 Level of detail：网格级 0..2 + 2 三角形替代模型）——
+    // —— 网格 LOD（原版 Level of detail：网格级 0..2 + 八面体 8 面替代模型）——
     std::vector<LodSlot> lodSlots;   // 支持 LOD 时固定 kLodLevels 项；slots[0] 每次重建后就绪
     bool lodEligible = false;        // 当前模型支持多级 LOD（原生乔木/灌木、内置树种）
     int lodActive = 0;               // 自动/预览选择得到的当前层级（同时作滞回状态）
@@ -852,19 +853,25 @@ static const glm::vec3 kVegSkyColor(0.46f, 0.64f, 0.86f);
 static const glm::vec3 kVegGroundColor(0.22f, 0.26f, 0.19f);
 static const glm::vec3 kVegLightCal(0.68f, 0.58f, 0.47f);
 
-// 替代模型（原版 Impostor）：把 LOD0 网格按正面正交投影 CPU 光栅化成 RGBA 图集，
-// 渲染成 2 三角形相机朝向广告牌（高度 2 三角形与状态栏计数一致）。
+// 替代模型（八面体 8 面 Impostor）：把 LOD0 网格沿 8 个八分体视线方向正交光栅化，
+// 排成 4×2 子图（每格 128×256）存入 512×512 叶图集 band0；渲染时用 6 顶点 8 面
+// 八面体代理，按相机方位/俯仰选正面菱形并展开为面向相机的矩形，两三角形各取
+// 对应子图的半幅，拼出完整树视图。
 struct BakedImpostor {
-    int size = 0;
+    int size = 0;           // 单格宽（128），单格高 = size * 2（256）
+    int atlasWidth = 0;     // 4 * size = 512
+    int atlasHeight = 0;    // 2 * size * 2 = 512
     float halfExtent = 1.0f;
     float height = 1.0f;
     std::vector<uint8_t> rgba;
 };
 
-static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int size) {
+static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int cellWidth) {
     BakedImpostor img;
-    img.size = std::max(8, size);
-    img.rgba.assign(static_cast<size_t>(img.size) * img.size * 4u, 0);
+    img.size = std::max(16, cellWidth);
+    img.atlasWidth = img.size * 4;
+    img.atlasHeight = img.size * 4;
+    img.rgba.assign(static_cast<size_t>(img.atlasWidth) * img.atlasHeight * 4u, 0);
     if (mesh.vertices.empty() || mesh.indices.empty()) return img;
     float maxY = 0.0f, maxR = 0.0f;
     for (const mr::VegetationVertex& v : mesh.vertices) {
@@ -873,11 +880,10 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int si
     }
     img.height = std::max(maxY, 0.1f);
     img.halfExtent = std::max(std::max(maxR * 1.08f, img.height * 0.25f), 0.05f);
-    const int S = img.size;
-    auto proj = [&](const glm::vec3& p, float& sx, float& sy) {
-        sx = (p.x / (2.0f * img.halfExtent) + 0.5f) * static_cast<float>(S);
-        sy = (1.0f - p.y / img.height) * static_cast<float>(S);
-    };
+    const int cw = img.size, cellH = img.size * 2;
+    const int AW = img.atlasWidth;
+    const float halfV = img.height * 0.5f;
+    const glm::vec3 center(0.0f, img.height * 0.5f, 0.0f);
     // 光照模型与主渲染共用 kVeg* 常量（见文件上方）。
     // 线性空间均值：贴图按 sRGB（pow 2.2）解码后取 alpha 合格像素的平均色。
     auto avgTexLinear = [](const std::vector<uint8_t>& tex, uint32_t tw, uint32_t th,
@@ -907,8 +913,19 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int si
                                           glm::vec3(1.0f));
     // wood=true 走树皮枝干的 GGX 近似（ambient + N·L 直射 + lightCal 校准），
     // wood=false 走叶片/切面的 wrap 漫反射 + 透光近似，与植被着色器逐项对应。
-    auto raster = [&](uint32_t first, uint32_t count, float opacity,
-                      const glm::vec3& albedoAvg, bool wood) {
+    auto rasterView = [&](uint32_t first, uint32_t count, float opacity,
+                          const glm::vec3& albedoAvg, bool wood,
+                          const glm::vec3& right, const glm::vec3& upv,
+                          int col, int row) {
+        auto proj = [&](const glm::vec3& p, float& sx, float& sy) {
+            const glm::vec3 rel = p - center;
+            const float lx = glm::dot(rel, right) / (2.0f * img.halfExtent) + 0.5f;
+            const float ly = 0.5f - glm::dot(rel, upv) / (2.0f * halfV);
+            sx = static_cast<float>(col * cw) + lx * static_cast<float>(cw);
+            sy = static_cast<float>(row * cellH) + ly * static_cast<float>(cellH);
+        };
+        const int xLo = col * cw, xHi = (col + 1) * cw - 1;
+        const int yLo = row * cellH, yHi = (row + 1) * cellH - 1;
         for (uint32_t t = first; t + 2 < first + count; t += 3) {
             const mr::VegetationVertex& va = mesh.vertices[mesh.indices[t]];
             const mr::VegetationVertex& vb = mesh.vertices[mesh.indices[t + 1]];
@@ -919,10 +936,10 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int si
             proj(vc.position, cx, cy);
             const float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
             if (std::fabs(area) < 1e-6f) continue;
-            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({ ax, bx, cx }))));
-            const int x1 = std::min(S - 1, static_cast<int>(std::ceil(std::max({ ax, bx, cx }))));
-            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ ay, by, cy }))));
-            const int y1 = std::min(S - 1, static_cast<int>(std::ceil(std::max({ ay, by, cy }))));
+            const int x0 = std::max(xLo, static_cast<int>(std::floor(std::min({ ax, bx, cx }))));
+            const int x1 = std::min(xHi, static_cast<int>(std::ceil(std::max({ ax, bx, cx }))));
+            const int y0 = std::max(yLo, static_cast<int>(std::floor(std::min({ ay, by, cy }))));
+            const int y1 = std::min(yHi, static_cast<int>(std::ceil(std::max({ ay, by, cy }))));
             if (x0 > x1 || y0 > y1) continue;
             const float inv = 1.0f / area;
             const glm::vec3 albedo =
@@ -933,18 +950,18 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int si
             const float ndl = glm::dot(n, kVegSunDir);
             const glm::vec3 ambient =
                 glm::mix(kVegGroundColor, kVegSkyColor, 0.5f + 0.5f * n.y) * 0.45f;
-            glm::vec3 col;
+            glm::vec3 rgb;
             if (wood) {
-                col = albedo * (ambient + kVegSunColor * std::max(0.0f, ndl)) * kVegLightCal;
+                rgb = albedo * (ambient + kVegSunColor * std::max(0.0f, ndl)) * kVegLightCal;
             } else {
                 const float wrap = std::max(0.0f, (ndl + 0.35f) / 1.35f);
-                col = albedo * (ambient + kVegSunColor * wrap);
+                rgb = albedo * (ambient + kVegSunColor * wrap);
                 const float back = 0.098f * std::max(0.0f, -ndl);
-                col += glm::mix(albedo, glm::sqrt(glm::max(albedo, glm::vec3(0.0f))), 0.33f) *
+                rgb += glm::mix(albedo, glm::sqrt(glm::max(albedo, glm::vec3(0.0f))), 0.33f) *
                     kVegSunColor * back;
             }
             // 存 sRGB 编码字节，着色器按 pow 2.2 解码回线性。
-            col = glm::pow(glm::clamp(col, glm::vec3(0.0f), glm::vec3(1.0f)),
+            rgb = glm::pow(glm::clamp(rgb, glm::vec3(0.0f), glm::vec3(1.0f)),
                            glm::vec3(1.0f / 2.2f));
             for (int y = y0; y <= y1; ++y) {
                 for (int x = x0; x <= x1; ++x) {
@@ -954,14 +971,14 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int si
                     const float w1 = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv;
                     const float w2 = 1.0f - w0 - w1;
                     if (w0 < -0.002f || w1 < -0.002f || w2 < -0.002f) continue;
-                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(S) +
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(AW) +
                                         static_cast<size_t>(x)) * 4u;
                     const float oldA = img.rgba[idx + 3] / 255.0f;
                     const float outA = opacity + oldA * (1.0f - opacity);
                     if (outA < 1e-4f) continue;
                     for (int ch = 0; ch < 3; ++ch) {
                         const float old = img.rgba[idx + static_cast<size_t>(ch)] / 255.0f;
-                        const float mixed = (col[ch] * opacity + old * oldA * (1.0f - opacity)) / outA;
+                        const float mixed = (rgb[ch] * opacity + old * oldA * (1.0f - opacity)) / outA;
                         img.rgba[idx + static_cast<size_t>(ch)] =
                             static_cast<uint8_t>(std::clamp(mixed, 0.0f, 1.0f) * 255.0f);
                     }
@@ -970,43 +987,60 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int si
             }
         }
     };
-    for (const mr::VegetationDraw& d : mesh.draws) {
-        if (d.indexOffset >= mesh.indices.size()) continue;
-        const uint32_t count = std::min<uint32_t>(d.indexCount,
-            static_cast<uint32_t>(mesh.indices.size() - d.indexOffset));
-        glm::vec3 albedoAvg(1.0f);
-        bool wood = true;
-        if (d.useCut) { albedoAvg = cutAvg; wood = false; }
-        else if (d.useBark) albedoAvg = barkAvg;
-        else if (d.useLeaf) { albedoAvg = leafAvg; wood = false; }
-        raster(d.indexOffset, count, d.isLeaf ? 0.85f : 1.0f, albedoAvg, wood);
+    // 8 个八分体视线方向：row 0 为仰角 +Y（俯视），row 1 为 -Y（仰视）；
+    // col 0..3 依次为 (+X,+Z)、(-X,+Z)、(-X,-Z)、(+X,-Z) 四个水平象限。
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            const float sx = (col == 0 || col == 3) ? 1.0f : -1.0f;
+            const float sz = (col == 0 || col == 1) ? 1.0f : -1.0f;
+            const float sy = (row == 0) ? 1.0f : -1.0f;
+            const glm::vec3 dir = glm::normalize(glm::vec3(sx, sy, sz));
+            const glm::vec3 right = glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), dir));
+            const glm::vec3 upv = glm::normalize(glm::cross(dir, right));
+            for (const mr::VegetationDraw& d : mesh.draws) {
+                if (d.indexOffset >= mesh.indices.size()) continue;
+                const uint32_t count = std::min<uint32_t>(d.indexCount,
+                    static_cast<uint32_t>(mesh.indices.size() - d.indexOffset));
+                glm::vec3 albedoAvg(1.0f);
+                bool wood = true;
+                if (d.useCut) { albedoAvg = cutAvg; wood = false; }
+                else if (d.useBark) albedoAvg = barkAvg;
+                else if (d.useLeaf) { albedoAvg = leafAvg; wood = false; }
+                rasterView(d.indexOffset, count, d.isLeaf ? 0.85f : 1.0f, albedoAvg, wood,
+                           right, upv, col, row);
+            }
+        }
     }
-    // 3x3 膨胀（两遍）：补上叶片卡片镂空处的针孔与细缝，避免远处出现透空裂纹。
+    // 3x3 膨胀（两遍）：逐格补上叶片卡片镂空处的针孔与细缝，避免远处出现透空裂纹。
     for (int pass = 0; pass < 2; ++pass) {
         const std::vector<uint8_t> copy = img.rgba;
-        for (int y = 1; y < S - 1; ++y) {
-            for (int x = 1; x < S - 1; ++x) {
-                const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(S) +
-                                    static_cast<size_t>(x)) * 4u;
-                if (copy[idx + 3] > 0) continue;
-                int count = 0;
-                glm::vec3 sum(0.0f);
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const size_t k = (static_cast<size_t>(y + dy) * static_cast<size_t>(S) +
-                                          static_cast<size_t>(x + dx)) * 4u;
-                        if (copy[k + 3] > 0) {
-                            sum += glm::vec3(copy[k], copy[k + 1], copy[k + 2]) / 255.0f;
-                            ++count;
+        for (int row = 0; row < 2; ++row) {
+            for (int col = 0; col < 4; ++col) {
+                for (int y = row * cellH + 1; y < (row + 1) * cellH - 1; ++y) {
+                    for (int x = col * cw + 1; x < (col + 1) * cw - 1; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(AW) +
+                                            static_cast<size_t>(x)) * 4u;
+                        if (copy[idx + 3] > 0) continue;
+                        int count = 0;
+                        glm::vec3 sum(0.0f);
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const size_t k = (static_cast<size_t>(y + dy) * static_cast<size_t>(AW) +
+                                                  static_cast<size_t>(x + dx)) * 4u;
+                                if (copy[k + 3] > 0) {
+                                    sum += glm::vec3(copy[k], copy[k + 1], copy[k + 2]) / 255.0f;
+                                    ++count;
+                                }
+                            }
+                        }
+                        if (count >= 5) {
+                            const glm::vec3 c = sum / static_cast<float>(count);
+                            for (int ch = 0; ch < 3; ++ch)
+                                img.rgba[idx + static_cast<size_t>(ch)] =
+                                    static_cast<uint8_t>(std::clamp(c[ch], 0.0f, 1.0f) * 255.0f);
+                            img.rgba[idx + 3] = 160;
                         }
                     }
-                }
-                if (count >= 5) {
-                    const glm::vec3 c = sum / static_cast<float>(count);
-                    for (int ch = 0; ch < 3; ++ch)
-                        img.rgba[idx + static_cast<size_t>(ch)] =
-                            static_cast<uint8_t>(std::clamp(c[ch], 0.0f, 1.0f) * 255.0f);
-                    img.rgba[idx + 3] = 160;
                 }
             }
         }
@@ -1018,35 +1052,44 @@ static mr::VegetationMesh makeImpostorMesh(const BakedImpostor& img) {
     mr::VegetationMesh out;
     if (img.rgba.empty()) return out;
     const float w = img.halfExtent, h = img.height;
-    auto addV = [&out](float x, float y, float u, float v) {
+    // 八面体 6 顶点：T(0,h,0)、B(0,0,0)、赤道 E0..E3；4 方位 × 上/下 2 面 = 8 三角形。
+    // 每面 3 顶点独立编码：wind.xy = (方位 q 0..3, 顶点角色 0=T/1=B/2=E_q/3=E_{q+1})；
+    // hang.xy = (w, h)，hang.zw = (单格宽, 单格高)，供 VS 展开面向相机的矩形并计算 UV。
+    const glm::vec3 T(0.0f, h, 0.0f), B(0.0f, 0.0f, 0.0f);
+    const glm::vec3 E[4] = {
+        glm::vec3(w, h * 0.5f, 0.0f), glm::vec3(0.0f, h * 0.5f, w),
+        glm::vec3(-w, h * 0.5f, 0.0f), glm::vec3(0.0f, h * 0.5f, -w)
+    };
+    auto addV = [&out, w, h, &img](const glm::vec3& pos, int q, int role) {
         mr::VegetationVertex vtx;
-        vtx.position = glm::vec3(x, y, 0.0f);
+        vtx.position = pos;
         vtx.normal = glm::vec3(0.0f, 0.0f, 1.0f);
         vtx.color = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
-        vtx.uv = glm::vec2(u, v);
-        vtx.wind = glm::vec4(0.0f);
-        vtx.hang = glm::vec4(0.0f);
+        vtx.uv = glm::vec2(0.0f);
+        vtx.wind = glm::vec4(static_cast<float>(q), static_cast<float>(role), 0.0f, 0.0f);
+        vtx.hang = glm::vec4(w, h, static_cast<float>(img.size),
+                             static_cast<float>(img.size * 2));
         out.vertices.push_back(vtx);
     };
-    // 半纹素内缩：植被图集按 512 高单带回读且采样器为 repeat，UV 贴到 0/1
-    // 边界会与相邻带（树皮/切面）做双线性混色，在广告牌顶边拉出一条白线。
-    const float eps = 0.5f / 512.0f;
-    addV(-w, 0.0f, eps, 1.0f - eps);
-    addV(w, 0.0f, 1.0f - eps, 1.0f - eps);
-    addV(w, h, 1.0f - eps, eps);
-    addV(-w, h, eps, eps);
-    out.indices = { 0, 1, 2, 0, 2, 3 };
+    for (int q = 0; q < 4; ++q) {
+        const int qNext = (q + 1) & 3;
+        // 上三角 (T, E_{q+1}, E_q)，下三角 (B, E_q, E_{q+1})
+        addV(T, q, 0); addV(E[qNext], q, 3); addV(E[q], q, 2);
+        addV(B, q, 1); addV(E[q], q, 2); addV(E[qNext], q, 3);
+    }
+    out.indices.resize(out.vertices.size());
+    for (uint32_t i = 0; i < out.indices.size(); ++i) out.indices[i] = i;
     mr::VegetationDraw d;
     d.indexOffset = 0;
-    d.indexCount = 6;
+    d.indexCount = static_cast<uint32_t>(out.indices.size());
     d.isLeaf = false;
     d.useBark = false;
     d.useLeaf = true;
     d.useCut = false;
     out.draws.push_back(d);
     out.leafTex = img.rgba;
-    out.leafWidth = static_cast<uint32_t>(img.size);
-    out.leafHeight = static_cast<uint32_t>(img.size);
+    out.leafWidth = static_cast<uint32_t>(img.atlasWidth);
+    out.leafHeight = static_cast<uint32_t>(img.atlasHeight);
     out.underside = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
     out.material = glm::vec4(1.0f, 0.57f, 1.26f, 0.0f);
     out.height = h;
@@ -1077,9 +1120,9 @@ static bool ensureLodSlot(AppState& app, int level) {
     if (slot.ready) return true;
     if (level == kLodImpostor) {
         if (app.lodSlots.empty() || !app.lodSlots[0].ready) return false;
-        const BakedImpostor img = bakeImpostorFromMesh(app.lodSlots[0].mesh, 256);
+        const BakedImpostor img = bakeImpostorFromMesh(app.lodSlots[0].mesh, 128);
         slot.mesh = makeImpostorMesh(img);
-        slot.triangles = 2;
+        slot.triangles = static_cast<int>(slot.mesh.indices.size() / 3);
         slot.ready = !slot.mesh.vertices.empty();
         return slot.ready;
     }
@@ -1131,7 +1174,7 @@ static void lodRefreshUi(AppState& app) {
         if (lbl) {
             long long tri = -2; // -2：不可用；-1：尚未生成
             if (ready) {
-                if (i == kLodImpostor) tri = 2;
+                if (i == kLodImpostor) tri = kLodImpostorTriangles;
                 else if (app.lodSlots[static_cast<size_t>(i)].ready)
                     tri = static_cast<long long>(app.lodSlots[static_cast<size_t>(i)].triangles);
             }
@@ -1548,12 +1591,13 @@ static void exportLodBundle(AppState& app) {
     }
     j["levels"] = levels;
     j["impostor"] = {
-        { "level", kLodImpostor }, { "system", "billboard" }, { "triangles", 2 },
-        { "belowPct", app.lodBelow[2] },
+        { "level", kLodImpostor }, { "system", "octahedron" },
+        { "triangles", kLodImpostorTriangles }, { "views", 8 },
+        { "atlas", "4x2 128x256" }, { "belowPct", app.lodBelow[2] },
     };
     j["note"] = "LOD factors scale ringRes/curveRes/density (native tree/shrub) or tree detail (built-in presets); "
-                "textures are embedded per GLB. The impostor is a 2-triangle billboard baked from LOD0 in the editor. "
-                "Switch levels below the listed percentage of the viewport height with hysteresis.";
+                "textures are embedded per GLB. The impostor is an 8-face octahedron baked from 8 directions of LOD0 "
+                "in the editor. Switch levels below the listed percentage of the viewport height with hysteresis.";
     std::ofstream f(dir + "/lod.json");
     if (!f) {
         notify(app, trf("LOD 导出失败: %1", "cannot write lod.json"));
@@ -3615,7 +3659,7 @@ int main(int argc, char** argv) {
             }
         }
         addHintLabel(sec, "当树占据视口高度低于所列百分比时切换。");
-        addHintLabel(sec, "替代模型为正面烘焙的 2 三角形广告牌。");
+        addHintLabel(sec, "替代模型为八面体，8 方向烘焙。");
         vgui_widget* btnLodBalance = nullptr;
         vgui_widget* btnLodFollow = nullptr;
         addActionRow(sec, "自动平衡", "跟随相机", &btnLodBalance, &btnLodFollow);

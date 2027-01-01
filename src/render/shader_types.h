@@ -27,9 +27,9 @@ struct VegetationFrameVS
     glm::vec4 skyColor;
     glm::vec4 groundColor;
     glm::vec4 fogColor;
-    glm::vec4 fogParams;      // x: fog density, y: useBark, z: origin offset, w: impostor billboard
+    glm::vec4 fogParams;      // x: fog density, y: useBark, z: origin offset, w: impostor
     glm::vec4 cameraPosition;
-    glm::vec4 cameraRight;    // xyz: camera-right vector (impostor billboard)
+    glm::vec4 cameraDir;      // xyz: horizontal camera direction, w: vertical component (impostor)
 };
 static_assert(sizeof(VegetationFrameVS) == 224, "VegetationFrameVS drifted from 224 B");
 

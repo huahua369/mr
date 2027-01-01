@@ -6989,10 +6989,10 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         if (!draw.indexCount) {
             continue;
         }
-        // A sole 4-vertex / 2-triangle leaf draw is the camera-facing billboard
-        // impostor uploaded by TreeGenStudio's LOD chain.
-        const bool impostor = vegetationVertexCount_ == 4 && vegetationDraws_.size() == 1 &&
-            draw.indexCount == 6 && draw.useLeaf && !draw.useBark && !draw.useCut;
+        // A sole 24-vertex / 8-triangle leaf draw is the octahedral impostor
+        // uploaded by TreeGenStudio's LOD chain.
+        const bool impostor = vegetationVertexCount_ == 24 && vegetationDraws_.size() == 1 &&
+            draw.indexCount == 24 && draw.useLeaf && !draw.useBark && !draw.useCut;
         shader::VegetationFrameVS uniforms = frameVS;
         uniforms.windParams.w = draw.isLeaf ? 1.0f : 0.0f;
         uniforms.fogParams.w = impostor ? 1.0f : 0.0f;
@@ -14767,11 +14767,11 @@ void Renderer::renderContent(
         vegVS.cameraPosition = glm::vec4(cameraPosition, 1.0f);
         {
             const glm::mat4 invVP = glm::inverse(viewProjection);
-            glm::vec3 camRight = glm::vec3(invVP[0]);
-            camRight.y = 0.0f;
-            camRight = glm::dot(camRight, camRight) > 1e-8f
-                ? glm::normalize(camRight) : glm::vec3(1.0f, 0.0f, 0.0f);
-            vegVS.cameraRight = glm::vec4(camRight, 0.0f);
+            const glm::vec3 camDirRaw = glm::normalize(glm::vec3(invVP[2]));
+            glm::vec3 camDir = glm::vec3(camDirRaw.x, 0.0f, camDirRaw.z);
+            camDir = glm::dot(camDir, camDir) > 1e-8f
+                ? glm::normalize(camDir) : glm::vec3(0.0f, 0.0f, 1.0f);
+            vegVS.cameraDir = glm::vec4(camDir, camDirRaw.y);
         }
         drawVegetation(command, renderPass, vegVS);
     }

@@ -317,7 +317,7 @@
   "跟随相机": "Follow camera",
   "切换缓冲": "Switch buffer",
   "当树占据视口高度低于所列百分比时切换。": "Switch when the tree fills less than the listed %.",
-  "替代模型为正面烘焙的 2 三角形广告牌。": "Impostor: front-baked 2-triangle billboard.",
+  "替代模型为八面体，8 方向烘焙。": "Impostor: 8-face octahedron, 8 baked views.",
   "百分比需在 1–100 之间且逐级递减": "Choose a descending percentage between 1 and 100",
   "0%": "0%",
   "5%": "5%",

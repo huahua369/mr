@@ -16,7 +16,7 @@ struct VegetationFrameVS
     float4 fogColor;       // rgb
     float4 fogParams;      // x: density, y: useBark, z: origin offset, w: unused
     float4 cameraPosition; // xyz
-    float4 cameraRight;    // xyz: camera-right vector (impostor billboard)
+    float4 cameraDir;      // xyz: horizontal camera direction, w: vertical component (octahedral impostor)
 };
 
 [[vk::binding(0, 1)]]
@@ -138,16 +138,44 @@ VSOutput VSMain(VSInput input)
 
     float3 transformed = input.position;
     float3 n = input.normal;
+    float2 impostorUV = input.uv;
     if (frameVS.fogParams.w > 0.5)
     {
-        // 2-triangle billboard impostor: local x is the horizontal offset,
-        // y the height; face the camera around the vertical axis so the trunk
-        // stays upright.
-        const float3 right = normalize(float3(frameVS.cameraRight.x, 0.0,
-            frameVS.cameraRight.z) + float3(1e-5, 0.0, 1e-5));
-        transformed = float3(right.x * input.position.x, input.position.y,
-            right.z * input.position.x);
-        n = normalize(float3(-right.z, 0.0, right.x));
+        // 8-face octahedral impostor: wind.xy = (quadrant q, vertex role),
+        // hang.xy = (halfWidth, height), hang.zw = (cellW, cellH).
+        // Pick the quadrant facing the camera, expand its upper/lower pair into
+        // a camera-facing rectangle, and collapse the other 6 faces to a point.
+        const float3 fwd = normalize(float3(frameVS.cameraDir.x, 0.0,
+            frameVS.cameraDir.z) + float3(1e-5, 0.0, 1e-5));
+        const float3 right = normalize(float3(fwd.z, 0.0, -fwd.x));
+        const float qSel = (fwd.x >= 0.0) ? ((fwd.z >= 0.0) ? 0.0 : 3.0)
+                                          : ((fwd.z >= 0.0) ? 1.0 : 2.0);
+        const float rowSel = frameVS.cameraDir.w >= 0.0 ? 0.0 : 1.0;
+        if (abs(input.wind.x - qSel) > 0.25)
+        {
+            transformed = float3(0.0, 0.0, 0.0);
+        }
+        else
+        {
+            const float w = input.hang.x;
+            const float h = input.hang.y;
+            const float3 center = float3(0.0, h * 0.5, 0.0);
+            const float3 up = float3(0.0, 1.0, 0.0);
+            const int role = int(input.wind.y + 0.5);
+            float2 localUV;
+            if (role == 0)      { transformed = center - right * w + up * (h * 0.5); localUV = float2(0.0, 0.0); }
+            else if (role == 1) { transformed = center + right * w - up * (h * 0.5); localUV = float2(1.0, 1.0); }
+            else if (role == 2) { transformed = center + right * w + up * (h * 0.5); localUV = float2(1.0, 0.0); }
+            else                { transformed = center - right * w - up * (h * 0.5); localUV = float2(0.0, 1.0); }
+            // Half-texel inset inside the 128x256 cell to avoid bleeding from
+            // neighbouring views or atlas bands under repeat sampling.
+            const float epsU = 0.5 / max(input.hang.z, 1.0);
+            const float epsV = 0.5 / max(input.hang.w, 1.0);
+            const float u = lerp(epsU, 1.0 - epsU, localUV.x);
+            const float v = lerp(epsV, 1.0 - epsV, localUV.y);
+            impostorUV = float2((qSel + u) * 0.25, (rowSel + v) * 0.5);
+        }
+        n = float3(-fwd.z, 0.0, fwd.x);
     }
     else if (force > 0.0001)
     {
@@ -193,7 +221,7 @@ VSOutput VSMain(VSInput input)
     output.position = mul(frameVS.viewProjection, float4(transformed, 1.0));
     output.normal = n;
     output.color = input.color;
-    output.uv = input.uv;
+    output.uv = impostorUV;
     return output;
 }
 
@@ -210,7 +238,7 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 
     if (framePS.channelFlags.y > 0.5)
     {
-        // Baked 2-triangle billboard impostor: the atlas stores the lit colour
+        // Baked octahedral impostor: the atlas stores the lit colour
         // in sRGB (baked with the same sun/sky palette as the meshes); decode
         // it and keep fog and pre-invert ACES like the regular branches.
         const float4 imp = sampleAtlas(float2(input.uv.x, input.uv.y * (1.0 / 3.0)));
