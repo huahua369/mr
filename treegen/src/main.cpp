@@ -147,12 +147,23 @@ static void notify(AppState& app, const std::string& msg) {
 // 组合文本（分节标题/下拉按钮/状态栏等）由 applyLanguageTexts() 手动重刷。
 static vgui_context* gI18nCtx = nullptr;
 
+// 选项值/物种名的中文表：key 为英文名（原生库返回值），zh 模式显示中文，en 模式显示原文
+static std::unordered_map<std::string, std::string> gSpeciesZh;
+static std::unordered_map<std::string, std::string> gOptZh;
+
 static bool i18nEn() {
     return gI18nCtx && std::string_view(vgui_context_get_language(gI18nCtx)) == "en";
 }
 
 static const char* tr(const char* key) {
     if (!gI18nCtx) return key;
+    // 中文模式下，参数下拉的英文选项值（balanced/native/oak…）先查选项中文表；
+    // 普通界面 key 均为中文串，不会命中，直接走 vgui 翻译链。
+    if (!i18nEn()) {
+        static const std::string kNotFound;
+        auto it = gOptZh.find(key);
+        if (it != gOptZh.end()) return it->second.c_str();
+    }
     return vgui_context_translate(gI18nCtx, key);
 }
 static std::string tr(const std::string& key) { return tr(key.c_str()); }
@@ -222,12 +233,31 @@ static std::string loadI18n(vgui_context* ui, const std::string& dir) {
     };
     registerTable("zh-CN", fs::path(dir) / "zh-CN.json");
     registerTable("en", fs::path(dir) / "en.json");
+    // 附加表：物种英文名→中文（列表/状态栏/搜索索引用）、参数选项值→中文（下拉框显示用）
+    auto loadMap = [](const fs::path& file, std::unordered_map<std::string, std::string>& dst) {
+        std::error_code ec;
+        if (!fs::exists(file, ec)) return;
+        try {
+            std::ifstream in(file, std::ios::binary);
+            if (!in) return;
+            nlohmann::json j = nlohmann::json::parse(in);
+            if (!j.is_object()) return;
+            for (auto it = j.begin(); it != j.end(); ++it)
+                if (it.value().is_string()) dst[it.key()] = it.value().get<std::string>();
+        } catch (const std::exception& e) {
+            std::cerr << "i18n map load failed: " << file.generic_string() << ": " << e.what() << "\n";
+        }
+    };
+    loadMap(fs::path(dir) / "species-zh.json", gSpeciesZh);
+    loadMap(fs::path(dir) / "options-zh.json", gOptZh);
+    std::cerr << "i18n maps: species=" << gSpeciesZh.size() << " options=" << gOptZh.size() << "\n";
     const std::string lang = systemLanguage();
     vgui_context_set_language(ui, lang.c_str());
     return lang;
 }
 
-// 内置预设英文名 → 中文名（原始映射，搜索索引始终用它保证中文可检索）
+// 内置预设英文名 → 中文名（原始映射，搜索索引始终用它保证中文可检索）。
+// 内置映射未命中时回退到全量物种中文表（species-zh.json，覆盖 2137 个原生物种）。
 static const char* presetZhRaw(const std::string& name) {
     if (name == "White Oak" || name == "European Oak") return "夏栎（欧洲橡树）";
     if (name == "Sitka Spruce") return "西加云杉";
@@ -243,6 +273,8 @@ static const char* presetZhRaw(const std::string& name) {
     if (name == "Wood Forget-Me-Not") return "林地勿忘我";
     if (name == "Snake's-Head Fritillary") return "蛇头贝母";
     if (name == "Harebell") return "圆叶风铃草";
+    auto it = gSpeciesZh.find(name);
+    if (it != gSpeciesZh.end()) return it->second.c_str();
     return name.c_str();
 }
 
@@ -772,7 +804,7 @@ static void rebuildSceneGeometry(AppState& app) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
             "%s | 原生·%s | 种子 %u | 部件 %u | %zu 三角形 | 风力 %.2f | treegen-native",
-            app.nativeSpecies.c_str(), nativeTypeZh(app.nativeType), nativeSeedOf(app),
+            presetZhName(app.nativeSpecies), nativeTypeZh(app.nativeType), nativeSeedOf(app),
             app.nativeData.partCount, app.renderedTriangles, app.windStrength);
         app.status = buf;
         if (app.statusLabel) vgui_widget_set_text(app.statusLabel, buf);
@@ -1488,7 +1520,7 @@ static void syncAllParams(AppState& app) {
             const bool active = organ == "flower" || organ == "fruit" || organ == "cone";
             vgui_widget_set_text(gOrganHint, active
                 ? tr("花果已启用：可调整密度/尺寸/颜色")
-                : tr("器官类型设为 flower/fruit/cone 才生效"));
+                : tr("器官类型设为 花 / 果 / 球果 才生效"));
         }
     }
     for (auto& s : gSections) {
@@ -2127,7 +2159,7 @@ static void selectSpecies(AppState& app, vgui_item_id item) {
                       (src == 1 && !app.nativeMode && !app.plantMode && app.recipe.name == name) ||
                       (src == 2 && !app.nativeMode && app.plantMode && app.plant.recipe.name == name);
     if (same) {
-        notify(app, trf("当前已是该条目: %1", name));
+        notify(app, trf("当前已是该条目: %1", presetZhName(name)));
         return;
     }
     // 离开当前条目前保存它的编辑状态，之后切回来时恢复
@@ -2897,7 +2929,7 @@ int main(int argc, char** argv) {
         if (app->nativeMode) {
             gNativeEdits.erase(app->nativeSpecies);
             applyNativeDefaults(*app, app->nativeSpecies);
-            notify(*app, trf("已恢复原生默认配方: %1", app->nativeSpecies));
+            notify(*app, trf("已恢复原生默认配方: %1", presetZhName(app->nativeSpecies)));
         } else if (app->plantMode) {
             gBuiltinPlantEdits.erase(app->plant.recipe.name);
             app->plant.recipe = plantPreset(app->plant.recipe.name);
@@ -3134,7 +3166,7 @@ int main(int argc, char** argv) {
         if (app.nativeMode) {
             std::snprintf(seedText, sizeof(seedText), "%u", nativeSeedOf(app));
             const std::string stats = trf("%1 | 原生·%2 | 种子 %3 | %4 三角形 | %5 FPS | treegen-native",
-                app.nativeSpecies, nativeTypeZh(app.nativeType), seedText, triText, fpsText);
+                presetZhName(app.nativeSpecies), nativeTypeZh(app.nativeType), seedText, triText, fpsText);
             vgui_widget_set_text(app.statsLabel, stats.c_str());
         } else {
             std::snprintf(seedText, sizeof(seedText), "%u",

@@ -66,7 +66,6 @@
   "叶齿数": "Teeth count",
   "后期颜色": "Late colour",
   "器官类型": "Organ type",
-  "器官类型设为 flower/fruit/cone 才生效": "Only effective when organ is flower/fruit/cone",
   "噪声比例": "Noise scale",
   "园林": "Landscaping",
   "图案缩放": "Pattern scale",
@@ -272,5 +271,6 @@
   "鳞叶行数": "Scale rows",
   "鳞片 scaly": "Scaly",
   "齿深": "Tooth depth",
-  "[%1] %2": "[%1] %2"
+  "[%1] %2": "[%1] %2",
+  "器官类型设为 花 / 果 / 球果 才生效": "Set organ type to Flower / Fruit / Cone to take effect"
 }
