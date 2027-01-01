@@ -118,7 +118,8 @@ struct AppState {
     vgui_widget* statsLabel = nullptr;
     vgui_widget* tabs = nullptr;           // 形状/材质页签（切语言需重设标题）
     vgui_item_id shapeTab = 0, matTab = 0;
-    vgui_widget* btnLang = nullptr;        // 语言切换按钮
+    vgui_widget* btnLang = nullptr;        // 语言下拉按钮（当前语言 + ▼）
+    vgui_widget* langMenu = nullptr;       // 语言下拉菜单（简体中文 / English）
     vgui_widget* footerWind = nullptr;     // 底栏开关（文本组合，切语言需重设）
     vgui_widget* footerGrid = nullptr;
     vgui_widget* footerFrame = nullptr;
@@ -2190,8 +2191,8 @@ static void applyLanguageTexts(AppState& app) {
     if (app.footerWind) vgui_widget_set_text(app.footerWind, app.windOn ? tr("风效: 开") : tr("风效: 关"));
     if (app.footerGrid) vgui_widget_set_text(app.footerGrid, app.showGrid ? tr("网格: 开") : tr("网格: 关"));
     if (app.btnLang) {
-        // 按钮显示可切换到的目标语言
-        vgui_widget_set_text(app.btnLang, i18nEn() ? "中文" : "English");
+        // 下拉按钮显示当前语言；语言名始终用自身语言书写，不参与翻译
+        vgui_widget_set_text(app.btnLang, i18nEn() ? "English  ▼" : "简体中文  ▼");
     }
     updateFilterChips(app);   // 芯片文本
     syncAllParams(app);       // 花果提示行
@@ -2199,13 +2200,11 @@ static void applyLanguageTexts(AppState& app) {
     refreshLibrary(app);      // 列表条目（细分类型/预设中文名随语言变化）
 }
 
-static void toggleLanguage(AppState& app) {
-    if (!gI18nCtx) return;
-    const std::string cur = vgui_context_get_language(gI18nCtx);
-    const std::string next = (cur == "en") ? "zh-CN" : "en";
-    vgui_context_set_language(gI18nCtx, next.c_str()); // vgui 自动重刷所有 text_key 绑定
+static void setLanguage(AppState& app, const char* lang) {
+    if (!gI18nCtx || !lang || !*lang) return;
+    vgui_context_set_language(gI18nCtx, lang); // vgui 自动重刷所有 text_key 绑定
     applyLanguageTexts(app);
-    notify(app, next == "zh-CN" ? tr("语言：简体中文") : tr("语言：English"));
+    notify(app, std::string_view(lang) == "zh-CN" ? tr("语言：简体中文") : tr("语言：English"));
 }
 
 } // namespace
@@ -2370,9 +2369,17 @@ int main(int argc, char** argv) {
     vgui_widget_set_text_key(btnGlb, "导出 GLB");
     vgui_widget_set_size(btnGlb, 84, toolH);
     vgui_widget_set_padding(btnGlb, 8, 2, 8, 2);
-    app.btnLang = vgui_widget_add(toolbar, VGUI_BUTTON, "English");
-    vgui_widget_set_size(app.btnLang, 84, toolH);
+    app.btnLang = vgui_widget_add(toolbar, VGUI_BUTTON, i18nEn() ? "English  ▼" : "简体中文  ▼");
+    vgui_widget_set_size(app.btnLang, 104, toolH);
     vgui_widget_set_padding(app.btnLang, 8, 2, 8, 2);
+    // 语言下拉菜单：语言名固定用各自语言书写，不经过翻译表
+    app.langMenu = vgui_widget_create(ui, VGUI_MENU, nullptr);
+    {
+        vgui_item_id idZh = vgui_menu_add_item(app.langMenu, "简体中文");
+        vgui_menu_set_item_user(app.langMenu, idZh, reinterpret_cast<void*>(static_cast<intptr_t>(0)));
+        vgui_item_id idEn = vgui_menu_add_item(app.langMenu, "English");
+        vgui_menu_set_item_user(app.langMenu, idEn, reinterpret_cast<void*>(static_cast<intptr_t>(1)));
+    }
     updateFilterChips(app);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -2947,7 +2954,14 @@ int main(int argc, char** argv) {
         if (e->type == VGUI_EVENT_CLICK) exportCurrent(*static_cast<AppState*>(user));
     }, &app);
     vgui_widget_on_event(app.btnLang, [](vgui_widget*, const vgui_event* e, void* user) {
-        if (e->type == VGUI_EVENT_CLICK) toggleLanguage(*static_cast<AppState*>(user));
+        if (e->type != VGUI_EVENT_CLICK) return;
+        auto* app = static_cast<AppState*>(user);
+        if (app->langMenu) vgui_menu_open_below(app->langMenu, app->btnLang);
+    }, &app);
+    vgui_menu_on_activate(app.langMenu, [](vgui_widget* menu, vgui_item_id item, void* user) {
+        auto* app = static_cast<AppState*>(user);
+        const intptr_t idx = reinterpret_cast<intptr_t>(vgui_menu_get_item_user(menu, item));
+        setLanguage(*app, idx == 1 ? "en" : "zh-CN");
     }, &app);
     vgui_widget_on_event(btnWind, [](vgui_widget* w, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;
