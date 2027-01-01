@@ -6822,14 +6822,19 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
         clearVegetationMesh();
         return false;
     }
-    // Three-band atlas: band 0 leaf / plant atlas, band 1 bark albedo (+ POM
-    // height in alpha), band 2 cut-end ring pictures. Companion aux atlas keeps
-    // bark normal.xy / roughness / AO in band 1; the other bands stay neutral.
-    constexpr Uint32 kBand = 512;
+    // Three-band atlas: band 0 leaf / plant atlas (or the 25-view 204 px impostor
+    // cells), band 1 bark albedo (+ POM height in alpha), band 2 cut-end ring
+    // pictures. Companion aux atlas keeps bark normal.xy / roughness / AO in band
+    // 1; the other bands stay neutral. Regular meshes keep 512² bands so per-edit
+    // uploads stay cheap; the impostor widens all bands to 1024² for its 204 px
+    // captured views.
     constexpr Uint32 kBandCount = 3;
+    constexpr Uint32 kImpostorBand = 1024;
+    const bool hasImpostorAtlas =
+        mesh.impostorPigment.size() == static_cast<size_t>(kImpostorBand) * kImpostorBand * 4u &&
+        mesh.impostorDetails.size() == static_cast<size_t>(kImpostorBand) * kImpostorBand * 4u;
+    const Uint32 kBand = hasImpostorAtlas ? kImpostorBand : 512u;
     const Uint32 kAtlasH = kBand * kBandCount;
-    const bool hasImpostorAtlas = mesh.impostorPigment.size() == static_cast<size_t>(kBand) * kBand * 4u &&
-                                  mesh.impostorDetails.size() == static_cast<size_t>(kBand) * kBand * 4u;
     if (hasImpostorAtlas || (mesh.barkWidth && mesh.barkHeight) || (mesh.leafWidth && mesh.leafHeight) ||
         (mesh.cutWidth && mesh.cutHeight)) {
         std::vector<std::uint8_t> atlas(static_cast<std::size_t>(kBand) * kAtlasH * 4u, 255);

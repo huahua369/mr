@@ -96,6 +96,15 @@ bool convertPlant(const tg_recipe* recipe, tg_plant* plant, NativePlantData& out
 
         Mesh& target = *dst;
         const uint32_t base = static_cast<uint32_t>(target.vertices.size());
+        if (dst == &out.wood) {
+            const tg_grid* grids = nullptr;
+            uint32_t count = 0;
+            if (tg_plant_part_grids(plant, pi, &grids, &count) == TG_OK && grids) {
+                out.woodGrids.reserve(out.woodGrids.size() + count);
+                for (uint32_t g = 0; g < count; ++g)
+                    out.woodGrids.push_back({ base + grids[g].first, grids[g].rows, grids[g].cols, grids[g].level });
+            }
+        }
         target.vertices.reserve(target.vertices.size() + part.vertex_count);
         for (uint32_t i = 0; i < part.vertex_count; ++i) {
             Vertex v;

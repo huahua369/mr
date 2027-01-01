@@ -785,6 +785,14 @@ static mr::VegetationMesh toVegetationMesh(const Mesh& wood, const Mesh& foliage
     return out;
 }
 
+// 把原生树生成器给出的逐枝干网格（first/rows/cols/level）挂到植被网格上，供 LOD 重采样按
+// 原版 oF 的层级保底规则缩减；非原生路径没有该元数据时重采样退回索引流解析。
+static void attachWoodGrids(mr::VegetationMesh& vm, const NativePlantData& data) {
+    vm.grids.reserve(data.woodGrids.size());
+    for (const auto& g : data.woodGrids)
+        vm.grids.push_back({ g.first, g.rows, g.cols, g.level });
+}
+
 struct LeafAtlasEntry {
     std::vector<uint8_t> data;
     int w = 0, h = 0;
@@ -842,27 +850,10 @@ static void lodComputeAuto(const AppState& app, int out[3]) {
     out[2] = 6;
 }
 
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
-// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
-// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
-// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减环段与叶片卡片密度。
+// 树皮优先使用树生成器给出的逐枝干网格元数据（VegetationMesh::grids 的 first/rows/cols/level），
+// 按原版 E/D 保底（主干 9/8、主枝与根 3/5、分叉与梢 1/3）与 factor<0.03 丢梢规则；没有元数据时
+// 退化为从索引流切出 (rows+1)x(cols+1) quad 块并按出现顺序估计层级。叶片卡片从索引流解析。
 struct LodGridBlock {
     uint32_t base = 0;
     int rows = 0;
@@ -952,46 +943,74 @@ static mr::VegetationMesh lodResampleMesh(const mr::VegetationMesh& src, float f
     out.underside = src.underside; out.material = src.material; out.height = src.height;
     const float S = std::sqrt(factor);
     const bool coarse = factor < 0.03f;
-    const float leafL = factor < 0.009f ? 0.48f : factor < 0.065f ? 0.7f : 1.0f;
+    // 原版 oF：E=[C?5:9, T]，T=C?2:3；D=C?[5,3]:[8,5]；其余层级 E=1、D=3。
+    const int T = coarse ? 2 : 3;
+    const int E[4] = { coarse ? 5 : 9, T, 1, 1 };
+    const int D[4] = { coarse ? 5 : 8, coarse ? 3 : 5, 3, 3 };
     const float leafKeep = std::min(1.0f, std::pow(factor, 0.65f) * 1.3f);
+    bool woodDrawSeen = false;
     for (const auto& draw : src.draws) {
         const uint32_t begin = draw.indexOffset;
         const uint32_t end = begin + draw.indexCount;
-        const std::vector<LodGridBlock> blocks = lodParseBlocks(src, begin, end);
+        const bool woodDraw = !draw.isLeaf && !draw.useCut;
+        const bool useGrids = woodDraw && !woodDrawSeen && !src.grids.empty();
+        if (woodDraw) woodDrawSeen = true;
         const uint32_t indexOffset = static_cast<uint32_t>(out.indices.size());
-        int cardIndex = 0;
-        int barkIndex = 0;
-        for (const auto& b : blocks) {
-            int h = 0, g = 0;
-            if (draw.isLeaf) {
-                const double golden = std::fmod(cardIndex * 0.61803398875, 1.0);
-                ++cardIndex;
-                if (golden >= leafKeep) continue;
-                h = std::min(b.rows, std::max(2, static_cast<int>(std::lround(b.rows * S * leafL))));
-                g = std::min(b.cols, std::max(1, static_cast<int>(std::lround(b.cols * S * leafL))));
-            } else {
-                // 原版 oF：E=[C?5:9, T], T=C?2:3, D=C?[5,3]:[8,5]；
-                // ringLevel>=2 时 E[o]??1、D[o]??3（细枝保底 1x3）。
-                int minH = coarse ? 5 : 9;
-                int minG = coarse ? 5 : 8;
-                if (barkIndex == 1) { minH = coarse ? 2 : 3; minG = coarse ? 3 : 5; }
-                else if (barkIndex > 1) { minH = coarse ? 1 : 1; minG = coarse ? 3 : 3; }
-                ++barkIndex;
-                h = std::min(b.rows, std::max(minH, static_cast<int>(std::lround(b.rows * S))));
-                g = std::min(b.cols, std::max(minG, static_cast<int>(std::lround(b.cols * S))));
-            }
-            const uint32_t base = static_cast<uint32_t>(out.vertices.size());
+        auto emitGrid = [&](uint32_t base, int rows, int cols, int h, int g) {
+            if (h <= 0 || g <= 0) return;
+            const uint32_t vbase = static_cast<uint32_t>(out.vertices.size());
             for (int i = 0; i <= h; ++i)
                 for (int j = 0; j <= g; ++j)
-                    out.vertices.push_back(lodSampleVertex(src, b.base, b.rows, b.cols,
-                        static_cast<float>(i) * b.rows / h, static_cast<float>(j) * b.cols / g));
+                    out.vertices.push_back(lodSampleVertex(src, base, rows, cols,
+                        static_cast<float>(i) * rows / h, static_cast<float>(j) * cols / g));
             for (int i = 0; i < h; ++i)
                 for (int j = 0; j < g; ++j) {
-                    const uint32_t a = base + static_cast<uint32_t>(i * (g + 1) + j);
+                    const uint32_t a = vbase + static_cast<uint32_t>(i * (g + 1) + j);
                     const uint32_t c = a + static_cast<uint32_t>(g + 1) + 1;
                     const uint32_t d = a + static_cast<uint32_t>(g + 1);
                     out.indices.insert(out.indices.end(), { a, a + 1, c, a, c, d });
                 }
+        };
+        if (useGrids) {
+            for (const auto& grid : src.grids) {
+                const int rows = static_cast<int>(grid.rows), cols = static_cast<int>(grid.cols);
+                if (rows <= 0 || cols <= 0) continue;
+                const int lvl = std::clamp(static_cast<int>(grid.level), 0, 3);
+                if (coarse && lvl >= 3) continue; // 原版 w(e)：粗档丢掉 ringLevel>=3 的梢
+                const int h = std::min(rows, std::max(E[lvl], static_cast<int>(std::lround(rows * S))));
+                const int g = std::min(cols, std::max(D[lvl], static_cast<int>(std::lround(cols * S))));
+                emitGrid(grid.vertexBase, rows, cols, h, g);
+            }
+        } else {
+            const std::vector<LodGridBlock> blocks = lodParseBlocks(src, begin, end);
+            int cardIndex = 0;
+            int barkIndex = 0;
+            for (const auto& b : blocks) {
+                if (draw.isLeaf) {
+                    const double golden = std::fmod(cardIndex * 0.61803398875, 1.0);
+                    ++cardIndex;
+                    if (golden >= leafKeep) continue;
+                    // 原版 oF 叶片路径：宽卡片 (cols>2) 保底 2 环×6 列，普通卡片在 t<=.35 时只留 1×1。
+                    const bool wide = b.cols > 2;
+                    const int h = std::max(wide ? 2 : 1,
+                        static_cast<int>(std::lround(b.rows * S)));
+                    const int g = wide ? std::max(6, static_cast<int>(std::lround(b.cols * S)))
+                                       : (factor > 0.35f ? 2 : 1);
+                    emitGrid(b.base, b.rows, b.cols, h, g);
+                } else {
+                    // 无元数据时的退化估计：首块主干、次块主枝，其余按细枝保底。
+                    int minH = coarse ? 5 : 9;
+                    int minG = coarse ? 5 : 8;
+                    if (barkIndex == 1) { minH = coarse ? 2 : 3; minG = coarse ? 3 : 5; }
+                    else if (barkIndex > 1) { minH = 1; minG = 3; }
+                    ++barkIndex;
+                    const int h = std::min(b.rows, std::max(minH,
+                        static_cast<int>(std::lround(b.rows * S))));
+                    const int g = std::min(b.cols, std::max(minG,
+                        static_cast<int>(std::lround(b.cols * S))));
+                    emitGrid(b.base, b.rows, b.cols, h, g);
+                }
+            }
         }
         out.draws.push_back({ indexOffset,
             static_cast<uint32_t>(out.indices.size() - indexOffset),
@@ -1021,12 +1040,13 @@ static const glm::vec3 kVegGroundColor(0.22f, 0.26f, 0.19f);
 static const glm::vec3 kVegLightCal(0.68f, 0.58f, 0.47f);
 
 // 替代模型（原版 depth impostor）：5x5 半球 25 视角正交光栅化，烘焙两张
-// 512x512 RGBA 图集（pigment: albedo×coverage；details: oct 法线 + 线性深度 + 粗糙度），
-// 渲染端用 2 三角形面向相机的 quad + 三角插值 3 帧 + 1 步视差 + 捕获法线重打光。
+// 1024x1024 RGBA 图集（pigment: albedo×coverage；details: oct 法线 + 线性深度 + 粗糙度），
+// 每视角 204x204（原版默认 tile 192）。渲染端用 2 三角形面向相机的 quad + 三角插值 3 帧 +
+// 1 步视差 + 捕获法线重打光。
 struct BakedImpostor {
     static constexpr int kGrid = 5;
-    static constexpr int kCell = 102;   // 5 * 102 = 510 <= 512
-    static constexpr int kAtlas = 512;
+    static constexpr int kCell = 204;   // 5 * 204 = 1020 <= 1024
+    static constexpr int kAtlas = 1024;
     glm::vec3 center = glm::vec3(0.0f);
     float radius = 1.0f;
     float f = 1.0f;
@@ -1486,6 +1506,7 @@ static void rebuildSceneGeometry(AppState& app) {
             data.leafTex, data.leafW, data.leafH, glm::vec4(1.0f, 1.0f, 1.0f, 0.0f),
             glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth), data.height,
             data.cutWood, data.cutTex, data.cutW, data.cutH, false);
+        attachWoodGrids(vm, data);
         app.nativeData = std::move(data);
         const size_t tris0 = app.nativeData.wood.triangleCount() + app.nativeData.foliage.triangleCount();
         // 乔木/灌木走 3 级网格 LOD：LOD0 就绪，LOD1/LOD2 切到时再生成；上传交给每帧的
@@ -1676,6 +1697,7 @@ static void exportLodBundle(AppState& app) {
     size_t tris[kLodMeshLevels] = { 0, 0, 0 };
     const std::string species = app.nativeMode ? app.nativeSpecies : app.recipe.name;
     TreeModel baseModel;
+    std::vector<NativeWoodGrid> baseGrids;
     for (int i = 0; i < kLodMeshLevels; ++i) {
         TreeModel model;
         if (i == 0) {
@@ -1689,6 +1711,7 @@ static void exportLodBundle(AppState& app) {
                 model.recipe.name = app.nativeSpecies;
                 model.recipe.seed = nativeSeedOf(app);
                 model.recipe.height = nativeHeightOf(app);
+                baseGrids = d.woodGrids;
                 model.wood = std::move(d.wood);
                 model.foliage = std::move(d.foliage);
                 model.cutWood = std::move(d.cutWood);
@@ -1719,6 +1742,8 @@ static void exportLodBundle(AppState& app) {
                 baseModel.leafTexW, baseModel.leafTexH, glm::vec4(1.0f), glm::vec4(1.0f),
                 baseModel.recipe.height, baseModel.cutWood, baseModel.cutTex,
                 baseModel.cutTexW, baseModel.cutTexH, false);
+            src.grids.reserve(baseGrids.size());
+            for (const auto& g : baseGrids) src.grids.push_back({ g.first, g.rows, g.cols, g.level });
             const mr::VegetationMesh lod = lodResampleMesh(src, app.lodFactors[i]);
             model = baseModel;
             model.wood.clear(); model.foliage.clear(); model.cutWood.clear();
@@ -1775,7 +1800,7 @@ static void exportLodBundle(AppState& app) {
     j["impostor"] = {
         { "level", kLodImpostor }, { "system", "depth" },
         { "triangles", kLodImpostorTriangles }, { "views", 25 },
-        { "atlas", "5x5 102x102" }, { "parallax", 1 }, { "belowPct", app.lodBelow[2] },
+        { "atlas", "5x5 204x204" }, { "parallax", 1 }, { "belowPct", app.lodBelow[2] },
     };
     j["note"] = "LOD factors are derived per tree from LOD0 triangles (l=clamp((tris0/1e5)^0.22,0.7,1.35), "
                 "d=clamp(0.052/l,0.025,0.09), factors=[1,sqrt(d),d]); LOD1/2 resample the LOD0 mesh with reduced "
@@ -2819,6 +2844,8 @@ static int runSelftest(const std::string& fontSpec) {
                 autoOk = autoOk && factorOk;
                 mr::VegetationMesh vm = toVegetationMesh(d0.wood, d0.foliage,
                     {}, {}, {}, 0, 0, {}, 0, 0, glm::vec4(1.0f), glm::vec4(1.0f), d0.height);
+                for (const auto& wg : d0.woodGrids)
+                    vm.grids.push_back({ wg.first, wg.rows, wg.cols, wg.level });
                 tri[0] = vm.indices.size() / 3;
                 for (int i = 1; i < 3 && grewAll; ++i) {
                     mr::VegetationMesh lm = lodResampleMesh(vm, derived[i]);

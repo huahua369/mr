@@ -173,9 +173,9 @@ float3 impUnfold(float2 e)
 
 float4 impSample(float2 id, float2 local, bool aux)
 {
-    // 5x5 cells of 102 px inside the 512x512 band 0; inset half a texel.
+    // 5x5 cells of 204 px inside the 1024x1024 band 0; inset half a texel.
     const float2 uv = (id + clamp(local, float2(0.015, 0.015), float2(0.985, 0.985))) *
-        (102.0 / 512.0) * float2(1.0, 1.0 / 3.0);
+        (204.0 / 1024.0) * float2(1.0, 1.0 / 3.0);
     return aux ? sampleAux(uv) : sampleAtlas(uv);
 }
 

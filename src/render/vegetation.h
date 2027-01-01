@@ -32,6 +32,16 @@ struct VegetationDraw
     bool useCut = false; // cut-end ring band (sawn / broken limb ends)
 };
 
+// A limb or root grid inside VegetationMesh::vertices: `rows` rings of `cols` quads from
+// corner `vertexBase`. `level` is 0 trunk, 1 branch/root, 2 fork, 3 shoot (treegen-native).
+struct VegetationGrid
+{
+    std::uint32_t vertexBase = 0;
+    std::uint32_t rows = 0;
+    std::uint32_t cols = 0;
+    std::uint32_t level = 0;
+};
+
 // A single generated tree or herb, uploaded directly from memory (no glTF
 // round trip) into the mr vegetation channel.
 struct VegetationMesh
@@ -39,6 +49,7 @@ struct VegetationMesh
     std::vector<VegetationVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<VegetationDraw> draws;   // typically wood + foliage
+    std::vector<VegetationGrid> grids;   // limb grids of the wood draw (LOD resampling)
     std::vector<std::uint8_t> barkTex;   // RGBA8, barkWidth * barkHeight * 4 (sRGB albedo)
     std::vector<std::uint8_t> barkAuxTex; // RGBA8, same size: r/g = normal map x/y, b = roughness, a = AO
     std::vector<std::uint8_t> barkHeightTex; // 1 byte per texel: POM height (original ORM alpha)
@@ -50,8 +61,8 @@ struct VegetationMesh
     std::vector<std::uint8_t> cutTex;    // RGBA8, sawn / broken end ring atlas
     std::uint32_t cutWidth = 0;
     std::uint32_t cutHeight = 0;
-    std::vector<std::uint8_t> impostorPigment; // 512x512 RGBA: 5x5 hemisphere albedo x coverage
-    std::vector<std::uint8_t> impostorDetails; // 512x512 RGBA: oct normal.xy, linear depth, roughness
+    std::vector<std::uint8_t> impostorPigment; // 1024x1024 RGBA: 5x5 hemisphere albedo x coverage (204 px cells)
+    std::vector<std::uint8_t> impostorDetails; // 1024x1024 RGBA: oct normal.xy, linear depth, roughness
     glm::vec4 underside{ 1.0f, 1.0f, 1.0f, 0.0f }; // rgb: underColour, a: undersideMix
     // x: leafOpacity, y: leafRoughness, z: transmission, w: barkPOM depth
     glm::vec4 material{ 1.0f, 0.57f, 1.26f, 0.88f };

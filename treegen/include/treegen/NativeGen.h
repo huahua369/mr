@@ -62,9 +62,19 @@ struct NativeGrowParams {
     std::vector<std::pair<std::string, std::string>> texts;
 };
 
+// One limb or root grid inside NativePlantData::wood (rows rings of cols quads from corner
+// `first`), with the limb level: 0 trunk, 1 branch/root, 2 fork, 3 shoot (from treegen-native).
+struct NativeWoodGrid {
+    uint32_t first = 0;
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    uint32_t level = 0;
+};
+
 // Everything needed to render a native plant in mr's vegetation channel.
 struct NativePlantData {
     Mesh wood;    // is_leaf == 0 parts sharing the main bark picture
+    std::vector<NativeWoodGrid> woodGrids; // limb grids of `wood`, in growth order
     // is_leaf == 0 parts carrying a picture of their own (sawn / broken limb
     // ends from habits such as dead, charred, lightning, storm, pollarded)
     Mesh cutWood;
