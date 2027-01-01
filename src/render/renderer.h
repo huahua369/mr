@@ -415,6 +415,11 @@ public:
     void clearVegetationMesh();
     void setVegetationWind(float time, float force, glm::vec2 breeze,
         float flutter = 1.0f, float flutterHz = 0.0f);
+    // Tree instance local->world transform (identity by default). Used by the
+    // vegetation vertex shader and, for the 25-view impostor, to undo yaw and
+    // non-uniform scale into the capture space before selecting views and
+    // reconstructing surface depth.
+    void setVegetationTransform(const glm::mat4& model);
     void setVegetationLighting(glm::vec3 sunDir, glm::vec3 sunColor,
         glm::vec3 skyColor, glm::vec3 groundColor, glm::vec3 fogColor,
         float fogDensity);
@@ -3090,6 +3095,7 @@ private:
     std::uint32_t vegetationIndexCount_ = 0;
     std::vector<VegetationDraw> vegetationDraws_;
     float vegetationHeight_ = 1.0f;
+    glm::mat4 vegetationModel_{ 1.0f };
     float vegetationTime_ = 0.0f;
     float vegetationForce_ = 0.75f;
     glm::vec2 vegetationBreeze_{ 1.0f, 0.0f };

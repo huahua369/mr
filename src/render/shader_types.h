@@ -27,11 +27,19 @@ struct VegetationFrameVS
     glm::vec4 skyColor;
     glm::vec4 groundColor;
     glm::vec4 fogColor;
-    glm::vec4 fogParams;      // x: fog density, y: useBark, z: origin offset, w: impostor
+    glm::vec4 fogParams;      // x: fog density, y: useBark, z: impostor radius, w: impostor
     glm::vec4 cameraPosition;
     glm::vec4 cameraDir;      // xyz: horizontal camera direction, w: vertical component (impostor)
+    // Tree instance local->world columns (the impostor capture space). The
+    // original computes localEye = inverse(rotation) * (camera - worldCenter)
+    // with rotation = mat3(model) / |column0|, so yaw and non-uniform scale
+    // are undone before choosing a capture view.
+    glm::vec4 modelColumn0;
+    glm::vec4 modelColumn1;
+    glm::vec4 modelColumn2;
+    glm::vec4 modelColumn3;
 };
-static_assert(sizeof(VegetationFrameVS) == 224, "VegetationFrameVS drifted from 224 B");
+static_assert(sizeof(VegetationFrameVS) == 288, "VegetationFrameVS drifted from 288 B");
 
 // Fragment-side companion uniform (space3, b0) for shaders/vegetation.slang.
 // SDL_GPU push uniforms are stage-local, so the lighting terms read by PSMain
@@ -47,9 +55,10 @@ struct VegetationFramePS
     glm::vec4 cameraPosition;
     glm::vec4 underColour;    // rgb: underside colour, w: undersideMix
     glm::vec4 materialParams; // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
-    glm::vec4 channelFlags;   // x: useCut (third atlas band: cut-end rings)
+    glm::vec4 channelFlags;   // x: useCut (third atlas band: cut-end rings), y: impostor
+    glm::mat4 viewProjection; // world -> clip, used to project the reconstructed impostor surface point
 };
-static_assert(sizeof(VegetationFramePS) == 160, "VegetationFramePS drifted from 160 B");
+static_assert(sizeof(VegetationFramePS) == 224, "VegetationFramePS drifted from 224 B");
 
 // Sprite batch vertex uniform (M13-01 E1). right and up are the camera basis
 // of the view that records the frame, so a viewport's sprite batch faces that

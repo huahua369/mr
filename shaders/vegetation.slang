@@ -14,9 +14,13 @@ struct VegetationFrameVS
     float4 skyColor;       // rgb
     float4 groundColor;    // rgb
     float4 fogColor;       // rgb
-    float4 fogParams;      // x: density, y: useBark, z: origin offset, w: unused
+    float4 fogParams;      // x: density, y: useBark, z: impostor radius, w: impostor
     float4 cameraPosition; // xyz
     float4 cameraDir;      // xyz: horizontal camera direction, w: vertical component (octahedral impostor)
+    float4 modelColumn0;   // tree instance local -> world columns
+    float4 modelColumn1;
+    float4 modelColumn2;
+    float4 modelColumn3;
 };
 
 [[vk::binding(0, 1)]]
@@ -33,7 +37,8 @@ struct VegetationFramePS
     float4 cameraPosition;
     float4 underColour;    // rgb: underside colour, w: undersideMix
     float4 materialParams; // x: leafOpacity, y: leafRoughness, z: transmission, w: barkRoughness
-    float4 channelFlags;   // x: useCut (third atlas band: cut-end ring pictures)
+    float4 channelFlags;   // x: useCut (third atlas band: cut-end ring pictures), y: impostor
+    float4x4 viewProjection; // world -> clip, projects the reconstructed surface point
 };
 
 [[vk::binding(0, 3)]]
@@ -123,10 +128,26 @@ struct VSOutput
     [[vk::location(1)]] float4 color : TEXCOORD1;
     [[vk::location(2)]] float2 uv : TEXCOORD2;
     [[vk::location(3)]] float3 worldPosition : TEXCOORD3;
-    [[vk::location(4)]] float4 impLocalEye : TEXCOORD4;   // xyz: eye relative to tree centre, w: extent
-    [[vk::location(5)]] float4 impPoint : TEXCOORD5;      // xyz: quad point in basis(towardEye)
+    [[vk::location(4)]] float4 impLocalEye : TEXCOORD4;   // xyz: eye in capture space, w: extent (scale * radius)
+    [[vk::location(5)]] float4 impPoint : TEXCOORD5;      // xyz: dimensionless quad point in basis(towardEye), includes zoom
     [[vk::location(6)]] float4 impTowardEye : TEXCOORD6;  // xyz: capture-space eye direction
+    [[vk::location(7)]] float4 impWorldCenter : TEXCOORD7; // xyz: world centre, w: radius
+    [[vk::location(8)]] float4 impAxis0 : TEXCOORD8;      // local X axis in world, scaled by radius
+    [[vk::location(9)]] float4 impAxis1 : TEXCOORD9;      // local Y axis in world, scaled by radius
+    [[vk::location(10)]] float4 impAxis2 : TEXCOORD10;    // local Z axis in world, scaled by radius
 };
+
+// Multiplies by the inverse of the 3x3 matrix whose columns are c0, c1, c2.
+// Equivalent to inverse(rotation) * d in the original shader, including
+// non-uniform instance scale; Slang has no built-in matrix inverse.
+float3 impInvMul(float3 c0, float3 c1, float3 c2, float3 d)
+{
+    const float3 a = cross(c1, c2);
+    const float3 b = cross(c2, c0);
+    const float3 c = cross(c0, c1);
+    const float det = dot(c0, a);
+    return float3(dot(d, a), dot(d, b), dot(d, c)) / (abs(det) > 1e-8 ? det : 1e-8);
+}
 
 float3 impRight(float3 d)
 {
@@ -165,6 +186,10 @@ VSOutput VSMain(VSInput input)
     output.impLocalEye = float4(0.0, 0.0, 0.0, 1.0);
     output.impPoint = float4(0.0, 0.0, 0.0, 0.0);
     output.impTowardEye = float4(0.0, 0.0, 1.0, 0.0);
+    output.impWorldCenter = float4(0.0, 0.0, 0.0, 0.0);
+    output.impAxis0 = float4(1.0, 0.0, 0.0, 0.0);
+    output.impAxis1 = float4(0.0, 1.0, 0.0, 0.0);
+    output.impAxis2 = float4(0.0, 0.0, 1.0, 0.0);
     const float time = frameVS.windParams.x;
     const float force = frameVS.windParams.y;
     const float height = frameVS.windParams.z;
@@ -175,24 +200,42 @@ VSOutput VSMain(VSInput input)
     float3 transformed = input.position;
     float3 n = input.normal;
     float2 impostorUV = input.uv;
+
+    // Tree instance local -> world basis (columns 0..2) and translation.
+    const float3 C0 = frameVS.modelColumn0.xyz;
+    const float3 C1 = frameVS.modelColumn1.xyz;
+    const float3 C2 = frameVS.modelColumn2.xyz;
+    const float3 T = frameVS.modelColumn3.xyz;
+    const float scale = max(length(C0), 1e-6);
+
     if (frameVS.fogParams.w > 0.5)
     {
         // 25-view hemisphere impostor (original depth system): a 2-triangle
-        // quad aligned to basis(towardEye) around the tree centre.
+        // quad aligned to basis(towardEye) in the tree's capture space. The
+        // instance transform's yaw and non-uniform scale are undone when
+        // building localEye, exactly like the original depth impostor.
         const float radius = max(frameVS.fogParams.z, 1e-3);
-        const float3 center = input.position;
-        const float3 localEye = frameVS.cameraPosition.xyz - center;
+        const float3 centerL = input.position;
+        const float3 worldCenter = C0 * centerL.x + C1 * centerL.y + C2 * centerL.z + T;
+        const float3 camWorld = frameVS.cameraPosition.xyz;
+        const float extent = scale * radius;
+        const float3 localEye = impInvMul(C0, C1, C2, camWorld - worldCenter) * scale;
         const float3 towardEye = normalize(localEye + float3(1e-5, 0.0, 1e-5));
-        const float zoom = rsqrt(max(0.5, 1.0 - radius * radius /
-            max(dot(localEye, localEye), 1e-4)));
+        const float3 toCenter = worldCenter - camWorld;
+        const float zoom = rsqrt(max(0.5, 1.0 - extent * extent /
+            max(dot(toCenter, toCenter), 1e-4)));
         const float3 right = impRight(towardEye);
         const float3 up = impBasis(towardEye);
-        const float3 pt = right * input.uv.x + up * input.uv.y;
-        transformed = center + pt * (radius * zoom);
+        const float3 point = (right * input.uv.x + up * input.uv.y) * zoom;
+        transformed = worldCenter + (C0 * point.x + C1 * point.y + C2 * point.z) * radius;
         n = towardEye;
-        output.impLocalEye = float4(localEye, radius);
-        output.impPoint = float4(pt, 0.0);
+        output.impLocalEye = float4(localEye, extent);
+        output.impPoint = float4(point, 0.0);
         output.impTowardEye = float4(towardEye, 0.0);
+        output.impWorldCenter = float4(worldCenter, radius);
+        output.impAxis0 = float4(C0 * radius, 0.0);
+        output.impAxis1 = float4(C1 * radius, 0.0);
+        output.impAxis2 = float4(C2 * radius, 0.0);
         output.worldPosition = transformed;
         output.position = mul(frameVS.viewProjection, float4(transformed, 1.0));
         output.normal = n;
@@ -240,6 +283,15 @@ VSOutput VSMain(VSInput input)
         }
     }
 
+    // Non-impostor geometry: apply the tree instance transform to the wind-
+    // animated local position and the inverse-transpose to the normal.
+    const float3 localPos = transformed;
+    transformed = C0 * localPos.x + C1 * localPos.y + C2 * localPos.z + T;
+    const float3 nC0 = cross(C1, C2);
+    const float3 nC1 = cross(C2, C0);
+    const float3 nC2 = cross(C0, C1);
+    n = normalize(nC0 * n.x + nC1 * n.y + nC2 * n.z);
+
     output.worldPosition = transformed;
     output.position = mul(frameVS.viewProjection, float4(transformed, 1.0));
     output.normal = n;
@@ -248,7 +300,7 @@ VSOutput VSMain(VSInput input)
     return output;
 }
 
-void impTap(float2 id, float weight, float3 ray, float3 point, float extent,
+void impTap(float2 id, float weight, float3 ray, float3 point,
     inout float3 colorSum, inout float3 normalSum, inout float depthSum, inout float coverage)
 {
     if (weight < 0.001) return;
@@ -263,25 +315,44 @@ void impTap(float2 id, float weight, float3 ray, float3 point, float extent,
     const float2 local = float2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
     const float4 c0 = impSample(id, local, false);
     const float4 s0 = impSample(id, local, true);
-    const float z = c0.a > 0.06 ? 1.0 - 2.0 * s0.b : 0.0;
-    const float2 parallax = clamp(v.xy * ((z - q.z) / max(0.45, v.z)),
+    const float denom = max(0.35, v.z);
+    float4 c = c0;
+    float4 s = s0;
+    // Single-step parallax along the eye ray through the captured depth field.
+    // The offset is limited to 0.35 * 0.30 UV so glancing fringes on the
+    // 102 px cells keep their base sample instead of smearing across a cell.
+    const float z0 = c0.a > 0.06 ? 1.0 - 2.0 * s0.b : 0.0;
+    const float2 parallax = clamp(v.xy * ((z0 - q.z) / denom),
         float2(-0.30, -0.30), float2(0.30, 0.30)) * 0.35;
     const float2 next = q.xy + parallax;
     const float2 local2 = float2(next.x * 0.5 + 0.5, 0.5 - next.y * 0.5);
-    const float4 c = impSample(id, local2, false);
-    float4 s = impSample(id, local2, true);
+    const float4 cc = impSample(id, local2, false);
+    const float4 ss = impSample(id, local2, true);
+    if (cc.a > 0.05)
+    {
+        c = cc;
+        s = ss;
+    }
+    else
+    {
+        weight *= 0.72;
+    }
     if (c.a < 0.004) return;
-    s /= c.a;
     const float w = c.a * weight;
     colorSum += c.rgb * w;
     normalSum += impUnfold(s.rg) * w;
-    depthSum += (1.0 - 2.0 * s.b) * w;
+    // Signed offset from the quad plane along the eye ray, in radius units.
+    depthSum += clamp((1.0 - 2.0 * s.b - q.z) / denom, -1.0, 1.0) * w;
     coverage += w;
 }
 
 [shader("fragment")]
-float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
+float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace,
+    out float fragDepth : SV_Depth) : SV_Target
 {
+    // Raster depth for regular geometry; the impostor branch replaces it with
+    // the depth of the reconstructed surface point.
+    fragDepth = input.position.z;
     float3 N = normalize(input.normal);
     if (!isFrontFace)
         N = -N;
@@ -301,22 +372,31 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         d /= (abs(d.x) + abs(d.y) + abs(d.z));
         const float2 p = (0.5 + 0.5 * float2(d.x + d.z, d.x - d.z)) * 4.0;
         const float3 point = input.impPoint.xyz;
-        const float extent = input.impLocalEye.w;
-        const float3 ray = normalize(input.impLocalEye.xyz - point * extent);
+        const float3 ray = normalize(input.impLocalEye.xyz - point * input.impLocalEye.w);
         float3 colorSum = float3(0.0, 0.0, 0.0);
         float3 normalSum = float3(0.0, 0.0, 0.0);
         float depthSum = 0.0;
         float coverage = 0.0;
         const float2 a = min(floor(p), float2(3.0, 3.0));
         const float2 f = clamp(p - a, 0.0, 1.0);
-        impTap(a, 1.0 - max(f.x, f.y), ray, point, extent,
+        impTap(a, 1.0 - max(f.x, f.y), ray, point,
             colorSum, normalSum, depthSum, coverage);
         impTap(a + (f.x > f.y ? float2(1.0, 0.0) : float2(0.0, 1.0)),
-            abs(f.x - f.y), ray, point, extent,
+            abs(f.x - f.y), ray, point,
             colorSum, normalSum, depthSum, coverage);
-        impTap(a + 1.0, min(f.x, f.y), ray, point, extent,
+        impTap(a + 1.0, min(f.x, f.y), ray, point,
             colorSum, normalSum, depthSum, coverage);
         if (coverage < 0.004) discard;
+        // Reconstructed surface point: the quad point pushed along the eye ray
+        // by the coverage-weighted captured depth offset, then mapped back to
+        // world through the instance transform (axes are column * radius).
+        const float3 localHit = point + ray * (depthSum / coverage);
+        const float3 worldHit = input.impWorldCenter.xyz +
+            input.impAxis0.xyz * localHit.x +
+            input.impAxis1.xyz * localHit.y +
+            input.impAxis2.xyz * localHit.z;
+        const float4 hitClip = mul(framePS.viewProjection, float4(worldHit, 1.0));
+        fragDepth = clamp(hitClip.z / hitClip.w, 0.0, 1.0);
         const float3 base = colorSum / coverage;
         const float3 n = normalize(normalSum);
         const float nl = max(0.0, dot(n, L));

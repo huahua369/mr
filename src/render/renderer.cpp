@@ -6970,6 +6970,11 @@ void Renderer::setVegetationWind(float time, float force, glm::vec2 breeze,
     vegetationFlutterHz_ = flutterHz;
 }
 
+void Renderer::setVegetationTransform(const glm::mat4& model)
+{
+    vegetationModel_ = model;
+}
+
 void Renderer::setVegetationLighting(glm::vec3 sunDir, glm::vec3 sunColor,
     glm::vec3 skyColor, glm::vec3 groundColor, glm::vec3 fogColor, float fogDensity)
 {
@@ -7009,6 +7014,10 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         uniforms.windParams.w = draw.isLeaf ? 1.0f : 0.0f;
         uniforms.fogParams.z = impostor ? vegetationHeight_ * 0.5f : 0.0f;
         uniforms.fogParams.w = impostor ? 1.0f : 0.0f;
+        uniforms.modelColumn0 = glm::vec4(vegetationModel_[0]);
+        uniforms.modelColumn1 = glm::vec4(vegetationModel_[1]);
+        uniforms.modelColumn2 = glm::vec4(vegetationModel_[2]);
+        uniforms.modelColumn3 = glm::vec4(vegetationModel_[3]);
         shader::VegetationFramePS uniformsPS;
         uniformsPS.sunDir = glm::vec4(glm::normalize(vegetationSunDir_), 0.0f);
         uniformsPS.sunColor = glm::vec4(vegetationSunColor_, 1.0f);
@@ -7024,6 +7033,7 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         uniformsPS.materialParams = vegetationMaterial_;
         uniformsPS.channelFlags = glm::vec4(
             draw.useCut && vegetationAtlas_ ? 1.0f : 0.0f, impostor ? 1.0f : 0.0f, 0.0f, 0.0f);
+        uniformsPS.viewProjection = frameVS.viewProjection;
         SDL_PushGPUVertexUniformData(command, 0, &uniforms, sizeof(uniforms));
         SDL_PushGPUFragmentUniformData(command, 0, &uniformsPS, sizeof(uniformsPS));
         SDL_DrawGPUIndexedPrimitives(renderPass, draw.indexCount, 1, draw.indexOffset, 0, 0);
