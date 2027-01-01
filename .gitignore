@@ -373,4 +373,4 @@ vcpkg_installed/
 .workbuddy/
 /docs/TreeGen/TreeGen.zip
 /docs/TreeGen/TreeGen.html
-/treegen/dist
+treegen/dist/
