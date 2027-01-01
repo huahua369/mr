@@ -123,12 +123,48 @@ struct VSOutput
     [[vk::location(1)]] float4 color : TEXCOORD1;
     [[vk::location(2)]] float2 uv : TEXCOORD2;
     [[vk::location(3)]] float3 worldPosition : TEXCOORD3;
+    [[vk::location(4)]] float4 impLocalEye : TEXCOORD4;   // xyz: eye relative to tree centre, w: extent
+    [[vk::location(5)]] float4 impPoint : TEXCOORD5;      // xyz: quad point in basis(towardEye)
+    [[vk::location(6)]] float4 impTowardEye : TEXCOORD6;  // xyz: capture-space eye direction
 };
+
+float3 impRight(float3 d)
+{
+    return abs(d.y) > 0.99999 ? float3(1.0, 0.0, 0.0)
+        : normalize(cross(float3(0.0, 1.0, 0.0), d));
+}
+
+float3 impBasis(float3 d)
+{
+    const float3 r = impRight(d);
+    return cross(d, r);
+}
+
+float3 impUnfold(float2 e)
+{
+    const float2 p = e * 2.0 - 1.0;
+    float3 n = float3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y);
+    const float t = clamp(-n.y, 0.0, 1.0);
+    n.x += n.x >= 0.0 ? -t : t;
+    n.z += n.z >= 0.0 ? -t : t;
+    return normalize(n);
+}
+
+float4 impSample(float2 id, float2 local, bool aux)
+{
+    // 5x5 cells of 102 px inside the 512x512 band 0; inset half a texel.
+    const float2 uv = (id + clamp(local, float2(0.015, 0.015), float2(0.985, 0.985))) *
+        (102.0 / 512.0) * float2(1.0, 1.0 / 3.0);
+    return aux ? sampleAux(uv) : sampleAtlas(uv);
+}
 
 [shader("vertex")]
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
+    output.impLocalEye = float4(0.0, 0.0, 0.0, 1.0);
+    output.impPoint = float4(0.0, 0.0, 0.0, 0.0);
+    output.impTowardEye = float4(0.0, 0.0, 1.0, 0.0);
     const float time = frameVS.windParams.x;
     const float force = frameVS.windParams.y;
     const float height = frameVS.windParams.z;
@@ -141,41 +177,28 @@ VSOutput VSMain(VSInput input)
     float2 impostorUV = input.uv;
     if (frameVS.fogParams.w > 0.5)
     {
-        // 8-face octahedral impostor: wind.xy = (quadrant q, vertex role),
-        // hang.xy = (halfWidth, height), hang.zw = (cellW, cellH).
-        // Pick the quadrant facing the camera, expand its upper/lower pair into
-        // a camera-facing rectangle, and collapse the other 6 faces to a point.
-        const float3 fwd = normalize(float3(frameVS.cameraDir.x, 0.0,
-            frameVS.cameraDir.z) + float3(1e-5, 0.0, 1e-5));
-        const float3 right = normalize(float3(fwd.z, 0.0, -fwd.x));
-        const float qSel = (fwd.x >= 0.0) ? ((fwd.z >= 0.0) ? 0.0 : 3.0)
-                                          : ((fwd.z >= 0.0) ? 1.0 : 2.0);
-        const float rowSel = frameVS.cameraDir.w >= 0.0 ? 0.0 : 1.0;
-        if (abs(input.wind.x - qSel) > 0.25)
-        {
-            transformed = float3(0.0, 0.0, 0.0);
-        }
-        else
-        {
-            const float w = input.hang.x;
-            const float h = input.hang.y;
-            const float3 center = float3(0.0, h * 0.5, 0.0);
-            const float3 up = float3(0.0, 1.0, 0.0);
-            const int role = int(input.wind.y + 0.5);
-            float2 localUV;
-            if (role == 0)      { transformed = center - right * w + up * (h * 0.5); localUV = float2(0.0, 0.0); }
-            else if (role == 1) { transformed = center + right * w - up * (h * 0.5); localUV = float2(1.0, 1.0); }
-            else if (role == 2) { transformed = center + right * w + up * (h * 0.5); localUV = float2(1.0, 0.0); }
-            else                { transformed = center - right * w - up * (h * 0.5); localUV = float2(0.0, 1.0); }
-            // Half-texel inset inside the 128x256 cell to avoid bleeding from
-            // neighbouring views or atlas bands under repeat sampling.
-            const float epsU = 0.5 / max(input.hang.z, 1.0);
-            const float epsV = 0.5 / max(input.hang.w, 1.0);
-            const float u = lerp(epsU, 1.0 - epsU, localUV.x);
-            const float v = lerp(epsV, 1.0 - epsV, localUV.y);
-            impostorUV = float2((qSel + u) * 0.25, (rowSel + v) * 0.5);
-        }
-        n = float3(-fwd.z, 0.0, fwd.x);
+        // 25-view hemisphere impostor (original depth system): a 2-triangle
+        // quad aligned to basis(towardEye) around the tree centre.
+        const float radius = max(frameVS.fogParams.z, 1e-3);
+        const float3 center = input.position;
+        const float3 localEye = frameVS.cameraPosition.xyz - center;
+        const float3 towardEye = normalize(localEye + float3(1e-5, 0.0, 1e-5));
+        const float zoom = rsqrt(max(0.5, 1.0 - radius * radius /
+            max(dot(localEye, localEye), 1e-4)));
+        const float3 right = impRight(towardEye);
+        const float3 up = impBasis(towardEye);
+        const float3 pt = right * input.uv.x + up * input.uv.y;
+        transformed = center + pt * (radius * zoom);
+        n = towardEye;
+        output.impLocalEye = float4(localEye, radius);
+        output.impPoint = float4(pt, 0.0);
+        output.impTowardEye = float4(towardEye, 0.0);
+        output.worldPosition = transformed;
+        output.position = mul(frameVS.viewProjection, float4(transformed, 1.0));
+        output.normal = n;
+        output.color = input.color;
+        output.uv = input.uv;
+        return output;
     }
     else if (force > 0.0001)
     {
@@ -225,6 +248,37 @@ VSOutput VSMain(VSInput input)
     return output;
 }
 
+void impTap(float2 id, float weight, float3 ray, float3 point, float extent,
+    inout float3 colorSum, inout float3 normalSum, inout float depthSum, inout float coverage)
+{
+    if (weight < 0.001) return;
+    const float2 k = id * (1.0 / 4.0);
+    const float2 h = float2(k.x + k.y - 1.0, k.x - k.y);
+    const float3 d = normalize(float3(h.x, max(0.0, 1.0 - abs(h.x) - abs(h.y)), h.y) +
+        float3(0.0, 1e-5, 0.0));
+    const float3 r = impRight(d);
+    const float3 u = impBasis(d);
+    const float3 q = float3(dot(r, point), dot(u, point), dot(d, point));
+    const float3 v = float3(dot(r, ray), dot(u, ray), dot(d, ray));
+    const float2 local = float2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    const float4 c0 = impSample(id, local, false);
+    const float4 s0 = impSample(id, local, true);
+    const float z = c0.a > 0.06 ? 1.0 - 2.0 * s0.b : 0.0;
+    const float2 parallax = clamp(v.xy * ((z - q.z) / max(0.45, v.z)),
+        float2(-0.30, -0.30), float2(0.30, 0.30)) * 0.35;
+    const float2 next = q.xy + parallax;
+    const float2 local2 = float2(next.x * 0.5 + 0.5, 0.5 - next.y * 0.5);
+    const float4 c = impSample(id, local2, false);
+    float4 s = impSample(id, local2, true);
+    if (c.a < 0.004) return;
+    s /= c.a;
+    const float w = c.a * weight;
+    colorSum += c.rgb * w;
+    normalSum += impUnfold(s.rg) * w;
+    depthSum += (1.0 - 2.0 * s.b) * w;
+    coverage += w;
+}
+
 [shader("fragment")]
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 {
@@ -238,13 +292,39 @@ float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 
     if (framePS.channelFlags.y > 0.5)
     {
-        // Baked octahedral impostor: the atlas stores the lit colour
-        // in sRGB (baked with the same sun/sky palette as the meshes); decode
-        // it and keep fog and pre-invert ACES like the regular branches.
-        const float4 imp = sampleAtlas(float2(input.uv.x, input.uv.y * (1.0 / 3.0)));
-        if (imp.a < 0.35)
-            discard;
-        const float3 baked = pow(max(imp.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+        // View-dependent 25-view hemisphere reconstruction: triangle-bilinear
+        // blend of 3 neighbouring captures, one parallax step along the eye ray,
+        // and relighting from the captured octahedral normals.
+        const float3 local = input.impTowardEye.xyz;
+        float3 d = normalize(float3(local.x, max(0.0, local.y), local.z) +
+            float3(0.0, 1e-5, 0.0));
+        d /= (abs(d.x) + abs(d.y) + abs(d.z));
+        const float2 p = (0.5 + 0.5 * float2(d.x + d.z, d.x - d.z)) * 4.0;
+        const float3 point = input.impPoint.xyz;
+        const float extent = input.impLocalEye.w;
+        const float3 ray = normalize(input.impLocalEye.xyz - point * extent);
+        float3 colorSum = float3(0.0, 0.0, 0.0);
+        float3 normalSum = float3(0.0, 0.0, 0.0);
+        float depthSum = 0.0;
+        float coverage = 0.0;
+        const float2 a = min(floor(p), float2(3.0, 3.0));
+        const float2 f = clamp(p - a, 0.0, 1.0);
+        impTap(a, 1.0 - max(f.x, f.y), ray, point, extent,
+            colorSum, normalSum, depthSum, coverage);
+        impTap(a + (f.x > f.y ? float2(1.0, 0.0) : float2(0.0, 1.0)),
+            abs(f.x - f.y), ray, point, extent,
+            colorSum, normalSum, depthSum, coverage);
+        impTap(a + 1.0, min(f.x, f.y), ray, point, extent,
+            colorSum, normalSum, depthSum, coverage);
+        if (coverage < 0.004) discard;
+        const float3 base = colorSum / coverage;
+        const float3 n = normalize(normalSum);
+        const float nl = max(0.0, dot(n, L));
+        const float3 light = framePS.sunColor.rgb * (0.125 + 0.74 * nl) +
+            framePS.skyColor.rgb * (0.5 + 0.5 * n.y) * 0.42 +
+            framePS.groundColor.rgb * (0.5 - 0.5 * n.y) * 0.18;
+        const float3 baked = pow(max(base, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2)) *
+            light * 0.85;
         const float dist = length(camPos - input.worldPosition);
         const float fog = 1.0 - exp(-pow(dist * framePS.fogParams.x, 1.6));
         const float3 fogLinear = pow(max(framePS.fogColor.rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));

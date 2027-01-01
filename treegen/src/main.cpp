@@ -74,13 +74,13 @@ struct LodSlot {
     bool ready = false;
 };
 constexpr int kLodMeshLevels = 3;          // LOD 0 / 1 / 2 网格级
-constexpr int kLodLevels = 4;              // 含第 4 级「替代模型」（八面体 8 面）
+constexpr int kLodLevels = 4;              // 含第 4 级「替代模型」（25 视角半球 depth impostor）
 constexpr int kLodImpostor = kLodLevels - 1;
-constexpr int kLodImpostorTriangles = 8;   // 八面体 8 面（4 方位 × 上/下）
+constexpr int kLodImpostorTriangles = 2;   // 面向相机的 2 三角形 quad；立体感来自 25 视角图集
 // 几何密度系数：LOD0 = 完整模型；LOD1/LOD2 逐级降低木质细分（ringRes/curveRes）
 // 与叶片密度（density）。原版 full 档的理论系数为 0.228 / 0.052，上游几何有
 // 0.25 的细分下限与叶片下限，这里取实测可达的 0.55 / 0.27（三角面约 55% / 27%）。
-constexpr float kLodFactors[kLodMeshLevels] = { 1.0f, 0.55f, 0.27f };
+// 逐树推导的 LOD detail 系数放在 AppState::lodFactors（原版 fF 按 LOD0 三角数计算）。
 // 原版「Switch buffer」选项：切回更细层级所需的额外屏幕高度百分比。
 constexpr float kLodHysteresisValues[8] = { 0.0f, 5.0f, 8.0f, 10.0f, 15.0f, 20.0f, 25.0f, 30.0f };
 constexpr float kLodHysteresisDefault = 8.0f;
@@ -111,8 +111,9 @@ struct AppState {
     float windDir = 0.0f;         // 方向（度）
     float windFlutter = 1.0f;     // 叶片颤动倍率
     float windFlutterHz = 0.0f;   // 小蝶发率：颤动频率附加偏移（Hz，0=原频率）
-    // —— 网格 LOD（原版 Level of detail：网格级 0..2 + 八面体 8 面替代模型）——
+    // —— 网格 LOD（原版 Level of detail：网格级 0..2 + 25 视角替代模型）——
     std::vector<LodSlot> lodSlots;   // 支持 LOD 时固定 kLodLevels 项；slots[0] 每次重建后就绪
+    float lodFactors[kLodMeshLevels] = { 1.0f, 0.2095f, 0.0439f }; // 逐树推导（原版 fF）
     bool lodEligible = false;        // 当前模型支持多级 LOD（原生乔木/灌木、内置树种）
     int lodActive = 0;               // 自动/预览选择得到的当前层级（同时作滞回状态）
     int lodShown = -1;               // 已上传到渲染器的层级；-1 表示重建后尚未上传
@@ -821,16 +822,182 @@ static int lodPickLevel(const float* thresholds, int thresholdCount, float hyste
     return level;
 }
 
-// 自动平衡（原版 fF 默认阈值，count=3 且带替代模型）：e = 58*l，t = 6，
-// 阈值[i] = round(e * (t/e)^(i/(c-1))) = [round(58l), round(sqrt(58l*6)), 6]。
-// l = clamp((LOD0 三角形数 / 1e5)^0.22, 0.7, 1.35)。
+// 原版 fF：l = clamp((LOD0 三角形数 / 1e5)^0.22, 0.7, 1.35)，
+// 自动阈值 e = 58*l、t = 6：阈值[i] = round(e * (t/e)^(i/(c-1))) = [round(58l), round(sqrt(58l*6)), 6]。
+// full 预设 d = clamp(.052/l, .025, .09)，网格级 factor = sqrt(d) / d。
+static float lodScaleFromTriangles(int tris0) {
+    return std::clamp(std::pow(std::max(tris0, 1) / 100000.0f, 0.22f), 0.7f, 1.35f);
+}
+static void lodComputeFactors(int tris0, float out[kLodMeshLevels]) {
+    const float d = std::clamp(0.052f / lodScaleFromTriangles(tris0), 0.025f, 0.09f);
+    out[0] = 1.0f;
+    out[1] = std::sqrt(d);
+    out[2] = d;
+}
 static void lodComputeAuto(const AppState& app, int out[3]) {
-    const float tris = app.lodSlots.empty() ? 0.0f : static_cast<float>(app.lodSlots[0].triangles);
-    const float l = std::clamp(std::pow(std::max(tris, 1.0f) / 100000.0f, 0.22f), 0.7f, 1.35f);
-    const float e = 58.0f * l;
+    const int tris = app.lodSlots.empty() ? 1 : static_cast<int>(app.lodSlots[0].triangles);
+    const float e = 58.0f * lodScaleFromTriangles(tris);
     out[0] = static_cast<int>(std::lround(e));
     out[1] = static_cast<int>(std::lround(std::sqrt(e * 6.0f)));
     out[2] = 6;
+}
+
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+// 原版 oF / cF 风格的网格重采样：把 LOD0 的规则 quad 网格按 factor 缩减
+// 环段与叶片卡片密度，并按黄金比例稀疏叶片。直接从扁平 VegetationMesh 的
+// 索引流切出每个 (rows+1)x(cols+1) 网格块，因此不需要原生库的 lodGrids 元数据。
+struct LodGridBlock {
+    uint32_t base = 0;
+    int rows = 0;
+    int cols = 0;
+};
+
+static std::vector<LodGridBlock> lodParseBlocks(const mr::VegetationMesh& src,
+                                                uint32_t begin, uint32_t end) {
+    std::vector<LodGridBlock> out;
+    const auto& idx = src.indices;
+    uint32_t i = begin;
+    while (i + 5 < end) {
+        const uint32_t a = idx[i], b = idx[i + 1], c = idx[i + 2], d = idx[i + 5];
+        if (!(b == a + 1 && c == d + 1 && d > a + 1)) { i += 3; continue; }
+        const int cols = static_cast<int>(d - a - 1);
+        LodGridBlock cur{ a, 1, cols };
+        uint32_t rowStart = a;
+        uint32_t expect = a + 1; // next quad in the same row
+        int colInRow = 1;
+        i += 6;
+        while (i + 5 < end) {
+            const uint32_t na = idx[i], nb = idx[i + 1], nc = idx[i + 2], nd = idx[i + 5];
+            if (!(nb == na + 1 && nc == nd + 1 && nd > na + 1)) break;
+            const int ncols = static_cast<int>(nd - na - 1);
+            if (ncols != cols) break;
+            if (na == expect) {
+                ++colInRow;
+                expect = na + 1;
+                i += 6;
+            } else if (colInRow == cols &&
+                       na == rowStart + static_cast<uint32_t>(cols) + 1) {
+                ++cur.rows;
+                rowStart = na;
+                colInRow = 1;
+                expect = na + 1;
+                i += 6;
+            } else break;
+        }
+        out.push_back(cur);
+    }
+    return out;
+}
+
+static mr::VegetationVertex lodSampleVertex(const mr::VegetationMesh& src,
+                                            uint32_t base, int rows, int cols,
+                                            float fi, float fj) {
+    const float x = std::clamp(fi, 0.0f, static_cast<float>(rows));
+    const float y = std::clamp(fj, 0.0f, static_cast<float>(cols));
+    const int i0 = static_cast<int>(x), j0 = static_cast<int>(y);
+    const int i1 = std::min(rows, i0 + 1), j1 = std::min(cols, j0 + 1);
+    const float tx = x - static_cast<float>(i0), ty = y - static_cast<float>(j0);
+    const uint32_t p00 = base + static_cast<uint32_t>(i0 * (cols + 1) + j0);
+    const uint32_t p01 = base + static_cast<uint32_t>(i0 * (cols + 1) + j1);
+    const uint32_t p10 = base + static_cast<uint32_t>(i1 * (cols + 1) + j0);
+    const uint32_t p11 = base + static_cast<uint32_t>(i1 * (cols + 1) + j1);
+    auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+    auto lerpVec3 = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d) {
+        return glm::mix(glm::mix(a, b, ty), glm::mix(c, d, ty), tx);
+    };
+    auto lerpVec4 = [&](glm::vec4 a, glm::vec4 b, glm::vec4 c, glm::vec4 d) {
+        return glm::mix(glm::mix(a, b, ty), glm::mix(c, d, ty), tx);
+    };
+    mr::VegetationVertex o;
+    o.position = lerpVec3(src.vertices[p00].position, src.vertices[p01].position,
+                          src.vertices[p10].position, src.vertices[p11].position);
+    o.normal = glm::normalize(lerpVec3(src.vertices[p00].normal, src.vertices[p01].normal,
+                                       src.vertices[p10].normal, src.vertices[p11].normal) + glm::vec3(1e-6f));
+    o.color = lerpVec4(src.vertices[p00].color, src.vertices[p01].color,
+                       src.vertices[p10].color, src.vertices[p11].color);
+    o.uv = glm::vec2(lerp(lerp(src.vertices[p00].uv.x, src.vertices[p01].uv.x, ty),
+                          lerp(src.vertices[p10].uv.x, src.vertices[p11].uv.x, ty), tx),
+                     lerp(lerp(src.vertices[p00].uv.y, src.vertices[p01].uv.y, ty),
+                          lerp(src.vertices[p10].uv.y, src.vertices[p11].uv.y, ty), tx));
+    o.wind = lerpVec4(src.vertices[p00].wind, src.vertices[p01].wind,
+                      src.vertices[p10].wind, src.vertices[p11].wind);
+    o.hang = lerpVec4(src.vertices[p00].hang, src.vertices[p01].hang,
+                      src.vertices[p10].hang, src.vertices[p11].hang);
+    return o;
+}
+
+static mr::VegetationMesh lodResampleMesh(const mr::VegetationMesh& src, float factor) {
+    mr::VegetationMesh out;
+    out.barkTex = src.barkTex; out.barkAuxTex = src.barkAuxTex; out.barkHeightTex = src.barkHeightTex;
+    out.barkWidth = src.barkWidth; out.barkHeight = src.barkHeight;
+    out.leafTex = src.leafTex; out.leafWidth = src.leafWidth; out.leafHeight = src.leafHeight;
+    out.cutTex = src.cutTex; out.cutWidth = src.cutWidth; out.cutHeight = src.cutHeight;
+    out.underside = src.underside; out.material = src.material; out.height = src.height;
+    const float S = std::sqrt(factor);
+    const bool coarse = factor < 0.03f;
+    const float leafL = factor < 0.009f ? 0.48f : factor < 0.065f ? 0.7f : 1.0f;
+    const float leafKeep = std::min(1.0f, std::pow(factor, 0.65f) * 1.3f);
+    for (const auto& draw : src.draws) {
+        const uint32_t begin = draw.indexOffset;
+        const uint32_t end = begin + draw.indexCount;
+        const std::vector<LodGridBlock> blocks = lodParseBlocks(src, begin, end);
+        const uint32_t indexOffset = static_cast<uint32_t>(out.indices.size());
+        int cardIndex = 0;
+        int barkIndex = 0;
+        for (const auto& b : blocks) {
+            int h = 0, g = 0;
+            if (draw.isLeaf) {
+                const double golden = std::fmod(cardIndex * 0.61803398875, 1.0);
+                ++cardIndex;
+                if (golden >= leafKeep) continue;
+                h = std::min(b.rows, std::max(2, static_cast<int>(std::lround(b.rows * S * leafL))));
+                g = std::min(b.cols, std::max(1, static_cast<int>(std::lround(b.cols * S * leafL))));
+            } else {
+                // 原版 oF：E=[C?5:9, T], T=C?2:3, D=C?[5,3]:[8,5]；
+                // ringLevel>=2 时 E[o]??1、D[o]??3（细枝保底 1x3）。
+                int minH = coarse ? 5 : 9;
+                int minG = coarse ? 5 : 8;
+                if (barkIndex == 1) { minH = coarse ? 2 : 3; minG = coarse ? 3 : 5; }
+                else if (barkIndex > 1) { minH = coarse ? 1 : 1; minG = coarse ? 3 : 3; }
+                ++barkIndex;
+                h = std::min(b.rows, std::max(minH, static_cast<int>(std::lround(b.rows * S))));
+                g = std::min(b.cols, std::max(minG, static_cast<int>(std::lround(b.cols * S))));
+            }
+            const uint32_t base = static_cast<uint32_t>(out.vertices.size());
+            for (int i = 0; i <= h; ++i)
+                for (int j = 0; j <= g; ++j)
+                    out.vertices.push_back(lodSampleVertex(src, b.base, b.rows, b.cols,
+                        static_cast<float>(i) * b.rows / h, static_cast<float>(j) * b.cols / g));
+            for (int i = 0; i < h; ++i)
+                for (int j = 0; j < g; ++j) {
+                    const uint32_t a = base + static_cast<uint32_t>(i * (g + 1) + j);
+                    const uint32_t c = a + static_cast<uint32_t>(g + 1) + 1;
+                    const uint32_t d = a + static_cast<uint32_t>(g + 1);
+                    out.indices.insert(out.indices.end(), { a, a + 1, c, a, c, d });
+                }
+        }
+        out.draws.push_back({ indexOffset,
+            static_cast<uint32_t>(out.indices.size() - indexOffset),
+            draw.isLeaf, draw.useBark, draw.useLeaf, draw.useCut });
+    }
+    return out;
 }
 
 static std::string lodFormatTri(long long n) {
@@ -853,195 +1020,205 @@ static const glm::vec3 kVegSkyColor(0.46f, 0.64f, 0.86f);
 static const glm::vec3 kVegGroundColor(0.22f, 0.26f, 0.19f);
 static const glm::vec3 kVegLightCal(0.68f, 0.58f, 0.47f);
 
-// 替代模型（八面体 8 面 Impostor）：把 LOD0 网格沿 8 个八分体视线方向正交光栅化，
-// 排成 4×2 子图（每格 128×256）存入 512×512 叶图集 band0；渲染时用 6 顶点 8 面
-// 八面体代理，按相机方位/俯仰选正面菱形并展开为面向相机的矩形，两三角形各取
-// 对应子图的半幅，拼出完整树视图。
+// 替代模型（原版 depth impostor）：5x5 半球 25 视角正交光栅化，烘焙两张
+// 512x512 RGBA 图集（pigment: albedo×coverage；details: oct 法线 + 线性深度 + 粗糙度），
+// 渲染端用 2 三角形面向相机的 quad + 三角插值 3 帧 + 1 步视差 + 捕获法线重打光。
 struct BakedImpostor {
-    int size = 0;           // 单格宽（128），单格高 = size * 2（256）
-    int atlasWidth = 0;     // 4 * size = 512
-    int atlasHeight = 0;    // 2 * size * 2 = 512
-    float halfExtent = 1.0f;
-    float height = 1.0f;
-    std::vector<uint8_t> rgba;
+    static constexpr int kGrid = 5;
+    static constexpr int kCell = 102;   // 5 * 102 = 510 <= 512
+    static constexpr int kAtlas = 512;
+    glm::vec3 center = glm::vec3(0.0f);
+    float radius = 1.0f;
+    float f = 1.0f;
+    std::vector<uint8_t> pigment;
+    std::vector<uint8_t> details;
 };
 
-static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int cellWidth) {
-    BakedImpostor img;
-    img.size = std::max(16, cellWidth);
-    img.atlasWidth = img.size * 4;
-    img.atlasHeight = img.size * 4;
-    img.rgba.assign(static_cast<size_t>(img.atlasWidth) * img.atlasHeight * 4u, 0);
-    if (mesh.vertices.empty() || mesh.indices.empty()) return img;
-    float maxY = 0.0f, maxR = 0.0f;
-    for (const mr::VegetationVertex& v : mesh.vertices) {
-        maxY = std::max(maxY, v.position.y);
-        maxR = std::max(maxR, std::max(std::fabs(v.position.x), std::fabs(v.position.z)));
+static glm::vec3 impOctEncode(glm::vec3 n) {
+    const float l = std::abs(n.x) + std::abs(n.y) + std::abs(n.z);
+    n /= std::max(l, 1e-6f);
+    glm::vec2 p(n.x, n.z);
+    if (n.y < 0.0f) {
+        p = glm::vec2(1.0f - std::abs(p.y), 1.0f - std::abs(p.x)) *
+            glm::vec2(p.x >= 0.0f ? 1.0f : -1.0f, p.y >= 0.0f ? 1.0f : -1.0f);
     }
-    img.height = std::max(maxY, 0.1f);
-    img.halfExtent = std::max(std::max(maxR * 1.08f, img.height * 0.25f), 0.05f);
-    const int cw = img.size, cellH = img.size * 2;
-    const int AW = img.atlasWidth;
-    const float halfV = img.height * 0.5f;
-    const glm::vec3 center(0.0f, img.height * 0.5f, 0.0f);
-    // 光照模型与主渲染共用 kVeg* 常量（见文件上方）。
-    // 线性空间均值：贴图按 sRGB（pow 2.2）解码后取 alpha 合格像素的平均色。
-    auto avgTexLinear = [](const std::vector<uint8_t>& tex, uint32_t tw, uint32_t th,
-                           float minAlpha, const glm::vec3& fallback) -> glm::vec3 {
+    return glm::vec3(p * 0.5f + 0.5f, 0.0f);
+}
+
+static glm::vec3 impBasisRight(glm::vec3 d) {
+    return std::abs(d.y) > 0.99999f ? glm::vec3(1.0f, 0.0f, 0.0f)
+        : glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), d));
+}
+
+static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int /*unused*/) {
+    BakedImpostor img;
+    if (mesh.vertices.empty() || mesh.indices.empty()) return img;
+    const size_t A = static_cast<size_t>(BakedImpostor::kAtlas);
+    img.pigment.assign(A * A * 4u, 0u);
+    img.details.assign(A * A * 4u, 0u);
+
+    // 包围盒中心与原版 pivot='bounds' 一致；捕获半径取最远顶点距离。
+    glm::vec3 bmin(std::numeric_limits<float>::max()), bmax(-std::numeric_limits<float>::max());
+    for (const auto& v : mesh.vertices) {
+        bmin = glm::min(bmin, v.position);
+        bmax = glm::max(bmax, v.position);
+    }
+    img.center = (bmin + bmax) * 0.5f;
+    const glm::vec3 center = img.center;
+    float maxDist = 0.0f;
+    for (const auto& v : mesh.vertices)
+        maxDist = std::max(maxDist, glm::length(v.position - center));
+    img.radius = std::max(maxDist, 0.01f);
+    img.f = img.radius * 1.02f;
+
+    // 线性均值贴图色调（原版 GP 的 albedo × tint，光照在 FS 用捕获法线重算）。
+    auto avgTex = [](const std::vector<uint8_t>& tex, uint32_t tw, uint32_t th,
+                     float minAlpha, const glm::vec3& fallback) -> glm::vec3 {
         if (tex.empty() || !tw || !th || tex.size() < static_cast<size_t>(tw) * th * 4u)
             return fallback;
         double sum[3] = { 0.0, 0.0, 0.0 };
         size_t n = 0;
         for (size_t i = 0; i + 3 < tex.size(); i += 4) {
             if (tex[i + 3] < minAlpha) continue;
-            for (int ch = 0; ch < 3; ++ch) {
-                const double v = tex[i + static_cast<size_t>(ch)] / 255.0;
-                sum[ch] += std::pow(v, 2.2);
-            }
+            sum[0] += tex[i]; sum[1] += tex[i + 1]; sum[2] += tex[i + 2];
             ++n;
         }
         if (!n) return fallback;
-        return glm::vec3(static_cast<float>(sum[0] / n),
-                         static_cast<float>(sum[1] / n),
-                         static_cast<float>(sum[2] / n));
+        return glm::vec3(sum[0] / n / 255.0, sum[1] / n / 255.0, sum[2] / n / 255.0);
     };
-    const glm::vec3 barkAvg = avgTexLinear(mesh.barkTex, mesh.barkWidth, mesh.barkHeight, 1.0f,
-                                           glm::vec3(1.0f));
-    const glm::vec3 leafAvg = avgTexLinear(mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 128.0f,
-                                           glm::vec3(1.0f));
-    const glm::vec3 cutAvg = avgTexLinear(mesh.cutTex, mesh.cutWidth, mesh.cutHeight, 1.0f,
-                                          glm::vec3(1.0f));
-    // wood=true 走树皮枝干的 GGX 近似（ambient + N·L 直射 + lightCal 校准），
-    // wood=false 走叶片/切面的 wrap 漫反射 + 透光近似，与植被着色器逐项对应。
-    auto rasterView = [&](uint32_t first, uint32_t count, float opacity,
-                          const glm::vec3& albedoAvg, bool wood,
-                          const glm::vec3& right, const glm::vec3& upv,
-                          int col, int row) {
-        auto proj = [&](const glm::vec3& p, float& sx, float& sy) {
-            const glm::vec3 rel = p - center;
-            const float lx = glm::dot(rel, right) / (2.0f * img.halfExtent) + 0.5f;
-            const float ly = 0.5f - glm::dot(rel, upv) / (2.0f * halfV);
-            sx = static_cast<float>(col * cw) + lx * static_cast<float>(cw);
-            sy = static_cast<float>(row * cellH) + ly * static_cast<float>(cellH);
-        };
-        const int xLo = col * cw, xHi = (col + 1) * cw - 1;
-        const int yLo = row * cellH, yHi = (row + 1) * cellH - 1;
-        for (uint32_t t = first; t + 2 < first + count; t += 3) {
-            const mr::VegetationVertex& va = mesh.vertices[mesh.indices[t]];
-            const mr::VegetationVertex& vb = mesh.vertices[mesh.indices[t + 1]];
-            const mr::VegetationVertex& vc = mesh.vertices[mesh.indices[t + 2]];
-            float ax, ay, bx, by, cx, cy;
-            proj(va.position, ax, ay);
-            proj(vb.position, bx, by);
-            proj(vc.position, cx, cy);
-            const float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
-            if (std::fabs(area) < 1e-6f) continue;
-            const int x0 = std::max(xLo, static_cast<int>(std::floor(std::min({ ax, bx, cx }))));
-            const int x1 = std::min(xHi, static_cast<int>(std::ceil(std::max({ ax, bx, cx }))));
-            const int y0 = std::max(yLo, static_cast<int>(std::floor(std::min({ ay, by, cy }))));
-            const int y1 = std::min(yHi, static_cast<int>(std::ceil(std::max({ ay, by, cy }))));
-            if (x0 > x1 || y0 > y1) continue;
-            const float inv = 1.0f / area;
-            const glm::vec3 albedo =
-                (glm::vec3(va.color) + glm::vec3(vb.color) + glm::vec3(vc.color)) / 3.0f * albedoAvg;
-            glm::vec3 n = glm::vec3(va.normal) + glm::vec3(vb.normal) + glm::vec3(vc.normal);
-            const float nl = std::sqrt(glm::dot(n, n));
-            n = nl > 1e-6f ? n / nl : glm::vec3(0.0f, 1.0f, 0.0f);
-            const float ndl = glm::dot(n, kVegSunDir);
-            const glm::vec3 ambient =
-                glm::mix(kVegGroundColor, kVegSkyColor, 0.5f + 0.5f * n.y) * 0.45f;
-            glm::vec3 rgb;
-            if (wood) {
-                rgb = albedo * (ambient + kVegSunColor * std::max(0.0f, ndl)) * kVegLightCal;
-            } else {
-                const float wrap = std::max(0.0f, (ndl + 0.35f) / 1.35f);
-                rgb = albedo * (ambient + kVegSunColor * wrap);
-                const float back = 0.098f * std::max(0.0f, -ndl);
-                rgb += glm::mix(albedo, glm::sqrt(glm::max(albedo, glm::vec3(0.0f))), 0.33f) *
-                    kVegSunColor * back;
-            }
-            // 存 sRGB 编码字节，着色器按 pow 2.2 解码回线性。
-            rgb = glm::pow(glm::clamp(rgb, glm::vec3(0.0f), glm::vec3(1.0f)),
-                           glm::vec3(1.0f / 2.2f));
-            for (int y = y0; y <= y1; ++y) {
-                for (int x = x0; x <= x1; ++x) {
-                    const float px = static_cast<float>(x) + 0.5f;
-                    const float py = static_cast<float>(y) + 0.5f;
-                    const float w0 = ((bx - px) * (cy - py) - (cx - px) * (by - py)) * inv;
-                    const float w1 = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv;
-                    const float w2 = 1.0f - w0 - w1;
-                    if (w0 < -0.002f || w1 < -0.002f || w2 < -0.002f) continue;
-                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(AW) +
-                                        static_cast<size_t>(x)) * 4u;
-                    const float oldA = img.rgba[idx + 3] / 255.0f;
-                    const float outA = opacity + oldA * (1.0f - opacity);
-                    if (outA < 1e-4f) continue;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float old = img.rgba[idx + static_cast<size_t>(ch)] / 255.0f;
-                        const float mixed = (rgb[ch] * opacity + old * oldA * (1.0f - opacity)) / outA;
-                        img.rgba[idx + static_cast<size_t>(ch)] =
-                            static_cast<uint8_t>(std::clamp(mixed, 0.0f, 1.0f) * 255.0f);
-                    }
-                    img.rgba[idx + 3] = static_cast<uint8_t>(std::clamp(outA, 0.0f, 1.0f) * 255.0f);
-                }
-            }
-        }
-    };
-    // 8 个八分体视线方向：row 0 为仰角 +Y（俯视），row 1 为 -Y（仰视）；
-    // col 0..3 依次为 (+X,+Z)、(-X,+Z)、(-X,-Z)、(+X,-Z) 四个水平象限。
-    for (int row = 0; row < 2; ++row) {
-        for (int col = 0; col < 4; ++col) {
-            const float sx = (col == 0 || col == 3) ? 1.0f : -1.0f;
-            const float sz = (col == 0 || col == 1) ? 1.0f : -1.0f;
-            const float sy = (row == 0) ? 1.0f : -1.0f;
-            const glm::vec3 dir = glm::normalize(glm::vec3(sx, sy, sz));
-            const glm::vec3 right = glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), dir));
-            const glm::vec3 upv = glm::normalize(glm::cross(dir, right));
-            for (const mr::VegetationDraw& d : mesh.draws) {
-                if (d.indexOffset >= mesh.indices.size()) continue;
-                const uint32_t count = std::min<uint32_t>(d.indexCount,
-                    static_cast<uint32_t>(mesh.indices.size() - d.indexOffset));
-                glm::vec3 albedoAvg(1.0f);
-                bool wood = true;
-                if (d.useCut) { albedoAvg = cutAvg; wood = false; }
-                else if (d.useBark) albedoAvg = barkAvg;
-                else if (d.useLeaf) { albedoAvg = leafAvg; wood = false; }
-                rasterView(d.indexOffset, count, d.isLeaf ? 0.85f : 1.0f, albedoAvg, wood,
-                           right, upv, col, row);
-            }
-        }
+    const glm::vec3 barkAvg = avgTex(mesh.barkTex, mesh.barkWidth, mesh.barkHeight, 1.0f, glm::vec3(1.0f));
+    const glm::vec3 leafAvg = avgTex(mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 128.0f, glm::vec3(1.0f));
+    const glm::vec3 cutAvg = avgTex(mesh.cutTex, mesh.cutWidth, mesh.cutHeight, 1.0f, glm::vec3(1.0f));
+
+    // 预计算居中后的顶点与逐三角属性。
+    struct ImpVtx { glm::vec3 p, c, n; };
+    std::vector<ImpVtx> verts;
+    verts.reserve(mesh.vertices.size());
+    for (const auto& v : mesh.vertices) {
+        ImpVtx o;
+        o.p = v.position - center;
+        o.c = glm::vec3(v.color);
+        o.n = glm::normalize(v.normal);
+        verts.push_back(o);
     }
-    // 3x3 膨胀（两遍）：逐格补上叶片卡片镂空处的针孔与细缝，避免远处出现透空裂纹。
-    for (int pass = 0; pass < 2; ++pass) {
-        const std::vector<uint8_t> copy = img.rgba;
-        for (int row = 0; row < 2; ++row) {
-            for (int col = 0; col < 4; ++col) {
-                for (int y = row * cellH + 1; y < (row + 1) * cellH - 1; ++y) {
-                    for (int x = col * cw + 1; x < (col + 1) * cw - 1; ++x) {
-                        const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(AW) +
-                                            static_cast<size_t>(x)) * 4u;
-                        if (copy[idx + 3] > 0) continue;
-                        int count = 0;
-                        glm::vec3 sum(0.0f);
-                        for (int dy = -1; dy <= 1; ++dy) {
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                const size_t k = (static_cast<size_t>(y + dy) * static_cast<size_t>(AW) +
-                                                  static_cast<size_t>(x + dx)) * 4u;
-                                if (copy[k + 3] > 0) {
-                                    sum += glm::vec3(copy[k], copy[k + 1], copy[k + 2]) / 255.0f;
-                                    ++count;
-                                }
-                            }
-                        }
-                        if (count >= 5) {
-                            const glm::vec3 c = sum / static_cast<float>(count);
-                            for (int ch = 0; ch < 3; ++ch)
-                                img.rgba[idx + static_cast<size_t>(ch)] =
-                                    static_cast<uint8_t>(std::clamp(c[ch], 0.0f, 1.0f) * 255.0f);
-                            img.rgba[idx + 3] = 160;
-                        }
+    struct ImpTri { uint32_t a, b, c; float opacity, rough; glm::vec3 tint; };
+    std::vector<ImpTri> tris;
+    tris.reserve(mesh.indices.size() / 3);
+    for (const auto& d : mesh.draws) {
+        glm::vec3 tint(1.0f);
+        if (d.useCut) tint = cutAvg;
+        else if (d.useBark) tint = barkAvg;
+        else if (d.useLeaf) tint = leafAvg;
+        const float opacity = d.isLeaf ? 0.88f : 1.0f;
+        const float rough = d.isLeaf ? 0.62f : 0.86f;
+        for (uint32_t i = d.indexOffset; i + 2 < d.indexOffset + d.indexCount; i += 3)
+            tris.push_back({ mesh.indices[i], mesh.indices[i + 1], mesh.indices[i + 2],
+                             opacity, rough, tint });
+    }
+    const int G = BakedImpostor::kGrid;
+    const int W = BakedImpostor::kCell;
+    const float invF = 1.0f / img.f;
+    std::vector<float> zbuf(static_cast<size_t>(W) * W);
+
+    for (int t = 0; t < G; ++t) {
+        for (int e = 0; e < G; ++e) {
+            const float s = (e + t) / static_cast<float>(G - 1) - 1.0f;
+            const float c = (e - t) / static_cast<float>(G - 1);
+            const float l = 1.0f - std::abs(s) - std::abs(c);
+            const glm::vec3 dir = glm::normalize(glm::vec3(s, std::max(0.0f, l), c));
+            const glm::vec3 right = impBasisRight(dir);
+            const glm::vec3 up = glm::cross(dir, right);
+            std::fill(zbuf.begin(), zbuf.end(), 1e9f);
+            // 每格临时像素缓冲，最后拷入 512² 图集。
+            std::vector<uint8_t> col(static_cast<size_t>(W) * W * 4u, 0u);
+            std::vector<uint8_t> det(static_cast<size_t>(W) * W * 4u, 0u);
+
+            for (const auto& tri : tris) {
+                const ImpVtx& v0 = verts[tri.a];
+                const ImpVtx& v1 = verts[tri.b];
+                const ImpVtx& v2 = verts[tri.c];
+                const float u0 = (glm::dot(v0.p, right) * invF * 0.5f + 0.5f) * W - 0.5f;
+                const float v0y = (0.5f - glm::dot(v0.p, up) * invF * 0.5f) * W - 0.5f;
+                const float u1 = (glm::dot(v1.p, right) * invF * 0.5f + 0.5f) * W - 0.5f;
+                const float v1y = (0.5f - glm::dot(v1.p, up) * invF * 0.5f) * W - 0.5f;
+                const float u2 = (glm::dot(v2.p, right) * invF * 0.5f + 0.5f) * W - 0.5f;
+                const float v2y = (0.5f - glm::dot(v2.p, up) * invF * 0.5f) * W - 0.5f;
+                const float area = (u1 - u0) * (v2y - v0y) - (u2 - u0) * (v1y - v0y);
+                if (std::abs(area) < 1e-5f) continue;
+                const float invArea = 1.0f / area;
+                const int x0 = std::max(0, static_cast<int>(std::floor(std::min({ u0, u1, u2 }))));
+                const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({ u0, u1, u2 }))));
+                const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ v0y, v1y, v2y }))));
+                const int y1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({ v0y, v1y, v2y }))));
+                if (x0 > x1 || y0 > y1) continue;
+                const float d0 = 2.0f * img.f - glm::dot(v0.p, dir);
+                const float d1 = 2.0f * img.f - glm::dot(v1.p, dir);
+                const float d2 = 2.0f * img.f - glm::dot(v2.p, dir);
+                for (int y = y0; y <= y1; ++y) {
+                    const float py = static_cast<float>(y) + 0.5f;
+                    for (int x = x0; x <= x1; ++x) {
+                        const float px = static_cast<float>(x) + 0.5f;
+                        float w1 = ((px - u0) * (v2y - v0y) - (u2 - u0) * (py - v0y)) * invArea;
+                        float w2 = ((u1 - u0) * (py - v0y) - (px - u0) * (v1y - v0y)) * invArea;
+                        float w0 = 1.0f - w1 - w2;
+                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                        const float depth = w0 * d0 + w1 * d1 + w2 * d2;
+                        const size_t o = (static_cast<size_t>(y) * W + x);
+                        if (depth >= zbuf[o]) continue;
+                        zbuf[o] = depth;
+                        const glm::vec3 colr = (v0.c * w0 + v1.c * w1 + v2.c * w2) * tri.tint;
+                        const glm::vec3 norm = glm::normalize(
+                            v0.n * std::max(0.0f, w0) + v1.n * std::max(0.0f, w1) +
+                            v2.n * std::max(0.0f, w2) + glm::vec3(0.0f, 1e-5f, 0.0f));
+                        const float along = glm::dot(v0.p * w0 + v1.p * w1 + v2.p * w2, dir) * invF;
+                        const glm::vec3 oct = impOctEncode(norm);
+                        col[o * 4u + 0u] = static_cast<uint8_t>(std::clamp(colr.r, 0.0f, 1.0f) * 255.0f);
+                        col[o * 4u + 1u] = static_cast<uint8_t>(std::clamp(colr.g, 0.0f, 1.0f) * 255.0f);
+                        col[o * 4u + 2u] = static_cast<uint8_t>(std::clamp(colr.b, 0.0f, 1.0f) * 255.0f);
+                        col[o * 4u + 3u] = static_cast<uint8_t>(std::clamp(tri.opacity, 0.0f, 1.0f) * 255.0f);
+                        det[o * 4u + 0u] = static_cast<uint8_t>(std::clamp(oct.x, 0.0f, 1.0f) * 255.0f);
+                        det[o * 4u + 1u] = static_cast<uint8_t>(std::clamp(oct.y, 0.0f, 1.0f) * 255.0f);
+                        det[o * 4u + 2u] = static_cast<uint8_t>(std::clamp(0.5f - 0.5f * along, 0.0f, 1.0f) * 255.0f);
+                        det[o * 4u + 3u] = static_cast<uint8_t>(std::clamp(tri.rough, 0.0f, 1.0f) * 255.0f);
                     }
                 }
+            }
+            // 两遍 3x3 膨胀补针孔（邻域 ≥5 才填，避免轮廓变胖）。
+            for (int pass = 0; pass < 2; ++pass) {
+                const std::vector<uint8_t> c0 = col, d0buf = det;
+                for (int y = 1; y < W - 1; ++y) {
+                    for (int x = 1; x < W - 1; ++x) {
+                        const size_t o = (static_cast<size_t>(y) * W + x) * 4u;
+                        if (c0[o + 3u] > 0) continue;
+                        int count = 0;
+                        float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f, nx = 0.0f, ny = 0.0f, dp = 0.0f;
+                        for (int dy = -1; dy <= 1; ++dy)
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const size_t k = (static_cast<size_t>(y + dy) * W + x + dx) * 4u;
+                                if (c0[k + 3u] == 0) continue;
+                                r += c0[k]; g += c0[k + 1u]; b += c0[k + 2u]; a += c0[k + 3u];
+                                nx += d0buf[k]; ny += d0buf[k + 1u]; dp += d0buf[k + 2u];
+                                ++count;
+                            }
+                        if (count < 8) continue;
+                        const float inv = 1.0f / count;
+                        for (int ch = 0; ch < 3; ++ch)
+                            col[o + ch] = static_cast<uint8_t>((ch == 0 ? r : ch == 1 ? g : b) * inv);
+                        col[o + 3u] = static_cast<uint8_t>(std::min(150.0f, a * inv));
+                        det[o] = static_cast<uint8_t>(nx * inv);
+                        det[o + 1u] = static_cast<uint8_t>(ny * inv);
+                        det[o + 2u] = static_cast<uint8_t>(dp * inv);
+                        det[o + 3u] = 160u;
+                    }
+                }
+            }
+            const size_t ox = static_cast<size_t>(e) * W;
+            const size_t oy = static_cast<size_t>(t) * W;
+            for (int y = 0; y < W; ++y) {
+                const size_t dst = ((oy + y) * A + ox) * 4u;
+                const size_t src = static_cast<size_t>(y) * W * 4u;
+                std::memcpy(img.pigment.data() + dst, col.data() + src, static_cast<size_t>(W) * 4u);
+                std::memcpy(img.details.data() + dst, det.data() + src, static_cast<size_t>(W) * 4u);
             }
         }
     }
@@ -1050,49 +1227,34 @@ static BakedImpostor bakeImpostorFromMesh(const mr::VegetationMesh& mesh, int ce
 
 static mr::VegetationMesh makeImpostorMesh(const BakedImpostor& img) {
     mr::VegetationMesh out;
-    if (img.rgba.empty()) return out;
-    const float w = img.halfExtent, h = img.height;
-    // 八面体 6 顶点：T(0,h,0)、B(0,0,0)、赤道 E0..E3；4 方位 × 上/下 2 面 = 8 三角形。
-    // 每面 3 顶点独立编码：wind.xy = (方位 q 0..3, 顶点角色 0=T/1=B/2=E_q/3=E_{q+1})；
-    // hang.xy = (w, h)，hang.zw = (单格宽, 单格高)，供 VS 展开面向相机的矩形并计算 UV。
-    const glm::vec3 T(0.0f, h, 0.0f), B(0.0f, 0.0f, 0.0f);
-    const glm::vec3 E[4] = {
-        glm::vec3(w, h * 0.5f, 0.0f), glm::vec3(0.0f, h * 0.5f, w),
-        glm::vec3(-w, h * 0.5f, 0.0f), glm::vec3(0.0f, h * 0.5f, -w)
-    };
-    auto addV = [&out, w, h, &img](const glm::vec3& pos, int q, int role) {
-        mr::VegetationVertex vtx;
-        vtx.position = pos;
-        vtx.normal = glm::vec3(0.0f, 0.0f, 1.0f);
-        vtx.color = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
-        vtx.uv = glm::vec2(0.0f);
-        vtx.wind = glm::vec4(static_cast<float>(q), static_cast<float>(role), 0.0f, 0.0f);
-        vtx.hang = glm::vec4(w, h, static_cast<float>(img.size),
-                             static_cast<float>(img.size * 2));
-        out.vertices.push_back(vtx);
-    };
-    for (int q = 0; q < 4; ++q) {
-        const int qNext = (q + 1) & 3;
-        // 上三角 (T, E_{q+1}, E_q)，下三角 (B, E_q, E_{q+1})
-        addV(T, q, 0); addV(E[qNext], q, 3); addV(E[q], q, 2);
-        addV(B, q, 1); addV(E[q], q, 2); addV(E[qNext], q, 3);
+    if (img.pigment.empty()) return out;
+    const float r = img.radius;
+    // 原版 rF：PlaneGeometry(2r, 2r) 只有 2 个三角形。position 携带树中心，
+    // uv 携带 ±1 局部坐标，VS 按 basis(towardEye) 展开面向相机的 quad。
+    const glm::vec2 uv[4] = { { -1.0f, -1.0f }, { 1.0f, -1.0f },
+                              { 1.0f, 1.0f }, { -1.0f, 1.0f } };
+    for (int i = 0; i < 4; ++i) {
+        mr::VegetationVertex v;
+        v.position = img.center;
+        v.normal = glm::vec3(0.0f, 0.0f, 1.0f);
+        v.color = glm::vec4(1.0f);
+        v.uv = uv[i];
+        out.vertices.push_back(v);
     }
-    out.indices.resize(out.vertices.size());
-    for (uint32_t i = 0; i < out.indices.size(); ++i) out.indices[i] = i;
+    out.indices = { 0, 1, 2, 0, 2, 3 };
     mr::VegetationDraw d;
     d.indexOffset = 0;
-    d.indexCount = static_cast<uint32_t>(out.indices.size());
+    d.indexCount = 6;
     d.isLeaf = false;
     d.useBark = false;
     d.useLeaf = true;
     d.useCut = false;
     out.draws.push_back(d);
-    out.leafTex = img.rgba;
-    out.leafWidth = static_cast<uint32_t>(img.atlasWidth);
-    out.leafHeight = static_cast<uint32_t>(img.atlasHeight);
+    out.impostorPigment = img.pigment;
+    out.impostorDetails = img.details;
     out.underside = glm::vec4(1.0f, 1.0f, 1.0f, 0.0f);
     out.material = glm::vec4(1.0f, 0.57f, 1.26f, 0.0f);
-    out.height = h;
+    out.height = 2.0f * r;
     return out;
 }
 
@@ -1120,38 +1282,17 @@ static bool ensureLodSlot(AppState& app, int level) {
     if (slot.ready) return true;
     if (level == kLodImpostor) {
         if (app.lodSlots.empty() || !app.lodSlots[0].ready) return false;
-        const BakedImpostor img = bakeImpostorFromMesh(app.lodSlots[0].mesh, 128);
+        const BakedImpostor img = bakeImpostorFromMesh(app.lodSlots[0].mesh, BakedImpostor::kCell);
         slot.mesh = makeImpostorMesh(img);
         slot.triangles = static_cast<int>(slot.mesh.indices.size() / 3);
         slot.ready = !slot.mesh.vertices.empty();
         return slot.ready;
     }
     if (level >= kLodMeshLevels) return false;
-    if (app.nativeMode) {
-        if (!app.nativeSession) return false;
-        NativePlantData data;
-        std::string error;
-        if (!nativeGrowLod(app.nativeSession, kLodFactors[level], data, error)) {
-            notify(app, trf("LOD 生成失败: %1", error));
-            return false;
-        }
-        // 贴图不随 LOD 变（树皮/叶图集只取决于物种与外观参数）：共用 LOD0 的。
-        const NativePlantData& tex = app.nativeData;
-        slot.mesh = toVegetationMesh(data.wood, data.foliage, tex.barkTex, tex.barkAuxTex,
-            tex.barkHeightTex, tex.barkW, tex.barkH, tex.leafTex, tex.leafW, tex.leafH,
-            glm::vec4(1.0f, 1.0f, 1.0f, 0.0f), glm::vec4(1.0f, 0.57f, 1.26f, app.nativeBarkDepth),
-            tex.height, data.cutWood, tex.cutTex, tex.cutW, tex.cutH, false);
-        slot.triangles = data.wood.triangleCount() + data.foliage.triangleCount();
-    } else {
-        TreeModel model = generateTree(app.recipe, std::max(0.2f, app.detailLevel * kLodFactors[level]));
-        LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
-        glm::vec4 underside, material;
-        builtinTreeMaterial(app, underside, material);
-        slot.mesh = toVegetationMesh(model.wood, model.foliage, model.barkTex, model.barkAuxTex,
-            model.barkHeightTex, model.barkTexW, model.barkTexH, leaf.data, leaf.w, leaf.h,
-            underside, material, app.recipe.height);
-        slot.triangles = model.triangleCount();
-    }
+    // 原版 fF/lF 是对 LOD0 生成的网格按 factor 重采样（保留贴图与材质），
+    // 而不是重新解释 recipe 参数；重采样后共用 LOD0 的树皮/叶图集。
+    slot.mesh = lodResampleMesh(app.lodSlots[0].mesh, app.lodFactors[level]);
+    slot.triangles = static_cast<int>(slot.mesh.indices.size() / 3);
     slot.ready = !slot.mesh.vertices.empty();
     return slot.ready;
 }
@@ -1213,6 +1354,7 @@ static void lodRefreshUi(AppState& app) {
 // 模型重建后重置 LOD 状态：自动平衡阈值 + 回到跟随相机 + 从头选档。
 static void lodResetForModel(AppState& app) {
     app.lodAuto = true;
+    lodComputeFactors(app.lodSlots.empty() ? 1 : static_cast<int>(app.lodSlots[0].triangles), app.lodFactors);
     lodComputeAuto(app, app.lodBelow);
     app.lodForce = 0;
     app.lodActive = 0;
@@ -1533,37 +1675,77 @@ static void exportLodBundle(AppState& app) {
     const char* files[kLodMeshLevels] = { "lod0.glb", "lod1.glb", "lod2.glb" };
     size_t tris[kLodMeshLevels] = { 0, 0, 0 };
     const std::string species = app.nativeMode ? app.nativeSpecies : app.recipe.name;
+    TreeModel baseModel;
     for (int i = 0; i < kLodMeshLevels; ++i) {
         TreeModel model;
-        if (app.nativeMode) {
-            NativePlantData d;
-            std::string err;
-            if (!nativeGrowLod(app.nativeSession, kLodFactors[i], d, err)) {
-                notify(app, trf("LOD 导出失败: %1", err));
-                return;
+        if (i == 0) {
+            if (app.nativeMode) {
+                NativePlantData d;
+                std::string err;
+                if (!nativeGrowLod(app.nativeSession, 1.0f, d, err)) {
+                    notify(app, trf("LOD 导出失败: %1", err));
+                    return;
+                }
+                model.recipe.name = app.nativeSpecies;
+                model.recipe.seed = nativeSeedOf(app);
+                model.recipe.height = nativeHeightOf(app);
+                model.wood = std::move(d.wood);
+                model.foliage = std::move(d.foliage);
+                model.cutWood = std::move(d.cutWood);
+                model.barkTex = app.nativeData.barkTex;
+                model.barkTexW = app.nativeData.barkW;
+                model.barkTexH = app.nativeData.barkH;
+                model.barkAuxTex = app.nativeData.barkAuxTex;
+                model.barkHeightTex = app.nativeData.barkHeightTex;
+                model.leafTex = app.nativeData.leafTex;
+                model.leafTexW = app.nativeData.leafW;
+                model.leafTexH = app.nativeData.leafH;
+                model.cutTex = app.nativeData.cutTex;
+                model.cutTexW = app.nativeData.cutW;
+                model.cutTexH = app.nativeData.cutH;
+            } else {
+                model = generateTree(app.recipe, std::max(0.2f, app.detailLevel));
+                LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
+                model.leafTex = leaf.data;
+                model.leafTexW = leaf.w;
+                model.leafTexH = leaf.h;
             }
-            model.recipe.name = app.nativeSpecies;
-            model.recipe.seed = nativeSeedOf(app);
-            model.recipe.height = nativeHeightOf(app);
-            model.wood = std::move(d.wood);
-            model.foliage = std::move(d.foliage);
-            model.cutWood = std::move(d.cutWood);
-            // 贴图与外观无关 LOD 层级，统一取 LOD0 的（内嵌进每个 GLB）
-            model.barkTex = app.nativeData.barkTex;
-            model.barkTexW = app.nativeData.barkW;
-            model.barkTexH = app.nativeData.barkH;
-            model.leafTex = app.nativeData.leafTex;
-            model.leafTexW = app.nativeData.leafW;
-            model.leafTexH = app.nativeData.leafH;
-            model.cutTex = app.nativeData.cutTex;
-            model.cutTexW = app.nativeData.cutW;
-            model.cutTexH = app.nativeData.cutH;
+            baseModel = model;
         } else {
-            model = generateTree(app.recipe, std::max(0.2f, app.detailLevel * kLodFactors[i]));
-            LeafAtlasEntry& leaf = leafAtlasFor(app.leafDir, app.recipe.name);
-            model.leafTex = leaf.data;
-            model.leafTexW = leaf.w;
-            model.leafTexH = leaf.h;
+            // 与界面表格一致：对 LOD0 网格按逐树 factor 重采样。
+            mr::VegetationMesh src = toVegetationMesh(baseModel.wood, baseModel.foliage,
+                baseModel.barkTex, baseModel.barkAuxTex, baseModel.barkHeightTex,
+                baseModel.barkTexW, baseModel.barkTexH, baseModel.leafTex,
+                baseModel.leafTexW, baseModel.leafTexH, glm::vec4(1.0f), glm::vec4(1.0f),
+                baseModel.recipe.height, baseModel.cutWood, baseModel.cutTex,
+                baseModel.cutTexW, baseModel.cutTexH, false);
+            const mr::VegetationMesh lod = lodResampleMesh(src, app.lodFactors[i]);
+            model = baseModel;
+            model.wood.clear(); model.foliage.clear(); model.cutWood.clear();
+            for (const auto& d : lod.draws) {
+                uint32_t minV = std::numeric_limits<uint32_t>::max(), maxV = 0;
+                for (uint32_t k = d.indexOffset; k < d.indexOffset + d.indexCount; ++k) {
+                    minV = std::min(minV, lod.indices[k]);
+                    maxV = std::max(maxV, lod.indices[k]);
+                }
+                if (minV > maxV) continue;
+                Mesh* dst = d.isLeaf ? &model.foliage : (d.useCut ? &model.cutWood : &model.wood);
+                const uint32_t off = static_cast<uint32_t>(dst->vertices.size());
+                for (uint32_t v = minV; v <= maxV; ++v) {
+                    const auto& in = lod.vertices[v];
+                    Vertex out;
+                    out.pos = Vec3(in.position.x, in.position.y, in.position.z);
+                    out.normal = Vec3(in.normal.x, in.normal.y, in.normal.z);
+                    out.color = Vec3(in.color.r, in.color.g, in.color.b);
+                    out.uv = Vec2(in.uv.x, in.uv.y);
+                    out.wind = Vec4(in.wind.x, in.wind.y, in.wind.z, in.wind.w);
+                    out.hang = Vec4(in.hang.x, in.hang.y, in.hang.z, in.hang.w);
+                    out.skin = in.color.a;
+                    dst->vertices.push_back(out);
+                }
+                for (uint32_t k = d.indexOffset; k < d.indexOffset + d.indexCount; ++k)
+                    dst->indices.push_back(off + lod.indices[k] - minV);
+            }
         }
         tris[i] = model.triangleCount();
         std::string err;
@@ -1586,18 +1768,20 @@ static void exportLodBundle(AppState& app) {
     nlohmann::json levels = nlohmann::json::array();
     for (int i = 0; i < kLodMeshLevels; ++i) {
         levels.push_back({ { "level", i }, { "file", files[i] },
-            { "factor", static_cast<double>(std::lround(kLodFactors[i] * 1000.0f)) / 1000.0 },
+            { "factor", static_cast<double>(std::lround(app.lodFactors[i] * 1000.0f)) / 1000.0 },
             { "triangles", tris[i] } });
     }
     j["levels"] = levels;
     j["impostor"] = {
-        { "level", kLodImpostor }, { "system", "octahedron" },
-        { "triangles", kLodImpostorTriangles }, { "views", 8 },
-        { "atlas", "4x2 128x256" }, { "belowPct", app.lodBelow[2] },
+        { "level", kLodImpostor }, { "system", "depth" },
+        { "triangles", kLodImpostorTriangles }, { "views", 25 },
+        { "atlas", "5x5 102x102" }, { "parallax", 1 }, { "belowPct", app.lodBelow[2] },
     };
-    j["note"] = "LOD factors scale ringRes/curveRes/density (native tree/shrub) or tree detail (built-in presets); "
-                "textures are embedded per GLB. The impostor is an 8-face octahedron baked from 8 directions of LOD0 "
-                "in the editor. Switch levels below the listed percentage of the viewport height with hysteresis.";
+    j["note"] = "LOD factors are derived per tree from LOD0 triangles (l=clamp((tris0/1e5)^0.22,0.7,1.35), "
+                "d=clamp(0.052/l,0.025,0.09), factors=[1,sqrt(d),d]); LOD1/2 resample the LOD0 mesh with reduced "
+                "ring and leaf density, and textures are embedded per GLB. The impostor is a 2-triangle quad reconstructing "
+                "a 25-view hemisphere atlas with parallax and relighting from captured octahedral normals. "
+                "Switch levels below the listed percentage of the viewport height with hysteresis.";
     std::ofstream f(dir + "/lod.json");
     if (!f) {
         notify(app, trf("LOD 导出失败: %1", "cannot write lod.json"));
@@ -2600,7 +2784,7 @@ static int runSelftest(const std::string& fontSpec) {
                 probe.lodSlots[0].triangles = 109304;
                 lodComputeAuto(probe, autoThr);
             }
-            const bool autoOk = autoThr[0] == 59 && autoThr[1] == 19 && autoThr[2] == 6;
+            bool autoOk = autoThr[0] == 59 && autoThr[1] == 19 && autoThr[2] == 6;
             float thr[3] = { 59.0f, 19.0f, 6.0f };
             const bool pickOk = lodPickLevel(thr, 3, 8.0f, 70.0f, 0) == 0 &&
                           lodPickLevel(thr, 3, 8.0f, 50.0f, 0) == 1 &&
@@ -2617,12 +2801,30 @@ static int runSelftest(const std::string& fontSpec) {
             std::string e3;
             NativeRecipeSession* lsess = nativeSessionCreate("Silver Birch", e3);
             size_t tri[3] = { 0, 0, 0 };
+            float derived[3] = { 1.0f, 0.2095f, 0.0439f };
             bool grewAll = lsess != nullptr;
-            for (int i = 0; i < 3 && grewAll; ++i) {
-                NativePlantData d;
-                grewAll = nativeGrowLod(lsess, kLodFactors[i], d, e3) &&
-                          !d.wood.vertices.empty() && !d.foliage.vertices.empty();
-                tri[i] = d.wood.triangleCount() + d.foliage.triangleCount();
+            if (grewAll) {
+                NativePlantData d0;
+                grewAll = nativeGrowLod(lsess, 1.0f, d0, e3) &&
+                          !d0.wood.vertices.empty() && !d0.foliage.vertices.empty();
+                tri[0] = d0.wood.triangleCount() + d0.foliage.triangleCount();
+                lodComputeFactors(static_cast<int>(tri[0]), derived);
+                float oakFactors[3] = { 0.0f, 0.0f, 0.0f };
+                lodComputeFactors(216196, oakFactors);
+                const bool factorOk = derived[0] == 1.0f && derived[1] > 0.0f &&
+                                      derived[1] < 1.0f && derived[2] < derived[1] &&
+                                      std::abs(derived[1] * derived[1] - derived[2]) < 1e-6f &&
+                                      std::abs(oakFactors[1] - 0.209492f) < 1e-4f &&
+                                      std::abs(oakFactors[2] - 0.043887f) < 1e-4f;
+                autoOk = autoOk && factorOk;
+                mr::VegetationMesh vm = toVegetationMesh(d0.wood, d0.foliage,
+                    {}, {}, {}, 0, 0, {}, 0, 0, glm::vec4(1.0f), glm::vec4(1.0f), d0.height);
+                tri[0] = vm.indices.size() / 3;
+                for (int i = 1; i < 3 && grewAll; ++i) {
+                    mr::VegetationMesh lm = lodResampleMesh(vm, derived[i]);
+                    grewAll = grewAll && !lm.indices.empty();
+                    tri[i] = lm.indices.size() / 3;
+                }
             }
             if (lsess) nativeSessionDestroy(lsess);
             const bool decOk = grewAll && tri[0] > tri[1] && tri[1] > tri[2];
@@ -3659,7 +3861,7 @@ int main(int argc, char** argv) {
             }
         }
         addHintLabel(sec, "当树占据视口高度低于所列百分比时切换。");
-        addHintLabel(sec, "替代模型为八面体，8 方向烘焙。");
+        addHintLabel(sec, "替代模型为 25 视角半球、带视差与重打光。");
         vgui_widget* btnLodBalance = nullptr;
         vgui_widget* btnLodFollow = nullptr;
         addActionRow(sec, "自动平衡", "跟随相机", &btnLodBalance, &btnLodFollow);

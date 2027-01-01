@@ -6828,7 +6828,9 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
     constexpr Uint32 kBand = 512;
     constexpr Uint32 kBandCount = 3;
     const Uint32 kAtlasH = kBand * kBandCount;
-    if ((mesh.barkWidth && mesh.barkHeight) || (mesh.leafWidth && mesh.leafHeight) ||
+    const bool hasImpostorAtlas = mesh.impostorPigment.size() == static_cast<size_t>(kBand) * kBand * 4u &&
+                                  mesh.impostorDetails.size() == static_cast<size_t>(kBand) * kBand * 4u;
+    if (hasImpostorAtlas || (mesh.barkWidth && mesh.barkHeight) || (mesh.leafWidth && mesh.leafHeight) ||
         (mesh.cutWidth && mesh.cutHeight)) {
         std::vector<std::uint8_t> atlas(static_cast<std::size_t>(kBand) * kAtlasH * 4u, 255);
         // Bilinear resample into one 512x512 band so 128/256/1024/2048 sources
@@ -6867,7 +6869,12 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
                 }
             }
         };
-        blitBand(atlas, mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 0);
+        if (hasImpostorAtlas) {
+            std::memcpy(atlas.data(), mesh.impostorPigment.data(),
+                        static_cast<size_t>(kBand) * kBand * 4u);
+        } else {
+            blitBand(atlas, mesh.leafTex, mesh.leafWidth, mesh.leafHeight, 0);
+        }
         blitBand(atlas, mesh.barkTex, mesh.barkWidth, mesh.barkHeight, 1);
         blitBand(atlas, mesh.cutTex, mesh.cutWidth, mesh.cutHeight, 2);
         // POM height rides in the bark band's alpha channel (unused once alphaTest=0).
@@ -6913,7 +6920,12 @@ bool Renderer::setVegetationMesh(const VegetationMesh& mesh, std::string& error)
         for (std::size_t p = 0; p < auxAtlas.size(); p += 4u) {
             auxAtlas[p] = 128u; auxAtlas[p + 1] = 128u; auxAtlas[p + 2] = 255u; auxAtlas[p + 3] = 255u;
         }
-        blitBand(auxAtlas, mesh.barkAuxTex, mesh.barkWidth, mesh.barkHeight, 1);
+        if (hasImpostorAtlas) {
+            std::memcpy(auxAtlas.data(), mesh.impostorDetails.data(),
+                        static_cast<size_t>(kBand) * kBand * 4u);
+        } else {
+            blitBand(auxAtlas, mesh.barkAuxTex, mesh.barkWidth, mesh.barkHeight, 1);
+        }
         if (!device_->createTextureWithPixels(
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                 SDL_GPU_TEXTUREUSAGE_SAMPLER,
@@ -6989,12 +7001,13 @@ void Renderer::drawVegetation(SDL_GPUCommandBuffer* command,
         if (!draw.indexCount) {
             continue;
         }
-        // A sole 24-vertex / 8-triangle leaf draw is the octahedral impostor
-        // uploaded by TreeGenStudio's LOD chain.
-        const bool impostor = vegetationVertexCount_ == 24 && vegetationDraws_.size() == 1 &&
-            draw.indexCount == 24 && draw.useLeaf && !draw.useBark && !draw.useCut;
+        // A sole 4-vertex / 2-triangle leaf draw is the 25-view hemisphere
+        // impostor uploaded by TreeGenStudio's LOD chain.
+        const bool impostor = vegetationVertexCount_ == 4 && vegetationDraws_.size() == 1 &&
+            draw.indexCount == 6 && draw.useLeaf && !draw.useBark && !draw.useCut;
         shader::VegetationFrameVS uniforms = frameVS;
         uniforms.windParams.w = draw.isLeaf ? 1.0f : 0.0f;
+        uniforms.fogParams.z = impostor ? vegetationHeight_ * 0.5f : 0.0f;
         uniforms.fogParams.w = impostor ? 1.0f : 0.0f;
         shader::VegetationFramePS uniformsPS;
         uniformsPS.sunDir = glm::vec4(glm::normalize(vegetationSunDir_), 0.0f);

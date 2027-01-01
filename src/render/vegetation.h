@@ -50,6 +50,8 @@ struct VegetationMesh
     std::vector<std::uint8_t> cutTex;    // RGBA8, sawn / broken end ring atlas
     std::uint32_t cutWidth = 0;
     std::uint32_t cutHeight = 0;
+    std::vector<std::uint8_t> impostorPigment; // 512x512 RGBA: 5x5 hemisphere albedo x coverage
+    std::vector<std::uint8_t> impostorDetails; // 512x512 RGBA: oct normal.xy, linear depth, roughness
     glm::vec4 underside{ 1.0f, 1.0f, 1.0f, 0.0f }; // rgb: underColour, a: undersideMix
     // x: leafOpacity, y: leafRoughness, z: transmission, w: barkPOM depth
     glm::vec4 material{ 1.0f, 0.57f, 1.26f, 0.88f };
