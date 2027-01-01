@@ -741,8 +741,8 @@ static void rebuildSceneGeometry(AppState& app) {
     if (app.statusLabel) vgui_widget_set_text(app.statusLabel, buf);
 }
 
-static void exportCurrent(AppState& app, bool glb) {
-    std::string path = glb ? "treegen_export.glb" : "treegen_export.obj";
+static void exportCurrent(AppState& app) {
+    std::string path = "treegen_export.glb";
     std::string error;
     bool ok = false;
     if (app.nativeMode) {
@@ -752,16 +752,16 @@ static void exportCurrent(AppState& app, bool glb) {
         proxy.recipe.height = nativeHeightOf(app);
         proxy.wood = app.nativeData.wood;
         proxy.foliage = app.nativeData.foliage;
-        ok = glb ? exportGLB(proxy, path, error) : exportOBJ(proxy, path, error);
+        ok = exportGLB(proxy, path, error);
     } else if (app.plantMode) {
         TreeModel proxy;
         proxy.recipe = preset("European Oak");
         proxy.wood = app.plant.wood;
         proxy.foliage = app.plant.foliage;
-        ok = glb ? exportGLB(proxy, path, error) : exportOBJ(proxy, path, error);
+        ok = exportGLB(proxy, path, error);
     } else {
         TreeModel model = generateTree(app.recipe, 1.0f);
-        ok = glb ? exportGLB(model, path, error) : exportOBJ(model, path, error);
+        ok = exportGLB(model, path, error);
     }
     notify(app, ok ? ("已导出 " + path) : ("导出失败: " + error));
 }
@@ -1560,7 +1560,6 @@ static int runSelftest(const std::string& fontSpec) {
         bool impOk = imp.rgba.size() == 64u * 64u * 4u;
         std::string err;
         bool glb = exportGLB(a, "selftest_tree.glb", err);
-        bool obj = exportOBJ(a, "selftest_tree.obj", err);
         std::string json = recipeToJson(r);
         Recipe loaded;
         bool jsonOk = recipeFromJson(json, loaded, err) && loaded.name == r.name &&
@@ -1570,11 +1569,11 @@ static int runSelftest(const std::string& fontSpec) {
             GrowthResult g = simulateGrowth(r);
             growthOk = g.height > 0.0f && g.radius > 0.0f;
         }
-        std::printf("[%s] tri=%zu wood=%zu leaf=%zu branch=%zu colliders=%zu | det=%d bounds=%d lod=%d/%d imp=%d glb=%d obj=%d json=%d growth=%d\n",
+        std::printf("[%s] tri=%zu wood=%zu leaf=%zu branch=%zu colliders=%zu | det=%d bounds=%d lod=%d/%d imp=%d glb=%d json=%d growth=%d\n",
                     name.c_str(), a.triangleCount(), a.wood.vertices.size(), a.foliage.vertices.size(),
                     a.branchCount, a.colliders.size(), deterministic, boundsOk, lodOk, lodSelect,
-                    impOk, glb, obj, jsonOk, growthOk);
-        ok = ok && deterministic && boundsOk && lodOk && lodSelect && impOk && glb && obj && jsonOk && growthOk
+                    impOk, glb, jsonOk, growthOk);
+        ok = ok && deterministic && boundsOk && lodOk && lodSelect && impOk && glb && jsonOk && growthOk
              && a.triangleCount() > 1000 && !a.colliders.empty();
     }
     Recipe oak = preset("European Oak");
@@ -2181,9 +2180,6 @@ int main(int argc, char** argv) {
     vgui_widget* btnGlb = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 GLB");
     vgui_widget_set_size(btnGlb, 84, toolH);
     vgui_widget_set_padding(btnGlb, 8, 2, 8, 2);
-    vgui_widget* btnObj = vgui_widget_add(toolbar, VGUI_BUTTON, "导出 OBJ");
-    vgui_widget_set_size(btnObj, 84, toolH);
-    vgui_widget_set_padding(btnObj, 8, 2, 8, 2);
     updateFilterChips(app);
 
     vgui_widget* mainRow = vgui_widget_add(root, VGUI_PANEL, nullptr);
@@ -2746,10 +2742,7 @@ int main(int argc, char** argv) {
         app->dirty = true;
     }, &app);
     vgui_widget_on_event(btnGlb, [](vgui_widget*, const vgui_event* e, void* user) {
-        if (e->type == VGUI_EVENT_CLICK) exportCurrent(*static_cast<AppState*>(user), true);
-    }, &app);
-    vgui_widget_on_event(btnObj, [](vgui_widget*, const vgui_event* e, void* user) {
-        if (e->type == VGUI_EVENT_CLICK) exportCurrent(*static_cast<AppState*>(user), false);
+        if (e->type == VGUI_EVENT_CLICK) exportCurrent(*static_cast<AppState*>(user));
     }, &app);
     vgui_widget_on_event(btnWind, [](vgui_widget* w, const vgui_event* e, void* user) {
         if (e->type != VGUI_EVENT_CLICK) return;

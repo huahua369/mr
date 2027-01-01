@@ -264,6 +264,5 @@ std::string recipeToJson(const Recipe& recipe);
 bool recipeFromJson(const std::string& text, Recipe& out, std::string& error);
 
 bool exportGLB(const TreeModel& model, const std::string& path, std::string& error);
-bool exportOBJ(const TreeModel& model, const std::string& path, std::string& error);
 
 } // namespace treegen

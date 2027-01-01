@@ -162,39 +162,4 @@ bool exportGLB(const TreeModel& model, const std::string& path, std::string& err
     }
 }
 
-bool exportOBJ(const TreeModel& model, const std::string& path, std::string& error) {
-    std::ofstream out(path);
-    if (!out) { error = "无法打开输出文件: " + path; return false; }
-    std::string mtlPath = path.substr(0, path.size() >= 4 && path.compare(path.size() - 4, 4, ".obj") == 0
-                                           ? path.size() - 4 : path.size()) + ".mtl";
-    std::string mtlName = mtlPath.find_last_of("/\\") != std::string::npos
-                              ? mtlPath.substr(mtlPath.find_last_of("/\\") + 1) : mtlPath;
-    out << "# TreeGen C++ export\nmtllib " << mtlName << "\n";
-    uint32_t offset = 1;
-    auto writeMesh = [&](const Mesh& mesh, const char* mat) {
-        if (mesh.vertices.empty()) return;
-        out << "o " << mat << "\nusemtl " << mat << "\n";
-        for (const auto& v : mesh.vertices) {
-            out << "v " << v.pos.x << ' ' << v.pos.y << ' ' << v.pos.z << ' '
-                << v.color.x << ' ' << v.color.y << ' ' << v.color.z << '\n';
-        }
-        for (const auto& v : mesh.vertices) out << "vt " << v.uv.x << ' ' << v.uv.y << '\n';
-        for (const auto& v : mesh.vertices) out << "vn " << v.normal.x << ' ' << v.normal.y << ' ' << v.normal.z << '\n';
-        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
-            uint32_t a = mesh.indices[i] + offset, b = mesh.indices[i + 1] + offset, c = mesh.indices[i + 2] + offset;
-            out << "f " << a << '/' << a << '/' << a << ' ' << b << '/' << b << '/' << b
-                << ' ' << c << '/' << c << '/' << c << '\n';
-        }
-        offset += static_cast<uint32_t>(mesh.vertices.size());
-    };
-    writeMesh(model.wood, "Bark");
-    writeMesh(model.foliage, "Leaves");
-    std::ofstream mtl(mtlPath);
-    if (mtl) {
-        mtl << "newmtl Bark\nKd 1 1 1\nNs 24\nd 1\nillum 2\n";
-        mtl << "newmtl Leaves\nKd 1 1 1\nNs 32\nd 1\nillum 2\n";
-    }
-    return out.good();
-}
-
 } // namespace treegen
