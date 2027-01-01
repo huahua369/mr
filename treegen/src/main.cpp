@@ -1870,7 +1870,8 @@ static void refreshLibrary(AppState& app) {
         app.visibleKinds.push_back(tag);
         app.visibleSrc.push_back(0);
     }
-    // 内置库（树种预设 + 植株预设）作为选项与原生库共存，标签以 [内置] 区分
+    // 内置库（树种预设 + 植株预设）作为选项与原生库共存，标签以 [内置·树种]/[内置·植株] 区分
+    // （内置 44 个预设名与原生目录物种同名，必须用来源前缀避免与原生条目混淆）
     for (const auto& n : presetNames()) {
         Recipe pr = preset(n);
         bool pass = app.libraryFilter == 0 || app.libraryFilter == 5 ||
@@ -1878,7 +1879,7 @@ static void refreshLibrary(AppState& app) {
             (app.libraryFilter == 2 && pr.form == TreeForm::Shrub);
         if (!pass) continue;
         if (!query.empty()) {
-            std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhName(n) + " 内置 builtin");
+            std::string hay = lowerAscii(n + " " + pr.species + " " + presetZhName(n) + " 内置 树种 builtin");
             if (hay.find(query) == std::string::npos) continue;
         }
         app.visibleNames.push_back(n);
@@ -1901,7 +1902,7 @@ static void refreshLibrary(AppState& app) {
         const uint8_t src = app.visibleSrc[i];
         std::string label;
         if (src == 0) label = std::string("[") + nativeTypeZh(app.visibleKinds[i]) + "] " + presetZhName(n);
-        else if (src == 1) label = std::string("[内置] ") + presetZhName(n);
+        else if (src == 1) label = std::string("[内置·树种] ") + presetZhName(n);
         else label = std::string("[内置·植株] ") + presetZhName(n);
         vgui_item_id id = vgui_list_add_item(app.libraryList,
             label.c_str(), reinterpret_cast<void*>(i + 1));
